@@ -17,6 +17,8 @@ pub mod inference;
 pub mod memory;
 pub mod lora;
 pub mod converter;
+pub mod training;
+pub mod data;
 
 /// Ternary value: -1, 0, or +1
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

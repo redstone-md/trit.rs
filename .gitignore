@@ -6,3 +6,4 @@ Cargo.lock
 .DS_Store
 Thumbs.db
 .continuum/
+training/
