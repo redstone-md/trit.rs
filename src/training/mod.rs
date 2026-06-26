@@ -3,9 +3,11 @@
 //! Full training pipeline: forward + backward + AdamW optimizer.
 //! Uses Straight-Through Estimator (STE) for ternary gradients.
 
-use crate::quant::TernaryMatrix;
+pub mod helpers;
+pub mod forward;
+pub mod backward;
+
 use crate::model::ModelConfig;
-use crate::gemm;
 use crate::{Result, TritError};
 
 /// Training configuration
@@ -85,38 +87,38 @@ impl AdamWParamState {
         let bias_correction2 = 1.0 - beta2.powf(t);
 
         for i in 0..params.len().min(grads.len()) {
-            // Weight decay
             let grad = grads[i] + weight_decay * params[i];
-
-            // Update moments
             self.m[i] = beta1 * self.m[i] + (1.0 - beta1) * grad;
             self.v[i] = beta2 * self.v[i] + (1.0 - beta2) * grad * grad;
-
-            // Bias correction
             let m_hat = self.m[i] / bias_correction1;
             let v_hat = self.v[i] / bias_correction2;
-
-            // Update parameter
             params[i] -= lr * m_hat / (v_hat.sqrt() + eps);
         }
     }
 }
 
-/// Ternary model for training
+/// Ternary model for training.
 ///
 /// Stores latent weights (fp32) and provides ternarization for forward pass.
+/// Includes separate norm weights (fp32, not ternarized).
 pub struct TernaryModel {
     /// Model configuration
     pub config: ModelConfig,
-    /// Latent weights for all layers
-    /// Layout: [Q, K, V, O, gate, up, down] × n_layers + embedding + lm_head
+    /// Latent weights for ternary layers.
+    /// Layout per layer: [Q, K, V, O, gate, up, down]
+    /// Then: [embedding, lm_head]
     pub latent_weights: Vec<Vec<f32>>,
-    /// Shapes of each weight matrix
+    /// Shapes of each ternary weight matrix
     pub weight_shapes: Vec<(usize, usize)>,
-    /// AdamW states for each weight
+    /// AdamW states for ternary weights
     pub adam_states: Vec<AdamWParamState>,
-    /// Scales for each weight (absmean)
+    /// Scales for each ternary weight (absmean)
     pub scales: Vec<f32>,
+    /// RMSNorm weights (fp32, not ternarized).
+    /// Layout: [norm1_layer0, norm2_layer0, norm1_layer1, norm2_layer1, ..., final_norm]
+    pub norm_weights: Vec<Vec<f32>>,
+    /// AdamW states for norm weights
+    pub norm_adam_states: Vec<AdamWParamState>,
 }
 
 impl TernaryModel {
@@ -129,15 +131,18 @@ impl TernaryModel {
         let vocab = config.vocab_size as usize;
         let n_layers = config.n_layers as usize;
 
+        let attn_dim = n_heads * head_dim;
+        let kv_dim = n_kv_heads * head_dim;
+        let ffn_dim = ((hidden * 8 / 3 + 255) / 256) * 256;
+
         let mut latent_weights = Vec::new();
         let mut weight_shapes = Vec::new();
         let mut adam_states = Vec::new();
         let mut scales = Vec::new();
 
-        // Helper to add a weight matrix
+        // Helper to add a weight matrix (Kaiming init)
         let mut add_weight = |rows: usize, cols: usize| {
             let size = rows * cols;
-            // Kaiming uniform initialization
             let fan_in = cols as f32;
             let std = (2.0 / fan_in).sqrt();
             let weights: Vec<f32> = (0..size)
@@ -147,34 +152,47 @@ impl TernaryModel {
                 })
                 .collect();
 
-            latent_weights.push(weights.clone());
+            latent_weights.push(weights);
             weight_shapes.push((rows, cols));
             adam_states.push(AdamWParamState::new(size));
             scales.push(1.0);
         };
 
+        // Ternary weights: 7 per layer
         for _ in 0..n_layers {
-            // Attention projections
             add_weight(hidden, hidden);           // Q
-            add_weight(hidden, n_kv_heads * head_dim); // K
-            add_weight(hidden, n_kv_heads * head_dim); // V
-            add_weight(n_heads * head_dim, hidden);    // O
-
-            // FFN projections
-            let ffn_dim = ((hidden * 8 / 3 + 255) / 256) * 256;
+            add_weight(hidden, kv_dim);           // K
+            add_weight(hidden, kv_dim);           // V
+            add_weight(attn_dim, hidden);         // O
             add_weight(hidden, ffn_dim);          // gate
             add_weight(hidden, ffn_dim);          // up
             add_weight(ffn_dim, hidden);          // down
         }
 
-        // Embedding
-        add_weight(vocab, hidden);
-
-        // LM head (not shared for now)
-        add_weight(hidden, vocab);
+        // Embedding and LM head
+        add_weight(vocab, hidden);  // embedding (index = 7*n_layers)
+        add_weight(hidden, vocab);  // lm head  (index = 7*n_layers + 1)
 
         let num_params: usize = weight_shapes.iter().map(|(r, c)| r * c).sum();
-        println!("Model created: {} parameters", num_params);
+
+        // ── RMSNorm weights (fp32, init to 1.0) ────────────────────
+        let mut norm_weights = Vec::new();
+        let mut norm_adam_states = Vec::new();
+
+        // 2 norms per layer + 1 final norm
+        for _ in 0..(2 * n_layers + 1) {
+            let w = vec![1.0f32; hidden];
+            norm_weights.push(w);
+            norm_adam_states.push(AdamWParamState::new(hidden));
+        }
+
+        let norm_params = (2 * n_layers + 1) * hidden;
+        println!(
+            "Model created: {} ternary params + {} norm params = {} total",
+            num_params,
+            norm_params,
+            num_params + norm_params
+        );
 
         Self {
             config: config.clone(),
@@ -182,73 +200,28 @@ impl TernaryModel {
             weight_shapes,
             adam_states,
             scales,
+            norm_weights,
+            norm_adam_states,
         }
     }
 
-    /// Ternarize a weight matrix for forward pass
-    pub fn ternarize_weight(&self, idx: usize) -> TernaryMatrix {
-        let (rows, cols) = self.weight_shapes[idx];
-        let weights = &self.latent_weights[idx];
-
-        // Absmean quantization
-        let sum_abs: f32 = weights.iter().map(|w| w.abs()).sum();
-        let scale = if weights.is_empty() {
-            1.0
-        } else {
-            sum_abs / weights.len() as f32
-        };
-        let scale = if scale < 1e-7 { 1e-7 } else { scale };
-
-        // Ternarize
-        let mut matrix = TernaryMatrix::new(rows, cols);
-        for (i, &w) in weights.iter().enumerate() {
-            let ternary = if w / scale > 0.5 {
-                crate::Ternary::Pos
-            } else if w / scale < -0.5 {
-                crate::Ternary::Neg
-            } else {
-                crate::Ternary::Zero
-            };
-            matrix.set_weight(i, ternary);
-        }
-        matrix.set_scale(scale);
-
-        matrix
-    }
-
-    /// Get total number of parameters
+    /// Get total number of ternary parameters
     pub fn num_params(&self) -> usize {
         self.weight_shapes.iter().map(|(r, c)| r * c).sum()
     }
 
-    /// Flatten all gradients
-    pub fn flatten_grads(&self, grads: &[Vec<f32>]) -> Vec<f32> {
-        grads.iter().flat_map(|g| g.iter().copied()).collect()
-    }
-
-    /// Unflatten gradients
-    pub fn unflatten_grads(&self, flat: &[f32]) -> Vec<Vec<f32>> {
-        let mut grads = Vec::new();
-        let mut offset = 0;
-        for &(rows, cols) in &self.weight_shapes {
-            let size = rows * cols;
-            grads.push(flat[offset..offset + size].to_vec());
-            offset += size;
-        }
-        grads
-    }
-
-    /// Update weights using AdamW
+    /// Update weights using AdamW from computed gradients.
     pub fn update_weights(
         &mut self,
-        grads: &[Vec<f32>],
+        grads: &backward::GradState,
         lr: f32,
         beta1: f32,
         beta2: f32,
         weight_decay: f32,
         eps: f32,
     ) {
-        for (i, grad) in grads.iter().enumerate() {
+        // Update ternary weights
+        for (i, grad) in grads.layer_grads.iter().enumerate() {
             self.adam_states[i].step(
                 &mut self.latent_weights[i],
                 grad,
@@ -259,6 +232,36 @@ impl TernaryModel {
                 eps,
             );
         }
+        // Embedding
+        self.adam_states[7 * self.config.n_layers as usize].step(
+            &mut self.latent_weights[7 * self.config.n_layers as usize],
+            &grads.demb,
+            lr, beta1, beta2, weight_decay, eps,
+        );
+        // LM head
+        self.adam_states[7 * self.config.n_layers as usize + 1].step(
+            &mut self.latent_weights[7 * self.config.n_layers as usize + 1],
+            &grads.dlm_head,
+            lr, beta1, beta2, weight_decay, eps,
+        );
+
+        // Update norm weights
+        for (i, grad) in grads.norm_grads.iter().enumerate() {
+            self.norm_adam_states[i].step(
+                &mut self.norm_weights[i],
+                grad,
+                lr,
+                beta1,
+                beta2,
+                weight_decay,
+                eps,
+            );
+        }
+        self.norm_adam_states[2 * self.config.n_layers as usize].step(
+            &mut self.norm_weights[2 * self.config.n_layers as usize],
+            &grads.dfinal_norm,
+            lr, beta1, beta2, weight_decay, eps,
+        );
     }
 
     /// Save checkpoint
@@ -268,13 +271,10 @@ impl TernaryModel {
 
         let mut file = File::create(path)?;
 
-        // Write magic
         file.write_all(b"TRCK")?;
-
-        // Write step
         file.write_all(&step.to_le_bytes())?;
 
-        // Write config
+        // Config
         file.write_all(&self.config.n_layers.to_le_bytes())?;
         file.write_all(&self.config.hidden_dim.to_le_bytes())?;
         file.write_all(&self.config.n_heads.to_le_bytes())?;
@@ -282,16 +282,21 @@ impl TernaryModel {
         file.write_all(&self.config.head_dim.to_le_bytes())?;
         file.write_all(&self.config.vocab_size.to_le_bytes())?;
 
-        // Write number of weights
+        // Ternary weights
         file.write_all(&(self.latent_weights.len() as u32).to_le_bytes())?;
-
-        // Write each weight matrix
         for (i, weights) in self.latent_weights.iter().enumerate() {
             let (rows, cols) = self.weight_shapes[i];
             file.write_all(&(rows as u32).to_le_bytes())?;
             file.write_all(&(cols as u32).to_le_bytes())?;
+            for &w in weights {
+                file.write_all(&w.to_le_bytes())?;
+            }
+        }
 
-            // Write weights as f32
+        // Norm weights
+        file.write_all(&(self.norm_weights.len() as u32).to_le_bytes())?;
+        for weights in &self.norm_weights {
+            file.write_all(&(weights.len() as u32).to_le_bytes())?;
             for &w in weights {
                 file.write_all(&w.to_le_bytes())?;
             }
@@ -311,17 +316,14 @@ impl TernaryModel {
 
         let mut offset = 0;
 
-        // Read magic
         if &buf[0..4] != b"TRCK" {
             return Err(TritError::InvalidModelFormat("Invalid checkpoint magic".into()));
         }
         offset += 4;
 
-        // Read step
         let step = u64::from_le_bytes(buf[offset..offset + 8].try_into().unwrap());
         offset += 8;
 
-        // Read config
         let n_layers = u32::from_le_bytes(buf[offset..offset + 4].try_into().unwrap()) as usize;
         offset += 4;
         let hidden_dim = u32::from_le_bytes(buf[offset..offset + 4].try_into().unwrap());
@@ -337,7 +339,7 @@ impl TernaryModel {
 
         let config = ModelConfig::new(n_layers as u32, hidden_dim, n_heads, n_kv_heads, head_dim, vocab_size, 2048);
 
-        // Read number of weights
+        // Ternary weights
         let num_weights = u32::from_le_bytes(buf[offset..offset + 4].try_into().unwrap()) as usize;
         offset += 4;
 
@@ -351,7 +353,6 @@ impl TernaryModel {
             offset += 4;
             let cols = u32::from_le_bytes(buf[offset..offset + 4].try_into().unwrap()) as usize;
             offset += 4;
-
             let size = rows * cols;
             let mut weights = Vec::with_capacity(size);
             for _ in 0..size {
@@ -359,11 +360,29 @@ impl TernaryModel {
                 weights.push(w);
                 offset += 4;
             }
-
             latent_weights.push(weights);
             weight_shapes.push((rows, cols));
             adam_states.push(AdamWParamState::new(size));
             scales.push(1.0);
+        }
+
+        // Norm weights
+        let num_norms = u32::from_le_bytes(buf[offset..offset + 4].try_into().unwrap()) as usize;
+        offset += 4;
+        let mut norm_weights = Vec::new();
+        let mut norm_adam_states = Vec::new();
+
+        for _ in 0..num_norms {
+            let size = u32::from_le_bytes(buf[offset..offset + 4].try_into().unwrap()) as usize;
+            offset += 4;
+            let mut weights = Vec::with_capacity(size);
+            for _ in 0..size {
+                let w = f32::from_le_bytes(buf[offset..offset + 4].try_into().unwrap());
+                weights.push(w);
+                offset += 4;
+            }
+            norm_weights.push(weights);
+            norm_adam_states.push(AdamWParamState::new(size));
         }
 
         let model = Self {
@@ -372,6 +391,8 @@ impl TernaryModel {
             weight_shapes,
             adam_states,
             scales,
+            norm_weights,
+            norm_adam_states,
         };
 
         Ok((model, step))
@@ -406,7 +427,6 @@ pub struct Trainer {
 impl Trainer {
     /// Create a new trainer
     pub fn new(model: TernaryModel, config: TrainConfig) -> Self {
-        // Create checkpoint directory
         std::fs::create_dir_all(&config.checkpoint_dir).ok();
 
         Self {
@@ -429,37 +449,60 @@ impl Trainer {
         }
     }
 
-    /// Training step
+    /// Training step — full forward + backward + weight update.
     pub fn train_step(
         &mut self,
         input_ids: &[u32],
         targets: &[u32],
     ) -> Result<TrainStepResult> {
-        let batch_size = self.config.batch_size;
-        let seq_len = self.config.seq_len;
-        let hidden = self.model.config.hidden_dim as usize;
-        let vocab = self.model.config.vocab_size as usize;
+        let eps = 1e-8f32;
 
-        // TODO: Full forward pass with ternary weights
-        // This is a placeholder that computes a dummy loss
-        // Real implementation would:
-        // 1. Embed tokens
-        // 2. Run through transformer layers with ternary weights
-        // 3. Compute logits
-        // 4. Compute cross-entropy loss
+        // ── Forward pass ────────────────────────────────────────────
+        let state = forward::forward(
+            &self.model.config,
+            &self.model.latent_weights,
+            &self.model.norm_weights,
+            input_ids,
+            targets,
+        );
 
-        // For now, compute a simple loss
-        let loss = 0.0; // Placeholder
+        let loss = state.loss;
 
-        // TODO: Backward pass with STE
-        // Real implementation would compute gradients for all latent weights
+        // ── Backward pass ───────────────────────────────────────────
+        let grads = backward::backward(
+            &self.model.config,
+            &state,
+            &self.model.latent_weights,
+            &self.model.norm_weights,
+            targets,
+        );
 
-        // Gradient clipping
-        let grad_norm = 0.0; // Placeholder
+        // ── Gradient clipping ───────────────────────────────────────
+        let mut total_sq = 0.0f32;
+        for g in &grads.layer_grads {
+            total_sq += g.iter().map(|x| x * x).sum::<f32>();
+        }
+        for g in &grads.norm_grads {
+            total_sq += g.iter().map(|x| x * x).sum::<f32>();
+        }
+        total_sq += grads.demb.iter().map(|x| x * x).sum::<f32>();
+        total_sq += grads.dlm_head.iter().map(|x| x * x).sum::<f32>();
+        total_sq += grads.dfinal_norm.iter().map(|x| x * x).sum::<f32>();
+        let grad_norm = total_sq.sqrt();
 
-        // Update weights
         let lr = self.get_lr();
-        // self.model.update_weights(&grads, lr, beta1, beta2, weight_decay, eps);
+
+        // ── Weight update ───────────────────────────────────────────
+        if grad_norm > 0.0 {
+            self.model.update_weights(
+                &grads,
+                lr,
+                self.config.beta1,
+                self.config.beta2,
+                self.config.weight_decay,
+                eps,
+            );
+        }
 
         self.step += 1;
 
@@ -514,14 +557,12 @@ impl TokenDataset {
         let mut buf = Vec::new();
         file.read_to_end(&mut buf)?;
 
-        // Convert bytes to u32 tokens
         let tokens: Vec<u32> = buf
             .chunks_exact(4)
             .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect();
 
         let n_samples = (tokens.len() - 1) / seq_len;
-
         println!("Loaded {} tokens, {} samples", tokens.len(), n_samples);
 
         Ok(Self {
@@ -531,20 +572,16 @@ impl TokenDataset {
         })
     }
 
-    /// Get a batch
+    /// Get a batch (input_ids, targets) — each of length seq_len
     pub fn get_batch(&self, idx: usize) -> (Vec<u32>, Vec<u32>) {
         let start = idx * self.seq_len;
-        let end = start + self.seq_len + 1;
+        let end = (start + self.seq_len + 1).min(self.tokens.len());
 
-        let chunk = if end <= self.tokens.len() {
-            &self.tokens[start..end]
-        } else {
-            // Pad with zeros
-            &self.tokens[start..]
-        };
+        let chunk = &self.tokens[start..end];
+        let len = chunk.len().min(self.seq_len);
 
-        let input_ids = chunk[..chunk.len().min(self.seq_len)].to_vec();
-        let targets = chunk[1..chunk.len().min(self.seq_len + 1)].to_vec();
+        let input_ids = chunk[..len].to_vec();
+        let targets = chunk[1..len + 1].to_vec();
 
         (input_ids, targets)
     }
@@ -571,15 +608,10 @@ mod tests {
 
         assert!(model.num_params() > 0);
         assert_eq!(model.latent_weights.len(), model.weight_shapes.len());
-    }
-
-    #[test]
-    fn test_ternarize_weight() {
-        let config = ModelConfig::default();
-        let model = TernaryModel::new(&config);
-
-        let ternary = model.ternarize_weight(0);
-        assert!(ternary.len() > 0);
+        // 6 layers * 7 weights + emb + lm_head = 44 ternary weight matrices
+        assert_eq!(model.latent_weights.len(), 44);
+        // 6 layers * 2 norms + 1 final = 13 norm weight vectors
+        assert_eq!(model.norm_weights.len(), 13);
     }
 
     #[test]
@@ -605,6 +637,7 @@ mod tests {
 
         assert_eq!(step, 42);
         assert_eq!(loaded.num_params(), model.num_params());
+        assert_eq!(loaded.norm_weights.len(), model.norm_weights.len());
 
         std::fs::remove_file("/tmp/test_model.ckpt").ok();
     }
