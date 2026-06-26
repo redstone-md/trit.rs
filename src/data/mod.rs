@@ -90,6 +90,16 @@ impl SimpleTokenizer {
 
         Ok(Self { vocab, vocab_rev })
     }
+
+    /// Get vocabulary size
+    pub fn vocab_size(&self) -> usize {
+        self.vocab.len()
+    }
+
+    /// Get character for a token ID
+    pub fn get_char(&self, id: u32) -> Option<char> {
+        self.vocab.get(id as usize).and_then(|s| s.chars().next())
+    }
 }
 
 /// Dataset converter - reads text files and converts to binary token format
