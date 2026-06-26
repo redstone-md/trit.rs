@@ -268,7 +268,7 @@ impl Model {
 }
 
 /// Convert f32 to f16 (half-precision)
-fn f32_to_f16(val: f32) -> u16 {
+pub fn f32_to_f16(val: f32) -> u16 {
     let bits = val.to_bits();
     let sign = ((bits >> 16) & 0x8000) as u16;
     let exponent = ((bits >> 23) & 0xFF) as i32;
