@@ -173,6 +173,14 @@ pub fn finetune(a: FinetuneArgs) -> Result<()> {
 }
 
 /// Shared optimisation loop of `train` and `finetune`.
+/// Fails for architectures that can only run inference.
+fn check_trainable(cfg: &TransformerConfig) -> Result<()> {
+    if cfg.moe.is_some() {
+        bail!(Config, "mixture-of-experts models support inference only (training and LoRA fine-tuning are not implemented)");
+    }
+    Ok(())
+}
+
 fn run_training(
     model: &Transformer,
     tokenizer: Option<&AnyTokenizer>,
@@ -181,6 +189,7 @@ fn run_training(
     out: &Path,
     optimizer_state: Option<StateDict>,
 ) -> Result<()> {
+    check_trainable(model.config())?;
     std::fs::create_dir_all(out)?;
     let cfg = model.config();
     let seq_len = data.seq_len.min(cfg.max_seq_len);
