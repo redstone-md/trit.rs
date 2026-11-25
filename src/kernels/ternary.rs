@@ -213,13 +213,14 @@ unsafe fn dot_planar2_f32_avx2(x: &[f32], row: &[u8]) -> f32 {
 
 /// `y[t, j] = scale · Σ_i x[t, i] · W[j, i]` with `f32` activations.
 ///
-/// A single token reads each `Planar2` row straight from its 2-bit codes;
-/// larger batches decode each row once to `f32` and reuse it for every token.
+/// With AVX2 a single token reads each `Planar2` row straight from its 2-bit
+/// codes; otherwise each row is decoded once to `f32` and reused for every token.
 pub fn matmul_f32(x: &[f32], tokens: usize, w: &PackedTernary, y: &mut [f32]) {
     let inp = w.cols();
     assert_eq!(x.len(), tokens * inp, "input buffer has wrong size");
     let scale = w.scale();
-    if tokens == 1 && w.layout() == TernaryLayout::Planar2 {
+    // The portable path is faster decoding whole rows (block LUT + vectorised dot).
+    if tokens == 1 && w.layout() == TernaryLayout::Planar2 && isa() != Isa::Scalar {
         return for_each_output(w.rows(), inp, 1, y, || (), |_, j, col| col[0] = scale * dot_planar2_f32(x, w.row(j)));
     }
     for_each_output(

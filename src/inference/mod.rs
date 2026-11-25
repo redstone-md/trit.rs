@@ -109,7 +109,7 @@ impl<'m> Generator<'m> {
     /// Allocate a cache of the default type for up to `context` tokens
     /// (bounded by the model and by available memory).
     pub fn new(model: &'m Transformer, context: usize) -> Result<Self> {
-        Self::with_cache(model, context, KvCache::DEFAULT_DTYPE)
+        Self::with_cache(model, context, KvCache::default_dtype())
     }
 
     /// [`Generator::new`] with keys and values stored as `dtype` (`f32`, `f16` or `bf16`).
