@@ -36,21 +36,44 @@ pub fn par_sum_by(src: &[f32], f: impl Fn(f32) -> f32 + Sync) -> f32 {
     }
 }
 
-/// Output rows per rayon task in row-parallel matrix kernels.
+/// Minimum output rows per rayon task in row-parallel matrix kernels.
 const MIN_ROWS_PER_TASK: usize = 8;
+/// Minimum multiply-accumulates per rayon task. Memory-bound GEMV balances best
+/// with many small stolen tasks, but a task must still outweigh waking a worker.
+const MIN_TASK_MACS: usize = 1 << 14;
 
-/// Evaluate `f(state, j, out_column)` for every weight row `j < rows` in
-/// parallel, writing a `[tokens, rows]` result. `init` creates per-task scratch.
+/// Rows of a `rows × cols` matrix applied to `tokens` inputs handled per task.
+fn rows_per_task(cols: usize, tokens: usize) -> usize {
+    MIN_TASK_MACS.div_ceil((cols * tokens).max(1)).max(MIN_ROWS_PER_TASK)
+}
+
+/// Evaluate `f(state, j, out_column)` for every row `j` of a `rows × cols`
+/// weight matrix, writing a `[tokens, rows]` result in parallel tasks of at
+/// least [`MIN_TASK_MACS`]; `init` creates per-task scratch.
 pub fn for_each_output<S>(
     rows: usize,
+    cols: usize,
     tokens: usize,
     y: &mut [f32],
     init: impl Fn() -> S + Sync + Send,
     f: impl Fn(&mut S, usize, &mut [f32]) + Sync + Send,
 ) {
     assert_eq!(y.len(), tokens * rows, "output buffer has wrong size");
+    if rows == 0 || tokens == 0 {
+        return;
+    }
+    let per_task = rows_per_task(cols, tokens);
+    let task = |state: &mut S, (k, block): (usize, &mut [f32])| {
+        for (i, col) in block.chunks_mut(tokens).enumerate() {
+            f(state, k * per_task + i, col);
+        }
+    };
     let run = |yt: &mut [f32]| {
-        yt.par_chunks_mut(tokens).enumerate().with_min_len(MIN_ROWS_PER_TASK).for_each_init(&init, |state, (j, col)| f(state, j, col));
+        if per_task >= rows {
+            task(&mut init(), (0, yt));
+        } else {
+            yt.par_chunks_mut(per_task * tokens).enumerate().for_each_init(&init, task);
+        }
     };
     if tokens == 1 {
         run(y);

@@ -142,8 +142,14 @@ fn frozen_linear<W: FrozenWeight>(x: &Tensor, weight: &Arc<W>, forward: impl FnO
     assert_eq!(k, inp, "frozen linear: input features {k} vs weight {out}x{inp}");
     let mut y = vec![0.0; tokens * out];
     forward(&x.data(), tokens, &mut y);
+    frozen_output(x, weight, y)
+}
+
+/// Wrap `y = x · Wᵀ` (already computed) as a tensor with the frozen-linear gradient.
+fn frozen_output<W: FrozenWeight>(x: &Tensor, weight: &Arc<W>, y: Vec<f32>) -> Tensor {
+    let (tokens, _) = rows_of(x);
     let mut dims = x.dims().to_vec();
-    *dims.last_mut().expect("rank >= 1") = out;
+    *dims.last_mut().expect("rank >= 1") = weight.out_features();
     Tensor::from_op(y, dims, FrozenLinearBackward { weight: weight.clone(), tokens }, vec![x.clone()])
 }
 
@@ -158,6 +164,16 @@ pub fn packed_linear(x: &Tensor, weight: &Arc<PackedTernary>, quantize_activatio
             ternary::matmul_f32(xd, tokens, weight, y);
         }
     })
+}
+
+/// Several int8 [`packed_linear`] maps of the same input: the activations are
+/// quantised once and all matrices are evaluated in one kernel pass.
+pub fn packed_linear_many(x: &Tensor, weights: &[&Arc<PackedTernary>]) -> Vec<Tensor> {
+    let (_, k) = rows_of(x);
+    assert!(weights.iter().all(|w| w.cols() == k), "packed linear: input features {k} do not match every weight");
+    let q = ternary::QuantizedRows::quantize(&x.data(), k);
+    let matrices: Vec<&PackedTernary> = weights.iter().map(|w| w.as_ref()).collect();
+    ternary::matmul_i8_many(&q, &matrices).into_iter().zip(weights).map(|(y, w)| frozen_output(x, w, y)).collect()
 }
 
 /// Linear map with frozen 16-bit weights (`x · Wᵀ`).
@@ -605,6 +621,8 @@ mod tests {
             let got = packed_linear(&x, &packed, aq);
             assert!(got.allclose(&want, 1e-4, 1e-4), "act quant {aq}");
         }
+        let fused = packed_linear_many(&x, &[&packed, &packed]);
+        assert!(fused.iter().all(|y| y.allclose(&packed_linear(&x, &packed, true), 0.0, 0.0)));
         x.zero_grad();
         packed_linear(&x, &packed, true).sum().backward();
         let dense = Tensor::from_vec(packed.to_f32(), [7, 10]);
