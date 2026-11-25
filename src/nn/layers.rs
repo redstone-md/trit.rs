@@ -43,7 +43,7 @@ impl Embedding {
     pub fn weight(&self) -> Option<&Tensor> {
         match &self.table {
             Matrix::Tensor(t) => Some(t),
-            Matrix::Half(_) | Matrix::Packed(_) => None,
+            Matrix::Half(_) | Matrix::Q8(_) | Matrix::Packed(_) => None,
         }
     }
 
@@ -59,6 +59,7 @@ impl Embedding {
         match &self.table {
             Matrix::Tensor(t) => (t.size(0), t.size(1)),
             Matrix::Half(h) => h.shape(),
+            Matrix::Q8(q) => q.shape(),
             Matrix::Packed(p) => p.shape(),
         }
     }
@@ -68,6 +69,7 @@ impl Embedding {
         match &self.table {
             Matrix::Tensor(t) => F::embedding(t, ids, dims),
             Matrix::Half(h) => F::half_embedding(h, ids, dims),
+            Matrix::Q8(q) => F::q8_embedding(q, ids, dims),
             Matrix::Packed(p) => F::packed_embedding(p, ids, dims),
         }
     }
@@ -77,6 +79,7 @@ impl Embedding {
         match &self.table {
             Matrix::Tensor(t) => F::linear(x, t, None),
             Matrix::Half(h) => F::half_linear(x, h),
+            Matrix::Q8(q) => F::q8_linear(x, q),
             Matrix::Packed(p) => F::packed_linear(x, p, self.act),
         }
     }
@@ -90,6 +93,7 @@ impl Module for Embedding {
     fn own_buffers(&self) -> Vec<(String, Buffer)> {
         match &self.table {
             Matrix::Half(h) => vec![(WEIGHT.into(), Buffer::Half(h.clone()))],
+            Matrix::Q8(q) => vec![(WEIGHT.into(), Buffer::Q8(q.clone()))],
             Matrix::Packed(p) => vec![(WEIGHT.into(), Buffer::Packed(p.clone()))],
             Matrix::Tensor(_) => Vec::new(),
         }

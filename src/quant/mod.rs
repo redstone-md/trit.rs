@@ -8,10 +8,12 @@
 mod half;
 mod layout;
 mod packed;
+mod q8;
 
 pub use half::HalfMatrix;
 pub use layout::{TernaryLayout, CODE_NEG, CODE_POS, CODE_ZERO, PLANAR_BLOCK, PLANAR_BLOCK_BYTES};
 pub use packed::{PackedTernary, SCALE_BLOCK};
+pub use q8::{Q8Matrix, Q8_BLOCK};
 
 use serde::{Deserialize, Serialize};
 

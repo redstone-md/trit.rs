@@ -10,8 +10,8 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use super::names::WEIGHT;
-use super::{join_path, BitLinear, HalfLinear, Linear, PackedBitLinear, Projection};
-use crate::quant::{ActQuant, HalfMatrix, PackedTernary};
+use super::{join_path, BitLinear, HalfLinear, Linear, PackedBitLinear, Projection, Q8Linear};
+use crate::quant::{ActQuant, HalfMatrix, PackedTernary, Q8Matrix};
 use crate::tensor::Tensor;
 use crate::Result;
 
@@ -91,6 +91,7 @@ impl ProjectionSpec {
         match weight {
             Matrix::Tensor(t) => self.latent(t),
             Matrix::Half(h) => Box::new(HalfLinear::new(h)),
+            Matrix::Q8(q) => Box::new(Q8Linear::new(q)),
             Matrix::Packed(p) => Box::new(PackedBitLinear::from_shared(p, self.act_quant)),
         }
     }
@@ -107,6 +108,7 @@ impl ProjectionSpec {
 pub enum Matrix {
     Tensor(Tensor),
     Half(Arc<HalfMatrix>),
+    Q8(Arc<Q8Matrix>),
     Packed(Arc<PackedTernary>),
 }
 

@@ -1,0 +1,155 @@
+//! Frozen 8-bit matrices: int8 codes with one `f16` absmax scale per
+//! [`Q8_BLOCK`] elements of a row (the scheme of llama.cpp's `Q8_0`).
+//!
+//! Used for the large dense matrices of an inference model (token embedding
+//! table and output head), halving their memory traffic compared to 16-bit
+//! storage at a negligible accuracy cost.
+
+use rayon::prelude::*;
+
+use crate::dtype::{Half, HALF_BYTES};
+use crate::quant::ACT_QMAX;
+use crate::storage::ByteStorage;
+use crate::{bail, Result};
+
+/// Elements sharing one scale.
+pub const Q8_BLOCK: usize = 32;
+
+/// A row-major `[rows, cols]` matrix of int8 codes with block scales.
+#[derive(Clone, Debug)]
+pub struct Q8Matrix {
+    /// `rows · cols` signed codes.
+    codes: ByteStorage,
+    /// `rows · blocks` little-endian `f16` scales.
+    scales: ByteStorage,
+    rows: usize,
+    cols: usize,
+}
+
+impl Q8Matrix {
+    /// Scale blocks per row of a `cols`-wide matrix.
+    pub fn blocks_of(cols: usize) -> usize {
+        cols.div_ceil(Q8_BLOCK)
+    }
+
+    pub fn from_storage(codes: ByteStorage, scales: ByteStorage, rows: usize, cols: usize) -> Result<Self> {
+        if codes.len() != rows * cols {
+            bail!(Shape, "q8 [{rows}, {cols}] needs {} code bytes, got {}", rows * cols, codes.len());
+        }
+        let expected = rows * Self::blocks_of(cols) * HALF_BYTES;
+        if scales.len() != expected {
+            bail!(Shape, "q8 [{rows}, {cols}] needs {expected} scale bytes, got {}", scales.len());
+        }
+        Ok(Self { codes, scales, rows, cols })
+    }
+
+    /// Quantise rows produced by `row(r, out)`, so the matrix never exists in
+    /// `f32` all at once.
+    pub fn quantize_rows(rows: usize, cols: usize, row: impl Fn(usize, &mut [f32]) + Sync) -> Self {
+        let blocks = Self::blocks_of(cols);
+        let mut codes = vec![0u8; rows * cols];
+        let mut scales = vec![0u8; rows * blocks * HALF_BYTES];
+        codes.par_chunks_mut(cols.max(1)).zip(scales.par_chunks_mut((blocks * HALF_BYTES).max(1))).enumerate().take(rows).for_each_init(
+            || vec![0.0f32; cols],
+            |values, (r, (codes, scales))| {
+                row(r, values);
+                for ((block, out), s) in values.chunks(Q8_BLOCK).zip(codes.chunks_mut(Q8_BLOCK)).zip(scales.chunks_exact_mut(HALF_BYTES)) {
+                    let absmax = block.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+                    // The stored (rounded) scale is the one used for the codes.
+                    let scale = Half::F16.decode(Half::F16.encode(absmax / ACT_QMAX));
+                    let inv = if scale > 0.0 { 1.0 / scale } else { 0.0 };
+                    for (o, &v) in out.iter_mut().zip(block) {
+                        *o = (v * inv).round().clamp(-ACT_QMAX, ACT_QMAX) as i8 as u8;
+                    }
+                    s.copy_from_slice(&Half::F16.encode(scale).to_le_bytes());
+                }
+            },
+        );
+        Self { codes: ByteStorage::owned(codes), scales: ByteStorage::owned(scales), rows, cols }
+    }
+
+    /// Quantise row-major `f32` values.
+    pub fn quantize(values: &[f32], rows: usize, cols: usize) -> Result<Self> {
+        if values.len() != rows * cols {
+            bail!(Shape, "expected {} values for [{rows}, {cols}], got {}", rows * cols, values.len());
+        }
+        Ok(Self::quantize_rows(rows, cols, |r, out| out.copy_from_slice(&values[r * cols..(r + 1) * cols])))
+    }
+
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    pub fn cols(&self) -> usize {
+        self.cols
+    }
+
+    pub fn shape(&self) -> (usize, usize) {
+        (self.rows, self.cols)
+    }
+
+    pub fn numel(&self) -> usize {
+        self.rows * self.cols
+    }
+
+    pub fn codes(&self) -> &ByteStorage {
+        &self.codes
+    }
+
+    pub fn scales(&self) -> &ByteStorage {
+        &self.scales
+    }
+
+    /// Signed codes of row `r`.
+    #[inline]
+    pub fn row(&self, r: usize) -> &[i8] {
+        let bytes = &self.codes[r * self.cols..(r + 1) * self.cols];
+        // SAFETY: `u8` and `i8` have the same size and alignment.
+        unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const i8, bytes.len()) }
+    }
+
+    /// Raw `f16` scales of row `r`.
+    #[inline]
+    pub fn row_scales(&self, r: usize) -> &[u8] {
+        let n = Self::blocks_of(self.cols) * HALF_BYTES;
+        &self.scales[r * n..(r + 1) * n]
+    }
+
+    /// Dequantised row `r` into `out` (`out.len() >= cols`).
+    pub fn row_f32(&self, r: usize, out: &mut [f32]) {
+        let scales = self.row_scales(r);
+        for (b, (o, c)) in out[..self.cols].chunks_mut(Q8_BLOCK).zip(self.row(r).chunks(Q8_BLOCK)).enumerate() {
+            let s = Half::F16.get(scales, b);
+            o.iter_mut().zip(c).for_each(|(o, &c)| *o = c as f32 * s);
+        }
+    }
+
+    pub fn to_f32(&self) -> Vec<f32> {
+        let mut out = vec![0.0; self.numel()];
+        for (r, row) in out.chunks_exact_mut(self.cols.max(1)).enumerate().take(self.rows) {
+            self.row_f32(r, row);
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quantisation_error_is_bounded_by_half_a_step() {
+        let (rows, cols) = (3, 70);
+        let w: Vec<f32> = (0..rows * cols).map(|i| ((i * 37 % 101) as f32 - 50.0) * 0.013).collect();
+        let q = Q8Matrix::quantize(&w, rows, cols).unwrap();
+        let back = q.to_f32();
+        for (r, (row, want)) in back.chunks(cols).zip(w.chunks(cols)).enumerate() {
+            for (b, (got, want)) in row.chunks(Q8_BLOCK).zip(want.chunks(Q8_BLOCK)).enumerate() {
+                let step = Half::F16.get(q.row_scales(r), b);
+                assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() <= 0.5 * step + 1e-6));
+            }
+        }
+        assert!(Q8Matrix::from_storage(q.codes().clone(), q.scales().clone(), rows, cols).is_ok());
+        assert!(Q8Matrix::from_storage(q.codes().clone(), q.scales().clone(), rows, cols + 1).is_err());
+    }
+}

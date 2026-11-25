@@ -28,9 +28,11 @@ use serde::{Deserialize, Serialize};
 
 use super::TensorSource;
 use crate::dtype::DType;
+use crate::models::names::{EMBED_TOKENS, LM_HEAD};
 use crate::models::{Transformer, TransformerConfig};
-use crate::nn::{Buffer, Module, ParamKind};
-use crate::quant::{HalfMatrix, PackedTernary, TernaryLayout};
+use crate::nn::names::WEIGHT;
+use crate::nn::{join_path, Buffer, Module, ParamKind};
+use crate::quant::{HalfMatrix, PackedTernary, Q8Matrix, TernaryLayout};
 use crate::storage::{crc32, write_atomic, ByteStorage, MappedFile};
 use crate::tensor::Tensor;
 use crate::tokenizer::AnyTokenizer;
@@ -165,7 +167,7 @@ impl TensorSource for TritFile {
 
     fn dense(&self, name: &str) -> Option<Result<Tensor>> {
         let r = self.header.tensors.get(name)?;
-        (!r.dtype.is_ternary()).then(|| Tensor::try_from_vec(r.dtype.decode_f32(&self.storage(r))?, r.shape.clone()))
+        r.dtype.float_size().is_some().then(|| Tensor::try_from_vec(r.dtype.decode_f32(&self.storage(r))?, r.shape.clone()))
     }
 
     fn half(&self, name: &str) -> Option<Result<HalfMatrix>> {
@@ -174,6 +176,16 @@ impl TensorSource for TritFile {
             (DType::F16 | DType::BF16, &[rows, cols]) => Some(HalfMatrix::from_storage(self.storage(r), rows, cols, r.dtype)),
             _ => None,
         }
+    }
+
+    fn q8(&self, name: &str) -> Option<Result<Q8Matrix>> {
+        let r = self.header.tensors.get(name).filter(|r| r.dtype == DType::Q8)?;
+        let [rows, cols] = r.shape[..] else { return Some(Err(TritError::shape(format!("q8 tensor '{name}' must be 2-D")))) };
+        let scales = self.header.tensors.get(&format!("{name}{BLOCK_SCALES_SUFFIX}"));
+        Some(match scales {
+            Some(s) if s.dtype == DType::F16 => Q8Matrix::from_storage(self.storage(r), self.storage(s), rows, cols),
+            _ => Err(TritError::format(format!("q8 tensor '{name}' needs f16 block scales"))),
+        })
     }
 
     fn packed(&self, name: &str) -> Option<Result<PackedTernary>> {
@@ -196,6 +208,10 @@ pub struct ExportOptions {
     pub dense_dtype: DType,
     /// Bit layout of ternary tensors.
     pub ternary_layout: TernaryLayout,
+    /// Storage of the token embedding table and the output head when they are
+    /// dense: `None` keeps them like other dense tensors, `Some(DType::Q8)`
+    /// stores 8-bit codes (half the memory traffic of `f16`).
+    pub head_dtype: Option<DType>,
     pub metadata: BTreeMap<String, String>,
 }
 
@@ -206,7 +222,7 @@ impl ExportOptions {
 
 impl Default for ExportOptions {
     fn default() -> Self {
-        Self { dense_dtype: Self::DEFAULT_DENSE_DTYPE, ternary_layout: TernaryLayout::COMPUTE, metadata: BTreeMap::new() }
+        Self { dense_dtype: Self::DEFAULT_DENSE_DTYPE, ternary_layout: TernaryLayout::COMPUTE, head_dtype: None, metadata: BTreeMap::new() }
     }
 }
 
@@ -231,6 +247,25 @@ impl Payload {
     fn new(name: String, dtype: DType, shape: Vec<usize>, scale: Option<f32>, bytes: ByteStorage) -> Self {
         let record = TensorRecord { dtype, shape, offset: 0, nbytes: bytes.len() as u64, scale, crc32: Some(crc32(&bytes)) };
         Self { name, record, bytes }
+    }
+
+    /// 8-bit codes and their block scales.
+    fn q8(name: String, q: &Q8Matrix) -> Vec<Self> {
+        let scales = Self::new(
+            format!("{name}{BLOCK_SCALES_SUFFIX}"),
+            DType::F16,
+            vec![q.rows(), Q8Matrix::blocks_of(q.cols())],
+            None,
+            q.scales().clone(),
+        );
+        vec![Self::new(name, DType::Q8, vec![q.rows(), q.cols()], None, q.codes().clone()), scales]
+    }
+
+    /// A dense 2-D matrix given by `row(r, out)`, as `head_dtype` when it is
+    /// an embedding table or output head and that is requested, else `None`.
+    fn head(name: &str, rows: usize, cols: usize, opts: &ExportOptions, row: impl Fn(usize, &mut [f32]) + Sync) -> Option<Vec<Self>> {
+        let is_head = [EMBED_TOKENS, LM_HEAD].iter().any(|h| name == join_path(h, WEIGHT));
+        (is_head && opts.head_dtype == Some(DType::Q8)).then(|| Self::q8(name.to_string(), &Q8Matrix::quantize_rows(rows, cols, row)))
     }
 
     /// The packed weights and, if any, their block scales.
@@ -268,7 +303,17 @@ pub fn export_trit(
             ParamKind::Dense => {
                 summary.dense_tensors += 1;
                 summary.dense_params += t.numel();
-                let bytes = ByteStorage::owned(opts.dense_dtype.encode_f32(&t.data())?);
+                let data = t.data();
+                if let (2, Some(q8)) = (
+                    t.ndim(),
+                    Payload::head(&p.name, t.size(0), t.size(-1), opts, |r, out| {
+                        out.copy_from_slice(&data[r * out.len()..(r + 1) * out.len()])
+                    }),
+                ) {
+                    payloads.extend(q8);
+                    continue;
+                }
+                let bytes = ByteStorage::owned(opts.dense_dtype.encode_f32(&data)?);
                 payloads.push(Payload::new(p.name, opts.dense_dtype, t.dims().to_vec(), None, bytes));
             }
         }
@@ -280,9 +325,28 @@ pub fn export_trit(
                 summary.ternary_params += packed.numel();
                 payloads.extend(Payload::packed(name, &packed.to_layout(opts.ternary_layout)));
             }
+            Buffer::Q8(q) => {
+                summary.dense_tensors += 1;
+                summary.dense_params += q.numel();
+                match opts.head_dtype {
+                    Some(DType::Q8) | None => payloads.extend(Payload::q8(name, &q)),
+                    Some(dtype) if dtype.float_size().is_none() => bail!(Config, "{dtype} is not a storage type for '{name}'"),
+                    Some(dtype) => payloads.push(Payload::new(
+                        name,
+                        dtype,
+                        vec![q.rows(), q.cols()],
+                        None,
+                        ByteStorage::owned(dtype.encode_f32(&q.to_f32())?),
+                    )),
+                }
+            }
             Buffer::Half(h) => {
                 summary.dense_tensors += 1;
                 summary.dense_params += h.numel();
+                if let Some(q8) = Payload::head(&name, h.rows(), h.cols(), opts, |r, out| h.row_f32(r, out)) {
+                    payloads.extend(q8);
+                    continue;
+                }
                 let bytes = if h.dtype() == opts.dense_dtype {
                     h.storage().clone()
                 } else {

@@ -12,6 +12,7 @@ pub mod half;
 mod neon;
 pub mod par;
 pub mod pool;
+pub mod q8;
 pub mod softmax;
 pub mod ternary;
 pub mod vector;

@@ -30,6 +30,12 @@ pub struct ConvertArgs {
     /// or ternary3 (3-bit one-hot archival layout with per-bit error detection).
     #[arg(long, default_value_t = TernaryLayout::COMPUTE.dtype())]
     pub ternary_dtype: DType,
+    /// Storage of a dense token embedding table and output head in `.trit`
+    /// output: q8 (8-bit codes, f16 scale per 32 values; half the memory
+    /// traffic of f16, recommended for Raspberry Pi) or the --dense-dtype
+    /// (default). Ternary heads stay ternary.
+    #[arg(long)]
+    pub head_dtype: Option<DType>,
 }
 
 pub fn convert(a: ConvertArgs) -> Result<()> {
@@ -40,7 +46,10 @@ pub fn convert(a: ConvertArgs) -> Result<()> {
     if to_trit {
         let ternary_layout = TernaryLayout::from_dtype(a.ternary_dtype)
             .ok_or_else(|| TritError::config(format!("--ternary-dtype must be ternary2 or ternary3, got {}", a.ternary_dtype)))?;
-        let mut opts = ExportOptions { dense_dtype: a.dense_dtype, ternary_layout, ..Default::default() };
+        if a.head_dtype.is_some_and(|d| d != DType::Q8 && d.float_size().is_none()) {
+            bail!(Config, "--head-dtype must be q8, f32, f16 or bf16");
+        }
+        let mut opts = ExportOptions { dense_dtype: a.dense_dtype, ternary_layout, head_dtype: a.head_dtype, ..Default::default() };
         opts.metadata.insert("source".into(), a.input.display().to_string());
         let s = export_trit(&a.output, &loaded.model, tokenizer.as_ref(), &opts)?;
         println!(

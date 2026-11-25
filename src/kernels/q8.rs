@@ -1,0 +1,123 @@
+//! Kernels for [`Q8Matrix`] weights (int8 codes, `f16` scale per 32 values)
+//! with `f32` activations. Codes are widened in registers, so a weight costs
+//! one byte of memory traffic.
+
+use super::par::for_each_output;
+use crate::dtype::Half;
+use crate::quant::{Q8Matrix, Q8_BLOCK};
+
+/// `Σ x[i] · w[i]` for one row: `codes` and its `f16` block `scales`.
+#[inline]
+pub fn dot(x: &[f32], codes: &[i8], scales: &[u8]) -> f32 {
+    assert!(codes.len() >= x.len(), "q8 row shorter than its input");
+    #[cfg(target_arch = "x86_64")]
+    if super::half::has_simd() {
+        // SAFETY: AVX2 and FMA were detected; lengths were checked above.
+        return unsafe { dot_avx2(x, codes, scales) };
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is baseline on AArch64; lengths were checked above.
+        unsafe { super::neon::q8_dot(x, codes, scales) }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    dot_scalar(x, codes, scales)
+}
+
+pub fn dot_scalar(x: &[f32], codes: &[i8], scales: &[u8]) -> f32 {
+    x.chunks(Q8_BLOCK)
+        .zip(codes.chunks(Q8_BLOCK))
+        .enumerate()
+        .map(|(b, (x, c))| Half::F16.get(scales, b) * x.iter().zip(c).map(|(&x, &c)| x * c as f32).sum::<f32>())
+        .sum()
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_avx2(x: &[f32], codes: &[i8], scales: &[u8]) -> f32 {
+    use std::arch::x86_64::*;
+    let full = x.len() / Q8_BLOCK;
+    let mut total = _mm256_setzero_ps();
+    for b in 0..full {
+        let (xb, cb) = (x.as_ptr().add(b * Q8_BLOCK), codes.as_ptr().add(b * Q8_BLOCK));
+        let mut acc = _mm256_setzero_ps();
+        for k in 0..Q8_BLOCK / 8 {
+            let c = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(cb.add(8 * k) as *const __m128i)));
+            acc = _mm256_fmadd_ps(_mm256_loadu_ps(xb.add(8 * k)), c, acc);
+        }
+        total = _mm256_fmadd_ps(acc, _mm256_set1_ps(Half::F16.get(scales, b)), total);
+    }
+    let s = _mm_add_ps(_mm256_castps256_ps128(total), _mm256_extractf128_ps(total, 1));
+    let s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+    let head = _mm_cvtss_f32(_mm_add_ss(s, _mm_shuffle_ps::<1>(s, s)));
+    let done = full * Q8_BLOCK;
+    head + tail(x, codes, scales, done)
+}
+
+/// Scalar dot of the last, partial block starting at `from` (block aligned).
+pub(crate) fn tail(x: &[f32], codes: &[i8], scales: &[u8], from: usize) -> f32 {
+    if from >= x.len() {
+        return 0.0;
+    }
+    Half::F16.get(scales, from / Q8_BLOCK) * x[from..].iter().zip(&codes[from..]).map(|(&x, &c)| x * c as f32).sum::<f32>()
+}
+
+/// `y[t, j] = Σ_i x[t, i] · W[j, i]`.
+pub fn matmul(x: &[f32], tokens: usize, w: &Q8Matrix, y: &mut [f32]) {
+    let inp = w.cols();
+    assert_eq!(x.len(), tokens * inp, "input buffer has wrong size");
+    for_each_output(
+        w.rows(),
+        inp,
+        tokens,
+        y,
+        || (),
+        |_, j, col| {
+            let (codes, scales) = (w.row(j), w.row_scales(j));
+            for (t, dst) in col.iter_mut().enumerate() {
+                *dst = dot(&x[t * inp..(t + 1) * inp], codes, scales);
+            }
+        },
+    );
+}
+
+/// `dx[t, i] += Σ_j dy[t, j] · W[j, i]` (gradient w.r.t. the input).
+pub fn matmul_transposed(dy: &[f32], tokens: usize, w: &Q8Matrix, dx: &mut [f32]) {
+    let (out, inp) = w.shape();
+    assert_eq!(dy.len(), tokens * out);
+    assert_eq!(dx.len(), tokens * inp);
+    let mut row = vec![0.0f32; inp];
+    for j in 0..out {
+        w.row_f32(j, &mut row);
+        for (t, dst) in dx.chunks_mut(inp).enumerate() {
+            let g = dy[t * out + j];
+            if g != 0.0 {
+                super::vector::axpy(g, &row, dst);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernels::gemm::transpose;
+    use crate::testing::{assert_close, naive_matmul, randn_vec};
+
+    #[test]
+    fn kernels_match_dequantised_reference() {
+        for &(tokens, out, inp) in &[(1, 5, 7), (3, 17, 64), (2, 9, 100)] {
+            let w = Q8Matrix::quantize(&randn_vec(out * inp, 1), out, inp).unwrap();
+            let wf = w.to_f32();
+            let x = randn_vec(tokens * inp, 2);
+            let mut y = vec![0.0; tokens * out];
+            matmul(&x, tokens, &w, &mut y);
+            assert_close(&y, &naive_matmul(&x, &transpose(&wf, out, inp), tokens, inp, out), 1e-4);
+            assert!((dot(&x[..inp], w.row(1), w.row_scales(1)) - dot_scalar(&x[..inp], w.row(1), w.row_scales(1))).abs() < 1e-4);
+            let dy = randn_vec(tokens * out, 3);
+            let mut dx = vec![0.0; tokens * inp];
+            matmul_transposed(&dy, tokens, &w, &mut dx);
+            assert_close(&dx, &naive_matmul(&dy, &wf, tokens, out, inp), 1e-4);
+        }
+    }
+}
