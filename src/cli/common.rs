@@ -55,8 +55,8 @@ impl ModelArgs {
 #[derive(Args, Clone)]
 pub struct CacheArgs {
     /// KV cache element type: f16, bf16 or f32 (16-bit halves memory and
-    /// attention bandwidth).
-    #[arg(long = "cache-type", visible_alias = "ctk", default_value_t = KvCache::DEFAULT_DTYPE, value_parser = parse_cache_type)]
+    /// attention bandwidth; default f16 on CPUs with F16C, else f32).
+    #[arg(long = "cache-type", visible_alias = "ctk", default_value_t = KvCache::default_dtype(), value_parser = parse_cache_type)]
     pub cache_type: DType,
 }
 

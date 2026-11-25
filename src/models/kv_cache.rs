@@ -2,12 +2,13 @@
 //!
 //! Keys and values are stored in `f32`, `f16` or `bf16`. At long contexts the
 //! cache is read in full for every generated token and outweighs the ternary
-//! weights, so 16-bit storage (the default, as in llama.cpp) halves both its
-//! memory and the attention's memory traffic.
+//! weights, so 16-bit storage (the default on CPUs with F16C, as in
+//! llama.cpp) halves both its memory and the attention's memory traffic.
 
 use super::config::TransformerConfig;
 use crate::dtype::{DType, Half};
 use crate::kernels::attention::{self, AttentionShape, HalfBuffer};
+use crate::kernels::half;
 use crate::{bail, Result};
 
 /// Element storage of one cached tensor.
@@ -108,8 +109,16 @@ pub struct KvCache {
 }
 
 impl KvCache {
-    /// Storage type used unless asked otherwise.
-    pub const DEFAULT_DTYPE: DType = DType::F16;
+    /// Storage type used unless asked otherwise: `f16` where the 16-bit
+    /// kernels are vectorised, else `f32` (widening without SIMD costs more
+    /// than the halved memory traffic saves).
+    pub fn default_dtype() -> DType {
+        if half::has_simd() {
+            DType::F16
+        } else {
+            DType::F32
+        }
+    }
 
     pub fn new(config: &TransformerConfig, batch: usize, capacity: usize, dtype: DType) -> Result<Self> {
         Self::check_dtype(dtype)?;
