@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use clap::Args;
 
 use trit::dtype::{DType, F32_BYTES};
-use trit::inference::{ChatTemplate, GenerationStats, Generator, SamplingConfig};
+use trit::inference::{ChatTemplate, GenerationStats, Generator, SamplingConfig, Thinking};
 use trit::io::{load_model, ExportOptions, LoadOptions, LoadedModel};
 use trit::memory::format_bytes;
 use trit::models::{KvCache, Transformer};
@@ -104,7 +104,10 @@ pub struct TemplateArgs {
     /// plain user/assistant prefixes.
     #[arg(long, value_enum, default_value_t = TemplateArg::Auto)]
     pub template: TemplateArg,
-    /// Skip Qwen3-style reasoning (pre-fill an empty `<think>` block).
+    /// Skip Qwen3-style reasoning: pre-fill an empty `<think>` block (the
+    /// layout of Ternary-Bonsai's chat template). By default models whose
+    /// tokenizer knows `<think>` reason first (`<think>\n` is pre-filled, the
+    /// layout of Maple's chat template).
     #[arg(long)]
     pub no_think: bool,
 }
@@ -117,7 +120,7 @@ impl TemplateArgs {
         match self.template {
             TemplateArg::Auto => ChatTemplate::detect(tokenizer, think, plain),
             TemplateArg::Plain => plain,
-            TemplateArg::Chatml => ChatTemplate::ChatMl { think },
+            TemplateArg::Chatml => ChatTemplate::ChatMl { think: Thinking::detect(tokenizer, think) },
         }
     }
 }
