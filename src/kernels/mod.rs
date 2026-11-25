@@ -9,6 +9,7 @@ pub mod attention;
 pub mod gemm;
 pub mod half;
 pub mod par;
+pub mod pool;
 pub mod softmax;
 pub mod ternary;
 pub mod vector;

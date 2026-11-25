@@ -3,6 +3,7 @@
 use rayon::prelude::*;
 
 use super::gemm::transpose;
+use super::pool;
 
 /// Element count above which element-wise loops run in parallel.
 pub const PAR_ELEMS: usize = 1 << 15;
@@ -36,10 +37,10 @@ pub fn par_sum_by(src: &[f32], f: impl Fn(f32) -> f32 + Sync) -> f32 {
     }
 }
 
-/// Minimum output rows per rayon task in row-parallel matrix kernels.
+/// Minimum output rows per task in row-parallel matrix kernels.
 const MIN_ROWS_PER_TASK: usize = 8;
-/// Minimum multiply-accumulates per rayon task. Memory-bound GEMV balances best
-/// with many small stolen tasks, but a task must still outweigh waking a worker.
+/// Minimum multiply-accumulates per task. Memory-bound GEMV balances best with
+/// many small tasks claimed dynamically, but each must outweigh claiming it.
 const MIN_TASK_MACS: usize = 1 << 14;
 
 /// Rows of a `rows × cols` matrix applied to `tokens` inputs handled per task.
@@ -49,7 +50,7 @@ fn rows_per_task(cols: usize, tokens: usize) -> usize {
 
 /// Evaluate `f(state, j, out_column)` for every row `j` of a `rows × cols`
 /// weight matrix, writing a `[tokens, rows]` result in parallel tasks of at
-/// least [`MIN_TASK_MACS`]; `init` creates per-task scratch.
+/// least [`MIN_TASK_MACS`] on the spinning [`pool`]; `init` creates per-task scratch.
 pub fn for_each_output<S>(
     rows: usize,
     cols: usize,
@@ -63,17 +64,13 @@ pub fn for_each_output<S>(
         return;
     }
     let per_task = rows_per_task(cols, tokens);
-    let task = |state: &mut S, (k, block): (usize, &mut [f32])| {
-        for (i, col) in block.chunks_mut(tokens).enumerate() {
-            f(state, k * per_task + i, col);
-        }
-    };
     let run = |yt: &mut [f32]| {
-        if per_task >= rows {
-            task(&mut init(), (0, yt));
-        } else {
-            yt.par_chunks_mut(per_task * tokens).enumerate().for_each_init(&init, task);
-        }
+        pool::for_each_chunk(yt, per_task * tokens, |k, block| {
+            let mut state = init();
+            for (i, col) in block.chunks_mut(tokens).enumerate() {
+                f(&mut state, k * per_task + i, col);
+            }
+        })
     };
     if tokens == 1 {
         run(y);
