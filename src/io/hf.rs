@@ -12,6 +12,7 @@ use crate::models::names::LM_HEAD;
 use crate::models::TransformerConfig;
 use crate::nn::join_path;
 use crate::nn::names::WEIGHT;
+use crate::nn::RopeScaling;
 use crate::quant::HalfMatrix;
 use crate::tensor::Tensor;
 use crate::{bail, Result, TritError};
@@ -22,7 +23,7 @@ pub const CONFIG_FILE: &str = "config.json";
 const MODEL_PREFIX: &str = "model.";
 
 /// Longest context for which rotary tables are precomputed on import.
-const MAX_IMPORTED_CONTEXT: usize = 8192;
+const MAX_IMPORTED_CONTEXT: usize = 32768;
 
 /// A HuggingFace model directory.
 pub struct HfModel {
@@ -101,6 +102,21 @@ pub fn config_from_hf(v: &Value, has_lm_head: bool) -> Result<TransformerConfig>
     if v["attention_bias"].as_bool() == Some(true) || v["mlp_bias"].as_bool() == Some(true) {
         bail!(Config, "models with projection biases are not supported");
     }
+    let layer_types = v["layer_types"].as_array().into_iter().flatten().filter_map(Value::as_str);
+    if let Some(other) = layer_types.into_iter().find(|t| *t != "full_attention") {
+        bail!(Config, "layers of type '{other}' (hybrid linear-attention models such as Qwen3.5) are not supported");
+    }
+    let architectures: Vec<&str> = v["architectures"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    let model_type = v["model_type"].as_str().unwrap_or_default();
+    let is =
+        |name: &str| model_type == name.to_lowercase() || architectures.iter().any(|a| a.starts_with(name) && a.ends_with("ForCausalLM"));
+    // HF v5 nests RoPE settings in `rope_parameters`; older configs use `rope_theta` + `rope_scaling`.
+    let rope = if v["rope_parameters"].is_object() { &v["rope_parameters"] } else { &v["rope_scaling"] };
+    let theta = v["rope_theta"].as_f64().or(rope["rope_theta"].as_f64());
+    // BitNet checkpoints were trained with per-token int8 activations; other
+    // models only have ternary weights (if any), and per-block scales keep
+    // their activation outliers.
+    let bitnet = v["quantization_config"]["quant_method"].as_str() == Some("bitnet") || architectures.iter().any(|a| a.contains("BitNet"));
     let cfg = TransformerConfig {
         vocab_size: req("vocab_size")?,
         hidden_size: hidden,
@@ -110,7 +126,10 @@ pub fn config_from_hf(v: &Value, has_lm_head: bool) -> Result<TransformerConfig>
         num_kv_heads: opt("num_key_value_heads").unwrap_or(heads),
         head_dim: opt("head_dim").unwrap_or_else(|| TransformerConfig::default_head_dim(hidden, heads)),
         max_seq_len: opt("max_position_embeddings").unwrap_or(2048).min(MAX_IMPORTED_CONTEXT),
-        rope_theta: v["rope_theta"].as_f64().map_or(TransformerConfig::DEFAULTS.rope_theta, |x| x as f32),
+        rope_theta: theta.map_or(TransformerConfig::DEFAULTS.rope_theta, |x| x as f32),
+        rope_scaling: rope_scaling_from_hf(rope, v["max_position_embeddings"].as_u64())?,
+        qk_norm: is("Qwen3"),
+        activation_blocks: !bitnet,
         norm_eps: v["rms_norm_eps"].as_f64().map_or(TransformerConfig::DEFAULTS.norm_eps, |x| x as f32),
         // A checkpoint without an output head can only be used with tied embeddings.
         tie_embeddings: !has_lm_head || v["tie_word_embeddings"].as_bool().unwrap_or(false),
@@ -118,6 +137,39 @@ pub fn config_from_hf(v: &Value, has_lm_head: bool) -> Result<TransformerConfig>
     };
     cfg.validate()?;
     Ok(cfg)
+}
+
+/// RoPE scaling of a HuggingFace `rope_scaling` / `rope_parameters` object.
+fn rope_scaling_from_hf(rope: &Value, max_positions: Option<u64>) -> Result<Option<RopeScaling>> {
+    let kind = rope["rope_type"].as_str().or(rope["type"].as_str()).unwrap_or("default");
+    match kind {
+        "default" => Ok(None),
+        "yarn" => {
+            let original = rope["original_max_position_embeddings"]
+                .as_u64()
+                .ok_or_else(|| TritError::format("config.json: YaRN needs 'original_max_position_embeddings'"))?;
+            let factor =
+                rope["factor"].as_f64().map(|f| f as f32).or_else(|| max_positions.map(|m| m as f32 / original as f32)).unwrap_or(1.0);
+            let RopeScaling::Yarn { mut attention_factor, .. } = RopeScaling::yarn(factor, original as usize);
+            let mscale = |m: f64| if factor <= 1.0 { 1.0 } else { 0.1 * m as f32 * factor.ln() + 1.0 };
+            if let Some(a) = rope["attention_factor"].as_f64() {
+                attention_factor = a as f32;
+            } else if let (Some(m), Some(all)) = (rope["mscale"].as_f64(), rope["mscale_all_dim"].as_f64()) {
+                if m != 0.0 && all != 0.0 {
+                    attention_factor = mscale(m) / mscale(all);
+                }
+            }
+            Ok(Some(RopeScaling::Yarn {
+                factor,
+                original_max_positions: original as usize,
+                beta_fast: rope["beta_fast"].as_f64().map_or(32.0, |b| b as f32),
+                beta_slow: rope["beta_slow"].as_f64().map_or(1.0, |b| b as f32),
+                attention_factor,
+                truncate: rope["truncate"].as_bool().unwrap_or(true),
+            }))
+        }
+        other => bail!(Config, "RoPE scaling '{other}' is not supported"),
+    }
 }
 
 #[cfg(test)]
@@ -134,7 +186,25 @@ mod tests {
         });
         let c = config_from_hf(&v, true).unwrap();
         assert_eq!((c.head_dim, c.num_kv_heads, c.max_seq_len), (16, 2, MAX_IMPORTED_CONTEXT));
-        assert!(!c.tie_embeddings);
+        assert!(!c.tie_embeddings && !c.qk_norm && c.rope_scaling.is_none() && c.activation_blocks);
         assert!(config_from_hf(&v, false).unwrap().tie_embeddings);
+    }
+
+    #[test]
+    fn qwen3_config_mapping() {
+        let mut v: Value = serde_json::json!({
+            "architectures": ["Qwen3ForCausalLM"], "hidden_size": 64, "intermediate_size": 176, "num_hidden_layers": 2,
+            "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 32, "vocab_size": 100,
+            "max_position_embeddings": 32768, "rope_theta": 1000000.0,
+            "rope_scaling": {"rope_type": "yarn", "factor": 4.0, "original_max_position_embeddings": 8192},
+            "layer_types": ["full_attention", "full_attention"]
+        });
+        let c = config_from_hf(&v, true).unwrap();
+        assert!(c.qk_norm && c.activation_blocks && c.head_dim == 32);
+        let Some(RopeScaling::Yarn { factor, original_max_positions, attention_factor, .. }) = c.rope_scaling else { panic!() };
+        assert_eq!((factor, original_max_positions), (4.0, 8192));
+        assert!((attention_factor - (0.1 * 4f32.ln() + 1.0)).abs() < 1e-6);
+        v["layer_types"] = serde_json::json!(["linear_attention", "full_attention"]);
+        assert!(config_from_hf(&v, true).is_err());
     }
 }

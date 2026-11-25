@@ -5,7 +5,7 @@ use std::sync::Arc;
 use super::functional as F;
 use super::names::{BIAS, WEIGHT};
 use super::{Buffer, Forward, Init, Module, Param, Projection};
-use crate::quant::{HalfMatrix, PackedTernary, TernaryLayout};
+use crate::quant::{ActQuant, HalfMatrix, PackedTernary, TernaryLayout};
 use crate::tensor::Tensor;
 use crate::Result;
 
@@ -70,18 +70,19 @@ impl Projection for Linear {
 /// gradients, so the trained model maps exactly onto [`PackedBitLinear`].
 pub struct BitLinear {
     weight: Tensor,
-    quantize_activations: bool,
+    act: ActQuant,
 }
 
 impl BitLinear {
-    pub fn new(in_features: usize, out_features: usize, quantize_activations: bool) -> Self {
+    /// `act` is an [`ActQuant`] or a bool (`true` = per-token int8).
+    pub fn new(in_features: usize, out_features: usize, act: impl Into<ActQuant>) -> Self {
         let weight = Init::KaimingUniform { fan_in: in_features }.tensor(&[out_features, in_features]).requires_grad_();
-        Self { weight, quantize_activations }
+        Self { weight, act: act.into() }
     }
 
-    pub fn from_weight(weight: Tensor, quantize_activations: bool) -> Self {
+    pub fn from_weight(weight: Tensor, act: impl Into<ActQuant>) -> Self {
         assert_eq!(weight.ndim(), 2, "bit-linear weight must be [out, in]");
-        Self { weight, quantize_activations }
+        Self { weight, act: act.into() }
     }
 
     pub fn weight(&self) -> &Tensor {
@@ -90,7 +91,7 @@ impl BitLinear {
 
     /// Pack the current latent weights.
     pub fn pack(&self) -> Result<PackedBitLinear> {
-        Ok(PackedBitLinear::new(PackedTernary::from_weight(&self.weight, TernaryLayout::COMPUTE)?, self.quantize_activations))
+        Ok(PackedBitLinear::new(PackedTernary::from_weight(&self.weight, TernaryLayout::COMPUTE)?, self.act))
     }
 }
 
@@ -102,7 +103,7 @@ impl Module for BitLinear {
 
 impl Forward for BitLinear {
     fn forward(&self, x: &Tensor) -> Tensor {
-        let x = if self.quantize_activations { F::activation_quant(x) } else { x.clone() };
+        let x = F::activation_quant_with(x, self.act);
         F::linear(&x, &F::ternary_ste(&self.weight), None)
     }
 }
@@ -122,14 +123,20 @@ impl Projection for BitLinear {
 /// memory-mapped). Used for inference and as the base of LoRA fine-tuning.
 pub struct PackedBitLinear {
     weight: Arc<PackedTernary>,
-    quantize_activations: bool,
+    act: ActQuant,
 }
 
 impl PackedBitLinear {
     /// Wrap packed weights, converting them to the compute layout if needed
     /// (archival 3-bit files are repacked to 2 bits per weight on load).
-    pub fn new(weight: PackedTernary, quantize_activations: bool) -> Self {
-        Self { weight: Arc::new(weight.into_layout(TernaryLayout::COMPUTE)), quantize_activations }
+    pub fn new(weight: PackedTernary, act: impl Into<ActQuant>) -> Self {
+        Self::from_shared(Arc::new(weight.into_layout(TernaryLayout::COMPUTE)), act)
+    }
+
+    /// Wrap shared packed weights (converted to the compute layout if needed).
+    pub fn from_shared(weight: Arc<PackedTernary>, act: impl Into<ActQuant>) -> Self {
+        let weight = if weight.layout() == TernaryLayout::COMPUTE { weight } else { Arc::new(weight.to_layout(TernaryLayout::COMPUTE)) };
+        Self { weight, act: act.into() }
     }
 
     pub fn packed(&self) -> &PackedTernary {
@@ -145,7 +152,7 @@ impl Module for PackedBitLinear {
 
 impl Forward for PackedBitLinear {
     fn forward(&self, x: &Tensor) -> Tensor {
-        F::packed_linear(x, &self.weight, self.quantize_activations)
+        F::packed_linear(x, &self.weight, self.act)
     }
 }
 
@@ -191,8 +198,8 @@ impl Projection for PackedBitLinear {
         self.weight.rows()
     }
 
-    fn packed_int8(&self) -> Option<&Arc<PackedTernary>> {
-        self.quantize_activations.then_some(&self.weight)
+    fn packed_int8(&self) -> Option<(&Arc<PackedTernary>, ActQuant)> {
+        (self.act != ActQuant::None).then_some((&self.weight, self.act))
     }
 }
 

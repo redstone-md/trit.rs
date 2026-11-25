@@ -67,6 +67,37 @@ macro_rules! planar2_dot {
 planar2_dot!(dot_planar2_dotprod, "neon,dotprod", sdot);
 planar2_dot!(dot_planar2, "neon", mull_acc);
 
+/// `Σ_b scales[b] · Σ_{i ∈ b} code · x` over whole `Planar2` blocks.
+macro_rules! planar2_dot_scaled {
+    ($name:ident, $features:literal, $acc:ident) => {
+        #[target_feature(enable = $features)]
+        pub unsafe fn $name(x: &[i8], row: &[u8], scales: &[f32]) -> f32 {
+            assert!(x.len() >= row.len() * 4, "activation row must be padded to whole blocks");
+            let mask = vdupq_n_u8(0b11);
+            let mut total = vdupq_n_f32(0.0);
+            for (blk, bytes) in row.chunks_exact(PLANAR_BLOCK_BYTES).enumerate() {
+                let packed = [vld1q_u8(bytes.as_ptr()), vld1q_u8(bytes.as_ptr().add(16))];
+                let xb = x.as_ptr().add(blk * PLANAR_BLOCK);
+                let mut acc = [vdupq_n_s32(0); 2];
+                for (half, &p) in packed.iter().enumerate() {
+                    let codes =
+                        [vandq_u8(p, mask), vandq_u8(vshrq_n_u8::<2>(p), mask), vandq_u8(vshrq_n_u8::<4>(p), mask), vshrq_n_u8::<6>(p)];
+                    for (k, &c) in codes.iter().enumerate() {
+                        let xv = vld1q_s8(xb.add(k * PLANAR_BLOCK_BYTES + 16 * half));
+                        acc[half] = $acc(acc[half], vreinterpretq_s8_u8(c), xv);
+                    }
+                }
+                let block = vcvtq_f32_s32(vaddq_s32(acc[0], acc[1]));
+                total = vfmaq_n_f32(total, block, *scales.get_unchecked(blk));
+            }
+            vaddvq_f32(total)
+        }
+    };
+}
+
+planar2_dot_scaled!(dot_planar2_scaled_dotprod, "neon,dotprod", sdot);
+planar2_dot_scaled!(dot_planar2_scaled, "neon", mull_acc);
+
 /// `Σ x[i] · w[i]` for int8 activations and decoded ternary weights.
 #[target_feature(enable = "neon")]
 pub unsafe fn dot_i8(x: &[i8], w: &[i8]) -> i32 {
