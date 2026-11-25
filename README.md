@@ -16,7 +16,8 @@
 * **optim** — AdamW (decoupled weight decay), SGD (momentum/Nesterov), группы параметров,
   cosine/linear warmup, `clip_grad_norm`, сохранение состояния.
 * **data / tokenizer** — mmap-датасеты токенов, `DataLoader` с перемешиванием и эпохами,
-  обучаемый byte-level BPE и символьный токенизатор.
+  обучаемый byte-level BPE, символьный токенизатор и HuggingFace `tokenizer.json` (byte-level BPE:
+  GPT-2, Qwen2/Qwen3, Llama 3) с id, совпадающими с библиотекой `tokenizers`.
 * **models** — Llama-подобный трансформер (GQA, RoPE, SwiGLU, RMSNorm) с тернарными
   проекциями и KV-кэшем; имена параметров совпадают с HuggingFace.
 * **kernels** — f32 GEMM, fused 2-битные тернарные ядра (AVX2 `maddubs` по int8-активациям и
@@ -107,6 +108,9 @@ curl -s localhost:8080/v1/completions -d '{"prompt": "Hello", "max_tokens": 32, 
 ```bash
 trit convert path/to/hf-model model.trit --tokenizer tok.json
 ```
+
+Везде, где принимается `--tokenizer`, можно передать и `tokenizer.json` модели HuggingFace
+(byte-level BPE: GPT-2, Qwen2/Qwen3, Llama 3); в `.trit` он встраивается в компактном виде.
 
 ```bash
 trit convert path/to/hf-model latent.safetensors
