@@ -2,7 +2,9 @@
 
 use serde_json::{json, Value};
 
-use crate::inference::{ChatMessage, GenerationStats, ReasoningSplitter, ReplyParts, Role, SamplingConfig, StopReason};
+use crate::inference::json::Json;
+use crate::inference::tools::{ParsedReply, ReplyEvent, ReplyParser, ResponseFormat, Tool, ToolChoice};
+use crate::inference::{ChatMessage, GenerationStats, ReasoningSplitter, Role, SamplingConfig, Schema, StopReason, ToolCall};
 use crate::{bail, Result, TritError};
 
 /// Keys that may hold the generation limit, most specific first.
@@ -50,12 +52,72 @@ impl Params {
     }
 }
 
-/// The `messages` of a chat completion request.
-pub fn parse_messages(body: &Value) -> Result<Vec<ChatMessage>> {
+/// A parsed chat completion request (besides the [`Params`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChatRequest {
+    pub messages: Vec<ChatMessage>,
+    pub tools: Vec<Tool>,
+    pub tool_choice: ToolChoice,
+    /// `parallel_tool_calls` (default true): more than one call per reply.
+    pub parallel_tool_calls: bool,
+    pub response_format: ResponseFormat,
+}
+
+impl ChatRequest {
+    /// Read the chat fields of `body`, whose raw bytes are `raw` (tool
+    /// definitions are rendered from them with their key order).
+    pub fn parse(raw: &[u8], body: &Value) -> Result<Self> {
+        let needs_order = ["tools", "functions"].iter().any(|k| !body[*k].is_null())
+            || body["messages"].as_array().is_some_and(|m| m.iter().any(|m| !m["tool_calls"].is_null() || !m["function_call"].is_null()));
+        let ordered = match needs_order {
+            true => Some(Json::parse(std::str::from_utf8(raw).map_err(|_| TritError::config("the request body is not UTF-8"))?)?),
+            false => None,
+        };
+        let messages = parse_messages(body, ordered.as_ref())?;
+        let tools = parse_tools(body, ordered.as_ref())?;
+        let tool_choice = parse_tool_choice(body, &tools)?;
+        let response_format = parse_response_format(&body["response_format"])?;
+        Ok(Self {
+            messages,
+            tools,
+            tool_choice,
+            parallel_tool_calls: body["parallel_tool_calls"].as_bool().unwrap_or(true),
+            response_format,
+        })
+    }
+
+    /// The tool definitions to show the model (as the chat template writes them).
+    pub fn rendered_tools(&self) -> Vec<String> {
+        self.tools.iter().map(|t| t.rendered.clone()).collect()
+    }
+
+    /// Tell the model in the system prompt to answer in JSON when the
+    /// reply is constrained to JSON (as other OpenAI-compatible servers do).
+    pub fn add_format_instruction(&mut self) {
+        let ResponseFormat::Json { schema } = &self.response_format else { return };
+        if matches!(self.tool_choice, ToolChoice::Required | ToolChoice::Function(_)) {
+            return;
+        }
+        let mut note = "Respond with a JSON object only.".to_string();
+        if let Some(schema) = schema {
+            note.push_str(&format!(" It must match this JSON schema:\n{schema}"));
+        }
+        match self.messages.first_mut() {
+            Some(m) if m.role == Role::System && !m.content.is_empty() => m.content = format!("{}\n\n{note}", m.content),
+            Some(m) if m.role == Role::System => m.content = note,
+            _ => self.messages.insert(0, ChatMessage::new(Role::System, note)),
+        }
+    }
+}
+
+/// The `messages` of a chat completion request. `ordered` is the whole
+/// body with its key order, for tool call arguments given as objects.
+pub fn parse_messages(body: &Value, ordered: Option<&Json>) -> Result<Vec<ChatMessage>> {
     let items = body["messages"].as_array().ok_or_else(|| TritError::config("'messages' must be an array"))?;
     if items.is_empty() {
         bail!(Config, "'messages' must not be empty");
     }
+    let ordered_items = ordered.and_then(|o| o.get("messages")).and_then(Json::as_array);
     items
         .iter()
         .enumerate()
@@ -63,9 +125,136 @@ pub fn parse_messages(body: &Value) -> Result<Vec<ChatMessage>> {
             let name = m["role"].as_str().ok_or_else(|| TritError::config(format!("messages[{i}] has no 'role'")))?;
             let role = Role::parse(name).ok_or_else(|| TritError::config(format!("messages[{i}] has an unknown role '{name}'")))?;
             let content = message_text(&m["content"]).map_err(|e| TritError::config(format!("messages[{i}]: {e}")))?;
-            Ok(ChatMessage::new(role, content))
+            let mut message = ChatMessage::new(role, content);
+            if role == Role::Assistant {
+                message.reasoning = ["reasoning_content", "reasoning"].iter().find_map(|k| m[*k].as_str()).map(String::from);
+                let ordered = ordered_items.and_then(|items| items.get(i));
+                message.tool_calls = parse_tool_calls(m, ordered).map_err(|e| TritError::config(format!("messages[{i}]: {e}")))?;
+            }
+            Ok(message)
         })
         .collect()
+}
+
+/// The `tool_calls` (or legacy `function_call`) of an assistant message.
+fn parse_tool_calls(m: &Value, ordered: Option<&Json>) -> std::result::Result<Vec<ToolCall>, String> {
+    let (calls, ordered_calls): (Vec<&Value>, Vec<Option<&Json>>) = match (&m["tool_calls"], &m["function_call"]) {
+        (Value::Array(calls), _) => {
+            let ordered = ordered.and_then(|o| o.get("tool_calls")).and_then(Json::as_array);
+            (
+                calls.iter().map(|c| &c["function"]).collect(),
+                (0..calls.len()).map(|j| ordered.and_then(|o| o.get(j)?.get("function"))).collect(),
+            )
+        }
+        (Value::Null, Value::Null) => return Ok(Vec::new()),
+        (Value::Null, call @ Value::Object(_)) => (vec![call], vec![ordered.and_then(|o| o.get("function_call"))]),
+        _ => return Err("'tool_calls' must be an array".into()),
+    };
+    calls
+        .iter()
+        .zip(ordered_calls)
+        .map(|(f, ordered)| {
+            let name = f["name"].as_str().ok_or("a tool call has no function name")?.to_string();
+            let arguments = match (&f["arguments"], ordered.and_then(|o| o.get("arguments"))) {
+                (Value::String(s), _) => s.clone(),
+                (Value::Null, _) => "{}".to_string(),
+                (_, Some(o)) => o.python(),
+                (v, None) => v.to_string(),
+            };
+            Ok(ToolCall { name, arguments })
+        })
+        .collect()
+}
+
+/// The `tools` (or legacy `functions`) of a request.
+fn parse_tools(body: &Value, ordered: Option<&Json>) -> Result<Vec<Tool>> {
+    let (key, legacy) = match (&body["tools"], &body["functions"]) {
+        (Value::Null, Value::Null) => return Ok(Vec::new()),
+        (Value::Null, _) => ("functions", true),
+        _ => ("tools", false),
+    };
+    let items = body[key].as_array().ok_or_else(|| TritError::config(format!("'{key}' must be an array")))?;
+    let ordered = ordered.and_then(|o| o.get(key)).and_then(Json::as_array).unwrap_or_default();
+    let mut tools: Vec<Tool> = Vec::new();
+    for (i, item) in items.iter().enumerate() {
+        let at = |what: &str| TritError::config(format!("{key}[{i}]: {what}"));
+        let function = if legacy { item } else { &item["function"] };
+        if !legacy && item["type"].as_str().is_some_and(|t| t != "function") {
+            return Err(at("only tools of type 'function' are supported"));
+        }
+        if !function.is_object() {
+            return Err(at("a tool needs a 'function' object"));
+        }
+        let name = function["name"].as_str().filter(|n| !n.is_empty()).ok_or_else(|| at("a function needs a 'name'"))?;
+        if tools.iter().any(|t| t.name == name) {
+            return Err(at(&format!("the function name '{name}' is used twice")));
+        }
+        let parameters = match &function["parameters"] {
+            Value::Null => serde_json::json!({ "type": "object", "properties": {} }),
+            p @ (Value::Object(_) | Value::Bool(_)) => p.clone(),
+            _ => return Err(at("'parameters' must be a JSON schema object")),
+        };
+        Schema::compile(&parameters).map_err(|e| at(&format!("invalid 'parameters' schema: {e}")))?;
+        let tool = ordered.get(i).cloned().unwrap_or(Json::Null);
+        let tool =
+            if legacy { Json::Object(vec![("type".into(), Json::String("function".into())), ("function".into(), tool)]) } else { tool };
+        tools.push(Tool { name: name.to_string(), parameters, rendered: tool.python() });
+    }
+    Ok(tools)
+}
+
+/// The `tool_choice` (or legacy `function_call`) of a request.
+fn parse_tool_choice(body: &Value, tools: &[Tool]) -> Result<ToolChoice> {
+    let value = if body["tool_choice"].is_null() { &body["function_call"] } else { &body["tool_choice"] };
+    let choice = match value {
+        Value::Null => ToolChoice::Auto,
+        Value::String(s) => match s.as_str() {
+            "auto" => ToolChoice::Auto,
+            "none" => ToolChoice::None,
+            "required" | "any" => ToolChoice::Required,
+            other => bail!(Config, "unknown tool_choice '{other}' (expected auto, none, required or a function)"),
+        },
+        Value::Object(_) => {
+            let name = value["function"]["name"].as_str().or_else(|| value["name"].as_str());
+            ToolChoice::Function(name.ok_or_else(|| TritError::config("tool_choice names no function"))?.to_string())
+        }
+        _ => bail!(Config, "'tool_choice' must be a string or an object"),
+    };
+    match &choice {
+        ToolChoice::Required if tools.is_empty() => bail!(Config, "tool_choice 'required' needs tools"),
+        ToolChoice::Function(name) if !tools.iter().any(|t| &t.name == name) => {
+            bail!(Config, "tool_choice names the function '{name}', which is not among the tools")
+        }
+        _ => Ok(choice),
+    }
+}
+
+/// A `response_format`: `text`, `json_object` or `json_schema` (also a
+/// llama.cpp-style `schema` next to the type).
+fn parse_response_format(v: &Value) -> Result<ResponseFormat> {
+    let schema = |s: &Value| -> Result<Option<Value>> {
+        match s {
+            Value::Null => Ok(None),
+            Value::Object(_) | Value::Bool(_) => {
+                Schema::compile(s).map_err(|e| TritError::config(format!("invalid response_format schema: {e}")))?;
+                Ok(Some(s.clone()))
+            }
+            _ => bail!(Config, "the response_format schema must be a JSON schema object"),
+        }
+    };
+    match v {
+        Value::Null => Ok(ResponseFormat::Text),
+        Value::Object(_) => match v["type"].as_str() {
+            Some("text") => Ok(ResponseFormat::Text),
+            Some("json_object") => Ok(ResponseFormat::Json { schema: schema(&v["schema"])? }),
+            Some("json_schema") => {
+                let s = if v["json_schema"]["schema"].is_null() { &v["schema"] } else { &v["json_schema"]["schema"] };
+                Ok(ResponseFormat::Json { schema: Some(schema(s)?.ok_or_else(|| TritError::config("json_schema needs a 'schema'"))?) })
+            }
+            _ => bail!(Config, "response_format type must be text, json_object or json_schema"),
+        },
+        _ => bail!(Config, "'response_format' must be an object"),
+    }
 }
 
 /// Text of a message `content`: a string, `null` (assistant tool calls) or
@@ -206,25 +395,50 @@ pub trait Dialect {
 /// `/v1/chat/completions`: `chat.completion` / `chat.completion.chunk`.
 pub struct ChatDialect {
     meta: Meta,
+    /// Parser of the streamed reply (a fresh copy parses whole replies).
+    parser: ReplyParser,
+    fresh: ReplyParser,
+    /// Report `reasoning_content`.
     reasoning: bool,
-    splitter: ReasoningSplitter,
     include_usage: bool,
 }
 
 impl ChatDialect {
-    /// `reasoning`: route a leading `<think>` block to `reasoning_content`.
-    pub fn new(meta: Meta, reasoning: bool, include_usage: bool) -> Self {
-        Self { meta, reasoning, splitter: ReasoningSplitter::new(reasoning), include_usage }
+    /// `splitter` separates the reasoning of a reply (`reasoning_content`);
+    /// `tools`: take tool calls out of replies (`tool_calls`).
+    pub fn new(meta: Meta, splitter: ReasoningSplitter, tools: bool, include_usage: bool) -> Self {
+        let reasoning = splitter.enabled();
+        let parser = ReplyParser::new(splitter, tools);
+        Self { meta, fresh: parser.clone(), parser, reasoning, include_usage }
     }
 
     fn chunk(&self, delta: Value, finish: Option<&str>) -> Value {
         self.meta.envelope("chat.completion.chunk", json!([{ "index": 0, "delta": delta, "logprobs": null, "finish_reason": finish }]))
     }
 
-    fn part_chunks(&self, parts: ReplyParts) -> Vec<Value> {
-        let reasoning = (!parts.reasoning.is_empty()).then(|| self.chunk(json!({ "reasoning_content": parts.reasoning }), None));
-        let content = (!parts.content.is_empty()).then(|| self.chunk(json!({ "content": parts.content }), None));
-        reasoning.into_iter().chain(content).collect()
+    fn event_chunks(&self, events: Vec<ReplyEvent>) -> Vec<Value> {
+        events.into_iter().map(|e| self.chunk(event_delta(e), None)).collect()
+    }
+
+    /// `finish_reason`: `tool_calls` when a reply that ended normally made calls.
+    fn finish_reason(done: &Finished, calls: usize) -> &'static str {
+        if calls > 0 && done.finish == "stop" {
+            "tool_calls"
+        } else {
+            done.finish
+        }
+    }
+}
+
+/// Delta of a streamed chat chunk carrying `event`.
+fn event_delta(event: ReplyEvent) -> Value {
+    match event {
+        ReplyEvent::Reasoning(r) => json!({ "reasoning_content": r }),
+        ReplyEvent::Text(t) => json!({ "content": t }),
+        ReplyEvent::CallStart { index, id, name } => {
+            json!({ "tool_calls": [{ "index": index, "id": id, "type": "function", "function": { "name": name, "arguments": "" } }] })
+        }
+        ReplyEvent::CallArguments { index, text } => json!({ "tool_calls": [{ "index": index, "function": { "arguments": text } }] }),
     }
 }
 
@@ -234,14 +448,14 @@ impl Dialect for ChatDialect {
     }
 
     fn delta(&mut self, piece: &str) -> Vec<Value> {
-        let parts = self.splitter.push(piece);
-        self.part_chunks(parts)
+        let events = self.parser.push(piece);
+        self.event_chunks(events)
     }
 
     fn tail(&mut self, done: &Finished) -> Vec<Value> {
-        let parts = self.splitter.finish();
-        let mut events = self.part_chunks(parts);
-        let mut last = self.chunk(json!({}), Some(done.finish));
+        let events = self.parser.finish();
+        let mut events = self.event_chunks(events);
+        let mut last = self.chunk(json!({}), Some(Self::finish_reason(done, self.parser.calls())));
         last["timings"] = done.timings();
         events.push(last);
         if self.include_usage {
@@ -253,12 +467,24 @@ impl Dialect for ChatDialect {
     }
 
     fn body(&mut self, done: &Finished) -> Value {
-        let parts = ReasoningSplitter::split(self.reasoning, &done.text);
-        let mut message = json!({ "role": "assistant", "content": parts.content });
+        let reply = ParsedReply::parse(self.fresh.clone(), &done.text);
+        let mut message = json!({ "role": "assistant", "content": reply.content });
         if self.reasoning {
-            message["reasoning_content"] = if parts.reasoning.is_empty() { Value::Null } else { parts.reasoning.into() };
+            message["reasoning_content"] = if reply.reasoning.is_empty() { Value::Null } else { reply.reasoning.into() };
         }
-        let choices = json!([{ "index": 0, "message": message, "logprobs": null, "finish_reason": done.finish }]);
+        if !reply.calls.is_empty() {
+            if message["content"] == "" {
+                message["content"] = Value::Null;
+            }
+            let calls: Vec<Value> = reply
+                .calls
+                .iter()
+                .map(|(id, name, args)| json!({ "id": id, "type": "function", "function": { "name": name, "arguments": args } }))
+                .collect();
+            message["tool_calls"] = calls.into();
+        }
+        let finish = Self::finish_reason(done, reply.calls.len());
+        let choices = json!([{ "index": 0, "message": message, "logprobs": null, "finish_reason": finish }]);
         let mut body = self.meta.envelope("chat.completion", choices);
         body["usage"] = done.usage();
         body["timings"] = done.timings();
@@ -386,7 +612,7 @@ mod tests {
             { "role": "assistant", "content": null, "tool_calls": [] },
             { "role": "tool", "content": "42", "tool_call_id": "c" },
         ]});
-        let m = parse_messages(&body).unwrap();
+        let m = parse_messages(&body, None).unwrap();
         assert_eq!(
             m,
             [
@@ -408,7 +634,7 @@ mod tests {
             json!({ "messages": [{ "role": "user", "content": 5 }] }),
             json!({ "messages": [{ "role": "user", "content": [{ "type": "image_url", "image_url": {} }] }] }),
         ] {
-            assert!(parse_messages(&bad).is_err(), "{bad}");
+            assert!(parse_messages(&bad, None).is_err(), "{bad}");
         }
     }
 
@@ -426,7 +652,7 @@ mod tests {
     #[test]
     fn chat_body_splits_reasoning() {
         let done = finished("<think>hmm</think>\n\nYes.");
-        let body = ChatDialect::new(meta(), true, false).body(&done);
+        let body = ChatDialect::new(meta(), ReasoningSplitter::new(true), false, false).body(&done);
         assert_eq!(body["object"], "chat.completion");
         assert_eq!(body["choices"][0]["message"], json!({ "role": "assistant", "content": "Yes.", "reasoning_content": "hmm" }));
         assert_eq!(body["choices"][0]["finish_reason"], "stop");
@@ -435,13 +661,13 @@ mod tests {
             json!({ "prompt_tokens": 10, "completion_tokens": 3, "total_tokens": 13, "prompt_tokens_details": { "cached_tokens": 4 } })
         );
         assert_eq!(body["timings"]["cache_n"], 4);
-        let plain = ChatDialect::new(meta(), false, false).body(&done);
+        let plain = ChatDialect::new(meta(), ReasoningSplitter::new(false), false, false).body(&done);
         assert_eq!(plain["choices"][0]["message"], json!({ "role": "assistant", "content": done.text }));
     }
 
     #[test]
     fn chat_chunks() {
-        let mut d = ChatDialect::new(meta(), true, true);
+        let mut d = ChatDialect::new(meta(), ReasoningSplitter::new(true), false, true);
         let head = d.head();
         assert_eq!(head[0]["object"], "chat.completion.chunk");
         assert_eq!(head[0]["choices"][0]["delta"], json!({ "role": "assistant", "content": "" }));
@@ -453,6 +679,151 @@ mod tests {
         assert_eq!(tail.len(), 2);
         assert_eq!((&tail[0]["choices"][0]["delta"], &tail[0]["choices"][0]["finish_reason"]), (&json!({}), &json!("stop")));
         assert_eq!((tail[1]["choices"].as_array().unwrap().len(), &tail[1]["usage"]["total_tokens"]), (0, &json!(13)));
+    }
+
+    fn chat(body: Value) -> Result<ChatRequest> {
+        ChatRequest::parse(body.to_string().as_bytes(), &body)
+    }
+
+    fn weather_tool() -> Value {
+        json!({ "type": "function", "function": { "name": "get_weather", "parameters": {
+            "type": "object", "properties": { "city": { "type": "string" } }, "required": ["city"],
+        } } })
+    }
+
+    #[test]
+    fn chat_requests_with_tools() {
+        let user = json!([{ "role": "user", "content": "hi" }]);
+        let r = chat(json!({ "messages": user, "tools": [weather_tool()], "parallel_tool_calls": false })).unwrap();
+        assert_eq!((r.tools.len(), &r.tool_choice, r.parallel_tool_calls), (1, &ToolChoice::Auto, false));
+        assert_eq!(r.tools[0].name, "get_weather");
+        assert!(r.tools[0].rendered.starts_with(r#"{"function": {"name": "get_weather", "parameters": {"properties": "#));
+        assert_eq!(r.response_format, ResponseFormat::Text);
+        let choice = |c: Value| chat(json!({ "messages": user, "tools": [weather_tool()], "tool_choice": c })).map(|r| r.tool_choice);
+        assert_eq!(choice(json!("none")).unwrap(), ToolChoice::None);
+        assert_eq!(choice(json!("required")).unwrap(), ToolChoice::Required);
+        let named = ToolChoice::Function("get_weather".into());
+        assert_eq!(choice(json!({ "type": "function", "function": { "name": "get_weather" } })).unwrap(), named);
+        assert_eq!(choice(json!({ "type": "function", "name": "get_weather" })).unwrap(), named);
+        // Legacy functions / function_call, and tools without parameters.
+        let legacy = chat(json!({ "messages": user, "functions": [{ "name": "f" }], "function_call": { "name": "f" } })).unwrap();
+        assert_eq!(legacy.tool_choice, ToolChoice::Function("f".into()));
+        assert_eq!(legacy.tools[0].rendered, r#"{"type": "function", "function": {"name": "f"}}"#);
+        assert_eq!(legacy.tools[0].parameters, json!({ "type": "object", "properties": {} }));
+        let formats = |f: Value| chat(json!({ "messages": user, "response_format": f })).map(|r| r.response_format);
+        assert_eq!(formats(json!({ "type": "json_object" })).unwrap(), ResponseFormat::Json { schema: None });
+        let schema = json!({ "type": "object", "properties": { "a": { "type": "integer" } } });
+        let strict = json!({ "type": "json_schema", "json_schema": { "name": "x", "schema": schema, "strict": true } });
+        assert_eq!(formats(strict).unwrap(), ResponseFormat::Json { schema: Some(schema.clone()) });
+        assert_eq!(formats(json!({ "type": "json_object", "schema": schema })).unwrap(), ResponseFormat::Json { schema: Some(schema) });
+    }
+
+    #[test]
+    fn chat_request_errors() {
+        let user = json!([{ "role": "user", "content": "hi" }]);
+        for bad in [
+            json!({ "tools": {} }),
+            json!({ "tools": [{ "type": "function" }] }),
+            json!({ "tools": [{ "type": "retrieval", "function": { "name": "f" } }] }),
+            json!({ "tools": [{ "type": "function", "function": { "description": "no name" } }] }),
+            json!({ "tools": [weather_tool(), weather_tool()] }),
+            json!({ "tools": [{ "type": "function", "function": { "name": "f", "parameters": "x" } }] }),
+            json!({ "tools": [{ "type": "function", "function": { "name": "f", "parameters": { "$ref": "#/nowhere" } } }] }),
+            json!({ "tools": [weather_tool()], "tool_choice": { "type": "function", "function": { "name": "other" } } }),
+            json!({ "tools": [weather_tool()], "tool_choice": "sometimes" }),
+            json!({ "tool_choice": "required" }),
+            json!({ "response_format": { "type": "yaml" } }),
+            json!({ "response_format": { "type": "json_schema", "json_schema": { "name": "x" } } }),
+            json!({ "messages": [{ "role": "assistant", "content": null, "tool_calls": [{ "function": {} }] }] }),
+        ] {
+            let mut body = bad.clone();
+            if body["messages"].is_null() {
+                body["messages"] = user.clone();
+            }
+            assert!(chat(body).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn messages_with_tool_calls_and_reasoning() {
+        let raw = r#"{"messages": [
+            {"role": "assistant", "content": null, "reasoning_content": "think", "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{\"x\":1}"}},
+                {"id": "c2", "type": "function", "function": {"name": "g", "arguments": {"z": 1, "a": [2.50]}}}
+            ]},
+            {"role": "assistant", "content": "ok", "function_call": {"name": "h", "arguments": "{}"}, "reasoning": "r"}
+        ]}"#;
+        let body: Value = serde_json::from_str(raw).unwrap();
+        let m = ChatRequest::parse(raw.as_bytes(), &body).unwrap().messages;
+        assert_eq!(m[0].reasoning.as_deref(), Some("think"));
+        let calls: Vec<(&str, &str)> = m[0].tool_calls.iter().map(|c| (c.name.as_str(), c.arguments.as_str())).collect();
+        // String arguments are kept verbatim, objects written in their key order.
+        assert_eq!(calls, [("f", r#"{"x":1}"#), ("g", r#"{"z": 1, "a": [2.5]}"#)]);
+        assert_eq!((m[1].tool_calls[0].name.as_str(), m[1].reasoning.as_deref()), ("h", Some("r")));
+    }
+
+    #[test]
+    fn format_instructions_go_into_the_system_prompt() {
+        let mut r =
+            chat(json!({ "messages": [{ "role": "user", "content": "hi" }], "response_format": { "type": "json_object" } })).unwrap();
+        r.add_format_instruction();
+        assert_eq!(r.messages[0], ChatMessage::new(Role::System, "Respond with a JSON object only."));
+        let schema = json!({ "type": "object" });
+        let mut r = chat(json!({
+            "messages": [{ "role": "system", "content": "Be brief." }, { "role": "user", "content": "hi" }],
+            "response_format": { "type": "json_schema", "json_schema": { "schema": schema } },
+        }))
+        .unwrap();
+        r.add_format_instruction();
+        assert_eq!(
+            r.messages[0].content,
+            "Be brief.\n\nRespond with a JSON object only. It must match this JSON schema:\n{\"type\":\"object\"}"
+        );
+        assert_eq!(r.messages.len(), 2);
+    }
+
+    const CALL_REPLY: &str = "Checking.\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>";
+
+    #[test]
+    fn chat_body_with_tool_calls() {
+        let body = ChatDialect::new(meta(), ReasoningSplitter::new(false), true, false).body(&finished(CALL_REPLY));
+        let choice = &body["choices"][0];
+        assert_eq!(choice["finish_reason"], "tool_calls");
+        assert_eq!(choice["message"]["content"], "Checking.");
+        let call = &choice["message"]["tool_calls"][0];
+        assert!(call["id"].as_str().unwrap().starts_with("call_"));
+        assert_eq!(
+            (&call["type"], &call["function"]),
+            (&json!("function"), &json!({ "name": "get_weather", "arguments": "{\"city\": \"Paris\"}" }))
+        );
+        let only_call = ChatDialect::new(meta(), ReasoningSplitter::new(false), true, false).body(&finished(&CALL_REPLY[10..]));
+        assert_eq!(only_call["choices"][0]["message"]["content"], Value::Null);
+        // Without tools in the request, the text is not parsed.
+        let no_tools = ChatDialect::new(meta(), ReasoningSplitter::new(false), false, false).body(&finished(CALL_REPLY));
+        assert_eq!(
+            (&no_tools["choices"][0]["message"]["content"], &no_tools["choices"][0]["finish_reason"]),
+            (&json!(CALL_REPLY), &json!("stop"))
+        );
+    }
+
+    #[test]
+    fn chat_chunks_with_tool_calls() {
+        let mut d = ChatDialect::new(meta(), ReasoningSplitter::new(false), true, false);
+        let mut chunks: Vec<Value> = CALL_REPLY.as_bytes().chunks(3).flat_map(|p| d.delta(std::str::from_utf8(p).unwrap())).collect();
+        chunks.extend(d.tail(&finished("")));
+        let deltas: Vec<&Value> = chunks.iter().map(|c| &c["choices"][0]["delta"]).collect();
+        let content: String = deltas.iter().filter_map(|d| d["content"].as_str()).collect();
+        assert_eq!(content, "Checking.");
+        let calls: Vec<&Value> = deltas.iter().filter_map(|d| d["tool_calls"].as_array()).map(|c| &c[0]).collect();
+        assert_eq!(
+            (&calls[0]["index"], &calls[0]["type"], &calls[0]["function"]["name"]),
+            (&json!(0), &json!("function"), &json!("get_weather"))
+        );
+        assert!(calls[0]["id"].as_str().unwrap().starts_with("call_"));
+        assert!(calls[1..].iter().all(|c| c["id"].is_null() && c["index"] == 0));
+        let args: String = calls.iter().filter_map(|c| c["function"]["arguments"].as_str()).collect();
+        assert_eq!(args, "{\"city\": \"Paris\"}");
+        assert_eq!(chunks.last().unwrap()["choices"][0]["finish_reason"], "tool_calls");
     }
 
     #[test]

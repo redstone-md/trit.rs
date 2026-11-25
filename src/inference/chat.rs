@@ -1,13 +1,16 @@
-//! Chat prompt templates and reasoning (`<think>`) extraction.
+//! Chat prompt templates, tool calls and reasoning (`<think>`) extraction.
 
 use crate::tokenizer::Tokenizer;
 
 const IM_START: &str = "<|im_start|>";
 const IM_END: &str = "<|im_end|>";
-const THINK_OPEN: &str = "<think>";
-const THINK_CLOSE: &str = "</think>";
+pub(crate) const THINK_OPEN: &str = "<think>";
+pub(crate) const THINK_CLOSE: &str = "</think>";
 /// Pre-filled reasoning block that makes Qwen3 answer directly.
 const EMPTY_THINK: &str = "<think>\n\n</think>\n\n";
+/// Tags around a Hermes-style tool call.
+pub(crate) const TOOL_CALL_OPEN: &str = "<tool_call>";
+pub(crate) const TOOL_CALL_CLOSE: &str = "</tool_call>";
 
 /// Author of a chat message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,16 +36,52 @@ impl Role {
     }
 }
 
+/// A function call made by an assistant message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolCall {
+    pub name: String,
+    /// The arguments as JSON text, rendered verbatim.
+    pub arguments: String,
+}
+
 /// One message of a conversation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatMessage {
     pub role: Role,
     pub content: String,
+    /// Reasoning of an assistant message (`reasoning_content`), if given apart from the content.
+    pub reasoning: Option<String>,
+    /// Calls made by an assistant message.
+    pub tool_calls: Vec<ToolCall>,
 }
 
 impl ChatMessage {
     pub fn new(role: Role, content: impl Into<String>) -> Self {
-        Self { role, content: content.into() }
+        Self { role, content: content.into(), reasoning: None, tool_calls: Vec::new() }
+    }
+}
+
+/// How a ChatML model handles Qwen3-style `<think>` reasoning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Thinking {
+    /// The model has no reasoning markers (plain ChatML).
+    Unsupported,
+    /// An empty reasoning block is pre-filled, so the model answers directly
+    /// (Qwen3's non-thinking mode; the chat template of Ternary-Bonsai).
+    Skip,
+    /// `<think>\n` is pre-filled, so every reply starts with reasoning (the
+    /// chat template of Maple).
+    Open,
+}
+
+impl Thinking {
+    /// `Open` (or `Skip` unless `think`) when the tokenizer knows `<think>`.
+    pub fn detect(tokenizer: &dyn Tokenizer, think: bool) -> Self {
+        match (tokenizer.token_id(THINK_OPEN).is_some(), think) {
+            (false, _) => Self::Unsupported,
+            (true, true) => Self::Open,
+            (true, false) => Self::Skip,
+        }
     }
 }
 
@@ -51,25 +90,32 @@ impl ChatMessage {
 pub enum ChatTemplate {
     /// `{user}{message}\n{assistant}` turns; replies end at the next user prefix.
     Plain { user: String, assistant: String },
-    /// ChatML (Qwen, many others): `<|im_start|>role\n…<|im_end|>`. Without
-    /// `think`, Qwen3's reasoning block is pre-filled empty.
-    ChatMl { think: bool },
+    /// ChatML (Qwen, many others): `<|im_start|>role\n…<|im_end|>`.
+    ChatMl { think: Thinking },
 }
 
 impl ChatTemplate {
     /// ChatML when the tokenizer knows its markers, else `fallback`.
     pub fn detect(tokenizer: &dyn Tokenizer, think: bool, fallback: Self) -> Self {
         if tokenizer.token_id(IM_START).is_some() && tokenizer.token_id(IM_END).is_some() {
-            Self::ChatMl { think }
+            Self::ChatMl { think: Thinking::detect(tokenizer, think) }
         } else {
             fallback
         }
     }
 
-    /// Whether replies may open with a `<think>…</think>` reasoning block
-    /// (see [`ReasoningSplitter`]).
+    /// Whether replies start inside a `<think>` reasoning block.
     pub fn reasoning(&self) -> bool {
-        matches!(self, Self::ChatMl { think: true })
+        matches!(self, Self::ChatMl { think: Thinking::Open })
+    }
+
+    /// Splitter of the reasoning and the answer of a reply.
+    pub fn splitter(&self) -> ReasoningSplitter {
+        if self.reasoning() {
+            ReasoningSplitter::opened()
+        } else {
+            ReasoningSplitter::new(false)
+        }
     }
 
     /// Text of one user turn and the start of the reply. `system` is only
@@ -80,10 +126,10 @@ impl ChatTemplate {
         if after_reply && matches!(self, Self::ChatMl { .. }) {
             out.push_str(&format!("{IM_END}\n"));
         }
-        if first {
-            self.push_message(&mut out, &ChatMessage::new(Role::System, system));
+        if first && !system.is_empty() {
+            self.push_turn(&mut out, Role::System, system);
         }
-        self.push_message(&mut out, &ChatMessage::new(Role::User, message));
+        self.push_turn(&mut out, Role::User, message);
         self.push_reply_prefix(&mut out);
         out
     }
@@ -95,38 +141,119 @@ impl ChatTemplate {
     /// with `after_reply` give the same text), so a server can reuse the KV
     /// cache of the previous request. Empty system messages are skipped.
     pub fn render(&self, messages: &[ChatMessage]) -> String {
+        self.render_with_tools(messages, &[])
+    }
+
+    /// [`Self::render`] with tool definitions, each as the chat template's
+    /// `tojson` writes it ([`crate::inference::json::Json::python`]).
+    ///
+    /// With tools, the text is that of the models' own (Jinja) chat template
+    /// byte for byte: Ternary-Bonsai's (Qwen3's) for [`Thinking::Skip`],
+    /// Maple's for [`Thinking::Open`]. The tools go into the system turn in
+    /// the Hermes format, tool calls are `<tool_call>` blocks and tool
+    /// results are `<tool_response>` blocks of a user turn. The tools text
+    /// only depends on the tools, so it stays in the prompt cache.
+    pub fn render_with_tools(&self, messages: &[ChatMessage], tools: &[String]) -> String {
+        let exact = !tools.is_empty();
         let mut out = String::new();
-        for m in messages {
-            self.push_message(&mut out, m);
+        let mut start = 0;
+        if exact {
+            let system = match messages.first() {
+                Some(m) if m.role == Role::System => {
+                    start = 1;
+                    Some(m.content.as_str())
+                }
+                _ => None,
+            };
+            self.push_turn(&mut out, Role::System, &tools_system(system, tools));
+        }
+        let last_query = last_query_index(messages);
+        for (i, m) in messages.iter().enumerate().skip(start) {
+            match m.role {
+                Role::Tool => {
+                    let first = i == 0 || messages[i - 1].role != Role::Tool;
+                    let last = messages.get(i + 1).is_none_or(|n| n.role != Role::Tool);
+                    self.push_tool_response(&mut out, &m.content, first, last);
+                }
+                Role::Assistant => {
+                    let think_block = match self {
+                        Self::ChatMl { think: Thinking::Skip } => !exact || (i > last_query && i + 1 == messages.len()),
+                        _ => false,
+                    };
+                    self.push_assistant(&mut out, m, think_block, exact && i > last_query);
+                }
+                Role::System if m.content.is_empty() && !exact => {}
+                role => self.push_turn(&mut out, role, &m.content),
+            }
         }
         self.push_reply_prefix(&mut out);
         out
     }
 
-    /// Append one complete message.
-    fn push_message(&self, out: &mut String, m: &ChatMessage) {
-        if m.role == Role::System && m.content.is_empty() {
-            return;
-        }
+    /// Append a whole system or user turn.
+    fn push_turn(&self, out: &mut String, role: Role, content: &str) {
         match self {
             Self::Plain { user, assistant } => {
-                let prefix = match m.role {
+                let prefix = match role {
                     Role::System => "",
                     Role::User | Role::Tool => user,
                     Role::Assistant => assistant,
                 };
-                out.push_str(&format!("{prefix}{}\n", m.content));
+                out.push_str(&format!("{prefix}{content}\n"));
             }
-            Self::ChatMl { .. } => match m.role {
-                Role::System => out.push_str(&format!("{IM_START}system\n{}{IM_END}\n", m.content)),
-                Role::User => out.push_str(&format!("{IM_START}user\n{}{IM_END}\n", m.content)),
-                Role::Tool => out.push_str(&format!("{IM_START}user\n<tool_response>\n{}\n</tool_response>{IM_END}\n", m.content)),
-                Role::Assistant => {
-                    self.push_reply_prefix(out);
-                    out.push_str(&format!("{}{IM_END}\n", m.content));
-                }
-            },
+            Self::ChatMl { .. } => {
+                let name = if role == Role::System { "system" } else { "user" };
+                out.push_str(&format!("{IM_START}{name}\n{content}{IM_END}\n"));
+            }
         }
+    }
+
+    /// Append a tool result; consecutive results share one user turn.
+    fn push_tool_response(&self, out: &mut String, content: &str, first: bool, last: bool) {
+        let (open, close) = match self {
+            Self::Plain { user, .. } => (user.trim_end().to_string(), "\n".to_string()),
+            Self::ChatMl { .. } => (format!("{IM_START}user"), format!("{IM_END}\n")),
+        };
+        if first {
+            out.push_str(&open);
+        }
+        out.push_str(&format!("\n<tool_response>\n{content}\n</tool_response>"));
+        if last {
+            out.push_str(&close);
+        }
+    }
+
+    /// Append an assistant message. `skip_block`: with [`Thinking::Skip`],
+    /// lay out an empty reasoning block as the reply prefix does (Qwen3's
+    /// template does so only for the last message); `after_query`: the
+    /// message follows the last user query (Qwen3 keeps reasoning only there).
+    fn push_assistant(&self, out: &mut String, m: &ChatMessage, skip_block: bool, after_query: bool) {
+        let think = match self {
+            Self::Plain { assistant, .. } => {
+                out.push_str(&format!("{assistant}{}", m.content));
+                push_tool_calls(out, &m.content, &m.tool_calls);
+                out.push('\n');
+                return;
+            }
+            Self::ChatMl { think } => *think,
+        };
+        out.push_str(&format!("{IM_START}assistant\n"));
+        let (reasoning, content) = match think {
+            Thinking::Unsupported => (String::new(), m.content.clone()),
+            _ => split_reasoning(m),
+        };
+        let block = match think {
+            Thinking::Unsupported => false,
+            Thinking::Skip => skip_block || (after_query && !reasoning.is_empty()),
+            Thinking::Open => !reasoning.is_empty(),
+        };
+        if block {
+            out.push_str(&format!("{THINK_OPEN}\n{}\n{THINK_CLOSE}\n\n{}", reasoning.trim_matches('\n'), content.trim_start_matches('\n')));
+        } else {
+            out.push_str(&content);
+        }
+        push_tool_calls(out, &content, &m.tool_calls);
+        out.push_str(&format!("{IM_END}\n"));
     }
 
     /// Append the text that starts an assistant reply.
@@ -135,8 +262,10 @@ impl ChatTemplate {
             Self::Plain { assistant, .. } => out.push_str(assistant),
             Self::ChatMl { think } => {
                 out.push_str(&format!("{IM_START}assistant\n"));
-                if !think {
-                    out.push_str(EMPTY_THINK);
+                match think {
+                    Thinking::Unsupported => {}
+                    Thinking::Skip => out.push_str(EMPTY_THINK),
+                    Thinking::Open => out.push_str(&format!("{THINK_OPEN}\n")),
                 }
             }
         }
@@ -157,6 +286,59 @@ impl ChatTemplate {
             Self::ChatMl { .. } => tokenizer.token_id(IM_END).into_iter().collect(),
         }
     }
+}
+
+/// Content of the system turn that lists `tools` (Hermes format).
+fn tools_system(system: Option<&str>, tools: &[String]) -> String {
+    let mut out = system.map_or_else(String::new, |s| format!("{s}\n\n"));
+    out.push_str(
+        "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n\
+         You are provided with function signatures within <tools></tools> XML tags:\n<tools>",
+    );
+    for tool in tools {
+        out.push('\n');
+        out.push_str(tool);
+    }
+    out.push_str(
+        "\n</tools>\n\nFor each function call, return a json object with function name and arguments \
+         within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>",
+    );
+    out
+}
+
+/// Append the `<tool_call>` blocks of an assistant message whose (visible) content is `content`.
+fn push_tool_calls(out: &mut String, content: &str, calls: &[ToolCall]) {
+    for (i, call) in calls.iter().enumerate() {
+        if i > 0 || !content.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&format!("{TOOL_CALL_OPEN}\n{{\"name\": \"{}\", \"arguments\": {}}}\n{TOOL_CALL_CLOSE}", call.name, call.arguments));
+    }
+}
+
+/// Reasoning and visible content of an assistant message, as Qwen3's
+/// template takes them apart: `reasoning_content`, else a `<think>` block
+/// in the content.
+fn split_reasoning(m: &ChatMessage) -> (String, String) {
+    if let Some(r) = &m.reasoning {
+        return (r.clone(), m.content.clone());
+    }
+    let c = &m.content;
+    if !c.contains(THINK_CLOSE) {
+        return (String::new(), c.clone());
+    }
+    let before = c.split(THINK_CLOSE).next().unwrap_or_default().trim_end_matches('\n');
+    let reasoning = before.rsplit(THINK_OPEN).next().unwrap_or_default().trim_start_matches('\n');
+    let content = c.rsplit(THINK_CLOSE).next().unwrap_or_default().trim_start_matches('\n');
+    (reasoning.to_string(), content.to_string())
+}
+
+/// Index of the last user message that is a query rather than relayed tool
+/// output (Qwen3's `last_query_index`), else of the last message.
+fn last_query_index(messages: &[ChatMessage]) -> usize {
+    let query =
+        |m: &ChatMessage| m.role == Role::User && !(m.content.starts_with("<tool_response>") && m.content.ends_with("</tool_response>"));
+    messages.iter().rposition(query).unwrap_or(messages.len().saturating_sub(1))
 }
 
 /// Pieces of a reply routed to the reasoning or to the visible answer.
@@ -204,8 +386,20 @@ pub struct ReasoningSplitter {
 }
 
 impl ReasoningSplitter {
+    /// A splitter for replies that may open with `<think>` (`enabled`), or
+    /// that pass everything through as content.
     pub fn new(enabled: bool) -> Self {
         Self { phase: if enabled { Phase::Start } else { Phase::Content }, pending: String::new(), trim_start: false }
+    }
+
+    /// Whether reasoning is split off at all.
+    pub fn enabled(&self) -> bool {
+        self.phase != Phase::Content || !self.pending.is_empty()
+    }
+
+    /// A splitter for replies whose prompt already opened the reasoning block.
+    pub fn opened() -> Self {
+        Self { phase: Phase::Reasoning, pending: String::new(), trim_start: true }
     }
 
     /// Route a new piece; returns what can be shown now.
@@ -302,7 +496,7 @@ mod tests {
 
     #[test]
     fn chatml_turns() {
-        let t = ChatTemplate::ChatMl { think: false };
+        let t = ChatTemplate::ChatMl { think: Thinking::Skip };
         let first = t.turn("Be brief.", true, false, "hi");
         assert_eq!(
             first,
@@ -316,25 +510,64 @@ mod tests {
 
     #[test]
     fn render_matches_turns() {
-        let msgs = conversation();
-        for think in [false, true] {
+        let mut msgs = conversation();
+        for think in [Thinking::Unsupported, Thinking::Skip, Thinking::Open] {
             let t = ChatTemplate::ChatMl { think };
             assert_eq!(t.render(&msgs[..2]), t.turn("Be brief.", true, false, "hi"));
-            let replayed = t.turn("Be brief.", true, false, "hi") + "Hello!" + &t.turn("Be brief.", false, true, "next");
-            assert_eq!(t.render(&msgs), replayed);
+            // With reasoning, the generated reply continues the opened `<think>` block.
+            let reply = if think == Thinking::Open { "Hmm.\n</think>\n\nHello!" } else { "Hello!" };
+            msgs[2].reasoning = (think == Thinking::Open).then(|| "Hmm.".to_string());
+            let replayed = t.turn("Be brief.", true, false, "hi") + reply + &t.turn("Be brief.", false, true, "next");
+            assert_eq!(t.render(&msgs), replayed, "{think:?}");
         }
+        msgs[2].reasoning = None;
         let plain = ChatTemplate::Plain { user: "User: ".into(), assistant: "Assistant:".into() };
         assert_eq!(plain.render(&msgs[..2]), plain.turn("Be brief.", true, false, "hi"));
         assert_eq!(plain.render(&msgs), "Be brief.\nUser: hi\nAssistant:Hello!\nUser: next\nAssistant:");
     }
 
     #[test]
-    fn render_tools_and_empty_system() {
-        let t = ChatTemplate::ChatMl { think: true };
-        let msgs = [ChatMessage::new(Role::System, ""), ChatMessage::new(Role::Tool, "42")];
-        assert_eq!(t.render(&msgs), "<|im_start|>user\n<tool_response>\n42\n</tool_response><|im_end|>\n<|im_start|>assistant\n");
+    fn render_tool_results_and_empty_system() {
+        let t = ChatTemplate::ChatMl { think: Thinking::Unsupported };
+        let msgs = [ChatMessage::new(Role::System, ""), ChatMessage::new(Role::Tool, "42"), ChatMessage::new(Role::Tool, "7")];
+        assert_eq!(
+            t.render(&msgs),
+            "<|im_start|>user\n<tool_response>\n42\n</tool_response>\n<tool_response>\n7\n</tool_response><|im_end|>\n<|im_start|>assistant\n"
+        );
         assert_eq!(Role::parse("developer"), Some(Role::System));
         assert_eq!(Role::parse("robot"), None);
+    }
+
+    #[test]
+    fn render_tools_and_calls() {
+        let tools = [r#"{"type": "function", "function": {"name": "f"}}"#.to_string()];
+        let mut call = ChatMessage::new(Role::Assistant, "");
+        call.tool_calls =
+            vec![ToolCall { name: "f".into(), arguments: "{}".into() }, ToolCall { name: "f".into(), arguments: r#"{"a": 1}"#.into() }];
+        let msgs = [ChatMessage::new(Role::User, "go"), call, ChatMessage::new(Role::Tool, "ok")];
+        let t = ChatTemplate::ChatMl { think: Thinking::Skip };
+        let text = t.render_with_tools(&msgs, &tools);
+        let expected = concat!(
+            "<|im_start|>system\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\n",
+            "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
+            r#"{"type": "function", "function": {"name": "f"}}"#,
+            "\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n",
+            "<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call><|im_end|>\n",
+            "<|im_start|>user\ngo<|im_end|>\n",
+            // Qwen3 lays out no reasoning block for an earlier assistant turn.
+            "<|im_start|>assistant\n<tool_call>\n{\"name\": \"f\", \"arguments\": {}}\n</tool_call>\n",
+            "<tool_call>\n{\"name\": \"f\", \"arguments\": {\"a\": 1}}\n</tool_call><|im_end|>\n",
+            "<|im_start|>user\n<tool_response>\nok\n</tool_response><|im_end|>\n",
+            "<|im_start|>assistant\n<think>\n\n</think>\n\n",
+        );
+        assert_eq!(text, expected);
+        // A reasoning block in the content is taken apart.
+        let mut m = ChatMessage::new(Role::Assistant, "<think>\nwhy\n</think>\n\nanswer");
+        let open = ChatTemplate::ChatMl { think: Thinking::Open };
+        assert_eq!(split_reasoning(&m), ("why".to_string(), "answer".to_string()));
+        m.tool_calls = vec![ToolCall { name: "f".into(), arguments: "{}".into() }];
+        let text = open.render_with_tools(&[m], &tools);
+        assert!(text.ends_with("<|im_start|>assistant\n<think>\nwhy\n</think>\n\nanswer\n<tool_call>\n{\"name\": \"f\", \"arguments\": {}}\n</tool_call><|im_end|>\n<|im_start|>assistant\n<think>\n"), "{text}");
     }
 
     #[test]

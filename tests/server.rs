@@ -9,31 +9,42 @@ use serde_json::{json, Value};
 
 use trit::dtype::DType;
 use trit::inference::server::{Server, ServerConfig};
-use trit::inference::{ChatTemplate, Generator};
+use trit::inference::{ChatTemplate, Generator, Thinking};
 use trit::prelude::*;
 
 const ALPHABET: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ .,:!?\n";
+/// Characters that JSON and the tool-call tags need, for the tool tests.
+const JSON_CHARS: &str = "{}[]\"\\<>/|_-#()'0123456789";
 const CONTEXT: usize = 128;
+const TOOLS_CONTEXT: usize = 2048;
 const KEY: &str = "secret";
 
 fn tokenizer() -> CharTokenizer {
     CharTokenizer::from_text(ALPHABET)
 }
 
-/// Start a server on an ephemeral port in a background thread.
-fn start() -> SocketAddr {
+/// Start a server for a tiny random model on an ephemeral port in a background thread.
+fn serve(alphabet: String, template: ChatTemplate, context: usize) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     std::thread::spawn(move || {
         manual_seed(11);
-        let tok = tokenizer();
-        let model = Transformer::new(TransformerConfig::new(tok.vocab_size(), 32, 2, 4, 2, 256)).unwrap();
-        let generator = Generator::with_cache(&model, CONTEXT, DType::F32).unwrap();
-        let plain = ChatTemplate::Plain { user: "User: ".into(), assistant: "Assistant:".into() };
-        let config = ServerConfig { api_key: Some(KEY.into()), max_tokens: 6, ..ServerConfig::new("tiny", plain) };
+        let tok = CharTokenizer::from_text(&alphabet);
+        let model = Transformer::new(TransformerConfig::new(tok.vocab_size(), 32, 2, 4, 2, context.max(256))).unwrap();
+        let generator = Generator::with_cache(&model, context, DType::F32).unwrap();
+        let config = ServerConfig { api_key: Some(KEY.into()), max_tokens: 6, ..ServerConfig::new("tiny", template) };
         Server::new(generator, &tok, config).run(&listener).unwrap();
     });
     addr
+}
+
+fn start() -> SocketAddr {
+    serve(ALPHABET.into(), ChatTemplate::Plain { user: "User: ".into(), assistant: "Assistant:".into() }, CONTEXT)
+}
+
+/// A ChatML server whose tokenizer can spell JSON and tool calls.
+fn start_tools() -> SocketAddr {
+    serve(format!("{ALPHABET}{JSON_CHARS}"), ChatTemplate::ChatMl { think: Thinking::Unsupported }, TOOLS_CONTEXT)
 }
 
 struct Reply {
@@ -106,7 +117,7 @@ fn get(addr: SocketAddr, path: &str) -> Reply {
 fn chat_request(stream: bool) -> Value {
     json!({
         "model": "gpt-4o", "temperature": 0, "max_tokens": 8, "stream": stream,
-        "stream_options": { "include_usage": true }, "presence_penalty": 0.5, "tools": [{ "type": "function" }],
+        "stream_options": { "include_usage": true }, "presence_penalty": 0.5,
         "messages": [
             { "role": "system", "content": "Be brief." },
             { "role": "user", "content": [{ "type": "text", "text": "hi" }] },
@@ -244,4 +255,166 @@ fn http_protocol_details() {
     s.write_all(body.as_bytes()).unwrap();
     let reply = read_reply(s);
     assert_eq!((reply.status, reply.json()["usage"]["completion_tokens"].as_u64()), (200, Some(1)));
+}
+
+fn tools() -> Value {
+    json!([
+        { "type": "function", "function": { "name": "get_weather", "description": "Weather of a city", "parameters": {
+            "type": "object",
+            "properties": { "city": { "type": "string" }, "unit": { "enum": ["celsius", "fahrenheit"] }, "days": { "type": "integer" } },
+            "required": ["city", "unit"],
+            "additionalProperties": false,
+        } } },
+        { "type": "function", "function": { "name": "now", "parameters": { "type": "object", "properties": {} } } },
+    ])
+}
+
+fn tool_request(extra: Value) -> Value {
+    let mut body = json!({
+        "model": "tiny", "max_tokens": 120, "tools": tools(),
+        "messages": [{ "role": "system", "content": "Use tools." }, { "role": "user", "content": "Weather in Paris?" }],
+    });
+    for (k, v) in extra.as_object().unwrap() {
+        body[k] = v.clone();
+    }
+    body
+}
+
+/// Check that a tool call is well-formed and fits the schema of `tools()`.
+fn check_call(call: &Value) -> (String, Value) {
+    assert!(call["id"].as_str().unwrap().starts_with("call_"), "{call}");
+    assert_eq!(call["type"], "function");
+    let name = call["function"]["name"].as_str().unwrap().to_string();
+    let args: Value = serde_json::from_str(call["function"]["arguments"].as_str().unwrap()).unwrap_or_else(|e| panic!("{e}: {call}"));
+    let o = args.as_object().unwrap_or_else(|| panic!("arguments must be an object: {call}"));
+    if name == "get_weather" {
+        assert!(o["city"].is_string() && ["celsius", "fahrenheit"].contains(&o["unit"].as_str().unwrap()), "{args}");
+        assert!(o.keys().all(|k| ["city", "unit", "days"].contains(&k.as_str())), "{args}");
+        assert!(o.get("days").is_none_or(Value::is_i64), "{args}");
+    } else {
+        assert_eq!(name, "now");
+    }
+    (name, args)
+}
+
+#[test]
+fn required_tool_choice_always_gives_well_formed_calls() {
+    let addr = start_tools();
+    // Even a random model writes valid calls under the constraint, whatever it samples.
+    for seed in 0..6 {
+        for parallel in [true, false] {
+            let body =
+                tool_request(json!({ "tool_choice": "required", "temperature": 1.0, "seed": seed, "parallel_tool_calls": parallel }));
+            let reply = post(addr, "/v1/chat/completions", &body);
+            assert_eq!(reply.status, 200, "{}", reply.body);
+            let v = reply.json();
+            let message = &v["choices"][0]["message"];
+            let calls = message["tool_calls"].as_array().unwrap_or_else(|| panic!("no tool calls: {v}"));
+            assert!(!calls.is_empty() && (parallel || calls.len() == 1), "{v}");
+            calls.iter().for_each(|c| drop(check_call(c)));
+            assert!(["tool_calls", "length"].contains(&v["choices"][0]["finish_reason"].as_str().unwrap()), "{v}");
+            assert!(v["usage"]["completion_tokens"].as_u64().unwrap() <= 120);
+        }
+    }
+    // A named function, greedy.
+    let body = tool_request(json!({ "tool_choice": { "type": "function", "function": { "name": "now" } }, "temperature": 0 }));
+    let v = post(addr, "/v1/chat/completions", &body).json();
+    let calls = v["choices"][0]["message"]["tool_calls"].as_array().unwrap();
+    assert_eq!(check_call(&calls[0]).0, "now");
+    assert!(calls.iter().all(|c| c["function"]["name"] == "now"));
+}
+
+#[test]
+fn streamed_tool_calls_match_the_whole_reply() {
+    let addr = start_tools();
+    let body = tool_request(json!({ "tool_choice": "required", "temperature": 0, "parallel_tool_calls": false }));
+    let whole = post(addr, "/v1/chat/completions", &body).json();
+    let mut streamed = body.clone();
+    streamed["stream"] = json!(true);
+    let events = post(addr, "/v1/chat/completions", &streamed).events();
+    assert_eq!(events.last().map(String::as_str), Some("[DONE]"));
+    let chunks: Vec<Value> = events[..events.len() - 1].iter().map(|e| serde_json::from_str(e).unwrap()).collect();
+    let deltas: Vec<&Value> = chunks.iter().map(|c| &c["choices"][0]["delta"]).collect();
+    let parts: Vec<&Value> = deltas.iter().filter_map(|d| d["tool_calls"].as_array()).flatten().collect();
+    // The first piece names the function, later ones carry argument text.
+    assert!(parts[0]["id"].as_str().unwrap().starts_with("call_") && parts[0]["function"]["name"].is_string());
+    assert!(parts[1..].iter().all(|p| p["id"].is_null() && p["function"]["name"].is_null() && p["index"] == 0));
+    let args: String = parts.iter().filter_map(|p| p["function"]["arguments"].as_str()).collect();
+    let call = &whole["choices"][0]["message"]["tool_calls"][0];
+    assert_eq!(
+        (parts[0]["function"]["name"].as_str(), args.as_str()),
+        (call["function"]["name"].as_str(), call["function"]["arguments"].as_str().unwrap())
+    );
+    // No tool-call markup leaks into the content.
+    let content: String = deltas.iter().filter_map(|d| d["content"].as_str()).collect();
+    assert!(!content.contains("tool_call"), "{content:?}");
+    let finish = chunks.iter().rev().find_map(|c| c["choices"][0]["finish_reason"].as_str()).unwrap();
+    assert_eq!(finish, whole["choices"][0]["finish_reason"]);
+}
+
+#[test]
+fn auto_and_none_tool_choices() {
+    let addr = start_tools();
+    for seed in 0..4 {
+        let v = post(addr, "/v1/chat/completions", &tool_request(json!({ "temperature": 1.0, "seed": seed }))).json();
+        let message = &v["choices"][0]["message"];
+        // Whatever the model chose, calls are well-formed and the text is free of markup.
+        for call in message["tool_calls"].as_array().into_iter().flatten() {
+            check_call(call);
+        }
+        assert!(message["content"].as_str().is_none_or(|c| !c.contains("<tool_call>")), "{v}");
+        let none =
+            post(addr, "/v1/chat/completions", &tool_request(json!({ "temperature": 1.0, "seed": seed, "tool_choice": "none" }))).json();
+        assert!(none["choices"][0]["message"]["tool_calls"].is_null(), "{none}");
+    }
+    let bad =
+        post(addr, "/v1/chat/completions", &tool_request(json!({ "tool_choice": { "type": "function", "function": { "name": "rm" } } })));
+    assert_eq!(bad.status, 400);
+    assert!(bad.json()["error"]["message"].as_str().unwrap().contains("rm"));
+}
+
+#[test]
+fn json_response_formats_always_parse() {
+    let addr = start_tools();
+    let schema = json!({ "type": "object", "properties": { "answer": { "type": "string" }, "score": { "type": "number" } }, "required": ["score"], "additionalProperties": false });
+    for seed in 0..6 {
+        for format in [json!({ "type": "json_object" }), json!({ "type": "json_schema", "json_schema": { "name": "s", "schema": schema } })]
+        {
+            let body = json!({
+                "messages": [{ "role": "user", "content": "Rate it." }], "max_tokens": 40, "temperature": 1.0, "seed": seed,
+                "response_format": format,
+            });
+            let v = post(addr, "/v1/chat/completions", &body).json();
+            let content = v["choices"][0]["message"]["content"].as_str().unwrap_or_else(|| panic!("{v}"));
+            let parsed: Value = serde_json::from_str(content).unwrap_or_else(|e| panic!("{e}: {content:?}"));
+            assert!(parsed.is_object(), "{content}");
+            if format["type"] == "json_schema" {
+                assert!(
+                    parsed["score"].is_number() && parsed.as_object().unwrap().keys().all(|k| k == "answer" || k == "score"),
+                    "{content}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn tool_conversations_reuse_the_prompt_cache() {
+    let addr = start_tools();
+    let first = post(
+        addr,
+        "/v1/chat/completions",
+        &tool_request(json!({ "tool_choice": "required", "temperature": 0, "parallel_tool_calls": false })),
+    )
+    .json();
+    let call = first["choices"][0]["message"]["tool_calls"][0].clone();
+    let mut next = tool_request(json!({ "temperature": 0, "max_tokens": 4 }));
+    let messages = next["messages"].as_array_mut().unwrap();
+    messages.push(json!({ "role": "assistant", "content": null, "tool_calls": [call] }));
+    messages.push(json!({ "role": "tool", "tool_call_id": call["id"], "content": "18 C" }));
+    let v = post(addr, "/v1/chat/completions", &next).json();
+    // The system prompt with the tools and the user turn are still cached.
+    let cached = v["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap();
+    assert!(cached > 500, "{v}");
+    assert!(v["usage"]["prompt_tokens"].as_u64().unwrap() > cached);
 }

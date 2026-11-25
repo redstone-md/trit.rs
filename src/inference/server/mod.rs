@@ -3,7 +3,10 @@
 //! Endpoints (the `/v1` prefix is optional):
 //! * `GET  /health`
 //! * `GET  /v1/models`, `GET /v1/models/{id}`
-//! * `POST /v1/chat/completions` — OpenAI chat, streamed or not
+//! * `POST /v1/chat/completions` — OpenAI chat, streamed or not, with tool
+//!   calling (`tools`, `tool_choice`, `parallel_tool_calls`) and JSON
+//!   replies (`response_format`), both enforced by constrained decoding
+//!   ([`crate::inference::tools`])
 //! * `POST /v1/completions` — OpenAI text completion, streamed or not
 //! * `POST /completion` — llama.cpp style (`prompt`, `n_predict`, ...)
 //!
@@ -23,9 +26,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
-use self::api::{ChatDialect, Dialect, Finished, LlamaDialect, Meta, Params, Prompt, TextDialect};
+use self::api::{ChatDialect, ChatRequest, Dialect, Finished, LlamaDialect, Meta, Params, Prompt, TextDialect};
 use self::http::{EventStream, HttpError, Request};
-use crate::inference::{ChatTemplate, GenerationConfig, Generator, SamplingConfig};
+use crate::inference::tools::{ReplyConstraint, ReplySpec};
+use crate::inference::{ChatTemplate, Constraint, GenerationConfig, Generator, SamplingConfig};
 use crate::tokenizer::Tokenizer;
 use crate::{Result, TritError};
 
@@ -115,6 +119,10 @@ struct Job {
     cfg: GenerationConfig,
     stops: Vec<String>,
     stream: bool,
+    /// Start of the reply that ends the prompt; reported as generated text.
+    prefill: String,
+    /// What the generated tokens must satisfy (after the prefill).
+    constraint: Option<ReplyConstraint>,
 }
 
 fn unix_time() -> u64 {
@@ -264,14 +272,27 @@ impl<'m> Server<'m> {
     fn chat(&mut self, req: &Request, out: &TcpStream) -> Answer {
         let body: Value = serde_json::from_slice(&req.body).map_err(TritError::from)?;
         let params = Params::parse(&body, &self.config.sampling)?;
-        let messages = api::parse_messages(&body)?;
+        let mut chat = ChatRequest::parse(&req.body, &body)?;
+        chat.add_format_instruction();
         let template = &self.config.template;
-        let reasoning = template.reasoning();
-        let ids = self.tokenizer.encode_prompt(&template.render(&messages))?;
+        let mut stops = params.stop.clone();
+        stops.extend(template.stop_strings());
+        let spec =
+            ReplySpec::new(&chat.tools, &chat.tool_choice, chat.parallel_tool_calls, &chat.response_format, template.reasoning(), stops)?;
+        let prefill = spec.as_ref().map(ReplySpec::prefill).unwrap_or_default();
+        let prompt = template.render_with_tools(&chat.messages, &chat.rendered_tools()) + &prefill;
+        let ids = self.tokenizer.encode_prompt(&prompt)?;
         let mut job = self.job(ids, &params, self.generator.context_capacity())?;
         job.cfg.stop_tokens = template.stop_tokens(self.tokenizer);
         job.stops.extend(template.stop_strings());
-        let mut dialect = ChatDialect::new(self.meta("chatcmpl"), reasoning, params.include_usage);
+        job.constraint = spec.map(|spec| {
+            let mut c = ReplyConstraint::new(spec);
+            c.advance(prefill.as_bytes());
+            c
+        });
+        job.prefill = prefill;
+        let splitter = template.splitter();
+        let mut dialect = ChatDialect::new(self.meta("chatcmpl"), splitter, !chat.tools.is_empty(), params.include_usage);
         self.execute(&job, &mut dialect, out)
     }
 
@@ -307,16 +328,18 @@ impl<'m> Server<'m> {
         }
         let max = params.max_tokens.unwrap_or(default_max);
         let cfg = GenerationConfig::for_tokenizer(max, params.sampling.clone(), self.tokenizer, false);
-        Ok(Job { ids, cfg, stops: params.stop.clone(), stream: params.stream })
+        Ok(Job { ids, cfg, stops: params.stop.clone(), stream: params.stream, prefill: String::new(), constraint: None })
     }
 
     /// Generate from the longest cached prefix of `job.ids`, calling `on_text` with new text.
     fn generate(&mut self, job: &Job, on_text: impl FnMut(&str) -> bool) -> Result<Finished> {
         let cached = self.generator.resume_from(&job.ids);
-        let out = self.generator.generate_text_while(self.tokenizer, &job.ids[cached..], &job.cfg, &job.stops, on_text)?;
+        let mut constraint = job.constraint.clone();
+        let constraint = constraint.as_mut().map(|c| c as &mut dyn Constraint);
+        let out = self.generator.generate_text_guided(self.tokenizer, &job.ids[cached..], &job.cfg, &job.stops, constraint, on_text)?;
         let g = out.generation;
         Ok(Finished {
-            text: out.text,
+            text: format!("{}{}", job.prefill, out.text),
             finish: api::finish_reason(g.stop),
             prompt_tokens: job.ids.len(),
             cached_tokens: cached,
@@ -340,7 +363,7 @@ impl<'m> Server<'m> {
         let Ok(mut events) = EventStream::start(out) else { return Ok(None) };
         self.streaming = true;
         let send_all = |events: &mut EventStream<&TcpStream>, values: Vec<Value>| values.iter().all(|v| events.send(&v.to_string()));
-        if send_all(&mut events, dialect.head()) {
+        if send_all(&mut events, dialect.head()) && send_all(&mut events, dialect.delta(&job.prefill)) {
             // Stop generating as soon as the client is gone.
             match self.generate(job, |piece| send_all(&mut events, dialect.delta(piece))) {
                 Ok(done) => {
