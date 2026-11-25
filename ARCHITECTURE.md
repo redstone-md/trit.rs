@@ -716,7 +716,7 @@ safetensors-ридер/райтер, BPE-токенизатор и HTTP-серв
 | `models` | `TransformerConfig` (пресеты nano…large), `Transformer`, `Attention`, `Mlp`, `Block`, `KvCache` |
 | `optim` | `Optimizer`, `GradientOptimizer<R: UpdateRule>` (общая бухгалтерия), правила `AdamWConfig` / `SgdConfig`, `ParamGroup`, `LrScheduler`, `clip_grad_norm` |
 | `data` | `Dataset`, `DataLoader`, `Batch`, `Tokens`, `TokenDataset` (mmap) |
-| `tokenizer` | `Tokenizer`, `BpeTokenizer` (byte-level, обучаемый), `CharTokenizer`, `StreamDecoder` |
+| `tokenizer` | `Tokenizer`, `BpeTokenizer` (byte-level, обучаемый), `CharTokenizer`, `HfBpeTokenizer` (HuggingFace `tokenizer.json`), `StreamDecoder` |
 | `io` | `safetensors`, `Checkpoint`, `TritFile` / `export_trit`, `HfModel`, `load_model` |
 | `inference` | `Generator` (персистентный KV-кэш, чанковый prefill), `Sampler` (temperature, top-k, top-p, min-p, repetition penalty) |
 | `train` | `Trainer` (gradient accumulation, clipping, расписание LR, eval, события сохранения) |

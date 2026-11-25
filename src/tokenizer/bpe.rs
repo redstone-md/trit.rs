@@ -6,17 +6,15 @@
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
-use std::sync::RwLock;
 
-use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use super::words::{encode_words, WordCache};
 use super::{Tokenizer, EOS_TOKEN};
 
 type Pair = (u32, u32);
 
 const BYTE_VOCAB: usize = 256;
-const CACHE_LIMIT: usize = 1 << 16;
 
 #[derive(Serialize, Deserialize)]
 struct BpeData {
@@ -30,7 +28,7 @@ pub struct BpeTokenizer {
     ranks: HashMap<Pair, u32>,
     tokens: Vec<Vec<u8>>,
     specials: Vec<String>,
-    cache: RwLock<HashMap<String, Vec<u32>>>,
+    cache: WordCache,
 }
 
 impl Clone for BpeTokenizer {
@@ -140,7 +138,7 @@ impl BpeTokenizer {
             tokens.push(t);
             ranks.insert((a, b), r as u32);
         }
-        Self { merges, ranks, tokens, specials, cache: RwLock::new(HashMap::new()) }
+        Self { merges, ranks, tokens, specials, cache: WordCache::default() }
     }
 
     /// Learn merges from `texts` until the vocabulary has `vocab_size` entries
@@ -222,30 +220,18 @@ impl BpeTokenizer {
         (self.tokens.len() + i) as u32
     }
 
-    fn encode_word(&self, word: &str) -> Vec<u32> {
-        if let Some(hit) = self.cache.read().expect("cache poisoned").get(word) {
-            return hit.clone();
-        }
+    fn merge_word(&self, word: &str) -> Vec<u32> {
         let mut sym = byte_symbols(word);
         loop {
             let best = pairs(&sym).filter_map(|p| self.ranks.get(&p).map(|&r| (r, p))).min();
             let Some((rank, pair)) = best else { break };
             merge_pair(&mut sym, pair, merge_id(rank as usize));
         }
-        let mut cache = self.cache.write().expect("cache poisoned");
-        if cache.len() < CACHE_LIMIT {
-            cache.insert(word.to_string(), sym.clone());
-        }
         sym
     }
 
     fn encode_plain(&self, text: &str) -> Vec<u32> {
-        let words = pretokenize(text);
-        if words.len() > 4096 {
-            words.par_iter().flat_map_iter(|w| self.encode_word(w)).collect()
-        } else {
-            words.iter().flat_map(|w| self.encode_word(w)).collect()
-        }
+        encode_words(&pretokenize(text), |w| self.cache.get_or_encode(w, |w| self.merge_word(w)))
     }
 }
 

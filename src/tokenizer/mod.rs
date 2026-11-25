@@ -1,7 +1,10 @@
-//! Tokenizers: character-level and byte-level BPE (trainable).
+//! Tokenizers: character-level, byte-level BPE (trainable) and HuggingFace
+//! `tokenizer.json` byte-level BPE (GPT-2, Qwen2/3, Llama 3).
 
 mod bpe;
 mod char_level;
+mod hf;
+mod words;
 
 use std::path::Path;
 
@@ -9,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 pub use bpe::BpeTokenizer;
 pub use char_level::CharTokenizer;
+pub use hf::HfBpeTokenizer;
 
 use crate::{Result, TritError};
 
@@ -46,6 +50,7 @@ pub trait Tokenizer: Send + Sync {
 pub enum AnyTokenizer {
     Char(CharTokenizer),
     Bpe(BpeTokenizer),
+    Hf(HfBpeTokenizer),
 }
 
 macro_rules! dispatch {
@@ -53,6 +58,7 @@ macro_rules! dispatch {
         match $self {
             AnyTokenizer::Char($t) => $e,
             AnyTokenizer::Bpe($t) => $e,
+            AnyTokenizer::Hf($t) => $e,
         }
     };
 }
@@ -80,6 +86,7 @@ impl AnyTokenizer {
         match self {
             Self::Char(_) => "char",
             Self::Bpe(_) => "bpe",
+            Self::Hf(_) => "hf",
         }
     }
 
@@ -87,7 +94,11 @@ impl AnyTokenizer {
         Ok(serde_json::to_string(self)?)
     }
 
+    /// Parse the crate's own format or a HuggingFace `tokenizer.json`.
     pub fn from_json(json: &str) -> Result<Self> {
+        if HfBpeTokenizer::is_tokenizer_json(json) {
+            return HfBpeTokenizer::from_tokenizer_json(json).map(Self::Hf);
+        }
         Ok(serde_json::from_str(json)?)
     }
 
@@ -96,6 +107,7 @@ impl AnyTokenizer {
         Ok(())
     }
 
+    /// Load a tokenizer file in either format accepted by [`Self::from_json`].
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
         Self::from_json(&std::fs::read_to_string(path)?)
     }
@@ -110,6 +122,12 @@ impl From<CharTokenizer> for AnyTokenizer {
 impl From<BpeTokenizer> for AnyTokenizer {
     fn from(t: BpeTokenizer) -> Self {
         Self::Bpe(t)
+    }
+}
+
+impl From<HfBpeTokenizer> for AnyTokenizer {
+    fn from(t: HfBpeTokenizer) -> Self {
+        Self::Hf(t)
     }
 }
 
