@@ -84,7 +84,6 @@ fn respond(stream: &mut TcpStream, status: u16, body: &Value) -> std::io::Result
 /// Request fields shared by both completion dialects.
 struct CompletionRequest {
     prompt: String,
-    max_tokens: usize,
     stop: Vec<String>,
     cfg: GenerationConfig,
 }
@@ -99,56 +98,32 @@ struct Server<'a> {
 impl Server<'_> {
     fn parse(&self, body: &Value, max_key: &str) -> Result<CompletionRequest> {
         let prompt = body["prompt"].as_str().ok_or_else(|| TritError::config("'prompt' must be a string"))?.to_string();
-        let mut sampling = self.defaults.sampling.config();
-        let f = |k: &str| body[k].as_f64().map(|v| v as f32);
-        sampling.temperature = f("temperature").unwrap_or(sampling.temperature);
-        sampling.top_p = f("top_p").unwrap_or(sampling.top_p);
-        sampling.min_p = f("min_p").unwrap_or(sampling.min_p);
-        sampling.repetition_penalty = f("repeat_penalty").or(f("repetition_penalty")).unwrap_or(sampling.repetition_penalty);
-        sampling.top_k = body["top_k"].as_u64().map_or(sampling.top_k, |v| v as usize);
-        sampling.seed = body["seed"].as_u64().or(sampling.seed);
+        let sampling = self.defaults.sampling.config().with_overrides(body)?;
         let max_tokens = body[max_key].as_u64().map_or(self.defaults.n_predict, |v| v as usize);
         let stop = match &body["stop"] {
             Value::String(s) => vec![s.clone()],
             Value::Array(a) => a.iter().filter_map(|v| v.as_str().map(String::from)).collect(),
             _ => Vec::new(),
         };
-        let cfg = GenerationConfig { max_new_tokens: max_tokens, sampling, eos_id: self.tok.eos_id(), stop_tokens: Vec::new() };
-        Ok(CompletionRequest { prompt, max_tokens, stop, cfg })
+        Ok(CompletionRequest { prompt, stop, cfg: GenerationConfig::for_tokenizer(max_tokens, sampling, self.tok, false) })
     }
 
     /// Returns `(text, prompt tokens, generated tokens, finish reason, timings)`.
     fn complete(&self, req: &CompletionRequest) -> Result<(String, usize, usize, &'static str, Value)> {
-        let mut ids = self.tok.encode(&req.prompt);
-        if ids.is_empty() {
-            ids.extend(self.tok.eos_id());
-        }
-        let ctx = (ids.len() + req.max_tokens).min(self.model.config().max_seq_len);
-        if ids.len() >= ctx {
-            return Err(TritError::config(format!("prompt of {} tokens exceeds the context of {ctx}", ids.len())));
-        }
-        let mut gen = Generator::new(self.model, ctx)?;
-        let mut bytes = Vec::new();
-        let mut hit_stop = false;
-        let out = gen.generate(&ids, &req.cfg, |t| {
-            bytes.extend(self.tok.decode_bytes(&[t]));
-            hit_stop = req.stop.iter().any(|s| String::from_utf8_lossy(&bytes).contains(s.as_str()));
-            !hit_stop
-        })?;
-        let mut text = String::from_utf8_lossy(&bytes).into_owned();
-        if let Some(pos) = req.stop.iter().filter_map(|s| text.find(s.as_str())).min() {
-            text.truncate(pos);
-        }
-        let finish = match out.stop {
+        let ids = self.tok.encode_prompt(&req.prompt)?;
+        let mut gen = Generator::new(self.model, req.cfg.context_for(ids.len(), self.model.config().max_seq_len))?;
+        let out = gen.generate_text(self.tok, &ids, &req.cfg, &req.stop, |_| {})?;
+        let g = &out.generation;
+        let finish = match g.stop {
             StopReason::MaxTokens | StopReason::ContextFull => "length",
             StopReason::StopToken | StopReason::Callback => "stop",
         };
-        let s = &out.stats;
+        let s = &g.stats;
         let timings = json!({
             "prompt_n": s.prompt_tokens, "prompt_ms": s.prefill_secs * 1e3, "prompt_per_second": s.prefill_tokens_per_sec(),
             "predicted_n": s.generated_tokens, "predicted_ms": s.decode_secs * 1e3, "predicted_per_second": s.decode_tokens_per_sec(),
         });
-        Ok((text, ids.len(), out.tokens.len(), finish, timings))
+        Ok((out.text, ids.len(), g.tokens.len(), finish, timings))
     }
 
     fn handle(&self, req: &Request) -> (u16, Value) {

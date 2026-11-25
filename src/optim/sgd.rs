@@ -2,10 +2,7 @@
 
 use rayon::prelude::*;
 
-use super::{for_each_with_grad, group_params, Optimizer, ParamGroup, SlotState};
-use crate::nn::StateDict;
-use crate::tensor::Tensor;
-use crate::Result;
+use super::{GradientOptimizer, UpdateRule};
 
 #[derive(Debug, Clone, Copy)]
 pub struct SgdConfig {
@@ -21,83 +18,52 @@ impl Default for SgdConfig {
     }
 }
 
-pub struct Sgd {
-    groups: Vec<ParamGroup>,
-    cfg: SgdConfig,
-    state: SlotState,
-}
+/// Stochastic gradient descent with optional (Nesterov) momentum.
+pub type Sgd = GradientOptimizer<SgdConfig>;
 
-impl Sgd {
-    pub fn new(groups: Vec<ParamGroup>, cfg: SgdConfig) -> Self {
-        Self { groups, cfg, state: SlotState::new(&["momentum"]) }
-    }
-
-    pub fn from_params(params: Vec<(String, Tensor)>, cfg: SgdConfig) -> Self {
-        Self::new(vec![ParamGroup::new(params, cfg.weight_decay)], cfg)
-    }
-}
-
-impl Optimizer for Sgd {
-    fn step(&mut self) {
-        self.state.advance();
-        let c = self.cfg;
-        let state = &mut self.state;
-        for_each_with_grad(&self.groups, |group, name, p| {
-            let lr = c.lr * group.lr_scale;
-            let wd = group.weight_decay;
-            let buf = &mut state.get(name, p.numel())[0];
-            let mut data = p.data_mut();
-            p.with_grad(|g| {
-                data.par_iter_mut().zip(buf.par_iter_mut()).zip(g.par_iter()).for_each(|((w, b), &g)| {
-                    let g = g + wd * *w;
-                    let update = if c.momentum > 0.0 {
-                        *b = c.momentum * *b + g;
-                        if c.nesterov {
-                            g + c.momentum * *b
-                        } else {
-                            *b
-                        }
-                    } else {
-                        g
-                    };
-                    *w -= lr * update;
-                });
-            });
-        });
-    }
-
-    fn zero_grad(&self) {
-        self.groups.iter().flat_map(|g| &g.params).for_each(|(_, t)| t.zero_grad());
-    }
+impl UpdateRule for SgdConfig {
+    const SLOTS: &'static [&'static str] = &["momentum"];
+    type StepConstants = ();
 
     fn learning_rate(&self) -> f32 {
-        self.cfg.lr
+        self.lr
     }
 
     fn set_learning_rate(&mut self, lr: f32) {
-        self.cfg.lr = lr;
+        self.lr = lr;
     }
 
-    fn steps(&self) -> u64 {
-        self.state.step()
+    fn weight_decay(&self) -> f32 {
+        self.weight_decay
     }
 
-    fn state_dict(&self) -> StateDict {
-        self.state.to_state_dict()
-    }
+    fn begin_step(&self, _t: u64) {}
 
-    fn load_state_dict(&mut self, state: &StateDict) -> Result<()> {
-        self.state.load(state, &group_params(&self.groups))
-    }
-
-    fn parameters(&self) -> Vec<Tensor> {
-        group_params(&self.groups).into_iter().map(|(_, t)| t).collect()
+    fn update(&self, _k: &(), lr: f32, weight_decay: f32, w: &mut [f32], g: &[f32], slots: &mut [Vec<f32>]) {
+        let c = *self;
+        let buf = &mut slots[0];
+        w.par_iter_mut().zip(buf.par_iter_mut()).zip(g.par_iter()).for_each(|((w, b), &g)| {
+            let g = g + weight_decay * *w;
+            let update = if c.momentum > 0.0 {
+                *b = c.momentum * *b + g;
+                if c.nesterov {
+                    g + c.momentum * *b
+                } else {
+                    *b
+                }
+            } else {
+                g
+            };
+            *w -= lr * update;
+        });
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::optim::Optimizer;
+    use crate::tensor::Tensor;
 
     #[test]
     fn momentum_sgd_converges() {

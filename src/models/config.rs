@@ -2,19 +2,45 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::dtype::F32_BYTES;
 use crate::nn::{LoraConfig, ProjectionKind};
-use crate::{Result, TritError};
+use crate::quant::PackedTernary;
+use crate::{bail, Result};
 
+// serde needs functions for field defaults; they all read `TransformerConfig::DEFAULTS`.
 fn default_rope_theta() -> f32 {
-    10_000.0
+    TransformerConfig::DEFAULTS.rope_theta
 }
 
 fn default_norm_eps() -> f32 {
-    1e-5
+    TransformerConfig::DEFAULTS.norm_eps
 }
 
-fn default_true() -> bool {
-    true
+fn default_tie_embeddings() -> bool {
+    TransformerConfig::DEFAULTS.tie_embeddings
+}
+
+fn default_lm_head() -> ProjectionKind {
+    TransformerConfig::DEFAULTS.lm_head
+}
+
+fn default_quantize_activations() -> bool {
+    TransformerConfig::DEFAULTS.quantize_activations
+}
+
+/// Named size presets: `(name, hidden, layers, heads, kv_heads, context)`.
+pub const PRESETS: &[(&str, usize, usize, usize, usize, usize)] = &[
+    ("nano", 64, 2, 4, 2, 256),
+    ("tiny", 128, 4, 4, 2, 512),
+    ("small", 256, 6, 8, 4, 1024),
+    ("base", 512, 8, 8, 4, 2048),
+    ("medium", 1024, 16, 16, 8, 2048),
+    ("large", 2048, 24, 32, 8, 4096),
+];
+
+/// Names of all [`PRESETS`].
+pub fn preset_names() -> Vec<&'static str> {
+    PRESETS.iter().map(|p| p.0).collect()
 }
 
 /// Hyper-parameters of a Llama-style model (GQA, RoPE, SwiGLU, RMSNorm) whose
@@ -34,16 +60,16 @@ pub struct TransformerConfig {
     #[serde(default = "default_norm_eps")]
     pub norm_eps: f32,
     /// Share the embedding matrix with the output projection.
-    #[serde(default = "default_true")]
+    #[serde(default = "default_tie_embeddings")]
     pub tie_embeddings: bool,
     /// Weight type of attention/MLP projections.
     #[serde(default)]
     pub projection: ProjectionKind,
     /// Weight type of the (untied) output head.
-    #[serde(default = "dense_kind")]
+    #[serde(default = "default_lm_head")]
     pub lm_head: ProjectionKind,
     /// Quantise projection inputs to int8 (BitNet b1.58 "W1.58A8").
-    #[serde(default = "default_true")]
+    #[serde(default = "default_quantize_activations")]
     pub quantize_activations: bool,
     #[serde(default)]
     pub dropout: f32,
@@ -52,16 +78,32 @@ pub struct TransformerConfig {
     pub lora: Option<LoraConfig>,
 }
 
-fn dense_kind() -> ProjectionKind {
-    ProjectionKind::Dense
-}
-
 /// SwiGLU hidden size rounded up to a multiple of 64 (≈ 8/3 · hidden).
 pub fn swiglu_hidden(hidden: usize) -> usize {
     (hidden * 8 / 3).div_ceil(64) * 64
 }
 
 impl TransformerConfig {
+    /// Defaults of every non-dimensional field (dimensions are zero).
+    pub const DEFAULTS: Self = Self {
+        vocab_size: 0,
+        hidden_size: 0,
+        intermediate_size: 0,
+        num_layers: 0,
+        num_heads: 0,
+        num_kv_heads: 0,
+        head_dim: 0,
+        max_seq_len: 0,
+        rope_theta: 10_000.0,
+        norm_eps: 1e-5,
+        tie_embeddings: true,
+        projection: ProjectionKind::Ternary,
+        lm_head: ProjectionKind::Dense,
+        quantize_activations: true,
+        dropout: 0.0,
+        lora: None,
+    };
+
     /// Standard layout derived from width, depth and head counts.
     pub fn new(
         vocab_size: usize,
@@ -80,29 +122,16 @@ impl TransformerConfig {
             num_kv_heads,
             head_dim: hidden_size / num_heads.max(1),
             max_seq_len,
-            rope_theta: default_rope_theta(),
-            norm_eps: default_norm_eps(),
-            tie_embeddings: true,
-            projection: ProjectionKind::Ternary,
-            lm_head: ProjectionKind::Dense,
-            quantize_activations: true,
-            dropout: 0.0,
-            lora: None,
+            ..Self::DEFAULTS
         }
     }
 
-    /// Named size presets.
+    /// One of the named [`PRESETS`].
     pub fn preset(name: &str, vocab_size: usize) -> Result<Self> {
-        let cfg = match name {
-            "nano" => Self::new(vocab_size, 64, 2, 4, 2, 256),
-            "tiny" => Self::new(vocab_size, 128, 4, 4, 2, 512),
-            "small" => Self::new(vocab_size, 256, 6, 8, 4, 1024),
-            "base" => Self::new(vocab_size, 512, 8, 8, 4, 2048),
-            "medium" => Self::new(vocab_size, 1024, 16, 16, 8, 2048),
-            "large" => Self::new(vocab_size, 2048, 24, 32, 8, 4096),
-            other => return Err(TritError::config(format!("unknown preset '{other}' (nano, tiny, small, base, medium, large)"))),
-        };
-        Ok(cfg)
+        match PRESETS.iter().find(|p| p.0 == name) {
+            Some(&(_, hidden, layers, heads, kv, ctx)) => Ok(Self::new(vocab_size, hidden, layers, heads, kv, ctx)),
+            None => bail!(Config, "unknown preset '{name}' ({})", preset_names().join(", ")),
+        }
     }
 
     pub fn kv_dim(&self) -> usize {
@@ -114,33 +143,50 @@ impl TransformerConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
-        let fail = |m: String| Err(TritError::config(m));
         if self.vocab_size == 0 || self.hidden_size == 0 || self.num_layers == 0 {
-            return fail("vocab_size, hidden_size and num_layers must be positive".into());
+            bail!(Config, "vocab_size, hidden_size and num_layers must be positive");
         }
         if self.num_heads == 0 || self.num_kv_heads == 0 || !self.num_heads.is_multiple_of(self.num_kv_heads) {
-            return fail(format!("num_heads ({}) must be a positive multiple of num_kv_heads ({})", self.num_heads, self.num_kv_heads));
+            bail!(Config, "num_heads ({}) must be a positive multiple of num_kv_heads ({})", self.num_heads, self.num_kv_heads);
         }
         if self.head_dim == 0 || !self.head_dim.is_multiple_of(2) {
-            return fail(format!("head_dim ({}) must be positive and even for RoPE", self.head_dim));
+            bail!(Config, "head_dim ({}) must be positive and even for RoPE", self.head_dim);
         }
         if !(0.0..1.0).contains(&self.dropout) {
-            return fail(format!("dropout {} must be in [0, 1)", self.dropout));
+            bail!(Config, "dropout {} must be in [0, 1)", self.dropout);
         }
         if let Some(l) = &self.lora {
             if l.rank == 0 {
-                return fail("LoRA rank must be positive".into());
+                bail!(Config, "LoRA rank must be positive");
             }
         }
         Ok(())
     }
 
-    /// Parameters of one transformer block.
+    /// `[out, in]` shapes of the seven projections of one block
+    /// (q, k, v, o, gate, up, down).
+    pub fn projection_shapes(&self) -> [(usize, usize); 7] {
+        let (h, q, kv, f) = (self.hidden_size, self.q_dim(), self.kv_dim(), self.intermediate_size);
+        [(q, h), (kv, h), (kv, h), (h, q), (f, h), (f, h), (h, f)]
+    }
+
+    /// Projection parameters of one block.
+    pub fn block_projection_params(&self) -> usize {
+        self.projection_shapes().iter().map(|(r, c)| r * c).sum()
+    }
+
+    /// Parameters of one transformer block (projections and two norms).
     pub fn block_params(&self) -> usize {
-        let h = self.hidden_size;
-        let attn = h * self.q_dim() + 2 * h * self.kv_dim() + self.q_dim() * h;
-        let mlp = 3 * h * self.intermediate_size;
-        attn + mlp + 2 * h
+        self.block_projection_params() + 2 * self.hidden_size
+    }
+
+    /// Parameters stored as ternary weights.
+    pub fn ternary_params(&self) -> usize {
+        if self.projection == ProjectionKind::Ternary {
+            self.num_layers * self.block_projection_params()
+        } else {
+            0
+        }
     }
 
     /// Total parameter count (excluding LoRA adapters).
@@ -150,23 +196,20 @@ impl TransformerConfig {
         emb + head + self.num_layers * self.block_params() + self.hidden_size
     }
 
-    /// Bytes of a KV cache for `batch × seq` tokens (`f32`).
+    /// Bytes of an `f32` KV cache for `batch × seq` tokens.
     pub fn kv_cache_bytes(&self, batch: usize, seq: usize) -> u64 {
-        (2 * self.num_layers * batch * seq * self.kv_dim() * 4) as u64
+        (2 * self.num_layers * batch * seq * self.kv_dim() * F32_BYTES) as u64
     }
 
-    /// Approximate bytes of packed inference weights (ternary blocks at 4 bits,
-    /// dense tensors at `dense_bytes` per element).
+    /// Bytes of packed inference weights: ternary projections in the 3-bit
+    /// packing, everything else at `dense_bytes` per element.
     pub fn packed_bytes(&self, dense_bytes: usize) -> u64 {
-        let ternary =
-            if self.projection == ProjectionKind::Ternary { self.num_layers * (self.block_params() - 2 * self.hidden_size) } else { 0 };
-        let dense = self.num_params() - ternary;
-        (ternary.div_ceil(2) + dense * dense_bytes) as u64
-    }
-
-    /// Approximate bytes needed to train with AdamW (weights, grads, two moments).
-    pub fn training_bytes(&self) -> u64 {
-        (self.num_params() * 4 * 4) as u64
+        let ternary = if self.projection == ProjectionKind::Ternary {
+            self.num_layers * self.projection_shapes().iter().map(|&(r, c)| PackedTernary::packed_len(r, c)).sum::<usize>()
+        } else {
+            0
+        };
+        (ternary + (self.num_params() - self.ternary_params()) * dense_bytes) as u64
     }
 }
 
@@ -176,7 +219,7 @@ mod tests {
 
     #[test]
     fn presets_validate_and_roundtrip_json() {
-        for p in ["nano", "tiny", "small", "base", "medium", "large"] {
+        for p in preset_names() {
             let c = TransformerConfig::preset(p, 1000).unwrap();
             c.validate().unwrap();
             let back: TransformerConfig = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();

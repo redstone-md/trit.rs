@@ -2,9 +2,14 @@
 
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::kernels::softmax::softmax_inplace;
+use crate::Result;
 
 /// Sampling hyper-parameters (`temperature = 0` means greedy).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SamplingConfig {
     pub temperature: f32,
     /// Keep the `k` most likely tokens (0 = disabled).
@@ -22,13 +27,41 @@ pub struct SamplingConfig {
 
 impl Default for SamplingConfig {
     fn default() -> Self {
-        Self { temperature: 0.8, top_k: 40, top_p: 0.95, min_p: 0.05, repetition_penalty: 1.1, repetition_window: 64, seed: None }
+        Self::DEFAULT
     }
 }
 
 impl SamplingConfig {
+    /// Default sampling settings.
+    pub const DEFAULT: Self =
+        Self { temperature: 0.8, top_k: 40, top_p: 0.95, min_p: 0.05, repetition_penalty: 1.1, repetition_window: 64, seed: None };
+
+    /// Plain temperature-1 sampling from the full distribution (every filter off).
+    pub const UNFILTERED: Self = Self { temperature: 1.0, top_k: 0, top_p: 1.0, min_p: 0.0, repetition_penalty: 1.0, ..Self::DEFAULT };
+
+    /// Always pick the most likely token.
     pub fn greedy() -> Self {
-        Self { temperature: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, repetition_penalty: 1.0, ..Self::default() }
+        Self { temperature: 0.0, ..Self::UNFILTERED }
+    }
+
+    /// Copy with fields replaced by the matching keys of a JSON object
+    /// (unknown keys are ignored; llama.cpp spellings are accepted).
+    pub fn with_overrides(&self, overrides: &Value) -> Result<Self> {
+        let mut fields = match serde_json::to_value(self)? {
+            Value::Object(m) => m,
+            _ => unreachable!("a struct serialises to an object"),
+        };
+        for (key, value) in overrides.as_object().into_iter().flatten() {
+            let key = match key.as_str() {
+                "repeat_penalty" => "repetition_penalty",
+                "repeat_last_n" => "repetition_window",
+                other => other,
+            };
+            if let Some(slot) = fields.get_mut(key) {
+                *slot = value.clone();
+            }
+        }
+        Ok(serde_json::from_value(Value::Object(fields))?)
     }
 }
 
@@ -71,10 +104,8 @@ impl Sampler {
         }
         cand.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
 
-        let max = cand[0].1;
-        let mut probs: Vec<f32> = cand.iter().map(|(_, l)| (l - max).exp()).collect();
-        let sum: f32 = probs.iter().sum();
-        probs.iter_mut().for_each(|p| *p /= sum);
+        let mut probs: Vec<f32> = cand.iter().map(|c| c.1).collect();
+        softmax_inplace(&mut probs);
 
         let mut keep = probs.len();
         if c.min_p > 0.0 {
@@ -123,7 +154,7 @@ mod tests {
 
     #[test]
     fn top_k_one_is_deterministic() {
-        let mut s = Sampler::new(SamplingConfig { temperature: 1.0, top_k: 1, seed: Some(3), ..Default::default() });
+        let mut s = Sampler::new(SamplingConfig { top_k: 1, seed: Some(3), ..SamplingConfig::UNFILTERED });
         for _ in 0..20 {
             assert_eq!(s.sample(&[0.0, 1.0, 5.0, 2.0], &[]), 2);
         }
@@ -131,31 +162,22 @@ mod tests {
 
     #[test]
     fn sampling_follows_distribution() {
-        let mut s = Sampler::new(SamplingConfig {
-            temperature: 1.0,
-            top_k: 0,
-            top_p: 1.0,
-            min_p: 0.0,
-            repetition_penalty: 1.0,
-            seed: Some(1),
-            ..Default::default()
-        });
+        let mut s = Sampler::new(SamplingConfig { seed: Some(1), ..SamplingConfig::UNFILTERED });
         let logits = [0.0, (3.0f32).ln()];
         let ones = (0..4000).filter(|_| s.sample(&logits, &[]) == 1).count();
         assert!((ones as f32 / 4000.0 - 0.75).abs() < 0.03);
     }
 
     #[test]
+    fn json_overrides() {
+        let c =
+            SamplingConfig::DEFAULT.with_overrides(&serde_json::json!({ "temperature": 0.1, "repeat_penalty": 1.3, "foo": 1 })).unwrap();
+        assert_eq!((c.temperature, c.repetition_penalty, c.top_k), (0.1, 1.3, SamplingConfig::DEFAULT.top_k));
+    }
+
+    #[test]
     fn top_p_truncates_tail() {
-        let mut s = Sampler::new(SamplingConfig {
-            temperature: 1.0,
-            top_k: 0,
-            top_p: 0.5,
-            min_p: 0.0,
-            repetition_penalty: 1.0,
-            seed: Some(2),
-            ..Default::default()
-        });
+        let mut s = Sampler::new(SamplingConfig { top_p: 0.5, seed: Some(2), ..SamplingConfig::UNFILTERED });
         for _ in 0..50 {
             assert_eq!(s.sample(&[5.0, 0.0, 0.0], &[]), 0);
         }

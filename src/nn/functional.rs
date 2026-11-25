@@ -9,23 +9,12 @@ use std::sync::Arc;
 use rayon::prelude::*;
 
 use crate::kernels::attention::{self, AttentionShape};
+use crate::kernels::softmax::log_sum_exp;
+use crate::kernels::vector::{add_assign, sum_rows_into};
 use crate::kernels::{gemm, ternary};
 use crate::quant::{fake_quantize_absmean, fake_quantize_row_i8, PackedTernary};
 use crate::rng;
-use crate::tensor::{Backward, Ctx, Shape, Tensor};
-
-/// Gradient passes through unchanged (straight-through estimator).
-struct StraightThrough(&'static str);
-
-impl Backward for StraightThrough {
-    fn name(&self) -> &'static str {
-        self.0
-    }
-
-    fn backward(&self, _ctx: &Ctx<'_>, grad: &[f32]) -> Vec<Option<Vec<f32>>> {
-        vec![Some(grad.to_vec())]
-    }
-}
+use crate::tensor::{will_record, Backward, Ctx, PassThrough, Shape, Tensor};
 
 fn rows_of(x: &Tensor) -> (usize, usize) {
     let width = x.shape().last();
@@ -63,7 +52,7 @@ impl Backward for LinearBackward {
         if ctx.num_inputs() > 2 {
             grads.push(ctx.grad_for(2, || {
                 let mut db = vec![0.0; n];
-                grad.chunks(n).for_each(|g| db.iter_mut().zip(g).for_each(|(d, g)| *d += g));
+                sum_rows_into(grad, n, &mut db);
                 db
             }));
         }
@@ -82,7 +71,7 @@ pub fn linear(x: &Tensor, weight: &Tensor, bias: Option<&Tensor>) -> Tensor {
     if let Some(b) = bias {
         assert_eq!(b.numel(), n, "linear: bias size");
         let bd = b.data();
-        y.chunks_mut(n).for_each(|row| row.iter_mut().zip(bd.iter()).for_each(|(v, b)| *v += b));
+        y.chunks_mut(n).for_each(|row| add_assign(row, &bd));
         inputs.push(b.clone());
     }
     let mut dims = x.dims().to_vec();
@@ -135,7 +124,7 @@ pub fn packed_linear(x: &Tensor, weight: &Arc<PackedTernary>, quantize_activatio
 /// in the forward pass, identity gradient in the backward pass.
 pub fn ternary_ste(weight: &Tensor) -> Tensor {
     let (q, _) = fake_quantize_absmean(&weight.data());
-    Tensor::from_op(q, weight.shape().clone(), StraightThrough("TernarySTE"), vec![weight.clone()])
+    Tensor::from_op(q, weight.shape().clone(), PassThrough("TernarySTE"), vec![weight.clone()])
 }
 
 /// Per-token absmax int8 activation quantisation with identity gradient.
@@ -143,7 +132,7 @@ pub fn activation_quant(x: &Tensor) -> Tensor {
     let (_, w) = rows_of(x);
     let mut out = vec![0.0; x.numel()];
     out.par_chunks_mut(w).zip(x.data().par_chunks(w)).for_each(|(o, row)| fake_quantize_row_i8(row, o));
-    Tensor::from_op(out, x.shape().clone(), StraightThrough("ActivationQuantSTE"), vec![x.clone()])
+    Tensor::from_op(out, x.shape().clone(), PassThrough("ActivationQuantSTE"), vec![x.clone()])
 }
 
 // ── embedding ────────────────────────────────────────────────────────────
@@ -162,7 +151,7 @@ impl Backward for EmbeddingBackward {
         let h = w.size(1);
         let mut dw = vec![0.0; w.numel()];
         for (&id, g) in self.ids.iter().zip(grad.chunks(h)) {
-            gemm::axpy(1.0, g, &mut dw[id as usize * h..(id as usize + 1) * h]);
+            add_assign(&mut dw[id as usize * h..(id as usize + 1) * h], g);
         }
         vec![Some(dw)]
     }
@@ -226,7 +215,7 @@ impl Backward for RmsNormBackward {
                 .reduce(
                     || vec![0.0; h],
                     |mut a, b| {
-                        a.iter_mut().zip(b).for_each(|(a, b)| *a += b);
+                        add_assign(&mut a, &b);
                         a
                     },
                 )
@@ -357,12 +346,10 @@ pub fn scaled_dot_product_attention(q: &Tensor, k: &Tensor, v: &Tensor, causal: 
     let (tk, hkv) = (k.size(1), k.size(2));
     let shape = AttentionShape::contiguous(b, tq, tk, hq, hkv, d, causal);
     let mut out = vec![0.0; q.numel()];
-    let track = crate::tensor::is_grad_enabled() && [q, k, v].iter().any(|t| t.requires_grad());
+    // Attention weights are only kept when the result is part of a graph.
+    let track = will_record(&[q, k, v]);
     let mut probs = if track { vec![0.0; shape.probs_numel()] } else { Vec::new() };
     attention::forward(&shape, &q.data(), &k.data(), &v.data(), &mut out, track.then_some(probs.as_mut_slice()));
-    if !track {
-        probs = Vec::new();
-    }
     Tensor::from_op(out, q.shape().clone(), AttentionBackward { shape, probs }, vec![q.clone(), k.clone(), v.clone()])
 }
 
@@ -407,9 +394,7 @@ pub fn cross_entropy(logits: &Tensor, targets: &[u32], ignore_index: Option<u32>
         .filter(|(_, t)| Some(**t) != ignore_index)
         .map(|(row, &t)| {
             assert!((t as usize) < c, "target {t} out of range for {c} classes");
-            let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            let lse = max + row.iter().map(|v| (v - max).exp()).sum::<f32>().ln();
-            ((lse - row[t as usize]) as f64, 1usize)
+            ((log_sum_exp(row) - row[t as usize]) as f64, 1usize)
         })
         .reduce(|| (0.0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
     let loss = if count == 0 { 0.0 } else { (sum / count as f64) as f32 };
@@ -477,11 +462,7 @@ pub fn merge_heads(x: &Tensor) -> Tensor {
 mod tests {
     use super::*;
     use crate::tensor::gradcheck;
-
-    fn p(shape: &[usize], seed: u64) -> Tensor {
-        rng::manual_seed(seed);
-        Tensor::randn(shape).requires_grad_()
-    }
+    use crate::testing::param as p;
 
     #[test]
     fn linear_grads() {

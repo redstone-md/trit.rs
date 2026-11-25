@@ -24,7 +24,7 @@ fn main() -> trit::Result<()> {
     let mut val = DataLoader::new(val, 8);
 
     let steps = 300;
-    let optimizer = AdamW::new(ParamGroup::split_decay(model.named_parameters(), 0.1), AdamWConfig { lr: 3e-3, ..Default::default() });
+    let optimizer = AdamW::for_model(model.named_parameters(), AdamWConfig { lr: 3e-3, ..Default::default() });
     let schedule = CosineWithWarmup { max_lr: 3e-3, min_lr: 3e-4, warmup_steps: 30, total_steps: steps };
     let cfg = TrainerConfig { max_steps: steps, log_every: 50, eval_every: 100, ..Default::default() };
     let mut trainer = Trainer::new(&model, Box::new(optimizer), Box::new(schedule), cfg);

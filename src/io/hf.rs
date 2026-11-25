@@ -8,10 +8,17 @@ use serde_json::Value;
 
 use super::safetensors::SafeTensors;
 use super::TensorSource;
+use crate::models::names::LM_HEAD;
 use crate::models::TransformerConfig;
-use crate::nn::ProjectionKind;
+use crate::nn::join_path;
+use crate::nn::names::WEIGHT;
 use crate::tensor::Tensor;
-use crate::{Result, TritError};
+use crate::{bail, Result, TritError};
+
+/// File holding the model hyper-parameters.
+pub const CONFIG_FILE: &str = "config.json";
+/// Prefix of decoder tensors in HuggingFace checkpoints.
+const MODEL_PREFIX: &str = "model.";
 
 /// Longest context for which rotary tables are precomputed on import.
 const MAX_IMPORTED_CONTEXT: usize = 8192;
@@ -27,18 +34,18 @@ pub struct HfModel {
 impl HfModel {
     pub fn open(dir: impl AsRef<Path>) -> Result<Self> {
         let dir = dir.as_ref().to_path_buf();
-        let raw: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("config.json"))?)?;
+        let raw: Value = serde_json::from_str(&std::fs::read_to_string(dir.join(CONFIG_FILE))?)?;
         let mut paths: Vec<PathBuf> = std::fs::read_dir(&dir)?
             .filter_map(|e| e.ok().map(|e| e.path()))
             .filter(|p| p.extension().is_some_and(|e| e == "safetensors"))
             .collect();
         paths.sort();
         if paths.is_empty() {
-            return Err(TritError::format(format!("{}: no .safetensors files", dir.display())));
+            bail!(Format, "{}: no .safetensors files", dir.display());
         }
         let shards = paths.iter().map(SafeTensors::open).collect::<Result<Vec<_>>>()?;
         let index = shards.iter().enumerate().flat_map(|(i, s)| s.names().map(move |n| (n.to_string(), i))).collect::<HashMap<_, _>>();
-        let config = config_from_hf(&raw, index.contains_key("lm_head.weight"))?;
+        let config = config_from_hf(&raw, index.contains_key(&Self::hf_name(&join_path(LM_HEAD, WEIGHT))))?;
         Ok(Self { dir, shards, index, config })
     }
 
@@ -50,11 +57,13 @@ impl HfModel {
         self.shards.len()
     }
 
-    fn hf_name(name: &str) -> String {
-        if name.starts_with("lm_head") {
+    /// HuggingFace tensor name of a trit parameter: decoder tensors live
+    /// under `model.`, the output head at the top level.
+    pub fn hf_name(name: &str) -> String {
+        if name.starts_with(LM_HEAD) {
             name.to_string()
         } else {
-            format!("model.{name}")
+            format!("{MODEL_PREFIX}{name}")
         }
     }
 }
@@ -78,7 +87,7 @@ pub fn config_from_hf(v: &Value, has_lm_head: bool) -> Result<TransformerConfig>
     let hidden = req("hidden_size")?;
     let heads = req("num_attention_heads")?;
     if v["attention_bias"].as_bool() == Some(true) || v["mlp_bias"].as_bool() == Some(true) {
-        return Err(TritError::config("models with projection biases are not supported"));
+        bail!(Config, "models with projection biases are not supported");
     }
     let cfg = TransformerConfig {
         vocab_size: req("vocab_size")?,
@@ -89,14 +98,11 @@ pub fn config_from_hf(v: &Value, has_lm_head: bool) -> Result<TransformerConfig>
         num_kv_heads: opt("num_key_value_heads").unwrap_or(heads),
         head_dim: opt("head_dim").unwrap_or(hidden / heads.max(1)),
         max_seq_len: opt("max_position_embeddings").unwrap_or(2048).min(MAX_IMPORTED_CONTEXT),
-        rope_theta: v["rope_theta"].as_f64().unwrap_or(10_000.0) as f32,
-        norm_eps: v["rms_norm_eps"].as_f64().unwrap_or(1e-5) as f32,
-        tie_embeddings: v["tie_word_embeddings"].as_bool().unwrap_or(!has_lm_head) || !has_lm_head,
-        projection: ProjectionKind::Ternary,
-        lm_head: ProjectionKind::Dense,
-        quantize_activations: true,
-        dropout: 0.0,
-        lora: None,
+        rope_theta: v["rope_theta"].as_f64().map_or(TransformerConfig::DEFAULTS.rope_theta, |x| x as f32),
+        norm_eps: v["rms_norm_eps"].as_f64().map_or(TransformerConfig::DEFAULTS.norm_eps, |x| x as f32),
+        // A checkpoint without an output head can only be used with tied embeddings.
+        tie_embeddings: !has_lm_head || v["tie_word_embeddings"].as_bool().unwrap_or(false),
+        ..TransformerConfig::DEFAULTS
     };
     cfg.validate()?;
     Ok(cfg)

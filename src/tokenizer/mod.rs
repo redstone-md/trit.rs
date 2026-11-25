@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 pub use bpe::BpeTokenizer;
 pub use char_level::CharTokenizer;
 
-use crate::Result;
+use crate::{Result, TritError};
 
 /// End-of-text marker shared by all tokenizers.
 pub const EOS_TOKEN: &str = "<|endoftext|>";
@@ -28,6 +28,15 @@ pub trait Tokenizer: Send + Sync {
 
     fn decode(&self, ids: &[u32]) -> String {
         String::from_utf8_lossy(&self.decode_bytes(ids)).into_owned()
+    }
+
+    /// Encode a generation prompt; an empty prompt starts from end-of-text.
+    fn encode_prompt(&self, text: &str) -> Result<Vec<u32>> {
+        let ids = self.encode(text);
+        if !ids.is_empty() {
+            return Ok(ids);
+        }
+        self.eos_id().map(|e| vec![e]).ok_or_else(|| TritError::config("empty prompt and the tokenizer has no end-of-text token"))
     }
 }
 
@@ -131,11 +140,8 @@ impl StreamDecoder {
                 self.pending.drain(..valid);
                 out
             }
-            Err(_) => {
-                let out = String::from_utf8_lossy(&self.pending).into_owned();
-                self.pending.clear();
-                out
-            }
+            // Invalid bytes can never become valid: flush them lossily.
+            Err(_) => self.finish(),
         }
     }
 
@@ -144,6 +150,76 @@ impl StreamDecoder {
         let out = String::from_utf8_lossy(&self.pending).into_owned();
         self.pending.clear();
         out
+    }
+}
+
+/// Decoded generation text that ends at the first of several stop strings.
+///
+/// Text that could still turn out to be the start of a stop string is held
+/// back from [`StopText::printable`], so streamed output never shows it.
+pub struct StopText {
+    decoder: StreamDecoder,
+    text: String,
+    stops: Vec<String>,
+    hold: usize,
+    stopped: bool,
+}
+
+impl StopText {
+    pub fn new(stops: Vec<String>) -> Self {
+        let hold = stops.iter().map(String::len).max().unwrap_or(0);
+        Self { decoder: StreamDecoder::new(), text: String::new(), stops, hold, stopped: false }
+    }
+
+    /// Append token bytes; returns `true` once a stop string was found (the
+    /// text is then truncated before it).
+    pub fn push(&mut self, bytes: &[u8]) -> bool {
+        let piece = self.decoder.push(bytes);
+        self.append(&piece)
+    }
+
+    /// Flush the decoder and return the final text.
+    pub fn finish(&mut self) -> &str {
+        let rest = self.decoder.finish();
+        self.append(&rest);
+        &self.text
+    }
+
+    fn append(&mut self, piece: &str) -> bool {
+        if self.stopped {
+            return true;
+        }
+        let search_from = self.text.len().saturating_sub(self.hold);
+        self.text.push_str(piece);
+        let mut from = search_from;
+        while !self.text.is_char_boundary(from) {
+            from -= 1;
+        }
+        if let Some(pos) = self.stops.iter().filter_map(|s| self.text[from..].find(s.as_str())).min() {
+            self.text.truncate(from + pos);
+            self.stopped = true;
+        }
+        self.stopped
+    }
+
+    /// Length of the prefix that can no longer change.
+    pub fn printable(&self) -> usize {
+        if self.stopped {
+            return self.text.len();
+        }
+        let mut end = self.text.len().saturating_sub(self.hold);
+        while !self.text.is_char_boundary(end) {
+            end -= 1;
+        }
+        end
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub fn stopped(&self) -> bool {
+        self.stopped
     }
 }
 
@@ -158,6 +234,19 @@ mod tests {
         assert_eq!(d.push(&bytes[..1]), "");
         assert_eq!(d.push(&bytes[1..]), "ж!");
         assert_eq!(d.finish(), "");
+    }
+
+    #[test]
+    fn stop_text_truncates_and_holds_back() {
+        let mut st = StopText::new(vec!["\nUser".into()]);
+        assert!(!st.push(b"hello\nUs"));
+        assert_eq!(&st.text()[..st.printable()], "hel");
+        assert!(st.push(b"er: hi"));
+        assert_eq!(st.text(), "hello");
+        assert_eq!(st.printable(), 5);
+        let mut plain = StopText::new(Vec::new());
+        plain.push("é".as_bytes());
+        assert_eq!(plain.finish(), "é");
     }
 
     #[test]

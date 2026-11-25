@@ -8,6 +8,7 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 
 use super::Tensor;
+use crate::kernels::vector::add_assign;
 
 /// Gradient rule of one operation.
 pub trait Backward: Send + Sync {
@@ -117,25 +118,43 @@ fn topo_order(root: &Tensor) -> Vec<Tensor> {
     order
 }
 
-fn accumulate(map: &mut HashMap<usize, Vec<f32>>, id: usize, grad: Vec<f32>) {
-    match map.get_mut(&id) {
-        Some(acc) => acc.iter_mut().zip(&grad).for_each(|(a, g)| *a += g),
-        None => {
-            map.insert(id, grad);
-        }
+/// Add `grad` into an optional accumulator, taking ownership when it is empty.
+pub(crate) fn accumulate_into(slot: &mut Option<Vec<f32>>, grad: Vec<f32>) {
+    match slot {
+        Some(acc) => add_assign(acc, &grad),
+        None => *slot = Some(grad),
+    }
+}
+
+/// Whether an operation on `inputs` is recorded in the autograd graph.
+pub fn will_record(inputs: &[&Tensor]) -> bool {
+    is_grad_enabled() && inputs.iter().any(|t| t.requires_grad())
+}
+
+/// Gradient rule of operations whose output gradient passes through
+/// unchanged (reshapes, straight-through estimators).
+pub(crate) struct PassThrough(pub &'static str);
+
+impl Backward for PassThrough {
+    fn name(&self) -> &'static str {
+        self.0
+    }
+
+    fn backward(&self, _ctx: &Ctx<'_>, grad: &[f32]) -> Vec<Option<Vec<f32>>> {
+        vec![Some(grad.to_vec())]
     }
 }
 
 /// Back-propagate `seed` (the gradient of `root`) through the graph.
 pub(crate) fn run_backward(root: &Tensor, seed: Vec<f32>) {
     let _guard = NoGradGuard::new();
-    let mut grads: HashMap<usize, Vec<f32>> = HashMap::new();
-    grads.insert(root.id(), seed);
+    let mut grads: HashMap<usize, Option<Vec<f32>>> = HashMap::new();
+    grads.insert(root.id(), Some(seed));
 
     for t in topo_order(root) {
-        let Some(grad) = grads.remove(&t.id()) else { continue };
+        let Some(grad) = grads.remove(&t.id()).flatten() else { continue };
         let Some(node) = t.node() else {
-            t.accumulate_grad(&grad);
+            t.accumulate_grad(grad);
             continue;
         };
         let ctx = Ctx { inputs: &node.inputs, needs: node.inputs.iter().map(Tensor::requires_grad).collect() };
@@ -144,7 +163,7 @@ pub(crate) fn run_backward(root: &Tensor, seed: Vec<f32>) {
         for (inp, g) in node.inputs.iter().zip(input_grads) {
             if let Some(g) = g.filter(|_| inp.requires_grad()) {
                 debug_assert_eq!(g.len(), inp.numel(), "{} gradient size mismatch", node.op.name());
-                accumulate(&mut grads, inp.id(), g);
+                accumulate_into(grads.entry(inp.id()).or_default(), g);
             }
         }
     }

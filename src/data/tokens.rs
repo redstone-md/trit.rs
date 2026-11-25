@@ -1,14 +1,17 @@
 //! Memory-mapped token streams (`u32` little-endian files).
 
-use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
 
 use memmap2::Mmap;
 
 use super::Dataset;
-use crate::{Result, TritError};
+use crate::storage::{write_atomic, MappedFile};
+use crate::Result;
+
+/// Bytes per stored token id.
+const TOKEN_BYTES: usize = std::mem::size_of::<u32>();
 
 #[derive(Clone)]
 enum Source {
@@ -29,14 +32,12 @@ pub struct TokenDataset {
 impl TokenDataset {
     /// Memory-map a token file produced by [`write_token_file`].
     pub fn open(path: impl AsRef<Path>, seq_len: usize) -> Result<Self> {
-        let file = File::open(path.as_ref())?;
-        // SAFETY: the file is opened read-only and not expected to change while mapped.
-        let map = unsafe { Mmap::map(&file)? };
-        if map.len() % 4 != 0 {
-            return Err(TritError::format(format!("{}: token file size is not a multiple of 4", path.as_ref().display())));
+        let file = MappedFile::open(path)?;
+        if !file.len().is_multiple_of(TOKEN_BYTES) {
+            return Err(file.error(format!("token file size is not a multiple of {TOKEN_BYTES}")));
         }
-        let count = map.len() / 4;
-        Ok(Self { source: Source::Mapped(Arc::new(map)), offset: 0, count, seq_len, stride: seq_len })
+        let count = file.len() / TOKEN_BYTES;
+        Ok(Self { source: Source::Mapped(file.map().clone()), offset: 0, count, seq_len, stride: seq_len })
     }
 
     pub fn from_tokens(tokens: Vec<u32>, seq_len: usize) -> Self {
@@ -76,7 +77,7 @@ impl TokenDataset {
         let i = self.offset + i;
         match &self.source {
             Source::Owned(v) => v[i],
-            Source::Mapped(m) => u32::from_le_bytes([m[4 * i], m[4 * i + 1], m[4 * i + 2], m[4 * i + 3]]),
+            Source::Mapped(m) => u32::from_le_bytes(m[TOKEN_BYTES * i..TOKEN_BYTES * (i + 1)].try_into().expect("4 bytes")),
         }
     }
 
@@ -105,12 +106,12 @@ impl Dataset for TokenDataset {
 
 /// Write tokens as a little-endian `u32` stream.
 pub fn write_token_file(path: impl AsRef<Path>, tokens: &[u32]) -> Result<()> {
-    let mut w = BufWriter::new(File::create(path)?);
-    for t in tokens {
-        w.write_all(&t.to_le_bytes())?;
-    }
-    w.flush()?;
-    Ok(())
+    write_atomic(path, |w| {
+        for t in tokens {
+            w.write_all(&t.to_le_bytes())?;
+        }
+        Ok(())
+    })
 }
 
 #[cfg(test)]
@@ -131,13 +132,11 @@ mod tests {
 
     #[test]
     fn file_roundtrip() {
-        let dir = std::env::temp_dir().join(format!("trit-tokens-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("t.bin");
+        let dir = crate::testing::TempDir::new("tokens");
+        let path = dir.file("t.bin");
         write_token_file(&path, &[7, 8, 9, 70000]).unwrap();
         let ds = TokenDataset::open(&path, 2).unwrap();
         assert_eq!(ds.get(0), vec![7, 8, 9]);
         assert_eq!(ds.max_token(), Some(70000));
-        std::fs::remove_dir_all(dir).ok();
     }
 }

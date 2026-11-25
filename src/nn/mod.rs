@@ -22,7 +22,7 @@ pub use rope::RotaryEmbedding;
 
 use crate::quant::PackedTernary;
 use crate::tensor::Tensor;
-use crate::{Result, TritError};
+use crate::{bail, Result};
 
 /// Named tensors (`model.state_dict()`), ordered by name.
 pub type StateDict = BTreeMap<String, Tensor>;
@@ -59,6 +59,15 @@ impl Param {
 pub enum Buffer {
     /// Frozen 3-bit packed ternary weights.
     Packed(Arc<PackedTernary>),
+}
+
+/// Leaf names of parameters, shared by modules (`own_params`) and builders
+/// (load paths), so the two can never disagree.
+pub mod names {
+    pub const WEIGHT: &str = "weight";
+    pub const BIAS: &str = "bias";
+    pub const LORA_A: &str = "lora_a";
+    pub const LORA_B: &str = "lora_b";
 }
 
 /// Join a parent path and a child name (empty names flatten into the parent).
@@ -137,6 +146,10 @@ pub trait Module: Send + Sync {
         self.named_params().into_iter().map(|p| (p.name, p.tensor)).collect()
     }
 
+    fn parameter_names(&self) -> Vec<String> {
+        self.named_params().into_iter().map(|p| p.name).collect()
+    }
+
     fn parameters(&self) -> Vec<Tensor> {
         self.named_params().into_iter().map(|p| p.tensor).collect()
     }
@@ -200,7 +213,7 @@ pub trait Module: Send + Sync {
         for (name, t) in &params {
             match state.get(name) {
                 Some(src) if src.shape() != t.shape() => {
-                    return Err(TritError::shape(format!("'{name}': checkpoint {} vs model {}", src.shape(), t.shape())));
+                    bail!(Shape, "'{name}': checkpoint {} vs model {}", src.shape(), t.shape());
                 }
                 Some(src) => {
                     t.copy_(src)?;
@@ -212,10 +225,7 @@ pub trait Module: Send + Sync {
         let known: std::collections::HashSet<&str> = params.iter().map(|(n, _)| n.as_str()).collect();
         report.unexpected = state.keys().filter(|k| !known.contains(k.as_str())).cloned().collect();
         if strict && !(report.missing.is_empty() && report.unexpected.is_empty()) {
-            return Err(TritError::format(format!(
-                "state dict mismatch: missing {:?}, unexpected {:?}",
-                report.missing, report.unexpected
-            )));
+            bail!(Format, "state dict mismatch: missing {:?}, unexpected {:?}", report.missing, report.unexpected);
         }
         Ok(report)
     }

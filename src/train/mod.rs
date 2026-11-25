@@ -7,6 +7,7 @@ use crate::data::{Batch, DataLoader, Dataset};
 use crate::models::Transformer;
 use crate::nn::Module;
 use crate::optim::{clip_grad_norm, grad_norm, LrScheduler, Optimizer};
+use crate::stats::per_second;
 use crate::tensor::{no_grad, Tensor};
 
 /// A model that can compute a scalar training loss for a batch.
@@ -34,9 +35,14 @@ pub struct TrainerConfig {
     pub save_every: u64,
 }
 
+impl TrainerConfig {
+    pub const DEFAULT: Self =
+        Self { max_steps: 1000, grad_accum: 1, grad_clip: Some(1.0), log_every: 10, eval_every: 0, eval_batches: 8, save_every: 0 };
+}
+
 impl Default for TrainerConfig {
     fn default() -> Self {
-        Self { max_steps: 1000, grad_accum: 1, grad_clip: Some(1.0), log_every: 10, eval_every: 0, eval_batches: 8, save_every: 0 }
+        Self::DEFAULT
     }
 }
 
@@ -53,7 +59,7 @@ pub struct StepStats {
 
 impl StepStats {
     pub fn tokens_per_sec(&self) -> f64 {
-        self.tokens as f64 / self.secs.max(1e-9)
+        per_second(self.tokens, self.secs)
     }
 }
 
@@ -169,25 +175,30 @@ impl<'m, M: LossModel> Trainer<'m, M> {
             let stats = self.train_step(&micro);
             let step = stats.step;
             window.push(stats);
-            if c.log_every > 0 && (step.is_multiple_of(c.log_every) || step == c.max_steps) {
+            if every(c.log_every, step) || (c.log_every > 0 && step == c.max_steps) {
                 on_event(TrainEvent::Log(&summarize(&window)));
                 window.clear();
             }
             if let Some(ev) = eval.as_deref_mut() {
-                if c.eval_every > 0 && step.is_multiple_of(c.eval_every) {
+                if every(c.eval_every, step) {
                     on_event(TrainEvent::Eval(&self.evaluate(ev, c.eval_batches)));
                 }
             }
-            if c.save_every > 0 && step.is_multiple_of(c.save_every) && step != c.max_steps {
+            if every(c.save_every, step) && step != c.max_steps {
                 on_event(TrainEvent::Save { step, optimizer: self.optimizer.as_ref(), last: false });
             }
         }
-        let evaluated_last = c.eval_every > 0 && self.step().is_multiple_of(c.eval_every);
+        let evaluated_last = every(c.eval_every, self.step());
         if let Some(ev) = eval.filter(|_| !evaluated_last) {
             on_event(TrainEvent::Eval(&self.evaluate(ev, c.eval_batches)));
         }
         on_event(TrainEvent::Save { step: self.step(), optimizer: self.optimizer.as_ref(), last: true });
     }
+}
+
+/// Whether a periodic action with period `n` (0 = never) fires at `step`.
+fn every(n: u64, step: u64) -> bool {
+    n > 0 && step.is_multiple_of(n)
 }
 
 /// Token-weighted mean loss of `model` over up to `max_batches` batches from
@@ -231,7 +242,7 @@ mod tests {
     use super::*;
     use crate::data::TokenDataset;
     use crate::models::TransformerConfig;
-    use crate::optim::{AdamW, AdamWConfig, ConstantLr, ParamGroup};
+    use crate::optim::{AdamW, AdamWConfig, ConstantLr};
 
     #[test]
     fn ternary_model_learns_a_repeating_pattern() {
@@ -244,7 +255,7 @@ mod tests {
         let mut train = DataLoader::new(train, 8).shuffle(0);
         let mut val = DataLoader::new(val, 4);
 
-        let opt = AdamW::new(ParamGroup::split_decay(model.named_parameters(), 0.0), AdamWConfig { lr: 3e-3, ..Default::default() });
+        let opt = AdamW::for_model(model.named_parameters(), AdamWConfig { lr: 3e-3, weight_decay: 0.0, ..Default::default() });
         let tc = TrainerConfig { max_steps: 120, log_every: 20, eval_every: 60, eval_batches: 4, ..Default::default() };
         let mut trainer = Trainer::new(&model, Box::new(opt), Box::new(ConstantLr(3e-3)), tc);
 

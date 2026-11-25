@@ -13,6 +13,7 @@ use std::sync::OnceLock;
 use rayon::prelude::*;
 
 use super::gemm::transpose;
+use super::vector::{axpy_with, dot_with};
 use crate::quant::{quantize_row_i8, PackedTernary};
 
 /// Rows per rayon task.
@@ -77,23 +78,6 @@ unsafe fn dot_i8_avx2(x: &[i8], w: &[i8]) -> i32 {
     _mm_cvtsi128_si32(s) + dot_i8_scalar(&x[i..n], &w[i..n])
 }
 
-/// `Σ x[i] · w[i]` for `f32` activations and ternary weights.
-#[inline]
-pub fn dot_f32_i8(x: &[f32], w: &[i8]) -> f32 {
-    let mut acc = [0.0f32; 8];
-    let chunks = x.len() / 8;
-    for c in 0..chunks {
-        for l in 0..8 {
-            acc[l] += x[c * 8 + l] * w[c * 8 + l] as f32;
-        }
-    }
-    let mut s: f32 = acc.iter().sum();
-    for i in chunks * 8..x.len() {
-        s += x[i] * w[i] as f32;
-    }
-    s
-}
-
 /// Evaluate `f(row_index, decoded_row, out_column)` for every weight row in
 /// parallel, writing a `[tokens, out]` result.
 fn for_each_row(w: &PackedTernary, tokens: usize, y: &mut [f32], f: impl Fn(&[i8], &mut [f32]) + Sync) {
@@ -124,7 +108,7 @@ pub fn matmul_f32(x: &[f32], tokens: usize, w: &PackedTernary, y: &mut [f32]) {
     let scale = w.scale();
     for_each_row(w, tokens, y, |row, col| {
         for (t, dst) in col.iter_mut().enumerate() {
-            *dst = scale * dot_f32_i8(&x[t * inp..(t + 1) * inp], row);
+            *dst = scale * dot_with(&x[t * inp..(t + 1) * inp], row);
         }
     });
 }
@@ -184,7 +168,7 @@ pub fn matmul_transposed_f32(dy: &[f32], tokens: usize, w: &PackedTernary, dx: &
             for (tt, dst) in chunk.chunks_mut(inp).enumerate() {
                 let g = dy[(t0 + tt) * out + j] * scale;
                 if g != 0.0 {
-                    dst.iter_mut().zip(&row).for_each(|(d, &v)| *d += g * v as f32);
+                    axpy_with(g, &row, dst);
                 }
             }
         }
@@ -194,24 +178,16 @@ pub fn matmul_transposed_f32(dy: &[f32], tokens: usize, w: &PackedTernary, dx: &
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::{assert_close, naive_matmul, randn_vec};
 
+    /// `x · Wᵀ` with the dequantised weights.
     fn reference(x: &[f32], tokens: usize, w: &PackedTernary) -> Vec<f32> {
         let (out, inp) = w.shape();
-        let wd = w.to_f32();
-        let mut y = vec![0.0; tokens * out];
-        for t in 0..tokens {
-            for j in 0..out {
-                y[t * out + j] = (0..inp).map(|i| x[t * inp + i] * wd[j * inp + i]).sum();
-            }
-        }
-        y
+        naive_matmul(x, &transpose(&w.to_f32(), out, inp), tokens, inp, out)
     }
 
     fn random_matrix(rows: usize, cols: usize, seed: u64) -> PackedTernary {
-        crate::rng::manual_seed(seed);
-        let mut w = vec![0.0; rows * cols];
-        crate::rng::fill_normal(&mut w, 0.0, 1.0);
-        PackedTernary::quantize(&w, rows, cols).unwrap()
+        PackedTernary::quantize(&randn_vec(rows * cols, seed), rows, cols).unwrap()
     }
 
     #[test]
@@ -228,13 +204,10 @@ mod tests {
     fn f32_kernel_matches_reference() {
         for &(tokens, out, inp) in &[(1, 5, 7), (3, 17, 33), (9, 64, 128)] {
             let w = random_matrix(out, inp, 5);
-            let mut x = vec![0.0; tokens * inp];
-            crate::rng::fill_normal(&mut x, 0.0, 1.0);
+            let x = randn_vec(tokens * inp, 6);
             let mut y = vec![0.0; tokens * out];
             matmul_f32(&x, tokens, &w, &mut y);
-            for (a, b) in y.iter().zip(reference(&x, tokens, &w)) {
-                assert!((a - b).abs() < 1e-3, "{a} vs {b}");
-            }
+            assert_close(&y, &reference(&x, tokens, &w), 1e-4);
         }
     }
 
@@ -242,8 +215,7 @@ mod tests {
     fn i8_kernel_matches_fake_quant_reference() {
         let (tokens, out, inp) = (4, 19, 70);
         let w = random_matrix(out, inp, 9);
-        let mut x = vec![0.0; tokens * inp];
-        crate::rng::fill_normal(&mut x, 0.0, 1.0);
+        let x = randn_vec(tokens * inp, 10);
         let mut xf = vec![0.0; x.len()];
         for (src, dst) in x.chunks(inp).zip(xf.chunks_mut(inp)) {
             crate::quant::fake_quantize_row_i8(src, dst);
@@ -251,25 +223,16 @@ mod tests {
         let q = QuantizedRows::quantize(&x, inp);
         let mut y = vec![0.0; tokens * out];
         matmul_i8(&q, &w, &mut y);
-        for (a, b) in y.iter().zip(reference(&xf, tokens, &w)) {
-            assert!((a - b).abs() < 1e-3, "{a} vs {b}");
-        }
+        assert_close(&y, &reference(&xf, tokens, &w), 1e-4);
     }
 
     #[test]
     fn transposed_kernel_matches_reference() {
         let (tokens, out, inp) = (5, 12, 9);
         let w = random_matrix(out, inp, 13);
-        let mut dy = vec![0.0; tokens * out];
-        crate::rng::fill_normal(&mut dy, 0.0, 1.0);
+        let dy = randn_vec(tokens * out, 14);
         let mut dx = vec![0.0; tokens * inp];
         matmul_transposed_f32(&dy, tokens, &w, &mut dx);
-        let wd = w.to_f32();
-        for t in 0..tokens {
-            for i in 0..inp {
-                let want: f32 = (0..out).map(|j| dy[t * out + j] * wd[j * inp + i]).sum();
-                assert!((dx[t * inp + i] - want).abs() < 1e-4);
-            }
-        }
+        assert_close(&dx, &naive_matmul(&dy, &w.to_f32(), tokens, out, inp), 1e-4);
     }
 }

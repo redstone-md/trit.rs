@@ -1,4 +1,5 @@
-//! CPU compute kernels: dense GEMM, packed ternary GEMM and attention.
+//! CPU compute kernels: vector routines, dense GEMM, packed ternary GEMM,
+//! softmax and attention.
 //!
 //! Kernels operate on raw slices and know nothing about autograd; the tensor
 //! and `nn` layers wrap them with gradient rules. Inference code paths call
@@ -6,4 +7,7 @@
 
 pub mod attention;
 pub mod gemm;
+pub mod par;
+pub mod softmax;
 pub mod ternary;
+pub mod vector;

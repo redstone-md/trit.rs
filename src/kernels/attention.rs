@@ -7,7 +7,8 @@
 
 use rayon::prelude::*;
 
-use super::gemm::{axpy, dot};
+use super::softmax::softmax_inplace;
+use super::vector::{axpy, dot};
 
 /// Geometry of one attention call.
 #[derive(Clone, Copy, Debug)]
@@ -56,8 +57,11 @@ impl AttentionShape {
         }
     }
 
-    fn kv_offset(&self, b: usize, j: usize, kvh: usize) -> usize {
-        b * self.kv_batch_stride + (j * self.kv_heads + kvh) * self.head_dim
+    /// Key or value vector of batch `b`, position `j`, kv head `kvh`.
+    #[inline]
+    fn kv_row<'a>(&self, buf: &'a [f32], b: usize, j: usize, kvh: usize) -> &'a [f32] {
+        let o = b * self.kv_batch_stride + (j * self.kv_heads + kvh) * self.head_dim;
+        &buf[o..o + self.head_dim]
     }
 
     pub fn q_numel(&self) -> usize {
@@ -67,17 +71,6 @@ impl AttentionShape {
     pub fn probs_numel(&self) -> usize {
         self.batch * self.q_len * self.q_heads * self.kv_len
     }
-}
-
-fn softmax_inplace(x: &mut [f32]) {
-    let max = x.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let mut sum = 0.0;
-    for v in x.iter_mut() {
-        *v = (*v - max).exp();
-        sum += *v;
-    }
-    let inv = 1.0 / sum;
-    x.iter_mut().for_each(|v| *v *= inv);
 }
 
 /// Compute attention outputs `[B, Tq, Hq, D]`. When `probs` is given the
@@ -95,16 +88,14 @@ pub fn forward(s: &AttentionShape, q: &[f32], k: &[f32], v: &[f32], out: &mut [f
             let qv = &q[(r * hq + h) * d..(r * hq + h + 1) * d];
             let pr = &mut p[h * tk..(h + 1) * tk];
             for (j, pj) in pr[..vis].iter_mut().enumerate() {
-                let ko = s.kv_offset(b, j, kvh);
-                *pj = s.scale * dot(qv, &k[ko..ko + d]);
+                *pj = s.scale * dot(qv, s.kv_row(k, b, j, kvh));
             }
             softmax_inplace(&mut pr[..vis]);
             pr[vis..].fill(0.0);
             let oh = &mut o[h * d..(h + 1) * d];
             oh.fill(0.0);
             for (j, &pj) in pr[..vis].iter().enumerate() {
-                let vo = s.kv_offset(b, j, kvh);
-                axpy(pj, &v[vo..vo + d], oh);
+                axpy(pj, s.kv_row(v, b, j, kvh), oh);
             }
         }
     };
@@ -137,15 +128,13 @@ pub fn backward(s: &AttentionShape, q: &[f32], k: &[f32], v: &[f32], probs: &[f3
             let dsh = &mut dsr[h * tk..(h + 1) * tk];
             let mut acc = 0.0;
             for j in 0..vis {
-                let vo = s.kv_offset(b, j, kvh);
-                dsh[j] = dot(go, &v[vo..vo + d]);
+                dsh[j] = dot(go, s.kv_row(v, b, j, kvh));
                 acc += p[j] * dsh[j];
             }
             let dqh = &mut dqr[h * d..(h + 1) * d];
             for j in 0..vis {
                 dsh[j] = p[j] * (dsh[j] - acc) * s.scale;
-                let ko = s.kv_offset(b, j, kvh);
-                axpy(dsh[j], &k[ko..ko + d], dqh);
+                axpy(dsh[j], s.kv_row(k, b, j, kvh), dqh);
             }
         }
     });
@@ -175,6 +164,7 @@ pub fn backward(s: &AttentionShape, q: &[f32], k: &[f32], v: &[f32], probs: &[f3
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::randn_vec;
 
     #[test]
     fn causal_first_token_copies_value() {
@@ -190,14 +180,8 @@ mod tests {
 
     #[test]
     fn decode_against_cache_matches_full() {
-        crate::rng::manual_seed(2);
         let (t, hq, hkv, d) = (5, 4, 2, 8);
-        let mut q = vec![0.0; t * hq * d];
-        let mut k = vec![0.0; t * hkv * d];
-        let mut v = vec![0.0; t * hkv * d];
-        for buf in [&mut q, &mut k, &mut v] {
-            crate::rng::fill_normal(buf, 0.0, 1.0);
-        }
+        let (q, k, v) = (randn_vec(t * hq * d, 2), randn_vec(t * hkv * d, 3), randn_vec(t * hkv * d, 4));
         let full = AttentionShape::contiguous(1, t, t, hq, hkv, d, true);
         let mut out = vec![0.0; q.len()];
         forward(&full, &q, &k, &v, &mut out, None);

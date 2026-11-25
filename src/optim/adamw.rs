@@ -2,10 +2,7 @@
 
 use rayon::prelude::*;
 
-use super::{for_each_with_grad, group_params, Optimizer, ParamGroup, SlotState};
-use crate::nn::StateDict;
-use crate::tensor::Tensor;
-use crate::Result;
+use super::{GradientOptimizer, UpdateRule};
 
 #[derive(Debug, Clone, Copy)]
 pub struct AdamWConfig {
@@ -16,91 +13,66 @@ pub struct AdamWConfig {
     pub weight_decay: f32,
 }
 
+impl AdamWConfig {
+    /// Defaults tuned for small ternary transformers.
+    pub const DEFAULT: Self = Self { lr: 2e-3, beta1: 0.9, beta2: 0.95, eps: 1e-8, weight_decay: 0.1 };
+}
+
 impl Default for AdamWConfig {
     fn default() -> Self {
-        Self { lr: 1e-3, beta1: 0.9, beta2: 0.95, eps: 1e-8, weight_decay: 0.1 }
+        Self::DEFAULT
     }
 }
 
 /// Adam with decoupled weight decay (Loshchilov & Hutter).
-pub struct AdamW {
-    groups: Vec<ParamGroup>,
-    cfg: AdamWConfig,
-    state: SlotState,
+pub type AdamW = GradientOptimizer<AdamWConfig>;
+
+/// Bias corrections of one Adam step.
+#[derive(Clone, Copy)]
+pub struct AdamStep {
+    bc1: f32,
+    bc2_sqrt: f32,
 }
 
-impl AdamW {
-    pub fn new(groups: Vec<ParamGroup>, cfg: AdamWConfig) -> Self {
-        Self { groups, cfg, state: SlotState::new(&["exp_avg", "exp_avg_sq"]) }
-    }
-
-    /// Single group with the configured weight decay applied to every parameter.
-    pub fn from_params(params: Vec<(String, Tensor)>, cfg: AdamWConfig) -> Self {
-        Self::new(vec![ParamGroup::new(params, cfg.weight_decay)], cfg)
-    }
-
-    pub fn config(&self) -> &AdamWConfig {
-        &self.cfg
-    }
-}
-
-impl Optimizer for AdamW {
-    fn step(&mut self) {
-        let t = self.state.advance() as i32;
-        let c = self.cfg;
-        let bc1 = 1.0 - c.beta1.powi(t);
-        let bc2_sqrt = (1.0 - c.beta2.powi(t)).sqrt();
-        let state = &mut self.state;
-        for_each_with_grad(&self.groups, |group, name, p| {
-            let lr = c.lr * group.lr_scale;
-            let decay = 1.0 - lr * group.weight_decay;
-            let step = lr / bc1;
-            let slots = state.get(name, p.numel());
-            let (m, rest) = slots.split_first_mut().expect("two slots");
-            let v = &mut rest[0];
-            let mut data = p.data_mut();
-            p.with_grad(|g| {
-                data.par_iter_mut().zip(m.par_iter_mut()).zip(v.par_iter_mut()).zip(g.par_iter()).for_each(|(((w, m), v), &g)| {
-                    *m = c.beta1 * *m + (1.0 - c.beta1) * g;
-                    *v = c.beta2 * *v + (1.0 - c.beta2) * g * g;
-                    *w = *w * decay - step * *m / (v.sqrt() / bc2_sqrt + c.eps);
-                });
-            });
-        });
-    }
-
-    fn zero_grad(&self) {
-        self.groups.iter().flat_map(|g| &g.params).for_each(|(_, t)| t.zero_grad());
-    }
+impl UpdateRule for AdamWConfig {
+    const SLOTS: &'static [&'static str] = &["exp_avg", "exp_avg_sq"];
+    type StepConstants = AdamStep;
 
     fn learning_rate(&self) -> f32 {
-        self.cfg.lr
+        self.lr
     }
 
     fn set_learning_rate(&mut self, lr: f32) {
-        self.cfg.lr = lr;
+        self.lr = lr;
     }
 
-    fn steps(&self) -> u64 {
-        self.state.step()
+    fn weight_decay(&self) -> f32 {
+        self.weight_decay
     }
 
-    fn state_dict(&self) -> StateDict {
-        self.state.to_state_dict()
+    fn begin_step(&self, t: u64) -> AdamStep {
+        let t = t as i32;
+        AdamStep { bc1: 1.0 - self.beta1.powi(t), bc2_sqrt: (1.0 - self.beta2.powi(t)).sqrt() }
     }
 
-    fn load_state_dict(&mut self, state: &StateDict) -> Result<()> {
-        self.state.load(state, &group_params(&self.groups))
-    }
-
-    fn parameters(&self) -> Vec<Tensor> {
-        group_params(&self.groups).into_iter().map(|(_, t)| t).collect()
+    fn update(&self, k: &AdamStep, lr: f32, weight_decay: f32, w: &mut [f32], g: &[f32], slots: &mut [Vec<f32>]) {
+        let c = *self;
+        let decay = 1.0 - lr * weight_decay;
+        let step = lr / k.bc1;
+        let [m, v] = slots else { unreachable!("AdamW keeps two slots") };
+        w.par_iter_mut().zip(m.par_iter_mut()).zip(v.par_iter_mut()).zip(g.par_iter()).for_each(|(((w, m), v), &g)| {
+            *m = c.beta1 * *m + (1.0 - c.beta1) * g;
+            *v = c.beta2 * *v + (1.0 - c.beta2) * g * g;
+            *w = *w * decay - step * *m / (v.sqrt() / k.bc2_sqrt + c.eps);
+        });
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::optim::Optimizer;
+    use crate::tensor::Tensor;
 
     #[test]
     fn minimises_quadratic() {

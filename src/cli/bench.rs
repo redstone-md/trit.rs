@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
+use clap::builder::PossibleValuesParser;
 use clap::Args;
 
 use super::common::describe;
@@ -10,7 +11,7 @@ use trit::inference::{GenerationConfig, Generator, SamplingConfig};
 use trit::io::{export_trit, load_model, ExportOptions, LoadOptions};
 use trit::kernels::{gemm, ternary};
 use trit::memory::format_bytes;
-use trit::models::{Transformer, TransformerConfig};
+use trit::models::{preset_names, Transformer, TransformerConfig};
 use trit::quant::PackedTernary;
 use trit::Result;
 
@@ -19,7 +20,7 @@ pub struct BenchArgs {
     /// Model to benchmark (default: a random model built from --preset).
     #[arg(short, long)]
     pub model: Option<PathBuf>,
-    #[arg(long, default_value = "small")]
+    #[arg(long, default_value = "small", value_parser = PossibleValuesParser::new(preset_names()))]
     pub preset: String,
     /// Square matrix size for kernel benchmarks.
     #[arg(long, default_value_t = 2048)]

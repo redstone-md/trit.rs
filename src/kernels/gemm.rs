@@ -9,38 +9,14 @@
 
 use rayon::prelude::*;
 
+use super::vector::{axpy, dot};
+
 /// Below this many multiply-adds the kernels stay single-threaded.
 const PAR_FLOPS: usize = 1 << 16;
 /// Columns per parallel task when the output has few rows.
 const COL_BLOCK: usize = 64;
 /// Output rows processed together so each `B` row is loaded once per tile.
 const ROW_TILE: usize = 4;
-
-/// 8-lane unrolled dot product (auto-vectorises to AVX/NEON).
-#[inline]
-pub fn dot(a: &[f32], b: &[f32]) -> f32 {
-    let n = a.len().min(b.len());
-    let (a, b) = (&a[..n], &b[..n]);
-    let mut acc = [0.0f32; 8];
-    let chunks = n / 8;
-    for c in 0..chunks {
-        let (x, y) = (&a[c * 8..c * 8 + 8], &b[c * 8..c * 8 + 8]);
-        for l in 0..8 {
-            acc[l] += x[l] * y[l];
-        }
-    }
-    let mut s = acc.iter().sum::<f32>();
-    for i in chunks * 8..n {
-        s += a[i] * b[i];
-    }
-    s
-}
-
-/// `y += alpha * x`.
-#[inline]
-pub fn axpy(alpha: f32, x: &[f32], y: &mut [f32]) {
-    y.iter_mut().zip(x).for_each(|(y, x)| *y += alpha * x);
-}
 
 /// Out-of-place transpose of a `[rows, cols]` matrix.
 pub fn transpose(src: &[f32], rows: usize, cols: usize) -> Vec<f32> {
@@ -132,32 +108,17 @@ pub fn matmul_tn(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usi
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn naive(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Vec<f32> {
-        let mut c = vec![0.0; m * n];
-        for i in 0..m {
-            for j in 0..n {
-                c[i * n + j] = (0..k).map(|p| a[i * k + p] * b[p * n + j]).sum();
-            }
-        }
-        c
-    }
+    use crate::testing::{assert_close, naive_matmul, randn_vec};
 
     fn close(a: &[f32], b: &[f32]) {
-        for (x, y) in a.iter().zip(b) {
-            assert!((x - y).abs() < 1e-3 * (1.0 + y.abs()), "{x} vs {y}");
-        }
+        assert_close(a, b, 1e-3);
     }
 
     #[test]
     fn layouts_agree_with_naive() {
-        crate::rng::manual_seed(3);
         for &(m, k, n) in &[(1, 7, 5), (3, 4, 2), (37, 65, 129), (130, 64, 70)] {
-            let mut a = vec![0.0; m * k];
-            let mut b = vec![0.0; k * n];
-            crate::rng::fill_normal(&mut a, 0.0, 1.0);
-            crate::rng::fill_normal(&mut b, 0.0, 1.0);
-            let want = naive(&a, &b, m, k, n);
+            let (a, b) = (randn_vec(m * k, 3), randn_vec(k * n, 4));
+            let want = naive_matmul(&a, &b, m, k, n);
 
             let mut c = vec![0.0; m * n];
             matmul_nn(&a, &b, &mut c, m, k, n, false);

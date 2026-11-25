@@ -95,6 +95,21 @@ pub(crate) fn pretokenize(text: &str) -> Vec<&str> {
     out
 }
 
+/// Adjacent symbol pairs of a word.
+fn pairs(symbols: &[u32]) -> impl Iterator<Item = Pair> + '_ {
+    symbols.windows(2).map(|p| (p[0], p[1]))
+}
+
+/// A word as its initial byte symbols.
+fn byte_symbols(word: &str) -> Vec<u32> {
+    word.bytes().map(u32::from).collect()
+}
+
+/// Token id created by merge number `rank`.
+fn merge_id(rank: usize) -> u32 {
+    (BYTE_VOCAB + rank) as u32
+}
+
 /// Replace every occurrence of `pair` in `symbols` with `id`.
 fn merge_pair(symbols: &mut Vec<u32>, pair: Pair, id: u32) -> bool {
     let mut changed = false;
@@ -140,14 +155,13 @@ impl BpeTokenizer {
                 *counts.entry(w).or_default() += 1;
             }
         }
-        let mut words: Vec<(Vec<u32>, u64)> = counts.into_iter().map(|(w, c)| (w.bytes().map(u32::from).collect(), c)).collect();
+        let mut words: Vec<(Vec<u32>, u64)> = counts.into_iter().map(|(w, c)| (byte_symbols(w), c)).collect();
         words.sort_unstable();
 
         let mut pair_counts: HashMap<Pair, u64> = HashMap::new();
         let mut where_: HashMap<Pair, HashSet<usize>> = HashMap::new();
         for (wi, (sym, c)) in words.iter().enumerate() {
-            for p in sym.windows(2) {
-                let pair = (p[0], p[1]);
+            for pair in pairs(sym) {
                 *pair_counts.entry(pair).or_default() += c;
                 where_.entry(pair).or_default().insert(wi);
             }
@@ -163,12 +177,12 @@ impl BpeTokenizer {
             if count < min_frequency {
                 break;
             }
-            let id = (BYTE_VOCAB + merges.len()) as u32;
+            let id = merge_id(merges.len());
             merges.push(pair);
             let mut touched: HashSet<Pair> = HashSet::new();
             for wi in where_.remove(&pair).unwrap_or_default() {
                 let (sym, c) = &mut words[wi];
-                let before: Vec<Pair> = sym.windows(2).map(|p| (p[0], p[1])).collect();
+                let before: Vec<Pair> = pairs(sym).collect();
                 if !merge_pair(sym, pair, id) {
                     continue;
                 }
@@ -177,7 +191,7 @@ impl BpeTokenizer {
                     *e = e.saturating_sub(*c);
                     touched.insert(p);
                 }
-                for p in sym.windows(2).map(|p| (p[0], p[1])) {
+                for p in pairs(sym) {
                     *pair_counts.entry(p).or_default() += *c;
                     where_.entry(p).or_default().insert(wi);
                     touched.insert(p);
@@ -212,11 +226,11 @@ impl BpeTokenizer {
         if let Some(hit) = self.cache.read().expect("cache poisoned").get(word) {
             return hit.clone();
         }
-        let mut sym: Vec<u32> = word.bytes().map(u32::from).collect();
+        let mut sym = byte_symbols(word);
         loop {
-            let best = sym.windows(2).filter_map(|p| self.ranks.get(&(p[0], p[1])).map(|&r| (r, (p[0], p[1])))).min();
+            let best = pairs(&sym).filter_map(|p| self.ranks.get(&p).map(|&r| (r, p))).min();
             let Some((rank, pair)) = best else { break };
-            merge_pair(&mut sym, pair, BYTE_VOCAB as u32 + rank);
+            merge_pair(&mut sym, pair, merge_id(rank as usize));
         }
         let mut cache = self.cache.write().expect("cache poisoned");
         if cache.len() < CACHE_LIMIT {

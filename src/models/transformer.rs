@@ -8,6 +8,8 @@ use super::kv_cache::{KvCache, LayerCache};
 use crate::data::{Batch, Tokens};
 use crate::kernels::attention::{self, AttentionShape};
 use crate::nn::functional as F;
+use crate::nn::join_path;
+use crate::nn::names::WEIGHT;
 use crate::nn::{
     Dropout, Embedding, Forward, Init, InitBuilder, LoRA, Module, ModuleList, ParamBuilder, Projection, ProjectionKind, ProjectionSpec,
     RMSNorm, RotaryEmbedding,
@@ -16,6 +18,29 @@ use crate::tensor::Tensor;
 use crate::Result;
 
 const INIT_STD: f32 = 0.02;
+
+/// Attribute names of the architecture. They are used both to build parameter
+/// paths and to report children, and match HuggingFace Llama checkpoints.
+pub mod names {
+    pub const Q_PROJ: &str = "q_proj";
+    pub const K_PROJ: &str = "k_proj";
+    pub const V_PROJ: &str = "v_proj";
+    pub const O_PROJ: &str = "o_proj";
+    pub const GATE_PROJ: &str = "gate_proj";
+    pub const UP_PROJ: &str = "up_proj";
+    pub const DOWN_PROJ: &str = "down_proj";
+    pub const INPUT_LAYERNORM: &str = "input_layernorm";
+    pub const SELF_ATTN: &str = "self_attn";
+    pub const POST_ATTENTION_LAYERNORM: &str = "post_attention_layernorm";
+    pub const MLP: &str = "mlp";
+    pub const DROPOUT: &str = "dropout";
+    pub const EMBED_TOKENS: &str = "embed_tokens";
+    pub const LAYERS: &str = "layers";
+    pub const NORM: &str = "norm";
+    pub const LM_HEAD: &str = "lm_head";
+}
+
+use names::*;
 
 /// Builds projections for one model, attaching LoRA adapters where configured.
 struct LayerFactory<'a> {
@@ -45,7 +70,7 @@ impl LayerFactory<'_> {
     }
 
     fn norm(&mut self, path: &str) -> Result<RMSNorm> {
-        let w = self.builder.tensor(&format!("{path}.weight"), &[self.cfg.hidden_size], Init::Ones)?;
+        let w = self.builder.tensor(&join_path(path, WEIGHT), &[self.cfg.hidden_size], Init::Ones)?;
         Ok(RMSNorm::from_weight(w, self.cfg.norm_eps))
     }
 }
@@ -66,10 +91,10 @@ impl Attention {
         let c = f.cfg;
         let (h, q, kv) = (c.hidden_size, c.q_dim(), c.kv_dim());
         Ok(Self {
-            q_proj: f.block_projection(&format!("{path}.q_proj"), h, q, false)?,
-            k_proj: f.block_projection(&format!("{path}.k_proj"), h, kv, false)?,
-            v_proj: f.block_projection(&format!("{path}.v_proj"), h, kv, false)?,
-            o_proj: f.block_projection(&format!("{path}.o_proj"), q, h, true)?,
+            q_proj: f.block_projection(&join_path(path, Q_PROJ), h, q, false)?,
+            k_proj: f.block_projection(&join_path(path, K_PROJ), h, kv, false)?,
+            v_proj: f.block_projection(&join_path(path, V_PROJ), h, kv, false)?,
+            o_proj: f.block_projection(&join_path(path, O_PROJ), q, h, true)?,
             num_heads: c.num_heads,
             num_kv_heads: c.num_kv_heads,
             head_dim: c.head_dim,
@@ -103,10 +128,10 @@ impl Attention {
 impl Module for Attention {
     fn children(&self) -> Vec<(String, &dyn Module)> {
         vec![
-            ("q_proj".into(), self.q_proj.as_ref() as &dyn Module),
-            ("k_proj".into(), self.k_proj.as_ref() as &dyn Module),
-            ("v_proj".into(), self.v_proj.as_ref() as &dyn Module),
-            ("o_proj".into(), self.o_proj.as_ref() as &dyn Module),
+            (Q_PROJ.into(), self.q_proj.as_ref() as &dyn Module),
+            (K_PROJ.into(), self.k_proj.as_ref() as &dyn Module),
+            (V_PROJ.into(), self.v_proj.as_ref() as &dyn Module),
+            (O_PROJ.into(), self.o_proj.as_ref() as &dyn Module),
         ]
     }
 }
@@ -122,9 +147,9 @@ impl Mlp {
     fn build(f: &mut LayerFactory<'_>, path: &str) -> Result<Self> {
         let (h, m) = (f.cfg.hidden_size, f.cfg.intermediate_size);
         Ok(Self {
-            gate_proj: f.block_projection(&format!("{path}.gate_proj"), h, m, false)?,
-            up_proj: f.block_projection(&format!("{path}.up_proj"), h, m, false)?,
-            down_proj: f.block_projection(&format!("{path}.down_proj"), m, h, true)?,
+            gate_proj: f.block_projection(&join_path(path, GATE_PROJ), h, m, false)?,
+            up_proj: f.block_projection(&join_path(path, UP_PROJ), h, m, false)?,
+            down_proj: f.block_projection(&join_path(path, DOWN_PROJ), m, h, true)?,
         })
     }
 }
@@ -132,9 +157,9 @@ impl Mlp {
 impl Module for Mlp {
     fn children(&self) -> Vec<(String, &dyn Module)> {
         vec![
-            ("gate_proj".into(), self.gate_proj.as_ref() as &dyn Module),
-            ("up_proj".into(), self.up_proj.as_ref() as &dyn Module),
-            ("down_proj".into(), self.down_proj.as_ref() as &dyn Module),
+            (GATE_PROJ.into(), self.gate_proj.as_ref() as &dyn Module),
+            (UP_PROJ.into(), self.up_proj.as_ref() as &dyn Module),
+            (DOWN_PROJ.into(), self.down_proj.as_ref() as &dyn Module),
         ]
     }
 }
@@ -158,10 +183,10 @@ pub struct Block {
 impl Block {
     fn build(f: &mut LayerFactory<'_>, path: &str) -> Result<Self> {
         Ok(Self {
-            input_layernorm: f.norm(&format!("{path}.input_layernorm"))?,
-            self_attn: Attention::build(f, &format!("{path}.self_attn"))?,
-            post_attention_layernorm: f.norm(&format!("{path}.post_attention_layernorm"))?,
-            mlp: Mlp::build(f, &format!("{path}.mlp"))?,
+            input_layernorm: f.norm(&join_path(path, INPUT_LAYERNORM))?,
+            self_attn: Attention::build(f, &join_path(path, SELF_ATTN))?,
+            post_attention_layernorm: f.norm(&join_path(path, POST_ATTENTION_LAYERNORM))?,
+            mlp: Mlp::build(f, &join_path(path, MLP))?,
             dropout: Dropout::new(f.cfg.dropout),
         })
     }
@@ -177,11 +202,11 @@ impl Block {
 impl Module for Block {
     fn children(&self) -> Vec<(String, &dyn Module)> {
         vec![
-            ("input_layernorm".into(), &self.input_layernorm as &dyn Module),
-            ("self_attn".into(), &self.self_attn),
-            ("post_attention_layernorm".into(), &self.post_attention_layernorm),
-            ("mlp".into(), &self.mlp),
-            ("dropout".into(), &self.dropout),
+            (INPUT_LAYERNORM.into(), &self.input_layernorm as &dyn Module),
+            (SELF_ATTN.into(), &self.self_attn),
+            (POST_ATTENTION_LAYERNORM.into(), &self.post_attention_layernorm),
+            (MLP.into(), &self.mlp),
+            (DROPOUT.into(), &self.dropout),
         ]
     }
 }
@@ -207,10 +232,11 @@ impl Transformer {
         config.validate()?;
         let (v, h) = (config.vocab_size, config.hidden_size);
         let mut f = LayerFactory { cfg: &config, builder };
-        let embed = f.builder.tensor("embed_tokens.weight", &[v, h], Init::Normal { mean: 0.0, std: INIT_STD })?;
-        let layers = (0..config.num_layers).map(|i| Block::build(&mut f, &format!("layers.{i}"))).collect::<Result<Vec<_>>>()?;
-        let norm = f.norm("norm")?;
-        let lm_head = if config.tie_embeddings { None } else { Some(f.projection("lm_head", h, v, config.lm_head, INIT_STD)?) };
+        let embed = f.builder.tensor(&join_path(EMBED_TOKENS, WEIGHT), &[v, h], Init::Normal { mean: 0.0, std: INIT_STD })?;
+        let layers =
+            (0..config.num_layers).map(|i| Block::build(&mut f, &join_path(LAYERS, &i.to_string()))).collect::<Result<Vec<_>>>()?;
+        let norm = f.norm(NORM)?;
+        let lm_head = if config.tie_embeddings { None } else { Some(f.projection(LM_HEAD, h, v, config.lm_head, INIT_STD)?) };
         let rope = RotaryEmbedding::new(config.head_dim, config.max_seq_len, config.rope_theta);
         Ok(Self { embed_tokens: Embedding::from_weight(embed), layers: ModuleList(layers), norm, lm_head, rope, config })
     }
@@ -264,9 +290,9 @@ impl Transformer {
 impl Module for Transformer {
     fn children(&self) -> Vec<(String, &dyn Module)> {
         let mut c: Vec<(String, &dyn Module)> =
-            vec![("embed_tokens".into(), &self.embed_tokens), ("layers".into(), &self.layers), ("norm".into(), &self.norm)];
+            vec![(EMBED_TOKENS.into(), &self.embed_tokens), (LAYERS.into(), &self.layers), (NORM.into(), &self.norm)];
         if let Some(head) = &self.lm_head {
-            c.push(("lm_head".into(), head.as_ref() as &dyn Module));
+            c.push((LM_HEAD.into(), head.as_ref() as &dyn Module));
         }
         c
     }
@@ -334,7 +360,7 @@ mod tests {
         c.tie_embeddings = false;
         c.lora = Some(LoraConfig { rank: 2, alpha: 4.0, targets: vec!["q_proj".into(), "v_proj".into()] });
         let m = Transformer::new(c).unwrap();
-        let names: Vec<String> = m.named_parameters().into_iter().map(|(n, _)| n).collect();
+        let names = m.parameter_names();
         assert!(names.contains(&"layers.0.self_attn.q_proj.lora_a".to_string()));
         assert!(names.contains(&"layers.0.self_attn.q_proj.weight".to_string()));
         assert!(!names.contains(&"layers.0.self_attn.k_proj.lora_a".to_string()));

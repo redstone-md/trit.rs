@@ -2,7 +2,8 @@
 
 use std::fmt;
 
-use crate::{Result, TritError};
+use crate::kernels::vector::{scatter_add, sum_rows_into};
+use crate::{bail, Result};
 
 /// Dimensions of a contiguous row-major tensor.
 #[derive(Clone, PartialEq, Eq, Hash, Default)]
@@ -48,19 +49,30 @@ impl Shape {
         strides
     }
 
-    /// Resolve a possibly negative dimension index.
-    pub fn normalize(&self, dim: isize) -> usize {
-        let n = self.0.len() as isize;
+    /// Resolve a possibly negative dimension index for a tensor of `rank` dimensions.
+    pub fn normalize_for_rank(dim: isize, rank: usize) -> usize {
+        let n = rank as isize;
         let d = if dim < 0 { dim + n } else { dim };
-        assert!(d >= 0 && d < n.max(1), "dimension {dim} out of range for shape {self}");
+        assert!(d >= 0 && d < n.max(1), "dimension {dim} out of range for rank {rank}");
         d as usize
     }
 
+    /// Resolve a possibly negative dimension index.
+    pub fn normalize(&self, dim: isize) -> usize {
+        Self::normalize_for_rank(dim, self.ndim())
+    }
+
     /// Split around `dim` into `(outer, size, inner)` for lane-wise kernels.
-    pub fn split_at_dim(&self, dim: usize) -> (usize, usize, usize) {
+    pub fn split_at_dim(&self, dim: usize) -> DimSplit {
         let outer = self.0[..dim].iter().product();
         let inner = self.0[dim + 1..].iter().product();
-        (outer, self.0[dim], inner)
+        DimSplit { outer, size: self.0[dim], inner }
+    }
+
+    /// Normalise `dim` and split around it.
+    pub fn dim_split(&self, dim: isize) -> (usize, DimSplit) {
+        let d = self.normalize(dim);
+        (d, self.split_at_dim(d))
     }
 
     /// Shape with `dim` replaced (or removed when `keepdim` is false).
@@ -85,7 +97,7 @@ impl Shape {
                 (x, y) if x == y => x,
                 (1, y) => y,
                 (x, 1) => x,
-                _ => return Err(TritError::shape(format!("cannot broadcast {self} with {other}"))),
+                _ => bail!(Shape, "cannot broadcast {self} with {other}"),
             };
         }
         Ok(Shape(out))
@@ -154,6 +166,65 @@ impl From<()> for Shape {
     }
 }
 
+/// A shape viewed as `[outer, size, inner]` around one dimension.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DimSplit {
+    pub outer: usize,
+    pub size: usize,
+    pub inner: usize,
+}
+
+impl DimSplit {
+    /// Elements of one outer block.
+    pub fn block(&self) -> usize {
+        self.size * self.inner
+    }
+
+    /// Copy the sub-range `start..start + len` of the split dimension out of
+    /// `src` (`[outer, size, inner]` → `[outer, len, inner]`).
+    pub fn extract(&self, src: &[f32], start: usize, len: usize) -> Vec<f32> {
+        let mut out = Vec::with_capacity(self.outer * len * self.inner);
+        for o in 0..self.outer {
+            let from = o * self.block() + start * self.inner;
+            out.extend_from_slice(&src[from..from + len * self.inner]);
+        }
+        out
+    }
+
+    /// Inverse of [`DimSplit::extract`]: write `part` (`[outer, len, inner]`)
+    /// into `dst` at `start` along the split dimension.
+    pub fn insert(&self, dst: &mut [f32], part: &[f32], start: usize, len: usize) {
+        let chunk = len * self.inner;
+        for o in 0..self.outer {
+            let to = o * self.block() + start * self.inner;
+            dst[to..to + chunk].copy_from_slice(&part[o * chunk..(o + 1) * chunk]);
+        }
+    }
+}
+
+/// Linear offsets visited by a row-major walk over `dims`, where advancing
+/// dimension `d` moves the offset by `strides[d]` (an N-d "odometer").
+pub(crate) fn strided_offsets(dims: &[usize], strides: &[usize]) -> Vec<usize> {
+    let n = dims.len();
+    let total: usize = dims.iter().product();
+    let mut out = Vec::with_capacity(total);
+    let mut counter = vec![0usize; n];
+    let mut offset = 0usize;
+    for _ in 0..total {
+        out.push(offset);
+        for d in (0..n).rev() {
+            counter[d] += 1;
+            offset += strides[d];
+            if counter[d] < dims[d] {
+                break;
+            }
+            offset -= strides[d] * dims[d];
+            counter[d] = 0;
+        }
+    }
+    out
+}
+
 /// Mapping from an output (broadcast) linear index to an input linear index.
 #[derive(Clone, Debug)]
 pub(crate) enum BroadcastMap {
@@ -179,22 +250,7 @@ impl BroadcastMap {
         let pad = n - input.ndim();
         let in_strides = input.strides();
         let eff: Vec<usize> = (0..n).map(|i| if i < pad || input.dims()[i - pad] == 1 { 0 } else { in_strides[i - pad] }).collect();
-        let mut idx = Vec::with_capacity(out.numel());
-        let mut counter = vec![0usize; n];
-        let mut offset = 0usize;
-        for _ in 0..out.numel() {
-            idx.push(offset);
-            for d in (0..n).rev() {
-                counter[d] += 1;
-                offset += eff[d];
-                if counter[d] < od[d] {
-                    break;
-                }
-                offset -= eff[d] * od[d];
-                counter[d] = 0;
-            }
-        }
-        Self::Index(idx)
+        Self::Index(strided_offsets(od, &eff))
     }
 
     #[inline]
@@ -212,18 +268,10 @@ impl BroadcastMap {
             Self::Same => grad.to_vec(),
             Self::Cycle(n) => {
                 let mut out = vec![0.0; numel];
-                for chunk in grad.chunks(*n) {
-                    out.iter_mut().zip(chunk).for_each(|(o, g)| *o += g);
-                }
+                sum_rows_into(grad, *n, &mut out);
                 out
             }
-            Self::Index(v) => {
-                let mut out = vec![0.0; numel];
-                for (g, &i) in grad.iter().zip(v) {
-                    out[i] += g;
-                }
-                out
-            }
+            Self::Index(v) => scatter_add(grad, v, numel),
         }
     }
 }
@@ -256,7 +304,13 @@ mod tests {
     fn strides_and_split() {
         let s = Shape::from([2, 3, 4]);
         assert_eq!(s.strides(), vec![12, 4, 1]);
-        assert_eq!(s.split_at_dim(1), (2, 3, 4));
+        assert_eq!(s.split_at_dim(1), DimSplit { outer: 2, size: 3, inner: 4 });
+        let blk = DimSplit { outer: 2, size: 3, inner: 1 };
+        let part = blk.extract(&[0.0, 1.0, 2.0, 3.0, 4.0, 5.0], 1, 2);
+        assert_eq!(part, vec![1.0, 2.0, 4.0, 5.0]);
+        let mut back = vec![0.0; 6];
+        blk.insert(&mut back, &part, 1, 2);
+        assert_eq!(back, vec![0.0, 1.0, 2.0, 0.0, 4.0, 5.0]);
         assert_eq!(s.normalize(-1), 2);
         assert_eq!(s.reduced(1, false), Shape::from([2, 4]));
     }

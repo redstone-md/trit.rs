@@ -1,12 +1,14 @@
 //! Optimisers, learning-rate schedules and gradient clipping (`torch.optim`).
 
 mod adamw;
+mod gradient;
 mod scheduler;
 mod sgd;
 
 use std::collections::BTreeMap;
 
 pub use adamw::{AdamW, AdamWConfig};
+pub use gradient::{GradientOptimizer, UpdateRule};
 pub use scheduler::{ConstantLr, CosineWithWarmup, LinearWithWarmup, LrScheduler};
 pub use sgd::{Sgd, SgdConfig};
 
@@ -14,7 +16,7 @@ use rayon::prelude::*;
 
 use crate::nn::StateDict;
 use crate::tensor::Tensor;
-use crate::{Result, TritError};
+use crate::{bail, Result, TritError};
 
 /// Parameters sharing hyper-parameters.
 #[derive(Clone)]
@@ -108,28 +110,13 @@ impl SlotState {
             let bufs: Option<Vec<Vec<f32>>> = self.slot_names.iter().map(|s| sd.get(&format!("{name}.{s}")).map(Tensor::to_vec)).collect();
             if let Some(bufs) = bufs {
                 if bufs.iter().any(|b| b.len() != t.numel()) {
-                    return Err(TritError::shape(format!("optimizer state for '{name}' has the wrong size")));
+                    bail!(Shape, "optimizer state for '{name}' has the wrong size");
                 }
                 self.slots.insert(name.clone(), bufs);
             }
         }
         Ok(())
     }
-}
-
-/// Visit every parameter that has a gradient, with its group.
-pub(crate) fn for_each_with_grad(groups: &[ParamGroup], mut f: impl FnMut(&ParamGroup, &str, &Tensor)) {
-    for g in groups {
-        for (name, t) in &g.params {
-            if t.with_grad(|_| ()).is_some() {
-                f(g, name, t);
-            }
-        }
-    }
-}
-
-pub(crate) fn group_params(groups: &[ParamGroup]) -> Vec<(String, Tensor)> {
-    groups.iter().flat_map(|g| g.params.iter().cloned()).collect()
 }
 
 /// Global L2 norm of all gradients.

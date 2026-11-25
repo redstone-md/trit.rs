@@ -14,33 +14,41 @@
 
 use crate::quant::{quantize_absmean, Ternary};
 use crate::storage::ByteStorage;
-use crate::{Result, TritError};
+use crate::tensor::Tensor;
+use crate::{bail, Result, TritError};
 
 pub const CODE_NEG: u8 = 0b001;
 pub const CODE_ZERO: u8 = 0b010;
 pub const CODE_POS: u8 = 0b100;
 
-const HI_SHIFT: u32 = 5;
-const LO_SHIFT: u32 = 2;
+/// Bit offsets of the two 3-bit groups in a byte (even column, odd column).
+const SHIFTS: [u32; 2] = [5, 2];
+const GROUP_MASK: u8 = 0b111;
 const RESERVED_MASK: u8 = 0b11;
 
+/// The 3-bit group of byte `b` holding the weight of column parity `slot`.
+#[inline]
+const fn group(b: u8, slot: usize) -> u8 {
+    (b >> SHIFTS[slot]) & GROUP_MASK
+}
+
+/// Decoded value of a group (invalid groups decode to 0; validation reports them).
 const fn decode_group(code: u8) -> i8 {
-    match code {
-        CODE_NEG => -1,
-        CODE_POS => 1,
-        _ => 0,
+    match Ternary::from_code(code) {
+        Some(t) => t as i8,
+        None => 0,
     }
 }
 
 const fn byte_is_valid(b: u8) -> bool {
-    ((b >> HI_SHIFT) & 0x7).count_ones() == 1 && ((b >> LO_SHIFT) & 0x7).count_ones() == 1 && b & RESERVED_MASK == 0
+    group(b, 0).count_ones() == 1 && group(b, 1).count_ones() == 1 && b & RESERVED_MASK == 0
 }
 
 const fn build_decode_lut() -> [[i8; 2]; 256] {
     let mut lut = [[0i8; 2]; 256];
     let mut b = 0;
     while b < 256 {
-        lut[b] = [decode_group((b as u8 >> HI_SHIFT) & 0x7), decode_group((b as u8 >> LO_SHIFT) & 0x7)];
+        lut[b] = [decode_group(group(b as u8, 0)), decode_group(group(b as u8, 1))];
         b += 1;
     }
     lut
@@ -61,8 +69,8 @@ pub(crate) static DECODE_LUT: [[i8; 2]; 256] = build_decode_lut();
 static VALID_LUT: [bool; 256] = build_valid_lut();
 
 #[inline]
-const fn pack_pair(hi: Ternary, lo: Ternary) -> u8 {
-    (hi.code() << HI_SHIFT) | (lo.code() << LO_SHIFT)
+const fn pack_pair(even: Ternary, odd: Ternary) -> u8 {
+    (even.code() << SHIFTS[0]) | (odd.code() << SHIFTS[1])
 }
 
 /// A `[rows, cols]` ternary matrix with a single absmean scale.
@@ -93,9 +101,16 @@ impl PackedTernary {
 
     /// Quantise dense row-major weights with the absmean scheme and pack them.
     pub fn quantize(weights: &[f32], rows: usize, cols: usize) -> Result<Self> {
-        Self::check_len(weights.len(), rows, cols)?;
         let (q, scale) = quantize_absmean(weights);
         Self::from_ternary(&q, rows, cols, scale)
+    }
+
+    /// Quantise a `[out, in]` weight tensor.
+    pub fn from_weight(weight: &Tensor) -> Result<Self> {
+        if weight.ndim() != 2 {
+            bail!(Shape, "ternary weights must be 2-D, got {}", weight.shape());
+        }
+        Self::quantize(&weight.data(), weight.size(0), weight.size(1))
     }
 
     /// Pack already-ternary values (`-1`, `0`, `1`).
@@ -123,7 +138,7 @@ impl PackedTernary {
     pub fn from_storage(data: ByteStorage, rows: usize, cols: usize, scale: f32) -> Result<Self> {
         let expected = Self::packed_len(rows, cols);
         if data.len() != expected {
-            return Err(TritError::shape(format!("packed [{rows}, {cols}] needs {expected} bytes, got {}", data.len())));
+            bail!(Shape, "packed [{rows}, {cols}] needs {expected} bytes, got {}", data.len());
         }
         Self::validate(&data)?;
         Ok(Self { data, rows, cols, scale })
@@ -139,7 +154,7 @@ impl PackedTernary {
 
     fn check_len(len: usize, rows: usize, cols: usize) -> Result<()> {
         if len != rows * cols {
-            return Err(TritError::shape(format!("expected {} values for [{rows}, {cols}], got {len}", rows * cols)));
+            bail!(Shape, "expected {} values for [{rows}, {cols}], got {len}", rows * cols);
         }
         Ok(())
     }
@@ -180,19 +195,23 @@ impl PackedTernary {
         &self.data
     }
 
+    #[inline]
+    fn byte_index(&self, row: usize, col: usize) -> usize {
+        row * Self::row_bytes(self.cols) + col / 2
+    }
+
     /// Weight at `(row, col)`.
     pub fn get(&self, row: usize, col: usize) -> Ternary {
-        let byte = self.data[row * Self::row_bytes(self.cols) + col / 2];
-        let v = DECODE_LUT[byte as usize][col % 2];
+        let v = DECODE_LUT[self.data[self.byte_index(row, col)] as usize][col % 2];
         Ternary::from_i8(v).expect("decode table yields ternary values")
     }
 
     /// Overwrite the weight at `(row, col)` (copy-on-write for mapped storage).
     pub fn set(&mut self, row: usize, col: usize, value: Ternary) {
-        let idx = row * Self::row_bytes(self.cols) + col / 2;
+        let idx = self.byte_index(row, col);
         let mut bytes = self.data.to_vec();
-        let shift = if col.is_multiple_of(2) { HI_SHIFT } else { LO_SHIFT };
-        bytes[idx] = (bytes[idx] & !(0x7 << shift)) | (value.code() << shift);
+        let shift = SHIFTS[col % 2];
+        bytes[idx] = (bytes[idx] & !(GROUP_MASK << shift)) | (value.code() << shift);
         self.data = ByteStorage::owned(bytes);
     }
 

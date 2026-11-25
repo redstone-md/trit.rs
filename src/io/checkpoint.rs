@@ -12,7 +12,7 @@ use crate::nn::{Module, StateDict};
 use crate::optim::Optimizer;
 use crate::tensor::Tensor;
 use crate::tokenizer::AnyTokenizer;
-use crate::{Result, TritError};
+use crate::{bail, Result, TritError};
 
 const FORMAT: &str = "trit-checkpoint";
 const MODEL_PREFIX: &str = "model.";
@@ -54,11 +54,7 @@ impl Checkpoint {
         if let Some(tok) = tokenizer {
             meta.insert("tokenizer".into(), tok.to_json()?);
         }
-        let path = path.as_ref();
-        let tmp = path.with_extension("tmp");
-        safetensors::save(&tmp, &tensors, &meta)?;
-        std::fs::rename(&tmp, path)?;
-        Ok(())
+        safetensors::save(path, &tensors, &meta)
     }
 
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
@@ -66,7 +62,7 @@ impl Checkpoint {
         let file = SafeTensors::open(path)?;
         let meta = file.metadata();
         if meta.get("format").map(String::as_str) != Some(FORMAT) {
-            return Err(TritError::format(format!("{} is not a trit checkpoint", path.display())));
+            bail!(Format, "{} is not a trit checkpoint", path.display());
         }
         let config = serde_json::from_str(meta.get("config").ok_or_else(|| TritError::format("checkpoint has no config"))?)?;
         let step = meta.get("step").and_then(|s| s.parse().ok()).unwrap_or(0);

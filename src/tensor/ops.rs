@@ -2,28 +2,13 @@
 
 use rayon::prelude::*;
 
-use super::autograd::{Backward, Ctx};
+use super::autograd::{Backward, Ctx, PassThrough};
+use super::shape::{strided_offsets, DimSplit};
 use super::{BroadcastMap, Shape, Tensor};
 use crate::kernels::gemm;
-
-/// Element count above which element-wise loops run in parallel.
-pub(crate) const PAR_ELEMS: usize = 1 << 15;
-
-pub(crate) fn par_map(src: &[f32], f: impl Fn(f32) -> f32 + Sync) -> Vec<f32> {
-    if src.len() >= PAR_ELEMS {
-        src.par_iter().map(|&x| f(x)).collect()
-    } else {
-        src.iter().map(|&x| f(x)).collect()
-    }
-}
-
-pub(crate) fn par_zip_map(a: &[f32], b: &[f32], f: impl Fn(f32, f32) -> f32 + Sync) -> Vec<f32> {
-    if a.len() >= PAR_ELEMS {
-        a.par_iter().zip(b.par_iter()).map(|(&x, &y)| f(x, y)).collect()
-    } else {
-        a.iter().zip(b).map(|(&x, &y)| f(x, y)).collect()
-    }
-}
+use crate::kernels::par::{par_map, par_sum_by, par_zip_map};
+use crate::kernels::softmax::{log_softmax_inplace, softmax_inplace};
+use crate::kernels::vector::{scatter_add, sum_rows_into};
 
 // ── element-wise unary ─────────────────────────────────────────────────────
 
@@ -50,6 +35,13 @@ pub(crate) enum Unary {
 }
 
 const GELU_C: f32 = 0.797_884_6; // sqrt(2/pi)
+const GELU_A: f32 = 0.044_715;
+
+/// `sqrt(2/pi) · (x + a·x³)`, the argument of tanh in the GELU approximation.
+#[inline]
+fn gelu_inner(x: f32) -> f32 {
+    GELU_C * (x + GELU_A * x * x * x)
+}
 
 #[inline]
 fn sigmoid(x: f32) -> f32 {
@@ -70,7 +62,7 @@ impl Unary {
             Self::Sigmoid => sigmoid(x),
             Self::Relu => x.max(0.0),
             Self::Silu => x * sigmoid(x),
-            Self::Gelu => 0.5 * x * (1.0 + (GELU_C * (x + 0.044715 * x * x * x)).tanh()),
+            Self::Gelu => 0.5 * x * (1.0 + gelu_inner(x).tanh()),
             Self::Sin => x.sin(),
             Self::Cos => x.cos(),
             Self::Square => x * x,
@@ -116,9 +108,8 @@ impl Unary {
                 s * (1.0 + x * (1.0 - s))
             }
             Self::Gelu => {
-                let inner = GELU_C * (x + 0.044715 * x * x * x);
-                let t = inner.tanh();
-                0.5 * (1.0 + t) + 0.5 * x * (1.0 - t * t) * GELU_C * (1.0 + 3.0 * 0.044715 * x * x)
+                let t = gelu_inner(x).tanh();
+                0.5 * (1.0 + t) + 0.5 * x * (1.0 - t * t) * GELU_C * (1.0 + 3.0 * GELU_A * x * x)
             }
             Self::Sin => x.cos(),
             Self::Cos => -x.sin(),
@@ -243,11 +234,7 @@ impl Backward for SumAllBackward {
     }
 }
 
-struct SumDimBackward {
-    outer: usize,
-    size: usize,
-    inner: usize,
-}
+struct SumDimBackward(DimSplit);
 
 impl Backward for SumDimBackward {
     fn name(&self) -> &'static str {
@@ -255,7 +242,7 @@ impl Backward for SumDimBackward {
     }
 
     fn backward(&self, _ctx: &Ctx<'_>, grad: &[f32]) -> Vec<Option<Vec<f32>>> {
-        let (o, d, n) = (self.outer, self.size, self.inner);
+        let DimSplit { outer: o, size: d, inner: n } = self.0;
         let mut out = vec![0.0; o * d * n];
         for oi in 0..o {
             let g = &grad[oi * n..(oi + 1) * n];
@@ -278,27 +265,11 @@ impl Backward for GatherBackward {
     }
 
     fn backward(&self, ctx: &Ctx<'_>, grad: &[f32]) -> Vec<Option<Vec<f32>>> {
-        let mut out = vec![0.0; ctx.input(0).numel()];
-        for (&i, &g) in self.indices.iter().zip(grad) {
-            out[i] += g;
-        }
-        vec![Some(out)]
+        vec![Some(scatter_add(grad, &self.indices, ctx.input(0).numel()))]
     }
 }
 
 // ── views and layout ───────────────────────────────────────────────────────
-
-struct ReshapeBackward;
-
-impl Backward for ReshapeBackward {
-    fn name(&self) -> &'static str {
-        "ReshapeBackward"
-    }
-
-    fn backward(&self, _ctx: &Ctx<'_>, grad: &[f32]) -> Vec<Option<Vec<f32>>> {
-        vec![Some(grad.to_vec())]
-    }
-}
 
 struct PermuteBackward {
     out_shape: Shape,
@@ -321,36 +292,21 @@ pub(crate) fn permute_data(data: &[f32], shape: &Shape, perm: &[usize]) -> (Vec<
     let out_dims: Vec<usize> = perm.iter().map(|&p| dims[p]).collect();
     let in_strides = shape.strides();
     let src_strides: Vec<usize> = perm.iter().map(|&p| in_strides[p]).collect();
-    let n = data.len();
     let nd = out_dims.len();
-    let mut out = Vec::with_capacity(n);
-    if nd == 0 || n == 0 {
+    if nd == 0 || data.is_empty() {
         return (data.to_vec(), Shape::new(out_dims));
     }
-    // The last output axis is iterated in a tight inner loop.
-    let last = out_dims[nd - 1];
-    let last_stride = src_strides[nd - 1];
-    let mut counter = vec![0usize; nd - 1];
-    let mut base = 0usize;
-    for _ in 0..n / last {
+    // Walk all leading output axes; the last one is a tight strided inner loop.
+    let (last, last_stride) = (out_dims[nd - 1], src_strides[nd - 1]);
+    let mut out = Vec::with_capacity(data.len());
+    for base in strided_offsets(&out_dims[..nd - 1], &src_strides[..nd - 1]) {
         out.extend((0..last).map(|j| data[base + j * last_stride]));
-        for d in (0..nd - 1).rev() {
-            counter[d] += 1;
-            base += src_strides[d];
-            if counter[d] < out_dims[d] {
-                break;
-            }
-            base -= src_strides[d] * out_dims[d];
-            counter[d] = 0;
-        }
     }
     (out, Shape::new(out_dims))
 }
 
 struct NarrowBackward {
-    outer: usize,
-    size: usize,
-    inner: usize,
+    split: DimSplit,
     start: usize,
     len: usize,
 }
@@ -361,19 +317,15 @@ impl Backward for NarrowBackward {
     }
 
     fn backward(&self, _ctx: &Ctx<'_>, grad: &[f32]) -> Vec<Option<Vec<f32>>> {
-        let mut out = vec![0.0; self.outer * self.size * self.inner];
-        let block = self.len * self.inner;
-        for o in 0..self.outer {
-            let dst = (o * self.size + self.start) * self.inner;
-            out[dst..dst + block].copy_from_slice(&grad[o * block..(o + 1) * block]);
-        }
+        let mut out = vec![0.0; self.split.outer * self.split.block()];
+        self.split.insert(&mut out, grad, self.start, self.len);
         vec![Some(out)]
     }
 }
 
 struct CatBackward {
-    outer: usize,
-    inner: usize,
+    /// Split of the concatenated output around the cat dimension.
+    split: DimSplit,
     sizes: Vec<usize>,
 }
 
@@ -383,22 +335,14 @@ impl Backward for CatBackward {
     }
 
     fn backward(&self, ctx: &Ctx<'_>, grad: &[f32]) -> Vec<Option<Vec<f32>>> {
-        let total: usize = self.sizes.iter().sum();
         let mut offset = 0;
         self.sizes
             .iter()
             .enumerate()
-            .map(|(i, &s)| {
+            .map(|(i, &len)| {
                 let start = offset;
-                offset += s;
-                ctx.grad_for(i, || {
-                    let mut out = Vec::with_capacity(self.outer * s * self.inner);
-                    for o in 0..self.outer {
-                        let src = (o * total + start) * self.inner;
-                        out.extend_from_slice(&grad[src..src + s * self.inner]);
-                    }
-                    out
-                })
+                offset += len;
+                ctx.grad_for(i, || self.split.extract(grad, start, len))
             })
             .collect()
     }
@@ -449,22 +393,45 @@ pub(crate) fn softmax_rows(x: &[f32], width: usize, log: bool) -> Vec<f32> {
 
 #[inline]
 pub(crate) fn softmax_row(x: &[f32], out: &mut [f32], log: bool) {
-    let max = x.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let mut sum = 0.0;
-    for (o, &v) in out.iter_mut().zip(x) {
-        *o = (v - max).exp();
-        sum += *o;
-    }
+    out.copy_from_slice(x);
     if log {
-        let lse = max + sum.ln();
-        out.iter_mut().zip(x).for_each(|(o, &v)| *o = v - lse);
+        log_softmax_inplace(out);
     } else {
-        let inv = 1.0 / sum;
-        out.iter_mut().for_each(|o| *o *= inv);
+        softmax_inplace(out);
     }
 }
 
 // ── matmul ─────────────────────────────────────────────────────────────────
+
+/// A batch of equally sized matrices stored back to back; `step` is the
+/// distance between items (0 when one matrix is shared by the whole batch).
+#[derive(Clone, Copy)]
+struct Batched<'a> {
+    data: &'a [f32],
+    len: usize,
+    step: usize,
+}
+
+impl<'a> Batched<'a> {
+    fn new(data: &'a [f32], len: usize) -> Self {
+        Self { data, len, step: len }
+    }
+
+    fn shared(data: &'a [f32], len: usize) -> Self {
+        Self { data, len, step: 0 }
+    }
+
+    fn item(&self, i: usize) -> &'a [f32] {
+        &self.data[i * self.step..i * self.step + self.len]
+    }
+}
+
+/// Apply `f(a_i, b_i, c_i)` to every matrix of a batch.
+fn for_each_matrix(c: &mut [f32], c_len: usize, a: Batched<'_>, b: Batched<'_>, f: impl Fn(&[f32], &[f32], &mut [f32])) {
+    for (i, ci) in c.chunks_mut(c_len).enumerate() {
+        f(a.item(i), b.item(i), ci);
+    }
+}
 
 struct MatmulBackward {
     batch: usize,
@@ -482,32 +449,23 @@ impl Backward for MatmulBackward {
     fn backward(&self, ctx: &Ctx<'_>, grad: &[f32]) -> Vec<Option<Vec<f32>>> {
         let (a, b) = (ctx.input(0).data(), ctx.input(1).data());
         let (bt, m, k, n) = (self.batch, self.m, self.k, self.n);
+        let b_batch = if self.b_shared { Batched::shared(&b, k * n) } else { Batched::new(&b, k * n) };
         let da = ctx.grad_for(0, || {
             let mut da = vec![0.0; bt * m * k];
-            for i in 0..bt {
-                let bo = if self.b_shared { 0 } else { i * k * n };
-                gemm::matmul_nt(&grad[i * m * n..(i + 1) * m * n], &b[bo..bo + k * n], &mut da[i * m * k..(i + 1) * m * k], m, n, k, false);
-            }
+            for_each_matrix(&mut da, m * k, Batched::new(grad, m * n), b_batch, |g, bi, out| gemm::matmul_nt(g, bi, out, m, n, k, false));
             da
         });
         let db = ctx.grad_for(1, || {
             if self.b_shared {
+                // dB = Σ_i A_iᵀ G_i = (stacked A)ᵀ (stacked G)
                 let mut db = vec![0.0; k * n];
                 gemm::matmul_tn(&a, grad, &mut db, k, bt * m, n, false);
                 db
             } else {
                 let mut db = vec![0.0; bt * k * n];
-                for i in 0..bt {
-                    gemm::matmul_tn(
-                        &a[i * m * k..(i + 1) * m * k],
-                        &grad[i * m * n..(i + 1) * m * n],
-                        &mut db[i * k * n..(i + 1) * k * n],
-                        k,
-                        m,
-                        n,
-                        false,
-                    );
-                }
+                for_each_matrix(&mut db, k * n, Batched::new(&a, m * k), Batched::new(grad, m * n), |ai, g, out| {
+                    gemm::matmul_tn(ai, g, out, k, m, n, false)
+                });
                 db
             }
         });
@@ -636,7 +594,7 @@ impl Tensor {
 
     /// Sum of all elements (scalar).
     pub fn sum(&self) -> Tensor {
-        let s: f32 = self.data().par_iter().sum();
+        let s = par_sum_by(&self.data(), |x| x);
         Tensor::from_op(vec![s], (), SumAllBackward, vec![self.clone()])
     }
 
@@ -647,19 +605,14 @@ impl Tensor {
 
     /// Sum over one dimension.
     pub fn sum_dim(&self, dim: isize, keepdim: bool) -> Tensor {
-        let d = self.shape().normalize(dim);
-        let (outer, size, inner) = self.shape().split_at_dim(d);
+        let (d, split) = self.shape().dim_split(dim);
         let x = self.data();
-        let mut out = vec![0.0; outer * inner];
-        for o in 0..outer {
-            let dst = &mut out[o * inner..(o + 1) * inner];
-            for s in 0..size {
-                let src = &x[(o * size + s) * inner..(o * size + s + 1) * inner];
-                dst.iter_mut().zip(src).for_each(|(a, b)| *a += b);
-            }
+        let mut out = vec![0.0; split.outer * split.inner];
+        for (dst, src) in out.chunks_mut(split.inner.max(1)).zip(x.chunks(split.block().max(1))) {
+            sum_rows_into(src, split.inner, dst);
         }
         drop(x);
-        Tensor::from_op(out, self.shape().reduced(d, keepdim), SumDimBackward { outer, size, inner }, vec![self.clone()])
+        Tensor::from_op(out, self.shape().reduced(d, keepdim), SumDimBackward(split), vec![self.clone()])
     }
 
     /// Mean over one dimension.
@@ -674,16 +627,16 @@ impl Tensor {
         self.sub(&mean).square().mean_dim(dim, keepdim)
     }
 
-    fn arg_reduce(&self, dim: isize, better: impl Fn(f32, f32) -> bool) -> (Vec<usize>, Shape, usize) {
-        let d = self.shape().normalize(dim);
-        let (outer, size, inner) = self.shape().split_at_dim(d);
+    /// Flat indices of the best element of every lane along `dim`.
+    fn arg_reduce(&self, dim: isize, better: impl Fn(f32, f32) -> bool) -> (Vec<usize>, usize, DimSplit) {
+        let (d, sp) = self.shape().dim_split(dim);
         let x = self.data();
-        let mut idx = Vec::with_capacity(outer * inner);
-        for o in 0..outer {
-            for i in 0..inner {
-                let mut best = (o * size) * inner + i;
-                for s in 1..size {
-                    let j = (o * size + s) * inner + i;
+        let mut idx = Vec::with_capacity(sp.outer * sp.inner);
+        for o in 0..sp.outer {
+            for i in 0..sp.inner {
+                let mut best = o * sp.block() + i;
+                for s in 1..sp.size {
+                    let j = o * sp.block() + s * sp.inner + i;
                     if better(x[j], x[best]) {
                         best = j;
                     }
@@ -691,13 +644,12 @@ impl Tensor {
                 idx.push(best);
             }
         }
-        (idx, self.shape().reduced(d, false), inner * size)
+        (idx, d, sp)
     }
 
     /// Maximum over one dimension (differentiable w.r.t. the selected elements).
     pub fn max_dim(&self, dim: isize, keepdim: bool) -> Tensor {
-        let (idx, _, _) = self.arg_reduce(dim, |a, b| a > b);
-        let d = self.shape().normalize(dim);
+        let (idx, d, _) = self.arg_reduce(dim, |a, b| a > b);
         let vals = {
             let x = self.data();
             idx.iter().map(|&i| x[i]).collect()
@@ -707,17 +659,15 @@ impl Tensor {
 
     /// Index of the maximum along `dim` (not differentiable).
     pub fn argmax(&self, dim: isize) -> Vec<usize> {
-        let d = self.shape().normalize(dim);
-        let (_, size, inner) = self.shape().split_at_dim(d);
-        let (idx, _, _) = self.arg_reduce(dim, |a, b| a > b);
-        idx.into_iter().map(|flat| (flat / inner) % size).collect()
+        let (idx, _, sp) = self.arg_reduce(dim, |a, b| a > b);
+        idx.into_iter().map(|flat| (flat / sp.inner) % sp.size).collect()
     }
 
     /// Same data, new shape (shares storage).
     pub fn reshape(&self, shape: impl Into<Shape>) -> Tensor {
         let shape = shape.into();
         assert_eq!(shape.numel(), self.numel(), "cannot reshape {} into {shape}", self.shape());
-        self.view_op(shape, ReshapeBackward)
+        self.view_op(shape, PassThrough("ReshapeBackward"))
     }
 
     /// Flatten to 1-D.
@@ -727,8 +677,7 @@ impl Tensor {
 
     /// Insert a singleton dimension at `dim`.
     pub fn unsqueeze(&self, dim: isize) -> Tensor {
-        let n = self.ndim() as isize + 1;
-        let d = if dim < 0 { dim + n } else { dim } as usize;
+        let d = Shape::normalize_for_rank(dim, self.ndim() + 1);
         let mut dims = self.dims().to_vec();
         dims.insert(d, 1);
         self.reshape(dims)
@@ -771,19 +720,12 @@ impl Tensor {
 
     /// Slice `len` elements starting at `start` along `dim`.
     pub fn narrow(&self, dim: isize, start: usize, len: usize) -> Tensor {
-        let d = self.shape().normalize(dim);
-        let (outer, size, inner) = self.shape().split_at_dim(d);
-        assert!(start + len <= size, "narrow out of range");
-        let x = self.data();
-        let mut out = Vec::with_capacity(outer * len * inner);
-        for o in 0..outer {
-            let src = (o * size + start) * inner;
-            out.extend_from_slice(&x[src..src + len * inner]);
-        }
-        drop(x);
+        let (d, split) = self.shape().dim_split(dim);
+        assert!(start + len <= split.size, "narrow out of range");
+        let out = split.extract(&self.data(), start, len);
         let mut dims = self.dims().to_vec();
         dims[d] = len;
-        Tensor::from_op(out, dims, NarrowBackward { outer, size, inner, start, len }, vec![self.clone()])
+        Tensor::from_op(out, dims, NarrowBackward { split, start, len }, vec![self.clone()])
     }
 
     /// Split into chunks of `size` along `dim` (last chunk may be smaller).
@@ -797,23 +739,21 @@ impl Tensor {
         assert!(!tensors.is_empty(), "cat of an empty list");
         let first = tensors[0].shape();
         let d = first.normalize(dim);
-        let (outer, _, inner) = first.split_at_dim(d);
         for t in tensors {
             let ok = t.ndim() == first.ndim() && t.dims().iter().zip(first.dims()).enumerate().all(|(i, (a, b))| i == d || a == b);
             assert!(ok, "cat shape mismatch: {} vs {}", t.shape(), first);
         }
         let sizes: Vec<usize> = tensors.iter().map(|t| t.dims()[d]).collect();
-        let guards: Vec<_> = tensors.iter().map(|t| t.data()).collect();
-        let mut out = Vec::with_capacity(outer * sizes.iter().sum::<usize>() * inner);
-        for o in 0..outer {
-            for (g, &s) in guards.iter().zip(&sizes) {
-                out.extend_from_slice(&g[o * s * inner..(o + 1) * s * inner]);
-            }
-        }
-        drop(guards);
         let mut dims = first.dims().to_vec();
         dims[d] = sizes.iter().sum();
-        Tensor::from_op(out, dims, CatBackward { outer, inner, sizes }, tensors.to_vec())
+        let split = Shape::new(dims.clone()).split_at_dim(d);
+        let mut out = vec![0.0; split.outer * split.block()];
+        let mut start = 0;
+        for (t, &len) in tensors.iter().zip(&sizes) {
+            split.insert(&mut out, &t.data(), start, len);
+            start += len;
+        }
+        Tensor::from_op(out, dims, CatBackward { split, sizes }, tensors.to_vec())
     }
 
     /// Stack equally shaped tensors along a new leading dimension.
@@ -857,19 +797,12 @@ impl Tensor {
         {
             let (a, b) = (self.data(), other.data());
             if b_shared {
+                // A shared right operand is one GEMM over all stacked rows.
                 gemm::matmul_nn(&a, &b, &mut out, batch * m, k, n, false);
             } else {
-                for i in 0..batch {
-                    gemm::matmul_nn(
-                        &a[i * m * k..(i + 1) * m * k],
-                        &b[i * k * n..(i + 1) * k * n],
-                        &mut out[i * m * n..(i + 1) * m * n],
-                        m,
-                        k,
-                        n,
-                        false,
-                    );
-                }
+                for_each_matrix(&mut out, m * n, Batched::new(&a, m * k), Batched::new(&b, k * n), |ai, bi, ci| {
+                    gemm::matmul_nn(ai, bi, ci, m, k, n, false)
+                });
             }
         }
         let mut dims = a_batch.to_vec();
@@ -883,11 +816,7 @@ impl Tensor {
 mod tests {
     use super::*;
     use crate::tensor::gradcheck;
-
-    fn param(shape: &[usize], seed: u64) -> Tensor {
-        crate::rng::manual_seed(seed);
-        Tensor::randn(shape).requires_grad_()
-    }
+    use crate::testing::param;
 
     #[test]
     fn broadcasting_add_mul_grad() {
