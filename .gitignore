@@ -7,3 +7,5 @@ Cargo.lock
 Thumbs.db
 .continuum/
 training/
+runs/
+*.trit

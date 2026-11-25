@@ -1,0 +1,108 @@
+//! `trit bench`: kernel throughput and end-to-end generation speed.
+
+use std::path::PathBuf;
+use std::time::Instant;
+
+use clap::Args;
+
+use super::common::describe;
+use trit::inference::{GenerationConfig, Generator, SamplingConfig};
+use trit::io::{export_trit, load_model, ExportOptions, LoadOptions};
+use trit::kernels::{gemm, ternary};
+use trit::memory::format_bytes;
+use trit::models::{Transformer, TransformerConfig};
+use trit::quant::PackedTernary;
+use trit::Result;
+
+#[derive(Args)]
+pub struct BenchArgs {
+    /// Model to benchmark (default: a random model built from --preset).
+    #[arg(short, long)]
+    pub model: Option<PathBuf>,
+    #[arg(long, default_value = "small")]
+    pub preset: String,
+    /// Square matrix size for kernel benchmarks.
+    #[arg(long, default_value_t = 2048)]
+    pub dim: usize,
+    #[arg(long, default_value_t = 128)]
+    pub prompt_tokens: usize,
+    #[arg(long, default_value_t = 64)]
+    pub gen_tokens: usize,
+    /// Skip kernel benchmarks.
+    #[arg(long)]
+    pub no_kernels: bool,
+}
+
+/// Best-of-`reps` wall time of `f` in seconds.
+fn time(reps: usize, mut f: impl FnMut()) -> f64 {
+    f();
+    (0..reps)
+        .map(|_| {
+            let t = Instant::now();
+            f();
+            t.elapsed().as_secs_f64()
+        })
+        .fold(f64::INFINITY, f64::min)
+}
+
+fn kernels(dim: usize) {
+    println!("kernels: [{dim} × {dim}] weights, ISA {:?}, {} threads", ternary::isa(), rayon::current_num_threads());
+    trit::manual_seed(0);
+    let w = trit::Tensor::randn([dim, dim]).to_vec();
+    let packed = PackedTernary::quantize(&w, dim, dim).expect("valid shape");
+    println!(
+        "  weight memory: f32 {} | packed ternary {}",
+        format_bytes((dim * dim * 4) as u64),
+        format_bytes(packed.bytes().len() as u64)
+    );
+    println!("  {:<10} {:>8} {:>12} {:>12}", "kernel", "tokens", "ms", "GOP/s");
+    for tokens in [1usize, 32] {
+        let x = trit::Tensor::randn([tokens, dim]).to_vec();
+        let mut y = vec![0.0; tokens * dim];
+        let ops = 2.0 * (tokens * dim * dim) as f64 / 1e9;
+        let q = ternary::QuantizedRows::quantize(&x, dim);
+        let rows: [(&str, f64); 3] = [
+            ("f32 dense", time(5, || gemm::matmul_nt(&x, &w, &mut y, tokens, dim, dim, false))),
+            ("tern f32", time(5, || ternary::matmul_f32(&x, tokens, &packed, &mut y))),
+            ("tern i8", time(5, || ternary::matmul_i8(&q, &packed, &mut y))),
+        ];
+        for (name, secs) in rows {
+            println!("  {name:<10} {tokens:>8} {:>12.3} {:>12.2}", secs * 1e3, ops / secs);
+        }
+    }
+}
+
+fn random_packed_model(preset: &str) -> Result<Transformer> {
+    let cfg = TransformerConfig::preset(preset, 32000)?;
+    let path = std::env::temp_dir().join(format!("trit-bench-{}.trit", std::process::id()));
+    export_trit(&path, &Transformer::new(cfg)?, None, &ExportOptions::default())?;
+    let model = load_model(&path, &LoadOptions::default())?.model;
+    std::fs::remove_file(&path).ok();
+    Ok(model)
+}
+
+pub fn bench(a: BenchArgs) -> Result<()> {
+    if !a.no_kernels {
+        kernels(a.dim);
+    }
+    let model = match &a.model {
+        Some(p) => load_model(p, &LoadOptions::default())?.model,
+        None => random_packed_model(&a.preset)?,
+    };
+    println!("\nmodel: {}", describe(&model));
+    let vocab = model.config().vocab_size as u32;
+    let prompt: Vec<u32> = (0..a.prompt_tokens as u32).map(|i| (i * 7919) % vocab).collect();
+    let ctx = (a.prompt_tokens + a.gen_tokens).min(model.config().max_seq_len);
+    let mut gen = Generator::new(&model, ctx)?;
+    let cfg = GenerationConfig {
+        max_new_tokens: a.gen_tokens.min(ctx.saturating_sub(prompt.len())),
+        sampling: SamplingConfig::greedy(),
+        ..Default::default()
+    };
+    let out = gen.generate(&prompt[..prompt.len().min(ctx - 1)], &cfg, |_| true)?;
+    let s = &out.stats;
+    println!("  prefill: {:>5} tokens {:>9.2} tok/s", s.prompt_tokens, s.prefill_tokens_per_sec());
+    println!("  decode:  {:>5} tokens {:>9.2} tok/s", s.generated_tokens, s.decode_tokens_per_sec());
+    println!("  KV cache: {}", format_bytes(gen.cache_bytes() as u64));
+    Ok(())
+}

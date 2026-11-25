@@ -1,0 +1,98 @@
+//! `trit tokenizer` and `trit tokenize`.
+
+use std::path::PathBuf;
+use std::time::Instant;
+
+use clap::{Args, ValueEnum};
+
+use super::common::read_corpus;
+use trit::data::write_token_file;
+use trit::tokenizer::{AnyTokenizer, BpeTokenizer, CharTokenizer, Tokenizer};
+use trit::Result;
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum TokenizerKind {
+    Bpe,
+    Char,
+}
+
+#[derive(Args)]
+pub struct TokenizerArgs {
+    /// Text files or directories.
+    #[arg(short, long, num_args = 1.., required = true)]
+    pub input: Vec<PathBuf>,
+    /// Output tokenizer JSON.
+    #[arg(short, long)]
+    pub output: PathBuf,
+    #[arg(long, value_enum, default_value = "bpe")]
+    pub kind: TokenizerKind,
+    /// Target vocabulary size (BPE).
+    #[arg(long, default_value_t = 4096)]
+    pub vocab_size: usize,
+    /// Minimum pair frequency for a merge (BPE).
+    #[arg(long, default_value_t = 2)]
+    pub min_frequency: u64,
+}
+
+pub fn train_tokenizer(a: TokenizerArgs) -> Result<()> {
+    let corpus = read_corpus(&a.input)?;
+    let bytes: usize = corpus.iter().map(|(_, t)| t.len()).sum();
+    println!(
+        "training {} tokenizer on {} files ({} bytes)",
+        if matches!(a.kind, TokenizerKind::Bpe) { "BPE" } else { "char" },
+        corpus.len(),
+        bytes
+    );
+    let t0 = Instant::now();
+    let tok: AnyTokenizer = match a.kind {
+        TokenizerKind::Bpe => BpeTokenizer::train(corpus.iter().map(|(_, t)| t.as_str()), a.vocab_size, a.min_frequency).into(),
+        TokenizerKind::Char => {
+            let all: String = corpus.iter().map(|(_, t)| t.as_str()).collect();
+            CharTokenizer::from_text(&all).into()
+        }
+    };
+    tok.save(&a.output)?;
+    let sample = &corpus[0].1[..corpus[0].1.len().min(100_000)];
+    let ratio = sample.len() as f64 / tok.encode(sample).len().max(1) as f64;
+    println!(
+        "vocabulary: {} tokens, {:.2} bytes/token, {:.1}s → {}",
+        tok.vocab_size(),
+        ratio,
+        t0.elapsed().as_secs_f64(),
+        a.output.display()
+    );
+    Ok(())
+}
+
+#[derive(Args)]
+pub struct TokenizeArgs {
+    /// Text files or directories.
+    #[arg(short, long, num_args = 1.., required = true)]
+    pub input: Vec<PathBuf>,
+    /// Output token stream (u32 little-endian).
+    #[arg(short, long)]
+    pub output: PathBuf,
+    #[arg(long)]
+    pub tokenizer: PathBuf,
+    /// Insert the end-of-text token after every file.
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    pub eos: bool,
+}
+
+pub fn tokenize(a: TokenizeArgs) -> Result<()> {
+    let tok = AnyTokenizer::load(&a.tokenizer)?;
+    let corpus = read_corpus(&a.input)?;
+    let t0 = Instant::now();
+    let mut ids = Vec::new();
+    for (path, text) in &corpus {
+        let before = ids.len();
+        ids.extend(tok.encode(text));
+        if a.eos {
+            ids.extend(tok.eos_id());
+        }
+        println!("  {} → {} tokens", path.display(), ids.len() - before);
+    }
+    write_token_file(&a.output, &ids)?;
+    println!("{} tokens written to {} in {:.1}s", ids.len(), a.output.display(), t0.elapsed().as_secs_f64());
+    Ok(())
+}

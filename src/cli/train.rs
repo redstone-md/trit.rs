@@ -1,0 +1,268 @@
+//! `trit train` and `trit finetune`.
+
+use std::path::{Path, PathBuf};
+
+use clap::Args;
+
+use super::common::{check_vocab, describe, ModelArgs};
+use trit::data::{DataLoader, Dataset, TokenDataset};
+use trit::io::{export_trit, Checkpoint, ExportOptions, LoadOptions, SourceBuilder};
+use trit::memory::{format_bytes, MemoryBudget};
+use trit::models::{Transformer, TransformerConfig};
+use trit::nn::{LoraConfig, Module, ProjectionKind, StateDict};
+use trit::optim::{AdamW, AdamWConfig, CosineWithWarmup, Optimizer, ParamGroup};
+use trit::tokenizer::{AnyTokenizer, Tokenizer};
+use trit::train::{TrainEvent, Trainer, TrainerConfig};
+use trit::{Result, TritError};
+
+#[derive(Args, Clone)]
+pub struct DataArgs {
+    /// Token stream produced by `trit tokenize`.
+    #[arg(short, long)]
+    pub data: PathBuf,
+    /// Training sequence length.
+    #[arg(long, default_value_t = 256)]
+    pub seq_len: usize,
+    #[arg(short, long, default_value_t = 8)]
+    pub batch_size: usize,
+    /// Fraction of tokens held out for validation.
+    #[arg(long, default_value_t = 0.05)]
+    pub val_fraction: f32,
+    #[arg(long, default_value_t = 1234)]
+    pub seed: u64,
+}
+
+#[derive(Args, Clone)]
+pub struct OptimArgs {
+    #[arg(long, default_value_t = 1000)]
+    pub steps: u64,
+    /// Peak learning rate.
+    #[arg(long, default_value_t = 2e-3)]
+    pub lr: f32,
+    /// Final learning rate of the cosine schedule.
+    #[arg(long, default_value_t = 2e-4)]
+    pub min_lr: f32,
+    #[arg(long, default_value_t = 100)]
+    pub warmup: u64,
+    #[arg(long, default_value_t = 0.1)]
+    pub weight_decay: f32,
+    #[arg(long, default_value_t = 1)]
+    pub grad_accum: usize,
+    /// Max gradient norm (0 disables clipping).
+    #[arg(long, default_value_t = 1.0)]
+    pub grad_clip: f32,
+    #[arg(long, default_value_t = 10)]
+    pub log_every: u64,
+    #[arg(long, default_value_t = 200)]
+    pub eval_every: u64,
+    #[arg(long, default_value_t = 16)]
+    pub eval_batches: usize,
+    #[arg(long, default_value_t = 500)]
+    pub save_every: u64,
+}
+
+#[derive(Args)]
+pub struct TrainArgs {
+    #[command(flatten)]
+    pub data: DataArgs,
+    #[command(flatten)]
+    pub optim: OptimArgs,
+    /// Size preset: nano, tiny, small, base, medium, large.
+    #[arg(long, default_value = "tiny")]
+    pub preset: String,
+    /// Model config JSON (overrides --preset).
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+    /// Tokenizer JSON (embedded into checkpoints and the exported model).
+    #[arg(long)]
+    pub tokenizer: Option<PathBuf>,
+    /// Context length of the model.
+    #[arg(long)]
+    pub ctx: Option<usize>,
+    /// Use full-precision projections instead of ternary ones.
+    #[arg(long)]
+    pub dense: bool,
+    /// Keep activations in f32 (W1.58A32 instead of W1.58A8).
+    #[arg(long)]
+    pub no_act_quant: bool,
+    #[arg(long, default_value_t = 0.0)]
+    pub dropout: f32,
+    /// Resume from a checkpoint.
+    #[arg(long)]
+    pub resume: Option<PathBuf>,
+    /// Output directory.
+    #[arg(short, long, default_value = "runs/trit")]
+    pub out: PathBuf,
+}
+
+#[derive(Args)]
+pub struct FinetuneArgs {
+    #[command(flatten)]
+    pub model: ModelArgs,
+    #[command(flatten)]
+    pub data: DataArgs,
+    #[command(flatten)]
+    pub optim: OptimArgs,
+    #[arg(long, default_value_t = 8)]
+    pub rank: usize,
+    #[arg(long, default_value_t = 16.0)]
+    pub alpha: f32,
+    /// Projections to adapt.
+    #[arg(long, value_delimiter = ',', default_value = "q_proj,k_proj,v_proj,o_proj")]
+    pub targets: Vec<String>,
+    /// Output directory.
+    #[arg(short, long, default_value = "runs/lora")]
+    pub out: PathBuf,
+}
+
+fn build_config(a: &TrainArgs, vocab: usize) -> Result<TransformerConfig> {
+    let mut cfg = match &a.config {
+        Some(p) => serde_json::from_str(&std::fs::read_to_string(p)?)?,
+        None => TransformerConfig::preset(&a.preset, vocab)?,
+    };
+    cfg.vocab_size = cfg.vocab_size.max(vocab);
+    if let Some(ctx) = a.ctx {
+        cfg.max_seq_len = ctx;
+    }
+    if a.dense {
+        cfg.projection = ProjectionKind::Dense;
+    }
+    if a.no_act_quant {
+        cfg.quantize_activations = false;
+    }
+    cfg.dropout = a.dropout;
+    cfg.validate()?;
+    Ok(cfg)
+}
+
+pub fn train(a: TrainArgs) -> Result<()> {
+    trit::manual_seed(a.data.seed);
+    let (model, tokenizer, opt_state) = match &a.resume {
+        Some(path) => {
+            let ckpt = Checkpoint::open(path)?;
+            let model = Transformer::build(ckpt.config().clone(), &mut SourceBuilder::new(&ckpt).trainable(true))?;
+            println!("resuming {} at step {}", path.display(), ckpt.step());
+            (model, ckpt.tokenizer()?, ckpt.optimizer_state()?)
+        }
+        None => {
+            let tokenizer = a.tokenizer.as_ref().map(AnyTokenizer::load).transpose()?;
+            let vocab = match &tokenizer {
+                Some(t) => t.vocab_size(),
+                None => TokenDataset::open(&a.data.data, 1)?.max_token().map_or(1, |m| m as usize + 1),
+            };
+            (Transformer::new(build_config(&a, vocab)?)?, tokenizer, None)
+        }
+    };
+    run_training(&model, tokenizer.as_ref(), &a.data, &a.optim, &a.out, opt_state)
+}
+
+pub fn finetune(a: FinetuneArgs) -> Result<()> {
+    trit::manual_seed(a.data.seed);
+    let lora = LoraConfig { rank: a.rank, alpha: a.alpha, targets: a.targets.clone() };
+    let (loaded, tokenizer) = a.model.load(&LoadOptions { trainable: false, lora: Some(lora), latent: false })?;
+    let model = loaded.model;
+    model.freeze_except(&LoraConfig::is_adapter_param);
+    run_training(&model, tokenizer.as_ref(), &a.data, &a.optim, &a.out, None)
+}
+
+/// Shared optimisation loop of `train` and `finetune`.
+fn run_training(
+    model: &Transformer,
+    tokenizer: Option<&AnyTokenizer>,
+    data: &DataArgs,
+    o: &OptimArgs,
+    out: &Path,
+    optimizer_state: Option<StateDict>,
+) -> Result<()> {
+    std::fs::create_dir_all(out)?;
+    if let Some(t) = tokenizer {
+        check_vocab(model, t)?;
+    }
+    let cfg = model.config();
+    let seq_len = data.seq_len.min(cfg.max_seq_len);
+    let dataset = TokenDataset::open(&data.data, seq_len)?;
+    if let Some(max) = dataset.max_token() {
+        if max as usize >= cfg.vocab_size {
+            return Err(TritError::config(format!("data contains token {max} but the vocabulary has {} entries", cfg.vocab_size)));
+        }
+    }
+    let (train_ds, val_ds) = dataset.split(data.val_fraction);
+    let mut train = DataLoader::new(train_ds, data.batch_size).shuffle(data.seed);
+    let mut val = DataLoader::new(val_ds, data.batch_size);
+    if train.is_empty() {
+        return Err(TritError::config(format!("not enough tokens for one batch of {}×{}", data.batch_size, seq_len + 1)));
+    }
+
+    let budget = MemoryBudget::detect();
+    let need = (model.num_trainable_parameters() * 16 + model.num_parameters() * 4) as u64;
+    budget.check(need, "parameters and optimizer state")?;
+
+    println!("model: {}", describe(model));
+    println!(
+        "data: {} train / {} val sequences of {} tokens, batch {}×{} (accum), memory {} of {}",
+        train.dataset().len(),
+        val.dataset().len(),
+        seq_len,
+        data.batch_size,
+        o.grad_accum,
+        format_bytes(need),
+        budget.summary()
+    );
+
+    let groups = ParamGroup::split_decay(model.trainable_parameters(), o.weight_decay);
+    let mut optimizer = AdamW::new(groups, AdamWConfig { lr: o.lr, weight_decay: o.weight_decay, ..Default::default() });
+    if let Some(state) = &optimizer_state {
+        optimizer.load_state_dict(state)?;
+    }
+    let scheduler = CosineWithWarmup { max_lr: o.lr, min_lr: o.min_lr, warmup_steps: o.warmup, total_steps: o.steps };
+    let tc = TrainerConfig {
+        max_steps: o.steps,
+        grad_accum: o.grad_accum,
+        grad_clip: (o.grad_clip > 0.0).then_some(o.grad_clip),
+        log_every: o.log_every,
+        eval_every: o.eval_every,
+        eval_batches: o.eval_batches,
+        save_every: o.save_every,
+    };
+    let has_val = !val.is_empty();
+    let mut trainer = Trainer::new(model, Box::new(optimizer), Box::new(scheduler), tc);
+    let ckpt_path = out.join("checkpoint.safetensors");
+    let trit_path = out.join("model.trit");
+    let can_checkpoint = model.named_buffers().is_empty();
+    let mut failure = None;
+
+    trainer.fit(&mut train, has_val.then_some(&mut val), |event| match event {
+        TrainEvent::Log(s) => println!(
+            "step {:>6} | loss {:.4} | lr {:.2e} | grad {:.3} | {:.0} tok/s",
+            s.step,
+            s.loss,
+            s.lr,
+            s.grad_norm,
+            s.tokens_per_sec()
+        ),
+        TrainEvent::Eval(e) => println!("eval   {:>6} | loss {:.4} | ppl {:.2}", e.step, e.loss, e.perplexity()),
+        TrainEvent::Save { step, optimizer, last } => {
+            let result = (|| -> Result<()> {
+                if can_checkpoint {
+                    Checkpoint::save(&ckpt_path, model, Some(optimizer), step, tokenizer)?;
+                    println!("saved checkpoint {} (step {step})", ckpt_path.display());
+                }
+                if last {
+                    let s = export_trit(&trit_path, model, tokenizer, &ExportOptions::default())?;
+                    println!(
+                        "exported {} ({}, {} ternary / {} dense tensors)",
+                        trit_path.display(),
+                        format_bytes(s.file_bytes),
+                        s.ternary_tensors,
+                        s.dense_tensors
+                    );
+                }
+                Ok(())
+            })();
+            if let Err(e) = result {
+                failure.get_or_insert(e);
+            }
+        }
+    });
+    failure.map_or(Ok(()), Err)
+}

@@ -1,237 +1,138 @@
-//! Quantization manager for ternary weight packing.
+//! Ternary quantisation primitives (BitNet b1.58 absmean scheme).
 //!
-//! Handles conversion between float weights and 3-bit ternary format.
-//! Uses popcnt validation for hardware error detection.
+//! This module is the single source of truth for how real-valued weights map to
+//! `{-1, 0, +1}` and how activations map to int8. Training (straight-through
+//! fake-quantisation) and inference (packed kernels) both call into it, which
+//! guarantees that a model behaves identically before and after packing.
 
-use crate::{Ternary, TritError, Result};
+mod packed;
 
-/// Packed ternary matrix stored in 3-bit format.
-///
-/// Each byte contains 2 ternary weights:
-/// - Bits [7:5] = weight 1 (3 bits)
-/// - Bits [4:2] = weight 0 (3 bits)
-/// - Bits [1:0] = reserved (must be 0)
-///
-/// Valid 3-bit patterns: 001 (-1), 010 (0), 100 (+1)
-/// Invalid patterns: 011, 101, 110, 111 (detected via popcnt)
-#[derive(Debug, Clone)]
-pub struct TernaryMatrix {
-    /// Packed data: 2 weights per byte
-    data: Vec<u8>,
-    /// Number of rows
-    rows: usize,
-    /// Number of columns
-    cols: usize,
-    /// Scale factor (absmean of original weights)
-    scale: f32,
+pub use packed::{PackedTernary, CODE_NEG, CODE_POS, CODE_ZERO};
+
+use rayon::prelude::*;
+
+/// Smallest admissible absmean scale; keeps all-zero tensors well defined and
+/// prevents denormal scales from slowing down kernels.
+pub const SCALE_EPS: f32 = 1e-6;
+
+/// Largest int8 magnitude used for activations (symmetric, so `-128` is never produced).
+pub const ACT_QMAX: f32 = 127.0;
+
+const PAR_LEN: usize = 1 << 16;
+
+/// A single ternary value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(i8)]
+pub enum Ternary {
+    Neg = -1,
+    Zero = 0,
+    Pos = 1,
 }
 
-impl TernaryMatrix {
-    /// Create a new empty ternary matrix
-    pub fn new(rows: usize, cols: usize) -> Self {
-        let num_weights = rows * cols;
-        let packed_size = (num_weights + 1) / 2; // 2 weights per byte
-        Self {
-            data: vec![0u8; packed_size],
-            rows,
-            cols,
-            scale: 1.0,
+impl Ternary {
+    pub fn from_i8(v: i8) -> Option<Self> {
+        match v {
+            -1 => Some(Self::Neg),
+            0 => Some(Self::Zero),
+            1 => Some(Self::Pos),
+            _ => None,
         }
     }
 
-    /// Create from packed data with validation
-    pub fn from_packed(data: Vec<u8>, rows: usize, cols: usize, scale: f32) -> Result<Self> {
-        let expected_size = (rows * cols + 1) / 2;
-        if data.len() != expected_size {
-            return Err(TritError::InvalidShape {
-                expected: format!("{} bytes", expected_size),
-                got: format!("{} bytes", data.len()),
-            });
-        }
-
-        // Validate all packed weights
-        Self::validate_packed(&data)?;
-
-        Ok(Self { data, rows, cols, scale })
+    pub fn to_i8(self) -> i8 {
+        self as i8
     }
 
-    /// Validate packed data using popcnt
-    ///
-    /// Each 3-bit group must contain exactly one '1' bit.
-    /// This is checked via: count_ones() == 1
-    pub fn validate_packed(data: &[u8]) -> Result<()> {
-        for (i, &byte) in data.iter().enumerate() {
-            // Extract two 3-bit groups
-            let w1 = (byte >> 5) & 0x07;
-            let w0 = (byte >> 2) & 0x07;
-
-            if w1.count_ones() != 1 {
-                return Err(TritError::InvalidPackedWeight {
-                    byte_index: i,
-                    byte_value: byte,
-                });
-            }
-            if w0.count_ones() != 1 {
-                return Err(TritError::InvalidPackedWeight {
-                    byte_index: i,
-                    byte_value: byte,
-                });
-            }
-        }
-        Ok(())
-    }
-
-    /// Quantize float weights to ternary format
-    ///
-    /// Uses absmean quantization:
-    /// 1. Compute scale = mean(|weights|)
-    /// 2. Ternarize: sign(w / scale)
-    /// 3. Pack into 3-bit format
-    pub fn quantize(weights: &[f32], rows: usize, cols: usize) -> Result<Self> {
-        if weights.len() != rows * cols {
-            return Err(TritError::InvalidShape {
-                expected: format!("{} elements", rows * cols),
-                got: format!("{} elements", weights.len()),
-            });
-        }
-
-        // Compute absmean scale
-        let sum_abs: f32 = weights.iter().map(|w| w.abs()).sum();
-        let scale = if weights.is_empty() {
-            1.0
+    /// `RoundClip(w / scale, -1, 1)`.
+    #[inline]
+    pub fn quantize(w: f32, scale: f32) -> Self {
+        let q = (w / scale).round();
+        if q >= 1.0 {
+            Self::Pos
+        } else if q <= -1.0 {
+            Self::Neg
         } else {
-            sum_abs / weights.len() as f32
-        };
-
-        // Avoid division by zero
-        let scale = if scale < 1e-7 { 1e-7 } else { scale };
-
-        // Ternarize and pack
-        let mut matrix = Self::new(rows, cols);
-        matrix.scale = scale;
-
-        for (i, &w) in weights.iter().enumerate() {
-            let ternary = if w / scale > 0.5 {
-                Ternary::Pos
-            } else if w / scale < -0.5 {
-                Ternary::Neg
-            } else {
-                Ternary::Zero
-            };
-            matrix.set_weight(i, ternary);
-        }
-
-        Ok(matrix)
-    }
-
-    /// Get number of weights (rows × cols)
-    pub fn len(&self) -> usize {
-        self.rows * self.cols
-    }
-
-    /// Check if matrix is empty
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    /// Get matrix dimensions
-    pub fn shape(&self) -> (usize, usize) {
-        (self.rows, self.cols)
-    }
-
-    /// Get scale factor
-    pub fn scale(&self) -> f32 {
-        self.scale
-    }
-
-    /// Set scale factor
-    pub fn set_scale(&mut self, scale: f32) {
-        self.scale = scale;
-    }
-
-    /// Get packed data
-    pub fn packed_data(&self) -> &[u8] {
-        &self.data
-    }
-
-    /// Get mutable packed data
-    pub fn packed_data_mut(&mut self) -> &mut [u8] {
-        &mut self.data
-    }
-
-    /// Get a single weight by index
-    pub fn weight(&self, idx: usize) -> Ternary {
-        let byte_idx = idx / 2;
-        let bit_offset = if idx % 2 == 0 { 5 } else { 2 };
-        let bits = (self.data[byte_idx] >> bit_offset) & 0x07;
-
-        match bits {
-            0b001 => Ternary::Neg,
-            0b010 => Ternary::Zero,
-            0b100 => Ternary::Pos,
-            _ => unreachable!("Invalid packed weight in validated matrix"),
+            Self::Zero
         }
     }
 
-    /// Set a single weight by index
-    pub fn set_weight(&mut self, idx: usize, value: Ternary) {
-        let byte_idx = idx / 2;
-        let bit_offset = if idx % 2 == 0 { 5 } else { 2 };
-        let bits: u8 = match value {
-            Ternary::Neg => 0b001,
-            Ternary::Zero => 0b010,
-            Ternary::Pos => 0b100,
-        };
-
-        // Clear the 3 bits and set new value
-        self.data[byte_idx] &= !(0x07 << bit_offset);
-        self.data[byte_idx] |= bits << bit_offset;
+    /// One-hot 3-bit code: `001 = -1`, `010 = 0`, `100 = +1`.
+    #[inline]
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::Neg => CODE_NEG,
+            Self::Zero => CODE_ZERO,
+            Self::Pos => CODE_POS,
+        }
     }
 
-    /// Unpack all weights to i8 array
-    pub fn unpack_to_i8(&self) -> Vec<i8> {
-        let mut result = Vec::with_capacity(self.len());
-        for i in 0..self.len() {
-            result.push(self.weight(i).to_i8());
+    #[inline]
+    pub const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            CODE_NEG => Some(Self::Neg),
+            CODE_ZERO => Some(Self::Zero),
+            CODE_POS => Some(Self::Pos),
+            _ => None,
         }
-        result
-    }
-
-    /// Unpack a chunk of weights for GEMM operations
-    ///
-    /// Returns (signs_i8, num_valid) where signs_i8 contains
-    /// the unpacked values and num_valid is the count of valid weights.
-    pub fn unpack_chunk(&self, offset: usize, count: usize) -> (Vec<i8>, usize) {
-        let mut signs = Vec::with_capacity(count);
-        let mut valid = 0;
-
-        for i in 0..count {
-            let idx = offset + i;
-            if idx < self.len() {
-                let w = self.weight(idx);
-                signs.push(w.to_i8());
-                if w != Ternary::Zero {
-                    valid += 1;
-                }
-            } else {
-                signs.push(0);
-            }
-        }
-
-        (signs, valid)
     }
 }
 
-impl std::fmt::Display for TernaryMatrix {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "TernaryMatrix({}×{}, scale={:.4}, packed={}B)",
-            self.rows,
-            self.cols,
-            self.scale,
-            self.data.len()
-        )
+/// `mean(|w|)` clamped to [`SCALE_EPS`].
+pub fn absmean_scale(w: &[f32]) -> f32 {
+    if w.is_empty() {
+        return 1.0;
+    }
+    let sum: f32 = if w.len() >= PAR_LEN {
+        w.par_chunks(4096).map(|c| c.iter().map(|x| x.abs()).sum::<f32>()).sum()
+    } else {
+        w.iter().map(|x| x.abs()).sum()
+    };
+    (sum / w.len() as f32).max(SCALE_EPS)
+}
+
+/// Quantise weights to ternary values with a shared absmean scale.
+pub fn quantize_absmean(w: &[f32]) -> (Vec<i8>, f32) {
+    let scale = absmean_scale(w);
+    let q = w.iter().map(|&x| Ternary::quantize(x, scale).to_i8()).collect();
+    (q, scale)
+}
+
+/// Fake-quantised weights: `RoundClip(w / s, -1, 1) * s`.
+pub fn fake_quantize_absmean(w: &[f32]) -> (Vec<f32>, f32) {
+    let scale = absmean_scale(w);
+    let map = |&x: &f32| Ternary::quantize(x, scale).to_i8() as f32 * scale;
+    let out = if w.len() >= PAR_LEN { w.par_iter().map(map).collect() } else { w.iter().map(map).collect() };
+    (out, scale)
+}
+
+/// Symmetric per-row absmax int8 quantisation. Returns the dequantisation scale
+/// (`x ≈ q * scale`).
+#[inline]
+pub fn quantize_row_i8(x: &[f32], out: &mut [i8]) -> f32 {
+    let absmax = x.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    if absmax == 0.0 {
+        out.fill(0);
+        return 0.0;
+    }
+    let inv = ACT_QMAX / absmax;
+    for (o, &v) in out.iter_mut().zip(x) {
+        *o = (v * inv).round().clamp(-ACT_QMAX, ACT_QMAX) as i8;
+    }
+    absmax / ACT_QMAX
+}
+
+/// Fake-quantise a row to int8 precision in place (`round(x * 127 / absmax) * absmax / 127`).
+#[inline]
+pub fn fake_quantize_row_i8(x: &[f32], out: &mut [f32]) {
+    let absmax = x.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    if absmax == 0.0 {
+        out.fill(0.0);
+        return;
+    }
+    let inv = ACT_QMAX / absmax;
+    let scale = absmax / ACT_QMAX;
+    for (o, &v) in out.iter_mut().zip(x) {
+        *o = (v * inv).round().clamp(-ACT_QMAX, ACT_QMAX) * scale;
     }
 }
 
@@ -240,57 +141,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_ternary_conversion() {
-        assert_eq!(Ternary::Neg.to_i8(), -1);
-        assert_eq!(Ternary::Zero.to_i8(), 0);
-        assert_eq!(Ternary::Pos.to_i8(), 1);
-
-        assert_eq!(Ternary::from_i8(-1), Some(Ternary::Neg));
-        assert_eq!(Ternary::from_i8(0), Some(Ternary::Zero));
-        assert_eq!(Ternary::from_i8(1), Some(Ternary::Pos));
-        assert_eq!(Ternary::from_i8(2), None);
-    }
-
-    #[test]
-    fn test_packing_roundtrip() {
-        let weights = vec![1.0, -1.0, 0.0, 1.0, -1.0, 0.0, 1.0, -1.0];
-        let matrix = TernaryMatrix::quantize(&weights, 2, 4).unwrap();
-
-        // Verify unpacked values
-        let unpacked = matrix.unpack_to_i8();
-        assert_eq!(unpacked, vec![1, -1, 0, 1, -1, 0, 1, -1]);
-    }
-
-    #[test]
-    fn test_validation_catches_invalid() {
-        // Create valid packed data first
-        let weights = vec![1.0, -1.0, 0.0, 1.0];
-        let mut matrix = TernaryMatrix::quantize(&weights, 2, 2).unwrap();
-
-        // Corrupt a byte (set invalid pattern 011)
-        matrix.packed_data_mut()[0] = 0x07; // 00000111 - both groups invalid
-
-        let result = TernaryMatrix::validate_packed(matrix.packed_data());
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_quantize_scale() {
-        let weights = vec![2.0, -2.0, 0.5, -0.5];
-        let matrix = TernaryMatrix::quantize(&weights, 2, 2).unwrap();
-
-        // absmean = (2 + 2 + 0.5 + 0.5) / 4 = 1.25
-        assert!((matrix.scale() - 1.25).abs() < 1e-6);
-    }
-
-    #[test]
-    fn test_zero_weights() {
-        let weights = vec![0.0, 0.0, 0.0, 0.0];
-        let matrix = TernaryMatrix::quantize(&weights, 2, 2).unwrap();
-
-        // All zeros should be Ternary::Zero
-        for i in 0..4 {
-            assert_eq!(matrix.weight(i), Ternary::Zero);
+    fn ternary_conversions() {
+        for t in [Ternary::Neg, Ternary::Zero, Ternary::Pos] {
+            assert_eq!(Ternary::from_i8(t.to_i8()), Some(t));
+            assert_eq!(Ternary::from_code(t.code()), Some(t));
         }
+        assert_eq!(Ternary::from_i8(2), None);
+        assert_eq!(Ternary::from_code(0b011), None);
+    }
+
+    #[test]
+    fn absmean_quantisation() {
+        let w = [2.0, -2.0, 0.5, -0.5, 0.0, 1.0];
+        let (q, s) = quantize_absmean(&w);
+        assert!((s - 1.0).abs() < 1e-6);
+        assert_eq!(q, vec![1, -1, 1, -1, 0, 1]);
+        let (fq, _) = fake_quantize_absmean(&w);
+        assert_eq!(fq, vec![1.0, -1.0, 1.0, -1.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn zero_weights_are_stable() {
+        let (q, s) = quantize_absmean(&[0.0; 8]);
+        assert_eq!(s, SCALE_EPS);
+        assert!(q.iter().all(|&v| v == 0));
+    }
+
+    #[test]
+    fn int8_row_quantisation_matches_fake_quant() {
+        let x = [0.3f32, -1.7, 0.05, 2.2];
+        let mut q = [0i8; 4];
+        let s = quantize_row_i8(&x, &mut q);
+        let mut f = [0f32; 4];
+        fake_quantize_row_i8(&x, &mut f);
+        for i in 0..4 {
+            assert!((q[i] as f32 * s - f[i]).abs() < 1e-6);
+        }
+        assert_eq!(q[3], 127);
     }
 }

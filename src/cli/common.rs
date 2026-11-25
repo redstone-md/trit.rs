@@ -1,0 +1,149 @@
+//! Arguments and helpers shared by several commands.
+
+use std::path::{Path, PathBuf};
+
+use clap::Args;
+
+use trit::inference::SamplingConfig;
+use trit::io::{load_model, LoadOptions, LoadedModel};
+use trit::memory::format_bytes;
+use trit::models::Transformer;
+use trit::nn::Module;
+use trit::tokenizer::AnyTokenizer;
+use trit::{Result, TritError};
+
+/// Model location and tokenizer override.
+#[derive(Args, Clone)]
+pub struct ModelArgs {
+    /// Model: `.trit` file, training checkpoint or HuggingFace directory.
+    #[arg(short, long)]
+    pub model: PathBuf,
+    /// Tokenizer JSON (overrides the one embedded in the model).
+    #[arg(long)]
+    pub tokenizer: Option<PathBuf>,
+}
+
+impl ModelArgs {
+    pub fn load(&self, opts: &LoadOptions) -> Result<(LoadedModel, Option<AnyTokenizer>)> {
+        let loaded = load_model(&self.model, opts)?;
+        let tokenizer = match &self.tokenizer {
+            Some(p) => Some(AnyTokenizer::load(p)?),
+            None => loaded.tokenizer.clone(),
+        };
+        if let Some(t) = &tokenizer {
+            check_vocab(&loaded.model, t)?;
+        }
+        Ok((loaded, tokenizer))
+    }
+
+    /// Load for inference; a tokenizer is mandatory.
+    pub fn load_for_inference(&self) -> Result<(Transformer, AnyTokenizer)> {
+        let (loaded, tok) = self.load(&LoadOptions::default())?;
+        let tok = tok.ok_or_else(|| TritError::config("no tokenizer embedded in the model; pass --tokenizer"))?;
+        Ok((loaded.model, tok))
+    }
+}
+
+/// Sampling flags (llama.cpp naming).
+#[derive(Args, Clone)]
+pub struct SamplingArgs {
+    /// Sampling temperature (0 = greedy).
+    #[arg(long = "temp", default_value_t = 0.8)]
+    pub temperature: f32,
+    #[arg(long, default_value_t = 40)]
+    pub top_k: usize,
+    #[arg(long, default_value_t = 0.95)]
+    pub top_p: f32,
+    #[arg(long, default_value_t = 0.05)]
+    pub min_p: f32,
+    #[arg(long = "repeat-penalty", default_value_t = 1.1)]
+    pub repetition_penalty: f32,
+    #[arg(long = "repeat-last-n", default_value_t = 64)]
+    pub repetition_window: usize,
+    /// Random seed (default: random).
+    #[arg(long)]
+    pub seed: Option<u64>,
+}
+
+impl SamplingArgs {
+    pub fn config(&self) -> SamplingConfig {
+        SamplingConfig {
+            temperature: self.temperature,
+            top_k: self.top_k,
+            top_p: self.top_p,
+            min_p: self.min_p,
+            repetition_penalty: self.repetition_penalty,
+            repetition_window: self.repetition_window,
+            seed: self.seed,
+        }
+    }
+}
+
+pub fn check_vocab(model: &Transformer, tok: &AnyTokenizer) -> Result<()> {
+    if tok.vocab_size() > model.config().vocab_size {
+        return Err(TritError::config(format!(
+            "tokenizer has {} tokens but the model vocabulary is {}",
+            tok.vocab_size(),
+            model.config().vocab_size
+        )));
+    }
+    Ok(())
+}
+
+use trit::tokenizer::Tokenizer;
+
+/// Read all text files given directly or found (recursively) in directories.
+pub fn read_corpus(paths: &[PathBuf]) -> Result<Vec<(PathBuf, String)>> {
+    let mut files = Vec::new();
+    for p in paths {
+        collect_files(p, &mut files)?;
+    }
+    if files.is_empty() {
+        return Err(TritError::config("no input text files found"));
+    }
+    files.sort();
+    files.into_iter().map(|p| Ok((p.clone(), std::fs::read_to_string(&p)?))).collect()
+}
+
+fn collect_files(path: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    if path.is_dir() {
+        for entry in std::fs::read_dir(path)? {
+            collect_files(&entry?.path(), out)?;
+        }
+    } else if path.is_file() {
+        let text_like = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_none_or(|e| matches!(e.to_ascii_lowercase().as_str(), "txt" | "md" | "text" | "csv" | "json" | "jsonl"));
+        if text_like {
+            out.push(path.to_path_buf());
+        }
+    } else {
+        return Err(TritError::config(format!("{} does not exist", path.display())));
+    }
+    Ok(())
+}
+
+/// One-paragraph description of a model.
+pub fn describe(model: &Transformer) -> String {
+    let c = model.config();
+    let lora = c.lora.as_ref().map(|l| format!(", LoRA r={} on {:?}", l.rank, l.targets)).unwrap_or_default();
+    format!(
+        "{} layers, hidden {}, ffn {}, heads {}/{} (q/kv), head dim {}, vocab {}, ctx {}, {:?} projections{}{}\n\
+         parameters: {:.2} M total, {:.2} M trainable; packed size ≈ {}",
+        c.num_layers,
+        c.hidden_size,
+        c.intermediate_size,
+        c.num_heads,
+        c.num_kv_heads,
+        c.head_dim,
+        c.vocab_size,
+        c.max_seq_len,
+        c.projection,
+        if c.quantize_activations { " + int8 activations" } else { "" },
+        lora,
+        model.num_parameters() as f64 / 1e6,
+        model.num_trainable_parameters() as f64 / 1e6,
+        format_bytes(c.packed_bytes(2)),
+    )
+}
