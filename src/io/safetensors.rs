@@ -20,11 +20,21 @@ struct Entry {
     end: usize,
 }
 
+/// An integer tensor (e.g. MLX-packed quantised weights), kept as raw bytes.
+#[derive(Debug, Clone)]
+struct RawEntry {
+    dtype: String,
+    shape: Vec<usize>,
+    start: usize,
+    end: usize,
+}
+
 /// A memory-mapped safetensors file.
 pub struct SafeTensors {
     file: MappedFile,
     data_start: usize,
     entries: BTreeMap<String, Entry>,
+    raw: BTreeMap<String, RawEntry>,
     metadata: BTreeMap<String, String>,
 }
 
@@ -38,6 +48,7 @@ impl SafeTensors {
         let obj = header.as_object().ok_or_else(|| err("header is not an object"))?;
 
         let mut entries = BTreeMap::new();
+        let mut raw = BTreeMap::new();
         let mut metadata = BTreeMap::new();
         for (name, info) in obj {
             if name == "__metadata__" {
@@ -49,22 +60,40 @@ impl SafeTensors {
                 continue;
             }
             let dtype_name = info["dtype"].as_str().ok_or_else(|| err("missing dtype"))?;
-            // Integer buffers (e.g. position ids) are not model weights: skip them.
-            let Ok(dtype) = DType::from_safetensors_name(dtype_name) else { continue };
-            let shape =
+            let shape: Vec<usize> =
                 info["shape"].as_array().ok_or_else(|| err("missing shape"))?.iter().map(|v| v.as_u64().unwrap_or(0) as usize).collect();
             let offs = info["data_offsets"].as_array().ok_or_else(|| err("missing data_offsets"))?;
             let (start, end) = (offs[0].as_u64().unwrap_or(0) as usize, offs[1].as_u64().unwrap_or(0) as usize);
             if start > end || data_start + end > file.len() {
                 return Err(err(&format!("tensor '{name}' is out of bounds")));
             }
-            entries.insert(name.clone(), Entry { dtype, shape, start, end });
+            match DType::from_safetensors_name(dtype_name) {
+                Ok(dtype) => {
+                    entries.insert(name.clone(), Entry { dtype, shape, start, end });
+                }
+                // Integer tensors are not float weights but may hold packed ones.
+                Err(_) => {
+                    raw.insert(name.clone(), RawEntry { dtype: dtype_name.to_string(), shape, start, end });
+                }
+            }
         }
-        Ok(Self { file, data_start, entries, metadata })
+        Ok(Self { file, data_start, entries, raw, metadata })
     }
 
+    /// Names of the floating-point tensors.
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.entries.keys().map(String::as_str)
+    }
+
+    /// Names of the integer tensors (see [`SafeTensors::raw`]).
+    pub fn raw_names(&self) -> impl Iterator<Item = &str> {
+        self.raw.keys().map(String::as_str)
+    }
+
+    /// An integer tensor as `(safetensors dtype, shape, bytes)`.
+    pub fn raw(&self, name: &str) -> Option<(&str, &[usize], ByteStorage)> {
+        let e = self.raw.get(name)?;
+        Some((e.dtype.as_str(), e.shape.as_slice(), self.file.storage(self.data_start + e.start..self.data_start + e.end)))
     }
 
     pub fn len(&self) -> usize {

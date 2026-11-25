@@ -118,6 +118,10 @@ impl RMSNorm {
     pub fn weight(&self) -> &Tensor {
         &self.weight
     }
+
+    pub fn eps(&self) -> f32 {
+        self.eps
+    }
 }
 
 impl Module for RMSNorm {

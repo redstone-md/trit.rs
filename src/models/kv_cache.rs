@@ -5,7 +5,7 @@
 //! weights, so 16-bit storage (the default on CPUs with F16C, as in
 //! llama.cpp) halves both its memory and the attention's memory traffic.
 
-use super::config::TransformerConfig;
+use super::config::{LayerAttention, LinearAttentionConfig, TransformerConfig};
 use crate::dtype::{DType, Half};
 use crate::kernels::attention::{self, AttentionShape, HalfBuffer};
 use crate::kernels::half;
@@ -101,11 +101,52 @@ impl LayerCache {
     }
 }
 
+/// Recurrent state of one Gated DeltaNet layer, `[batch, ...]`.
+#[derive(Clone)]
+pub struct LinearState {
+    /// The last `conv_kernel - 1` convolution inputs, `[batch, conv_dim, kernel - 1]`.
+    pub conv: Vec<f32>,
+    /// `[batch, value_heads, key_dim, value_dim]`.
+    pub recurrent: Vec<f32>,
+}
+
+impl LinearState {
+    /// Empty state of `batch` sequences.
+    pub fn for_config(batch: usize, cfg: &LinearAttentionConfig) -> Self {
+        Self {
+            conv: vec![0.0; batch * cfg.conv_dim() * (cfg.conv_kernel - 1)],
+            recurrent: vec![0.0; batch * cfg.value_heads * cfg.key_dim * cfg.value_dim],
+        }
+    }
+
+    fn reset(&mut self) {
+        self.conv.fill(0.0);
+        self.recurrent.fill(0.0);
+    }
+
+    fn bytes(&self) -> usize {
+        std::mem::size_of_val(self.conv.as_slice()) + std::mem::size_of_val(self.recurrent.as_slice())
+    }
+}
+
+/// Cached context of one layer.
+pub enum LayerState {
+    Attention(LayerCache),
+    Linear(LinearState),
+}
+
 /// Per-layer caches of a whole model.
+///
+/// Attention layers can be cut back to any earlier position; recurrent
+/// (linear-attention) layers cannot, so [`KvCache::checkpoint`] keeps a copy
+/// of their state to which [`KvCache::truncate`] can return.
 pub struct KvCache {
-    layers: Vec<LayerCache>,
+    layers: Vec<LayerState>,
     capacity: usize,
     dtype: DType,
+    len: usize,
+    /// Position and linear-layer states saved by [`KvCache::checkpoint`].
+    saved: Option<(usize, Vec<LinearState>)>,
 }
 
 impl KvCache {
@@ -122,8 +163,13 @@ impl KvCache {
 
     pub fn new(config: &TransformerConfig, batch: usize, capacity: usize, dtype: DType) -> Result<Self> {
         Self::check_dtype(dtype)?;
-        let layers = (0..config.num_layers).map(|_| LayerCache::new(batch, capacity, config.kv_dim(), dtype)).collect();
-        Ok(Self { layers, capacity, dtype })
+        let layers = (0..config.num_layers)
+            .map(|i| match (config.layer_attention(i), &config.linear_attention) {
+                (LayerAttention::Linear, Some(l)) => LayerState::Linear(LinearState::for_config(batch, l)),
+                _ => LayerState::Attention(LayerCache::new(batch, capacity, config.kv_dim(), dtype)),
+            })
+            .collect();
+        Ok(Self { layers, capacity, dtype, len: 0, saved: None })
     }
 
     /// Fails unless `dtype` can hold cached keys and values.
@@ -140,11 +186,11 @@ impl KvCache {
 
     /// Number of cached positions.
     pub fn len(&self) -> usize {
-        self.layers.first().map_or(0, LayerCache::len)
+        self.len
     }
 
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.len == 0
     }
 
     pub fn capacity(&self) -> usize {
@@ -152,23 +198,86 @@ impl KvCache {
     }
 
     pub fn remaining(&self) -> usize {
-        self.capacity - self.len()
+        self.capacity - self.len
     }
 
-    pub fn layer_mut(&mut self, i: usize) -> &mut LayerCache {
+    pub fn layer_mut(&mut self, i: usize) -> &mut LayerState {
         &mut self.layers[i]
     }
 
-    /// Forget positions after `len` (e.g. to reuse a shared prompt prefix).
-    pub fn truncate(&mut self, len: usize) {
-        self.layers.iter_mut().for_each(|l| l.len = l.len.min(len));
+    /// Record that `tokens` more positions were processed by every layer.
+    pub fn advance(&mut self, tokens: usize) {
+        self.len += tokens;
+    }
+
+    fn linear_states(&self) -> Vec<LinearState> {
+        self.layers.iter().filter_map(|l| if let LayerState::Linear(s) = l { Some(s.clone()) } else { None }).collect()
+    }
+
+    fn has_linear(&self) -> bool {
+        self.layers.iter().any(|l| matches!(l, LayerState::Linear(_)))
+    }
+
+    /// Remember the current position, so a later [`KvCache::truncate`] can
+    /// return here even through recurrent layers (no-op without them).
+    pub fn checkpoint(&mut self) {
+        if self.has_linear() {
+            self.saved = Some((self.len, self.linear_states()));
+        }
+    }
+
+    /// Forget positions after `len` (e.g. to reuse a shared prompt prefix) and
+    /// return the number of positions kept: `len` for pure attention models;
+    /// with recurrent layers the latest checkpoint at or before `len`, else 0.
+    pub fn truncate(&mut self, len: usize) -> usize {
+        if len >= self.len {
+            return self.len;
+        }
+        let keep = if !self.has_linear() {
+            len
+        } else {
+            match &self.saved {
+                Some((at, states)) if *at <= len => {
+                    let mut states = states.iter();
+                    for layer in &mut self.layers {
+                        if let LayerState::Linear(s) = layer {
+                            *s = states.next().expect("one saved state per linear layer").clone();
+                        }
+                    }
+                    *at
+                }
+                _ => {
+                    self.layers.iter_mut().for_each(|l| {
+                        if let LayerState::Linear(s) = l {
+                            s.reset()
+                        }
+                    });
+                    self.saved = None;
+                    0
+                }
+            }
+        };
+        for layer in &mut self.layers {
+            if let LayerState::Attention(c) = layer {
+                c.len = c.len.min(keep);
+            }
+        }
+        self.len = keep;
+        keep
     }
 
     pub fn clear(&mut self) {
         self.truncate(0);
+        self.saved = None;
     }
 
     pub fn memory_bytes(&self) -> usize {
-        self.layers.iter().map(|l| l.keys.bytes() + l.values.bytes()).sum()
+        self.layers
+            .iter()
+            .map(|l| match l {
+                LayerState::Attention(c) => c.keys.bytes() + c.values.bytes(),
+                LayerState::Linear(s) => s.bytes(),
+            })
+            .sum()
     }
 }

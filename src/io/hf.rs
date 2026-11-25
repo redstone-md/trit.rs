@@ -8,12 +8,12 @@ use serde_json::Value;
 
 use super::safetensors::SafeTensors;
 use super::TensorSource;
-use crate::models::names::{EMBED_TOKENS, LM_HEAD};
-use crate::models::{LayerAttention, MoeConfig, TransformerConfig};
+use crate::models::names::{EMBED_TOKENS, LM_HEAD, NORM};
+use crate::models::{LayerAttention, LinearAttentionConfig, MoeConfig, TransformerConfig};
 use crate::nn::join_path;
 use crate::nn::names::WEIGHT;
 use crate::nn::RopeScaling;
-use crate::quant::HalfMatrix;
+use crate::quant::{HalfMatrix, PackedTernary, TernaryLayout};
 use crate::tensor::Tensor;
 use crate::tokenizer::{AnyTokenizer, HfBpeTokenizer};
 use crate::{bail, Result, TritError};
@@ -34,6 +34,63 @@ pub struct HfModel {
     shards: Vec<SafeTensors>,
     index: HashMap<String, usize>,
     config: TransformerConfig,
+    /// Prefix of decoder tensors (`model.`, or `model.language_model.` and
+    /// `language_model.model.` in multimodal checkpoints).
+    model_prefix: String,
+    /// Prefix of the output head (`` or `language_model.`).
+    head_prefix: String,
+    /// The checkpoint stores RMSNorm weights as offsets from one (`x · (1 + w)`,
+    /// Qwen3.5 / Qwen3-Next); they are converted on load.
+    norm_offset: bool,
+    /// MLX affine quantisation of the checkpoint (`quantization` in its config).
+    mlx: Option<MlxQuant>,
+}
+
+/// MLX affine quantisation: `w = scale · q + bias` per `group` columns, with
+/// `bits`-bit codes packed little-endian into `u32` words.
+#[derive(Debug, Clone, Copy)]
+struct MlxQuant {
+    group: usize,
+    bits: usize,
+}
+
+/// One MLX-quantised matrix of a shard.
+struct MlxMatrix {
+    codes: crate::storage::ByteStorage,
+    scales: Tensor,
+    biases: Tensor,
+    rows: usize,
+    cols: usize,
+    q: MlxQuant,
+}
+
+impl MlxMatrix {
+    /// Dequantised row `r` into `out`.
+    fn row(&self, r: usize, out: &mut [f32]) {
+        let (bits, per_word) = (self.q.bits, 32 / self.q.bits);
+        let words = self.cols / per_word;
+        let mask = (1u32 << bits) - 1;
+        let bytes = &self.codes[r * words * 4..(r + 1) * words * 4];
+        let groups = self.cols / self.q.group;
+        let (s, b) = (&self.scales.data()[r * groups..(r + 1) * groups], &self.biases.data()[r * groups..(r + 1) * groups]);
+        for (j, o) in out[..self.cols].iter_mut().enumerate() {
+            let w = j / per_word;
+            let word = u32::from_le_bytes([bytes[4 * w], bytes[4 * w + 1], bytes[4 * w + 2], bytes[4 * w + 3]]);
+            let q = (word >> (bits * (j % per_word))) & mask;
+            let g = j / self.q.group;
+            *o = q as f32 * s[g] + b[g];
+        }
+    }
+}
+
+/// Decoder prefixes tried in order, with the matching output-head prefix.
+const PREFIXES: [(&str, &str); 3] = [("model.", ""), ("model.language_model.", ""), ("language_model.model.", "language_model.")];
+
+/// Norms stored as offsets from one in zero-centred checkpoints (the gated
+/// norm inside linear attention is a plain RMSNorm).
+fn is_zero_centred_norm(name: &str) -> bool {
+    name == join_path(NORM, WEIGHT)
+        || ["input_layernorm.weight", "post_attention_layernorm.weight", "q_norm.weight", "k_norm.weight"].iter().any(|s| name.ends_with(s))
 }
 
 impl HfModel {
@@ -49,9 +106,33 @@ impl HfModel {
             return Err(TritError::format_at(&dir, "no .safetensors files"));
         }
         let shards = paths.iter().map(SafeTensors::open).collect::<Result<Vec<_>>>()?;
-        let index = shards.iter().enumerate().flat_map(|(i, s)| s.names().map(move |n| (n.to_string(), i))).collect::<HashMap<_, _>>();
-        let config = config_from_hf(&raw, index.contains_key(&Self::hf_name(&join_path(LM_HEAD, WEIGHT))))?;
-        Ok(Self { dir, shards, index, config })
+        let index = shards
+            .iter()
+            .enumerate()
+            .flat_map(|(i, s)| s.names().chain(s.raw_names()).map(move |n| (n.to_string(), i)))
+            .collect::<HashMap<_, _>>();
+        let has = |n: &str| index.contains_key(n) || index.keys().any(|k| k.starts_with(n) && k[n.len()..].starts_with('.'));
+        let (model_prefix, head_prefix) = PREFIXES
+            .iter()
+            .find(|(m, _)| has(&format!("{m}{EMBED_TOKENS}")) || has(&format!("{m}word_embeddings")))
+            .copied()
+            .unwrap_or(PREFIXES[0]);
+        let has_lm_head = has(&format!("{head_prefix}{LM_HEAD}"));
+        // Multimodal checkpoints nest the language model's settings.
+        let text = if raw["text_config"].is_object() { &raw["text_config"] } else { &raw };
+        let config = config_from_hf(text, has_lm_head)?;
+        let model_type = text["model_type"].as_str().unwrap_or_default();
+        let q = &raw["quantization"];
+        let mlx =
+            q["bits"].as_u64().zip(q["group_size"].as_u64()).map(|(bits, group)| MlxQuant { group: group as usize, bits: bits as usize });
+        if let Some(m) = mlx {
+            if !matches!(m.bits, 2 | 4 | 8) || m.group == 0 || q["mode"].as_str().is_some_and(|mode| mode != "affine") {
+                bail!(Config, "MLX quantisation {q} is not supported (affine 2/4/8-bit only)");
+            }
+        }
+        // MLX checkpoints already store `1 + w`.
+        let norm_offset = (model_type.starts_with("qwen3_5") || model_type.starts_with("qwen3_next")) && mlx.is_none();
+        Ok(Self { dir, shards, index, config, model_prefix: model_prefix.into(), head_prefix: head_prefix.into(), norm_offset, mlx })
     }
 
     pub fn config(&self) -> &TransformerConfig {
@@ -65,8 +146,44 @@ impl HfModel {
     /// Shard and HuggingFace name holding the trit parameter `name`.
     fn locate(&self, name: &str) -> Option<(&SafeTensors, String)> {
         // Some architectures (Maple) call the token embedding `word_embeddings`.
-        let aliases = [Self::hf_name(name), Self::hf_name(&name.replacen(EMBED_TOKENS, "word_embeddings", 1))];
+        let aliases = [self.full_name(name), self.full_name(&name.replacen(EMBED_TOKENS, "word_embeddings", 1))];
         aliases.into_iter().find_map(|hf| self.index.get(&hf).map(|&shard| (&self.shards[shard], hf)))
+    }
+
+    /// The MLX-quantised matrix stored for `name` (`<base>.weight` with
+    /// `<base>.scales` and `<base>.biases`), if any.
+    fn mlx_matrix(&self, name: &str) -> Option<Result<MlxMatrix>> {
+        let q = self.mlx?;
+        let (shard, hf) = self.locate(name)?;
+        let (dtype, shape, codes) = shard.raw(&hf)?;
+        let base = hf.strip_suffix(".weight")?;
+        Some((|| {
+            let &[rows, words] = shape else { bail!(Shape, "'{hf}': MLX weights must be 2-D") };
+            if dtype != "U32" {
+                bail!(Format, "'{hf}': MLX weights must be U32, got {dtype}");
+            }
+            let cols = words * 32 / q.bits;
+            if !cols.is_multiple_of(q.group) {
+                bail!(Shape, "'{hf}': {cols} columns are not a multiple of the group size {}", q.group);
+            }
+            let side = |s: &str| self.locate_raw(&format!("{base}.{s}")).ok_or_else(|| TritError::MissingTensor(format!("{base}.{s}")))?;
+            let (scales, biases) = (side("scales")?, side("biases")?);
+            Ok(MlxMatrix { codes, scales, biases, rows, cols, q })
+        })())
+    }
+
+    /// A float tensor by its full checkpoint name.
+    fn locate_raw(&self, hf: &str) -> Option<Result<Tensor>> {
+        self.index.get(hf).map(|&shard| self.shards[shard].tensor(hf))
+    }
+
+    /// Checkpoint name of a trit parameter for this directory's prefixes.
+    fn full_name(&self, name: &str) -> String {
+        if name.starts_with(LM_HEAD) {
+            format!("{}{name}", self.head_prefix)
+        } else {
+            format!("{}{name}", self.model_prefix)
+        }
     }
 
     /// HuggingFace tensor name of a trit parameter: decoder tensors live
@@ -86,13 +203,36 @@ impl TensorSource for HfModel {
     }
 
     fn dense(&self, name: &str) -> Option<Result<Tensor>> {
+        if let Some(m) = self.mlx_matrix(name) {
+            return Some(m.and_then(|m| {
+                let mut out = vec![0.0; m.rows * m.cols];
+                out.chunks_mut(m.cols).enumerate().for_each(|(r, row)| m.row(r, row));
+                Tensor::try_from_vec(out, vec![m.rows, m.cols])
+            }));
+        }
         let (shard, hf) = self.locate(name)?;
-        Some(shard.tensor(&hf))
+        let t = shard.tensor(&hf);
+        Some(if self.norm_offset && is_zero_centred_norm(name) { t.map(|t| t.add_scalar(1.0)) } else { t })
     }
 
     fn half(&self, name: &str) -> Option<Result<HalfMatrix>> {
         let (shard, hf) = self.locate(name)?;
         shard.half(&hf)
+    }
+
+    /// MLX-quantised matrices that are ternary in 128-column groups (codes
+    /// 0..=2 with `bias = -scale`, as PrismML's ternary Bonsai) pack losslessly.
+    fn packed(&self, name: &str) -> Option<Result<PackedTernary>> {
+        let m = match self.mlx_matrix(name)? {
+            Ok(m) => m,
+            Err(e) => return Some(Err(e)),
+        };
+        match PackedTernary::from_ternary_group_rows(m.rows, m.cols, TernaryLayout::COMPUTE, |r, out| m.row(r, out)) {
+            Ok(Some(p)) => Some(Ok(p)),
+            // Not ternary: the caller falls back to the dequantised tensor.
+            Ok(None) => None,
+            Err(e) => Some(Err(e)),
+        }
     }
 }
 
@@ -138,12 +278,12 @@ pub fn config_from_hf(v: &Value, has_lm_head: bool) -> Result<TransformerConfig>
         .map(|t| match t {
             "full_attention" => Ok(LayerAttention::Full),
             "sliding_attention" => Ok(LayerAttention::Sliding),
-            other => Err(TritError::config(format!(
-                "layers of type '{other}' (hybrid linear-attention models such as Qwen3.5) are not supported"
-            ))),
+            "linear_attention" if v["linear_num_key_heads"].is_u64() => Ok(LayerAttention::Linear),
+            other => Err(TritError::config(format!("layers of type '{other}' are not supported"))),
         })
         .collect::<Result<Vec<_>>>()?;
     let sliding = layer_types.contains(&LayerAttention::Sliding);
+    let linear = layer_types.contains(&LayerAttention::Linear);
     let architectures: Vec<&str> = v["architectures"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     let model_type = v["model_type"].as_str().unwrap_or_default();
     let is = |name: &str| {
@@ -183,7 +323,9 @@ pub fn config_from_hf(v: &Value, has_lm_head: bool) -> Result<TransformerConfig>
         } else {
             None
         },
-        layer_types: if sliding { layer_types } else { Vec::new() },
+        layer_types: if sliding || linear { layer_types } else { Vec::new() },
+        linear_attention: if linear { Some(linear_attention_from_hf(v)?) } else { None },
+        attn_output_gate: v["attn_output_gate"].as_bool() == Some(true),
         nope_full_attention: v["nope_on_global_attention"].as_bool() == Some(true),
         // Maple's experts clamp their gate and up projections to ±7 (fixed in its modelling code).
         mlp_clamp: is("Maple").then_some(7.0),
@@ -195,6 +337,21 @@ pub fn config_from_hf(v: &Value, has_lm_head: bool) -> Result<TransformerConfig>
     };
     cfg.validate()?;
     Ok(cfg)
+}
+
+/// Gated DeltaNet shape (Qwen3.5 / Qwen3-Next naming).
+fn linear_attention_from_hf(v: &Value) -> Result<LinearAttentionConfig> {
+    let field = |k: &str| v[k].as_u64().map(|x| x as usize).ok_or_else(|| TritError::format(format!("config.json: missing '{k}'")));
+    if v["hidden_act"].as_str().is_some_and(|a| a != "silu") {
+        bail!(Config, "linear attention with activation '{}' is not supported", v["hidden_act"]);
+    }
+    Ok(LinearAttentionConfig {
+        key_heads: field("linear_num_key_heads")?,
+        value_heads: field("linear_num_value_heads")?,
+        key_dim: field("linear_key_head_dim")?,
+        value_dim: field("linear_value_head_dim")?,
+        conv_kernel: field("linear_conv_kernel_dim")?,
+    })
 }
 
 /// Mixture-of-experts settings (Qwen3-MoE / Maple naming), if the model has experts.

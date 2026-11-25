@@ -158,8 +158,8 @@ impl<'m> Generator<'m> {
     /// the next token exist.
     pub fn resume_from(&mut self, prompt: &[u32]) -> usize {
         let common = self.history.iter().zip(prompt).take_while(|(a, b)| a == b).count();
-        let keep = common.min(prompt.len().saturating_sub(1));
-        self.cache.truncate(keep);
+        // Recurrent layers may only return to a checkpoint, possibly an earlier one.
+        let keep = self.cache.truncate(common.min(prompt.len().saturating_sub(1)));
         self.history.truncate(keep);
         self.last_logits = None;
         keep
@@ -239,6 +239,9 @@ impl<'m> Generator<'m> {
         let mut sampler = Sampler::new(cfg.sampling.clone());
         let t0 = Instant::now();
         let mut logits = self.feed(prompt)?;
+        // A later request resending this prompt can resume here even through
+        // recurrent (linear-attention) layers.
+        self.cache.checkpoint();
         let mut stats = GenerationStats { prompt_tokens: prompt.len(), prefill_secs: t0.elapsed().as_secs_f64(), ..Default::default() };
 
         let t1 = Instant::now();

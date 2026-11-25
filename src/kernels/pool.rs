@@ -226,6 +226,27 @@ pub fn for_each_chunk<T: Send>(out: &mut [T], chunk: usize, f: impl Fn(usize, &m
     });
 }
 
+/// Like [`for_each_chunk`] over two buffers split into the same number of
+/// chunks (`a` by `ca`, `b` by `cb` elements): `f(index, a_chunk, b_chunk)`.
+pub fn for_each_chunk_pair<T: Send, U: Send>(a: &mut [T], ca: usize, b: &mut [U], cb: usize, f: impl Fn(usize, &mut [T], &mut [U]) + Sync) {
+    let (ca, cb) = (ca.max(1), cb.max(1));
+    let chunks = a.len().div_ceil(ca);
+    assert_eq!(chunks, b.len().div_ceil(cb), "buffers split into different numbers of chunks");
+    let (la, lb) = (a.len(), b.len());
+    let (pa, pb) = (SendPtr(a.as_mut_ptr()), SendPtr(b.as_mut_ptr()));
+    run(chunks, |i| {
+        let (sa, sb) = (i * ca, i * cb);
+        // SAFETY: as in `for_each_chunk`, for each buffer separately.
+        let (x, y) = unsafe {
+            (
+                std::slice::from_raw_parts_mut(pa.get().add(sa), ca.min(la - sa)),
+                std::slice::from_raw_parts_mut(pb.get().add(sb), cb.min(lb - sb)),
+            )
+        };
+        f(i, x, y);
+    });
+}
+
 /// Raw pointer that may cross threads (the caller guarantees disjoint access).
 struct SendPtr<T>(*mut T);
 
