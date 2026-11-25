@@ -14,13 +14,15 @@
 //! I2_S). Other paths decode a row once (256-entry tables) and reuse it for
 //! every token in the batch.
 
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use rayon::prelude::*;
 
+use super::gemm::transpose;
 #[cfg(target_arch = "aarch64")]
 use super::neon;
-use super::par::{for_each_output, PAR_ELEMS};
+use super::par::{for_each_output, rows_per_task, PAR_ELEMS};
+use super::pool;
 use super::vector::{axpy, dot};
 use crate::quant::{quantize_row_i8, ActQuant, PackedTernary, TernaryLayout, PLANAR_BLOCK, PLANAR_BLOCK_BYTES};
 
@@ -487,29 +489,50 @@ pub fn matmul_i8(x: &QuantizedRows, w: &PackedTernary, y: &mut [f32]) {
 
 /// [`matmul_i8`] of one activation batch against several matrices of the same
 /// width (e.g. the q/k/v projections), returning one `[tokens, rows]` output
-/// per matrix. `Planar2` matrices share a single parallel pass, which saves a
-/// thread-pool round trip per matrix in batch-1 decoding.
+/// per matrix, in a single parallel pass (see [`matmul_i8_grouped`]).
 pub fn matmul_i8_many(x: &QuantizedRows, ws: &[&PackedTernary]) -> Vec<Vec<f32>> {
-    let tokens = x.tokens();
-    if ws.iter().any(|w| w.layout() != TernaryLayout::Planar2) {
-        return ws
-            .iter()
-            .map(|w| {
-                let mut y = vec![0.0; tokens * w.rows()];
-                matmul_i8(x, w, &mut y);
-                y
-            })
-            .collect();
+    matmul_i8_grouped(&ws.iter().map(|w| (x, *w)).collect::<Vec<_>>())
+}
+
+/// [`matmul_i8`] of several `(activations, matrix)` pairs, each with its own
+/// tokens (e.g. the active experts of a mixture-of-experts layer), returning
+/// one `[tokens, rows]` output per pair. `Planar2` matrices share a single
+/// parallel pass, which saves a thread-pool round trip per matrix in batch-1
+/// decoding.
+pub fn matmul_i8_grouped(pairs: &[(&QuantizedRows, &PackedTernary)]) -> Vec<Vec<f32>> {
+    let separate = |&(x, w): &(&QuantizedRows, &PackedTernary)| {
+        let mut y = vec![0.0; x.tokens() * w.rows()];
+        matmul_i8(x, w, &mut y);
+        y
+    };
+    if pairs.iter().any(|(_, w)| w.layout() != TernaryLayout::Planar2) {
+        return pairs.iter().map(separate).collect();
     }
-    assert!(ws.iter().all(|w| w.cols() == x.width), "activation width mismatch");
-    let starts: Vec<usize> = ws.iter().scan(0, |at, w| Some(std::mem::replace(at, *at + w.rows()))).collect();
-    let total: usize = ws.iter().map(|w| w.rows()).sum();
-    let mut fused = vec![0.0; tokens * total];
-    for_each_output(total, x.width, tokens, &mut fused, BlockScratch::default, |scratch, j, col| {
-        let m = starts.partition_point(|&s| s <= j) - 1;
-        planar2_output(x, ws[m], j - starts[m], col, scratch)
+    assert!(pairs.iter().all(|(x, w)| x.width == w.cols()), "activation width mismatch");
+    // Outputs are built transposed (`[rows, tokens]`) so that every task owns
+    // a contiguous run of rows of one pair.
+    let mut outs: Vec<Vec<f32>> = pairs.iter().map(|(x, w)| vec![0.0; w.rows() * x.tokens()]).collect();
+    let mut tasks = Vec::new();
+    for (p, ((x, w), out)) in pairs.iter().zip(outs.iter_mut()).enumerate() {
+        let (tokens, per_task) = (x.tokens(), rows_per_task(w.cols(), x.tokens()));
+        if tokens == 0 {
+            continue;
+        }
+        for (k, chunk) in out.chunks_mut(per_task * tokens).enumerate() {
+            tasks.push((p, k * per_task, Mutex::new(chunk)));
+        }
+    }
+    pool::run(tasks.len(), |i| {
+        let (p, first, chunk) = &tasks[i];
+        let (x, w) = pairs[*p];
+        let mut chunk = chunk.lock().unwrap_or_else(|e| e.into_inner());
+        let mut scratch = BlockScratch::default();
+        for (r, col) in chunk.chunks_mut(x.tokens()).enumerate() {
+            planar2_output(x, w, first + r, col, &mut scratch);
+        }
     });
-    ws.iter().zip(&starts).map(|(w, &start)| fused.chunks(total).flat_map(|row| &row[start..start + w.rows()]).copied().collect()).collect()
+    drop(tasks);
+    outs.into_iter().zip(pairs).map(|(yt, (x, w))| if x.tokens() > 1 { transpose(&yt, w.rows(), x.tokens()) } else { yt }).collect()
 }
 
 /// `dx[t, i] += scale · Σ_j dy[t, j] · W[j, i]` (gradient w.r.t. the input).
@@ -547,6 +570,21 @@ mod tests {
 
     fn random_matrix(rows: usize, cols: usize, seed: u64) -> PackedTernary {
         PackedTernary::quantize(&randn_vec(rows * cols, seed), rows, cols, TernaryLayout::Planar2).unwrap()
+    }
+
+    #[test]
+    fn grouped_kernel_handles_different_token_counts() {
+        let ws = [random_matrix(40, 300, 61), random_matrix(7, 300, 62)];
+        let xs = [
+            QuantizedRows::quantize(&randn_vec(300, 63), 300),
+            QuantizedRows::quantize_with(&randn_vec(3 * 300, 64), 300, ActQuant::Block),
+        ];
+        let got = matmul_i8_grouped(&[(&xs[0], &ws[0]), (&xs[1], &ws[1]), (&xs[1], &ws[0])]);
+        for ((x, w), y) in [(&xs[0], &ws[0]), (&xs[1], &ws[1]), (&xs[1], &ws[0])].into_iter().zip(&got) {
+            let mut want = vec![0.0; x.tokens() * w.rows()];
+            matmul_i8(x, w, &mut want);
+            assert_eq!(y, &want);
+        }
     }
 
     #[test]

@@ -3,8 +3,9 @@
 //! Parameter names mirror HuggingFace Llama checkpoints (without the `model.`
 //! prefix), so converted weights map one-to-one.
 
-use super::config::TransformerConfig;
+use super::config::{LayerAttention, TransformerConfig};
 use super::kv_cache::{KvCache, LayerCache};
+use super::moe::MoeMlp;
 use crate::data::{Batch, Tokens};
 use crate::dtype::DType;
 use crate::kernels::attention::AttentionShape;
@@ -46,13 +47,13 @@ pub mod names {
 use names::*;
 
 /// Builds projections for one model, attaching LoRA adapters where configured.
-struct LayerFactory<'a> {
-    cfg: &'a TransformerConfig,
-    builder: &'a mut dyn ParamBuilder,
+pub(super) struct LayerFactory<'a> {
+    pub(super) cfg: &'a TransformerConfig,
+    pub(super) builder: &'a mut dyn ParamBuilder,
 }
 
 impl LayerFactory<'_> {
-    fn projection(&mut self, path: &str, inp: usize, out: usize, kind: ProjectionKind, std: f32) -> Result<Box<dyn Projection>> {
+    pub(super) fn projection(&mut self, path: &str, inp: usize, out: usize, kind: ProjectionKind, std: f32) -> Result<Box<dyn Projection>> {
         let spec = ProjectionSpec {
             in_features: inp,
             out_features: out,
@@ -94,10 +95,14 @@ pub struct Attention {
     num_heads: usize,
     num_kv_heads: usize,
     head_dim: usize,
+    /// Sliding window of this layer, if any.
+    window: Option<usize>,
+    /// Apply RoPE (off for NoPE layers).
+    rotary: bool,
 }
 
 impl Attention {
-    fn build(f: &mut LayerFactory<'_>, path: &str) -> Result<Self> {
+    fn build(f: &mut LayerFactory<'_>, path: &str, layer: usize) -> Result<Self> {
         let c = f.cfg;
         let (h, q, kv) = (c.hidden_size, c.q_dim(), c.kv_dim());
         Ok(Self {
@@ -113,6 +118,8 @@ impl Attention {
             num_heads: c.num_heads,
             num_kv_heads: c.num_kv_heads,
             head_dim: c.head_dim,
+            window: (c.layer_attention(layer) == LayerAttention::Sliding).then_some(c.sliding_window).flatten(),
+            rotary: !(c.nope_full_attention && c.layer_attention(layer) == LayerAttention::Full),
         })
     }
 
@@ -123,10 +130,12 @@ impl Attention {
         if let Some((qn, kn)) = &self.qk_norm {
             (q, k) = (qn.forward(&q), kn.forward(&k));
         }
-        let (q, k) = (rope.apply(&q, start), rope.apply(&k, start));
+        if self.rotary {
+            (q, k) = (rope.apply(&q, start), rope.apply(&k, start));
+        }
         let v = F::split_heads(&v, self.num_kv_heads);
         let out = match cache {
-            None => F::scaled_dot_product_attention(&q, &k, &v, true),
+            None => F::windowed_attention(&q, &k, &v, true, self.window),
             Some(cache) => self.attend_cached(&q, &k, &v, cache),
         };
         self.o_proj.forward(&F::merge_heads(&out))
@@ -136,7 +145,8 @@ impl Attention {
     fn attend_cached(&self, q: &Tensor, k: &Tensor, v: &Tensor, cache: &mut LayerCache) -> Tensor {
         let (b, t) = (q.size(0), q.size(1));
         cache.append(&k.data(), &v.data(), t);
-        let mut shape = AttentionShape::contiguous(b, t, cache.len(), self.num_heads, self.num_kv_heads, self.head_dim, true);
+        let mut shape =
+            AttentionShape::contiguous(b, t, cache.len(), self.num_heads, self.num_kv_heads, self.head_dim, true).with_window(self.window);
         shape.kv_batch_stride = cache.batch_stride();
         let mut out = vec![0.0; q.numel()];
         cache.attend(&shape, &q.data(), &mut out);
@@ -159,21 +169,44 @@ impl Module for Attention {
     }
 }
 
-/// SwiGLU feed-forward network: `down(silu(gate(x)) · up(x))`.
+/// SwiGLU feed-forward network: `down(silu(gate(x)) · up(x))`, optionally
+/// with clamped gate and up projections.
 pub struct Mlp {
     gate_proj: Box<dyn Projection>,
     up_proj: Box<dyn Projection>,
     down_proj: Box<dyn Projection>,
+    clamp: Option<f32>,
 }
 
 impl Mlp {
-    fn build(f: &mut LayerFactory<'_>, path: &str) -> Result<Self> {
-        let (h, m) = (f.cfg.hidden_size, f.cfg.intermediate_size);
+    pub(super) fn build(f: &mut LayerFactory<'_>, path: &str, intermediate: usize) -> Result<Self> {
+        let h = f.cfg.hidden_size;
         Ok(Self {
-            gate_proj: f.block_projection(&join_path(path, GATE_PROJ), h, m, false)?,
-            up_proj: f.block_projection(&join_path(path, UP_PROJ), h, m, false)?,
-            down_proj: f.block_projection(&join_path(path, DOWN_PROJ), m, h, true)?,
+            gate_proj: f.block_projection(&join_path(path, GATE_PROJ), h, intermediate, false)?,
+            up_proj: f.block_projection(&join_path(path, UP_PROJ), h, intermediate, false)?,
+            down_proj: f.block_projection(&join_path(path, DOWN_PROJ), intermediate, h, true)?,
+            clamp: f.cfg.mlp_clamp,
         })
+    }
+
+    /// The SwiGLU product `silu(gate) · up` (after clamping) as raw values.
+    pub(crate) fn activate(clamp: Option<f32>, gate: f32, up: f32) -> f32 {
+        let (gate, up) = match clamp {
+            Some(c) => (gate.min(c), up.clamp(-c, c)),
+            None => (gate, up),
+        };
+        gate / (1.0 + (-gate).exp()) * up
+    }
+
+    /// The three projections, if all of them are packed with the same input quantisation.
+    pub(crate) fn packed(&self) -> Option<[(&std::sync::Arc<crate::quant::PackedTernary>, crate::quant::ActQuant); 3]> {
+        let [g, u, d] = [&self.gate_proj, &self.up_proj, &self.down_proj].map(|p| p.packed_int8());
+        let [g, u, d] = [g?, u?, d?];
+        (g.1 == u.1 && u.1 == d.1).then_some([g, u, d])
+    }
+
+    pub(crate) fn clamp(&self) -> Option<f32> {
+        self.clamp
     }
 }
 
@@ -190,8 +223,35 @@ impl Module for Mlp {
 impl Forward for Mlp {
     fn forward(&self, x: &Tensor) -> Tensor {
         let [gate, up] = project_all(x, [&*self.gate_proj, &*self.up_proj]);
-        let hidden = gate.silu().mul(&up);
+        let hidden = match self.clamp {
+            Some(c) => gate.clamp(f32::NEG_INFINITY, c).silu().mul(&up.clamp(-c, c)),
+            None => gate.silu().mul(&up),
+        };
         self.down_proj.forward(&hidden)
+    }
+}
+
+/// Feed-forward part of a block.
+pub enum FeedForward {
+    Dense(Mlp),
+    Experts(MoeMlp),
+}
+
+impl Module for FeedForward {
+    fn children(&self) -> Vec<(String, &dyn Module)> {
+        match self {
+            Self::Dense(m) => m.children(),
+            Self::Experts(m) => m.children(),
+        }
+    }
+}
+
+impl Forward for FeedForward {
+    fn forward(&self, x: &Tensor) -> Tensor {
+        match self {
+            Self::Dense(m) => m.forward(x),
+            Self::Experts(m) => m.forward(x),
+        }
     }
 }
 
@@ -200,17 +260,21 @@ pub struct Block {
     input_layernorm: RMSNorm,
     self_attn: Attention,
     post_attention_layernorm: RMSNorm,
-    mlp: Mlp,
+    mlp: FeedForward,
     dropout: Dropout,
 }
 
 impl Block {
-    fn build(f: &mut LayerFactory<'_>, path: &str) -> Result<Self> {
+    fn build(f: &mut LayerFactory<'_>, path: &str, layer: usize) -> Result<Self> {
+        let mlp_path = join_path(path, MLP);
         Ok(Self {
             input_layernorm: f.norm(&join_path(path, INPUT_LAYERNORM))?,
-            self_attn: Attention::build(f, &join_path(path, SELF_ATTN))?,
+            self_attn: Attention::build(f, &join_path(path, SELF_ATTN), layer)?,
             post_attention_layernorm: f.norm(&join_path(path, POST_ATTENTION_LAYERNORM))?,
-            mlp: Mlp::build(f, &join_path(path, MLP))?,
+            mlp: match f.cfg.moe {
+                Some(moe) => FeedForward::Experts(MoeMlp::build(f, &mlp_path, &moe)?),
+                None => FeedForward::Dense(Mlp::build(f, &mlp_path, f.cfg.intermediate_size)?),
+            },
             dropout: Dropout::new(f.cfg.dropout),
         })
     }
@@ -258,10 +322,10 @@ impl Transformer {
         let mut f = LayerFactory { cfg: &config, builder };
         let embed = f.builder.matrix(&join_path(EMBED_TOKENS, WEIGHT), [v, h], Init::Normal { mean: 0.0, std: INIT_STD })?;
         let layers =
-            (0..config.num_layers).map(|i| Block::build(&mut f, &join_path(LAYERS, &i.to_string()))).collect::<Result<Vec<_>>>()?;
+            (0..config.num_layers).map(|i| Block::build(&mut f, &join_path(LAYERS, &i.to_string()), i)).collect::<Result<Vec<_>>>()?;
         let norm = f.norm(NORM)?;
         let lm_head = if config.tie_embeddings { None } else { Some(f.projection(LM_HEAD, h, v, config.lm_head, INIT_STD)?) };
-        let rope = RotaryEmbedding::with_scaling(config.head_dim, config.max_seq_len, config.rope_theta, config.rope_scaling.as_ref());
+        let rope = RotaryEmbedding::with_scaling(config.rotary_dim(), config.max_seq_len, config.rope_theta, config.rope_scaling.as_ref());
         Ok(Self {
             embed_tokens: Embedding::from_matrix(embed).with_act_quant(config.act_quant()),
             layers: ModuleList(layers),
@@ -339,6 +403,36 @@ mod tests {
         let mut c = TransformerConfig::new(17, 16, 2, 4, 2, 32);
         c.intermediate_size = 24;
         c
+    }
+
+    /// Maple-like: experts, sliding window and NoPE layers, partial RoPE, clamp.
+    fn tiny_moe() -> TransformerConfig {
+        let mut c = TransformerConfig::new(17, 32, 3, 4, 2, 32);
+        c.moe =
+            Some(super::super::MoeConfig { num_experts: 6, experts_per_token: 2, expert_intermediate_size: 16, normalize_weights: true });
+        (c.layer_types, c.sliding_window) = (vec![LayerAttention::Sliding, LayerAttention::Sliding, LayerAttention::Full], Some(3));
+        (c.nope_full_attention, c.rotary_fraction, c.qk_norm, c.mlp_clamp) = (true, 0.5, true, Some(0.05));
+        c
+    }
+
+    #[test]
+    fn moe_cache_matches_full_forward() {
+        crate::rng::manual_seed(13);
+        let m = Transformer::new(tiny_moe()).unwrap();
+        let ids = [1u32, 5, 9, 3, 7, 2, 11, 4];
+        no_grad(|| {
+            let full = m.forward(&Tokens::single(&ids), None);
+            let mut cache = m.new_cache(1, 16, DType::F32).unwrap();
+            let first = m.forward(&Tokens::single(&ids[..5]), Some(&mut cache));
+            assert!(first.allclose(&full.narrow(1, 0, 5), 1e-4, 1e-4));
+            for (i, &t) in ids[5..].iter().enumerate() {
+                let step = m.forward(&Tokens::single(&[t]), Some(&mut cache));
+                assert!(step.allclose(&full.narrow(1, 5 + i, 1), 1e-4, 1e-4), "position {}", 5 + i);
+            }
+        });
+        let names: Vec<String> = m.named_parameters().into_iter().map(|(n, _)| n).collect();
+        assert!(names.contains(&"layers.0.mlp.gate.weight".to_string()));
+        assert!(names.contains(&"layers.2.mlp.experts.5.down_proj.weight".to_string()));
     }
 
     #[test]

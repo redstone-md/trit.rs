@@ -44,7 +44,7 @@ const MIN_ROWS_PER_TASK: usize = 8;
 const MIN_TASK_MACS: usize = 1 << 14;
 
 /// Rows of a `rows × cols` matrix applied to `tokens` inputs handled per task.
-fn rows_per_task(cols: usize, tokens: usize) -> usize {
+pub(crate) fn rows_per_task(cols: usize, tokens: usize) -> usize {
     MIN_TASK_MACS.div_ceil((cols * tokens).max(1)).max(MIN_ROWS_PER_TASK)
 }
 

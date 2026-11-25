@@ -24,6 +24,14 @@ fn default_lm_head() -> ProjectionKind {
     TransformerConfig::DEFAULTS.lm_head
 }
 
+fn default_rotary_fraction() -> f32 {
+    1.0
+}
+
+fn is_one(x: &f32) -> bool {
+    *x == 1.0
+}
+
 fn default_quantize_activations() -> bool {
     TransformerConfig::DEFAULTS.quantize_activations
 }
@@ -41,6 +49,34 @@ pub const PRESETS: &[(&str, usize, usize, usize, usize, usize)] = &[
 /// Names of all [`PRESETS`].
 pub fn preset_names() -> Vec<&'static str> {
     PRESETS.iter().map(|p| p.0).collect()
+}
+
+/// Mixture-of-experts feed-forward layers (Qwen3-MoE, Maple): a router picks
+/// `experts_per_token` of `num_experts` SwiGLU experts per token.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct MoeConfig {
+    pub num_experts: usize,
+    pub experts_per_token: usize,
+    /// Hidden size of every expert.
+    pub expert_intermediate_size: usize,
+    /// Rescale the selected routing weights to sum to one.
+    #[serde(default = "default_true")]
+    pub normalize_weights: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Attention span of one layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LayerAttention {
+    /// Every previous position.
+    #[default]
+    Full,
+    /// Only the last `sliding_window` positions.
+    Sliding,
 }
 
 /// Hyper-parameters of a Llama-style model (GQA, RoPE, SwiGLU, RMSNorm) whose
@@ -65,6 +101,24 @@ pub struct TransformerConfig {
     /// RMS-normalise every query and key head before RoPE (Qwen3).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub qk_norm: bool,
+    /// Fraction of every head's dimensions rotated by RoPE (partial rotary).
+    #[serde(default = "default_rotary_fraction", skip_serializing_if = "is_one")]
+    pub rotary_fraction: f32,
+    /// Attention span of every layer; empty means all [`LayerAttention::Full`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layer_types: Vec<LayerAttention>,
+    /// Window of [`LayerAttention::Sliding`] layers (keys before the query).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sliding_window: Option<usize>,
+    /// Full-attention layers use no positional encoding (Maple's NoPE layers).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub nope_full_attention: bool,
+    /// Clamp the gate (`≤ c`) and up (`|·| ≤ c`) projections of SwiGLU (Maple).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mlp_clamp: Option<f32>,
+    /// Mixture-of-experts feed-forward layers instead of dense SwiGLU.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moe: Option<MoeConfig>,
     /// Share the embedding matrix with the output projection.
     #[serde(default = "default_tie_embeddings")]
     pub tie_embeddings: bool,
@@ -108,6 +162,12 @@ impl TransformerConfig {
         norm_eps: 1e-5,
         rope_scaling: None,
         qk_norm: false,
+        rotary_fraction: 1.0,
+        layer_types: Vec::new(),
+        sliding_window: None,
+        nope_full_attention: false,
+        mlp_clamp: None,
+        moe: None,
         tie_embeddings: true,
         projection: ProjectionKind::Ternary,
         lm_head: ProjectionKind::Dense,
@@ -170,6 +230,26 @@ impl TransformerConfig {
         if self.head_dim == 0 || !self.head_dim.is_multiple_of(2) {
             bail!(Config, "head_dim ({}) must be positive and even for RoPE", self.head_dim);
         }
+        if !(self.rotary_fraction > 0.0 && self.rotary_fraction <= 1.0) || self.rotary_dim() == 0 {
+            bail!(Config, "rotary_fraction {} must leave a positive even rotary dimension", self.rotary_fraction);
+        }
+        if !self.layer_types.is_empty() && self.layer_types.len() != self.num_layers {
+            bail!(Config, "{} layer types for {} layers", self.layer_types.len(), self.num_layers);
+        }
+        if self.layer_types.contains(&LayerAttention::Sliding) && self.sliding_window.is_none() {
+            bail!(Config, "sliding-window layers need sliding_window");
+        }
+        if let Some(m) = &self.moe {
+            if m.num_experts == 0 || m.experts_per_token == 0 || m.experts_per_token > m.num_experts || m.expert_intermediate_size == 0 {
+                bail!(
+                    Config,
+                    "invalid mixture of experts: {} of {} experts, size {}",
+                    m.experts_per_token,
+                    m.num_experts,
+                    m.expert_intermediate_size
+                );
+            }
+        }
         if !(0.0..1.0).contains(&self.dropout) {
             bail!(Config, "dropout {} must be in [0, 1)", self.dropout);
         }
@@ -181,11 +261,26 @@ impl TransformerConfig {
         Ok(())
     }
 
-    /// `[out, in]` shapes of the seven projections of one block
-    /// (q, k, v, o, gate, up, down).
-    pub fn projection_shapes(&self) -> [(usize, usize); 7] {
-        let (h, q, kv, f) = (self.hidden_size, self.q_dim(), self.kv_dim(), self.intermediate_size);
-        [(q, h), (kv, h), (kv, h), (h, q), (f, h), (f, h), (h, f)]
+    /// `[out, in]` shapes of the ternary projections of one block: q, k, v, o,
+    /// then gate, up, down of the MLP or of every expert.
+    pub fn projection_shapes(&self) -> Vec<(usize, usize)> {
+        let (h, q, kv) = (self.hidden_size, self.q_dim(), self.kv_dim());
+        let (f, mlps) = self.moe.map_or((self.intermediate_size, 1), |m| (m.expert_intermediate_size, m.num_experts));
+        let mut shapes = vec![(q, h), (kv, h), (kv, h), (h, q)];
+        for _ in 0..mlps {
+            shapes.extend([(f, h), (f, h), (h, f)]);
+        }
+        shapes
+    }
+
+    /// Attention span of layer `i`.
+    pub fn layer_attention(&self, i: usize) -> LayerAttention {
+        self.layer_types.get(i).copied().unwrap_or_default()
+    }
+
+    /// Dimensions of every head rotated by RoPE.
+    pub fn rotary_dim(&self) -> usize {
+        ((self.head_dim as f32 * self.rotary_fraction) as usize) & !1
     }
 
     /// Projection parameters of one block.
@@ -193,9 +288,11 @@ impl TransformerConfig {
         self.projection_shapes().iter().map(|(r, c)| r * c).sum()
     }
 
-    /// Parameters of one transformer block (projections and two norms).
+    /// Parameters of one transformer block (projections, router, norms).
     pub fn block_params(&self) -> usize {
-        self.block_projection_params() + 2 * self.hidden_size
+        let router = self.moe.map_or(0, |m| m.num_experts * self.hidden_size);
+        let qk_norm = if self.qk_norm { 2 * self.head_dim } else { 0 };
+        self.block_projection_params() + router + qk_norm + 2 * self.hidden_size
     }
 
     /// Parameters stored as ternary weights.

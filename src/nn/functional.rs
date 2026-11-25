@@ -371,16 +371,17 @@ impl RopeTables {
         Self { cos, sin, half, max_positions }
     }
 
-    /// Rotate every head of a `[B, T, H, D]` buffer in place ("rotate half"
-    /// convention, compatible with Llama-family checkpoints).
-    pub fn rotate(&self, data: &mut [f32], seq: usize, heads: usize, start: usize, inverse: bool) {
-        let d = 2 * self.half;
+    /// Rotate every `d`-wide head of a `[B, T, H, D]` buffer in place ("rotate
+    /// half" convention, compatible with Llama-family checkpoints). Only the
+    /// first `2 · half` dimensions rotate (partial rotary embeddings).
+    pub fn rotate(&self, data: &mut [f32], seq: usize, heads: usize, d: usize, start: usize, inverse: bool) {
+        assert!(2 * self.half <= d, "rotary table of {} dims for heads of {d}", 2 * self.half);
         assert!(start + seq <= self.max_positions, "position {} exceeds rotary table of {}", start + seq, self.max_positions);
         data.par_chunks_mut(heads * d).enumerate().for_each(|(r, row)| {
             let pos = start + r % seq;
             let (c, s) = (&self.cos[pos * self.half..(pos + 1) * self.half], &self.sin[pos * self.half..(pos + 1) * self.half]);
             for head in row.chunks_mut(d) {
-                let (x1, x2) = head.split_at_mut(self.half);
+                let (x1, x2) = head[..2 * self.half].split_at_mut(self.half);
                 for i in 0..self.half {
                     let sn = if inverse { -s[i] } else { s[i] };
                     let (a, b) = (x1[i], x2[i]);
@@ -396,6 +397,7 @@ struct RopeBackward {
     tables: Arc<RopeTables>,
     seq: usize,
     heads: usize,
+    head_dim: usize,
     start: usize,
 }
 
@@ -406,7 +408,7 @@ impl Backward for RopeBackward {
 
     fn backward(&self, _ctx: &Ctx<'_>, grad: &[f32]) -> Vec<Option<Vec<f32>>> {
         let mut g = grad.to_vec();
-        self.tables.rotate(&mut g, self.seq, self.heads, self.start, true);
+        self.tables.rotate(&mut g, self.seq, self.heads, self.head_dim, self.start, true);
         vec![Some(g)]
     }
 }
@@ -414,10 +416,10 @@ impl Backward for RopeBackward {
 /// Apply rotary embeddings to `x: [B, T, H, D]` for positions `start..start+T`.
 pub fn rope(x: &Tensor, tables: &Arc<RopeTables>, start: usize) -> Tensor {
     assert_eq!(x.ndim(), 4, "rope expects [B, T, H, D]");
-    let (seq, heads) = (x.size(1), x.size(2));
+    let (seq, heads, head_dim) = (x.size(1), x.size(2), x.size(3));
     let mut out = x.to_vec();
-    tables.rotate(&mut out, seq, heads, start, false);
-    let op = RopeBackward { tables: tables.clone(), seq, heads, start };
+    tables.rotate(&mut out, seq, heads, head_dim, start, false);
+    let op = RopeBackward { tables: tables.clone(), seq, heads, head_dim, start };
     Tensor::from_op(out, x.shape().clone(), op, vec![x.clone()])
 }
 
@@ -442,11 +444,17 @@ impl Backward for AttentionBackward {
 
 /// Grouped-query attention. `q: [B, Tq, Hq, D]`, `k, v: [B, Tk, Hkv, D]`.
 pub fn scaled_dot_product_attention(q: &Tensor, k: &Tensor, v: &Tensor, causal: bool) -> Tensor {
+    windowed_attention(q, k, v, causal, None)
+}
+
+/// [`scaled_dot_product_attention`] where each query also sees at most the
+/// `window` keys before it (sliding-window attention).
+pub fn windowed_attention(q: &Tensor, k: &Tensor, v: &Tensor, causal: bool, window: Option<usize>) -> Tensor {
     assert!(q.ndim() == 4 && k.ndim() == 4 && v.ndim() == 4, "attention expects rank-4 tensors");
     assert_eq!(k.shape(), v.shape(), "keys and values must have the same shape");
     let (b, tq, hq, d) = (q.size(0), q.size(1), q.size(2), q.size(3));
     let (tk, hkv) = (k.size(1), k.size(2));
-    let shape = AttentionShape::contiguous(b, tq, tk, hq, hkv, d, causal);
+    let shape = AttentionShape::contiguous(b, tq, tk, hq, hkv, d, causal).with_window(window);
     let mut out = vec![0.0; q.numel()];
     // Attention weights are only kept when the result is part of a graph.
     let track = will_record([q, k, v]);
