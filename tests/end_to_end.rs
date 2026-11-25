@@ -191,6 +191,74 @@ fn huggingface_directory_import() {
     assert_same_logits(&latent.model, &source, 0.1);
 }
 
+/// A Qwen3-style HuggingFace checkpoint whose projections, embedding and head
+/// are ternary in 128-column groups (as PrismML Bonsai) is packed losslessly
+/// and matches the same weights evaluated densely.
+#[test]
+fn group_ternary_qwen3_import() {
+    use trit::io::{HfModel, SourceBuilder};
+    use trit::nn::{ProjectionKind, RopeScaling};
+    let dir = TempDir::new("qwen3");
+    manual_seed(8);
+    let mut cfg = TransformerConfig::new(40, 256, 2, 4, 2, 64);
+    (cfg.intermediate_size, cfg.head_dim, cfg.tie_embeddings, cfg.qk_norm) = (320, 32, true, true);
+    cfg.rope_scaling = Some(RopeScaling::yarn(4.0, 16));
+    let source = Transformer::new(cfg.clone()).unwrap();
+
+    let config = serde_json::json!({
+        "architectures": ["Qwen3ForCausalLM"], "hidden_size": cfg.hidden_size, "intermediate_size": cfg.intermediate_size,
+        "num_hidden_layers": cfg.num_layers, "num_attention_heads": cfg.num_heads, "num_key_value_heads": cfg.num_kv_heads,
+        "head_dim": cfg.head_dim, "vocab_size": cfg.vocab_size, "max_position_embeddings": cfg.max_seq_len,
+        "rms_norm_eps": cfg.norm_eps, "rope_theta": cfg.rope_theta, "tie_word_embeddings": true,
+        "rope_scaling": {"rope_type": "yarn", "factor": 4.0, "original_max_position_embeddings": 16}
+    });
+    std::fs::write(dir.file(trit::io::hf::CONFIG_FILE), config.to_string()).unwrap();
+    // Ternarise every matrix in 128-column groups with its own magnitude.
+    let group_ternary = |t: &Tensor| -> Tensor {
+        let v: Vec<f32> = t
+            .to_vec()
+            .chunks(t.size(1))
+            .flat_map(|row| row.chunks(128).enumerate().map(|(g, c)| (0.01 * (1 + g % 7) as f32, c.to_vec())).collect::<Vec<_>>())
+            .flat_map(|(m, chunk)| chunk.into_iter().map(move |x| if x.abs() < 0.01 { 0.0 } else { m * x.signum() }))
+            .collect();
+        Tensor::from_vec(v, t.shape().clone())
+    };
+    let tensors: Vec<RawTensor> = source
+        .named_parameters()
+        .into_iter()
+        .map(|(n, t)| {
+            let t = if t.ndim() == 2 { group_ternary(&t) } else { t };
+            RawTensor::from_tensor(HfModel::hf_name(&n), &t, DType::F16).unwrap()
+        })
+        .collect();
+    safetensors::save(dir.file("model.safetensors"), &tensors, &BTreeMap::new()).unwrap();
+
+    let packed = load_model(dir.path(), &LoadOptions::default()).unwrap().model;
+    let c = packed.config();
+    assert!(c.qk_norm && c.activation_blocks && c.rope_scaling.is_some());
+    // 14 projections and the tied embedding, all packed with block scales.
+    assert_eq!(packed.named_buffers().len(), 15);
+    let hf = HfModel::open(dir.path()).unwrap();
+    let mut dense_cfg = c.clone();
+    (dense_cfg.projection, dense_cfg.lm_head) = (ProjectionKind::Dense, ProjectionKind::Dense);
+    let dense = Transformer::build(dense_cfg.clone(), &mut SourceBuilder::new(&hf).trainable(true)).unwrap();
+    dense_cfg.quantize_activations = false;
+    let exact = Transformer::build(dense_cfg, &mut SourceBuilder::new(&hf).trainable(true)).unwrap();
+    let mut f32_cfg = c.clone();
+    f32_cfg.quantize_activations = false;
+    let packed_f32 = Transformer::build(f32_cfg, &mut SourceBuilder::new(&hf).ternary_mode(trit::io::TernaryMode::Pack)).unwrap();
+    // f32 activations: packing is lossless.
+    assert_same_logits(&packed_f32, &exact, 1e-3);
+    // int8 activations with per-block scales stay close to full precision.
+    assert_same_logits(&packed, &dense, 0.1);
+
+    let path = dir.file("q.trit");
+    export_trit(&path, &packed, None, &ExportOptions::default()).unwrap();
+    let file = TritFile::open(&path).unwrap();
+    assert!(file.tensors().keys().any(|k| k.ends_with(trit::io::BLOCK_SCALES_SUFFIX)));
+    assert_same_logits(&file.to_model().unwrap(), &packed, 0.0);
+}
+
 #[test]
 fn lora_finetuning_on_packed_base() {
     let dir = TempDir::new("lora");

@@ -183,22 +183,33 @@ pub fn fake_quantize_row_i8(x: &[f32], out: &mut [f32]) {
     absmax_quantize_row(x, out, |q, s| q * s);
 }
 
-/// The ternary levels and scale of a group whose values are exactly
-/// `{-m, 0, +m}`, or `None` if it holds more than one magnitude.
-pub fn exact_ternary_group(values: &[f32], levels: &mut [i8]) -> Option<f32> {
-    let magnitude = values.iter().map(|v| v.abs()).find(|&m| m > 0.0).unwrap_or(0.0);
+/// Relative spread of non-zero magnitudes tolerated in a ternary group:
+/// exported ternary models occasionally hold two adjacent `f16` values for
+/// one scale.
+pub const GROUP_TOLERANCE: f32 = 0.01;
+
+/// The ternary levels and scale of a group whose values are `{-m, 0, +m}`
+/// (non-zero magnitudes within [`GROUP_TOLERANCE`] of each other; `m` is
+/// their mean), or `None` if the group is not ternary.
+pub fn ternary_group(values: &[f32], levels: &mut [i8]) -> Option<f32> {
+    let (mut lo, mut hi, mut sum, mut count) = (f32::INFINITY, 0.0f32, 0.0f32, 0usize);
     for (l, &v) in levels.iter_mut().zip(values) {
-        *l = if v == 0.0 {
-            0
-        } else if v == magnitude {
+        *l = if v > 0.0 {
             1
-        } else if v == -magnitude {
+        } else if v < 0.0 {
             -1
         } else {
-            return None;
+            0
         };
+        if v != 0.0 {
+            let m = v.abs();
+            (lo, hi, sum, count) = (lo.min(m), hi.max(m), sum + m, count + 1);
+        }
     }
-    Some(magnitude)
+    if count == 0 {
+        return Some(0.0);
+    }
+    (hi - lo <= GROUP_TOLERANCE * lo && hi.is_finite()).then(|| sum / count as f32)
 }
 
 #[cfg(test)]
@@ -218,10 +229,12 @@ mod tests {
     #[test]
     fn exact_groups_are_recognised() {
         let mut levels = [0i8; 4];
-        assert_eq!(exact_ternary_group(&[0.5, -0.5, 0.0, 0.5], &mut levels), Some(0.5));
+        assert_eq!(ternary_group(&[0.5, -0.5, 0.0, 0.5], &mut levels), Some(0.5));
         assert_eq!(levels, [1, -1, 0, 1]);
-        assert_eq!(exact_ternary_group(&[0.0; 4], &mut levels), Some(0.0));
-        assert_eq!(exact_ternary_group(&[0.5, 0.25, 0.0, 0.5], &mut levels), None);
+        assert_eq!(ternary_group(&[0.0; 4], &mut levels), Some(0.0));
+        assert_eq!(ternary_group(&[0.5, 0.25, 0.0, 0.5], &mut levels), None);
+        let m = ternary_group(&[0.5, -0.502, 0.0, 0.5], &mut levels).unwrap();
+        assert!((m - 0.5007).abs() < 1e-3 && levels == [1, -1, 0, 1]);
         assert_eq!(ActQuant::new(true, true), ActQuant::Block);
         assert_eq!(ActQuant::Token.group(300), 300);
     }

@@ -15,10 +15,13 @@ use crate::nn::names::WEIGHT;
 use crate::nn::RopeScaling;
 use crate::quant::HalfMatrix;
 use crate::tensor::Tensor;
+use crate::tokenizer::{AnyTokenizer, HfBpeTokenizer};
 use crate::{bail, Result, TritError};
 
 /// File holding the model hyper-parameters.
 pub const CONFIG_FILE: &str = "config.json";
+pub const GENERATION_CONFIG_FILE: &str = "generation_config.json";
+pub const TOKENIZER_FILE: &str = "tokenizer.json";
 /// Prefix of decoder tensors in HuggingFace checkpoints.
 const MODEL_PREFIX: &str = "model.";
 
@@ -90,6 +93,31 @@ impl TensorSource for HfModel {
     fn half(&self, name: &str) -> Option<Result<HalfMatrix>> {
         let (shard, hf) = self.locate(name)?;
         shard.half(&hf)
+    }
+}
+
+impl HfModel {
+    /// The directory's `tokenizer.json`, if any, ending text at the model's
+    /// end-of-sequence token (`generation_config.json`, else `config.json`;
+    /// the first of a list).
+    pub fn tokenizer(&self) -> Result<Option<AnyTokenizer>> {
+        let path = self.dir.join(TOKENIZER_FILE);
+        if !path.exists() {
+            return Ok(None);
+        }
+        let tok = HfBpeTokenizer::from_tokenizer_json(&std::fs::read_to_string(&path)?)?;
+        let read = |file: &str| -> Option<Value> { serde_json::from_str(&std::fs::read_to_string(self.dir.join(file)).ok()?).ok() };
+        let eos = [GENERATION_CONFIG_FILE, CONFIG_FILE].iter().filter_map(|f| read(f)).find_map(|v| {
+            let e = &v["eos_token_id"];
+            e.as_u64().or_else(|| e.as_array()?.first()?.as_u64()).map(|id| id as u32)
+        });
+        Ok(Some(
+            match eos {
+                Some(id) => tok.with_eos(Some(id)),
+                None => tok,
+            }
+            .into(),
+        ))
     }
 }
 
