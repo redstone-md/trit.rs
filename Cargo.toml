@@ -2,7 +2,7 @@
 name = "trit"
 version = "0.2.0"
 edition = "2021"
-description = "Ternary deep learning framework and LLM engine: tensors with autograd, BitNet-style training, 3-bit packed inference"
+description = "Ternary deep learning framework and LLM engine: tensors with autograd, BitNet-style training, 2-bit packed inference"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/redstone-md/trit.rs.git"
 readme = "README.md"

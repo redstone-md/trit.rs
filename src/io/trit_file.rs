@@ -1,4 +1,4 @@
-//! `.trit` v2: a self-contained, memory-mapped inference file.
+//! `.trit` v3: a self-contained, memory-mapped inference file.
 //!
 //! ```text
 //! 0x00  4   magic "TRIT"
@@ -34,7 +34,10 @@ use crate::tokenizer::AnyTokenizer;
 use crate::{bail, Result, TritError};
 
 pub const MAGIC: &[u8; 4] = b"TRIT";
-pub const VERSION: u32 = 2;
+/// Version written by this build: v3 added the `ternary2` dtype and per-tensor CRC32.
+pub const VERSION: u32 = 3;
+/// Oldest version that can still be read (v2 files simply lack both additions).
+pub const MIN_VERSION: u32 = 2;
 const ALIGN: usize = 64;
 /// Offset of the header length (after magic and version).
 const LEN_AT: usize = 8;
@@ -79,8 +82,8 @@ impl TritFile {
             return Err(file.error("not a .trit file"));
         }
         let version = u32::from_le_bytes(map[MAGIC.len()..LEN_AT].try_into().expect("4 bytes"));
-        if version != VERSION {
-            return Err(file.error(format!("unsupported version {version} (expected {VERSION})")));
+        if !(MIN_VERSION..=VERSION).contains(&version) {
+            return Err(file.error(format!("unsupported version {version} (expected {MIN_VERSION}..={VERSION})")));
         }
         let header_range = file.length_prefixed(LEN_AT)?;
         let header: Header = serde_json::from_slice(&map[header_range.clone()])?;

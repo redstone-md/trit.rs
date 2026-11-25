@@ -615,13 +615,13 @@ LoRA FT                                                   HF Converter
 
 ---
 
-## Файл .trit — Спецификация формата (v2)
+## Файл .trit — Спецификация формата (v3; читаются также v2)
 
 ```
 Offset  Size    Field
 ─────────────────────────────────────────────
 0x00    4       Magic: "TRIT"
-0x04    4       Version: 2 (u32 LE)
+0x04    4       Version: 3 (u32 LE)
 0x08    8       Header length N (u64 LE)
 0x10    N       JSON header
 ...             zero padding до границы 64 байт
