@@ -7,7 +7,7 @@ use crate::memory::format_bytes;
 /// Every fallible operation in the crate returns this error.
 #[derive(Debug)]
 pub enum TritError {
-    /// A packed ternary byte failed popcount validation (bit rot or corruption).
+    /// A packed ternary byte holds an invalid code (bit rot or corruption).
     InvalidPackedWeight { byte_index: usize, byte_value: u8 },
     /// A file does not follow the expected binary/JSON layout.
     Format(String),
