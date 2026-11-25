@@ -21,6 +21,9 @@ pub enum DType {
     /// Ternary weights in the 2-bit planar compute packing (4 weights per byte,
     /// rows padded to 128-weight blocks).
     Ternary2,
+    /// Signed 8-bit codes with an `f16` scale per 32 values (`Q8Matrix`);
+    /// the scales are a `<name>.block_scales` companion tensor.
+    Q8,
 }
 
 impl DType {
@@ -30,7 +33,7 @@ impl DType {
             Self::F32 => "F32",
             Self::F16 => "F16",
             Self::BF16 => "BF16",
-            Self::Ternary3 | Self::Ternary2 => "U8",
+            Self::Ternary3 | Self::Ternary2 | Self::Q8 => "U8",
         }
     }
 
@@ -53,7 +56,7 @@ impl DType {
         match self {
             Self::F32 => Some(F32_BYTES),
             Self::F16 | Self::BF16 => Some(HALF_BYTES),
-            Self::Ternary3 | Self::Ternary2 => None,
+            Self::Ternary3 | Self::Ternary2 | Self::Q8 => None,
         }
     }
 
@@ -64,7 +67,7 @@ impl DType {
             Self::F32 => bytes.chunks_exact(F32_BYTES).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect(),
             Self::F16 => half(f16_to_f32),
             Self::BF16 => half(bf16_to_f32),
-            Self::Ternary3 | Self::Ternary2 => return Err(Self::not_float()),
+            Self::Ternary3 | Self::Ternary2 | Self::Q8 => return Err(Self::not_float()),
         })
     }
 
@@ -75,12 +78,12 @@ impl DType {
             Self::F32 => values.iter().flat_map(|v| v.to_le_bytes()).collect(),
             Self::F16 => half(f32_to_f16),
             Self::BF16 => half(f32_to_bf16),
-            Self::Ternary3 | Self::Ternary2 => return Err(Self::not_float()),
+            Self::Ternary3 | Self::Ternary2 | Self::Q8 => return Err(Self::not_float()),
         })
     }
 
     fn not_float() -> TritError {
-        TritError::format("ternary data is not a float type")
+        TritError::format("packed (ternary or q8) data is not a float type")
     }
 }
 
@@ -145,6 +148,7 @@ impl std::fmt::Display for DType {
             Self::BF16 => "bf16",
             Self::Ternary3 => "ternary3",
             Self::Ternary2 => "ternary2",
+            Self::Q8 => "q8",
         })
     }
 }
@@ -159,6 +163,7 @@ impl std::str::FromStr for DType {
             "bf16" | "bfloat16" => Ok(Self::BF16),
             "ternary3" | "t3" => Ok(Self::Ternary3),
             "ternary" | "ternary2" | "t2" => Ok(Self::Ternary2),
+            "q8" | "q8_0" | "int8" => Ok(Self::Q8),
             other => Err(TritError::config(format!("unknown dtype '{other}'"))),
         }
     }

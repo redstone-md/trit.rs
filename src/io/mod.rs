@@ -20,7 +20,7 @@ pub use trit_file::{export_trit, ExportOptions, ExportSummary, TritFile, BLOCK_S
 use crate::models::{Transformer, TransformerConfig};
 use crate::nn::names::WEIGHT;
 use crate::nn::{join_path, Init, LoraConfig, Matrix, ParamBuilder, Projection, ProjectionKind, ProjectionSpec};
-use crate::quant::{HalfMatrix, PackedTernary, TernaryLayout};
+use crate::quant::{HalfMatrix, PackedTernary, Q8Matrix, TernaryLayout};
 use crate::tensor::Tensor;
 use crate::tokenizer::AnyTokenizer;
 use crate::{bail, Result, TritError};
@@ -40,6 +40,11 @@ pub trait TensorSource {
 
     /// Packed ternary weights, if present in that form.
     fn packed(&self, _name: &str) -> Option<Result<PackedTernary>> {
+        None
+    }
+
+    /// A 2-D 8-bit matrix, if stored that way.
+    fn q8(&self, _name: &str) -> Option<Result<Q8Matrix>> {
         None
     }
 }
@@ -130,6 +135,11 @@ impl ParamBuilder for SourceBuilder<'_> {
         if !self.trainable {
             if let Some(p) = self.packed_source(path, shape)? {
                 return Ok(Matrix::Packed(Arc::new(p.into_layout(TernaryLayout::COMPUTE))));
+            }
+            if let Some(q) = self.source.q8(path) {
+                let q = q?;
+                check_shape(path, q.shape(), shape)?;
+                return Ok(Matrix::Q8(Arc::new(q)));
             }
             if let Some(h) = self.source.half(path) {
                 let h = h?;

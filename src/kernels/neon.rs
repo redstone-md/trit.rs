@@ -168,3 +168,27 @@ pub unsafe fn half_axpy(a: f32, w: &[u8], y: &mut [f32], bf16: bool) -> usize {
     }
     n
 }
+
+/// `Σ x[i] · w[i]` for int8 `codes` with an `f16` scale per 32 values (Q8 rows).
+#[target_feature(enable = "neon")]
+pub unsafe fn q8_dot(x: &[f32], codes: &[i8], scales: &[u8]) -> f32 {
+    use crate::dtype::Half;
+    use crate::quant::Q8_BLOCK;
+    let full = x.len() / Q8_BLOCK;
+    let mut total = vdupq_n_f32(0.0);
+    for b in 0..full {
+        let (xb, cb) = (x.as_ptr().add(b * Q8_BLOCK), codes.as_ptr().add(b * Q8_BLOCK));
+        let mut acc = vdupq_n_f32(0.0);
+        for half in 0..2 {
+            let c = vld1q_s8(cb.add(16 * half));
+            let (lo, hi) = (vmovl_s8(vget_low_s8(c)), vmovl_high_s8(c));
+            for (k, w) in
+                [vmovl_s16(vget_low_s16(lo)), vmovl_high_s16(lo), vmovl_s16(vget_low_s16(hi)), vmovl_high_s16(hi)].into_iter().enumerate()
+            {
+                acc = vfmaq_f32(acc, vld1q_f32(xb.add(16 * half + 4 * k)), vcvtq_f32_s32(w));
+            }
+        }
+        total = vfmaq_n_f32(total, acc, Half::F16.get(scales, b));
+    }
+    vaddvq_f32(total) + crate::kernels::q8::tail(x, codes, scales, full * Q8_BLOCK)
+}

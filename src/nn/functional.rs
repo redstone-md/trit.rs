@@ -11,8 +11,8 @@ use rayon::prelude::*;
 use crate::kernels::attention::{self, AttentionShape};
 use crate::kernels::softmax::log_sum_exp;
 use crate::kernels::vector::{add_assign, sum_rows_into};
-use crate::kernels::{gemm, half, ternary};
-use crate::quant::{fake_quantize_absmean, fake_quantize_row_i8, ActQuant, HalfMatrix, PackedTernary};
+use crate::kernels::{gemm, half, q8, ternary};
+use crate::quant::{fake_quantize_absmean, fake_quantize_row_i8, ActQuant, HalfMatrix, PackedTernary, Q8Matrix};
 use crate::rng;
 use crate::tensor::{will_record, Backward, Ctx, PassThrough, Shape, Tensor};
 
@@ -117,6 +117,19 @@ impl FrozenWeight for HalfMatrix {
     }
 }
 
+impl FrozenWeight for Q8Matrix {
+    const BACKWARD: &'static str = "Q8LinearBackward";
+    fn out_features(&self) -> usize {
+        self.rows()
+    }
+    fn in_features(&self) -> usize {
+        self.cols()
+    }
+    fn input_grad(&self, dy: &[f32], tokens: usize, dx: &mut [f32]) {
+        q8::matmul_transposed(dy, tokens, self, dx);
+    }
+}
+
 struct FrozenLinearBackward<W> {
     weight: Arc<W>,
     tokens: usize,
@@ -178,6 +191,18 @@ pub fn packed_linear_many(x: &Tensor, weights: &[&Arc<PackedTernary>], act: ActQ
 /// Linear map with frozen 16-bit weights (`x · Wᵀ`).
 pub fn half_linear(x: &Tensor, weight: &Arc<HalfMatrix>) -> Tensor {
     frozen_linear(x, weight, |xd, tokens, y| half::matmul(xd, tokens, weight, y))
+}
+
+/// Linear map with frozen 8-bit weights (`x · Wᵀ`).
+pub fn q8_linear(x: &Tensor, weight: &Arc<Q8Matrix>) -> Tensor {
+    frozen_linear(x, weight, |xd, tokens, y| q8::matmul(xd, tokens, weight, y))
+}
+
+/// Look up rows of a frozen 8-bit table (no gradient).
+pub fn q8_embedding(weight: &Q8Matrix, ids: &[u32], dims: &[usize]) -> Tensor {
+    let (vocab, h) = weight.shape();
+    let (out, shape) = gather_rows(ids, dims, vocab, h, |id, row| weight.row_f32(id, row));
+    Tensor::from_vec(out, shape)
 }
 
 /// Look up rows of a frozen 16-bit table (no gradient).

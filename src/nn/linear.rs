@@ -5,7 +5,7 @@ use std::sync::Arc;
 use super::functional as F;
 use super::names::{BIAS, WEIGHT};
 use super::{Buffer, Forward, Init, Module, Param, Projection};
-use crate::quant::{ActQuant, HalfMatrix, PackedTernary, TernaryLayout};
+use crate::quant::{ActQuant, HalfMatrix, PackedTernary, Q8Matrix, TernaryLayout};
 use crate::tensor::Tensor;
 use crate::Result;
 
@@ -156,36 +156,66 @@ impl Forward for PackedBitLinear {
     }
 }
 
-/// Frozen dense linear layer with 16-bit weights used straight from storage.
-pub struct HalfLinear {
-    weight: Arc<HalfMatrix>,
+/// A frozen dense matrix type that can act as a projection.
+pub trait DenseWeight: F::FrozenWeight {
+    /// `x · Wᵀ`.
+    fn linear(x: &Tensor, weight: &Arc<Self>) -> Tensor;
+    fn buffer(weight: &Arc<Self>) -> Buffer;
 }
 
-impl HalfLinear {
-    pub fn new(weight: Arc<HalfMatrix>) -> Self {
+impl DenseWeight for HalfMatrix {
+    fn linear(x: &Tensor, weight: &Arc<Self>) -> Tensor {
+        F::half_linear(x, weight)
+    }
+    fn buffer(weight: &Arc<Self>) -> Buffer {
+        Buffer::Half(weight.clone())
+    }
+}
+
+impl DenseWeight for Q8Matrix {
+    fn linear(x: &Tensor, weight: &Arc<Self>) -> Tensor {
+        F::q8_linear(x, weight)
+    }
+    fn buffer(weight: &Arc<Self>) -> Buffer {
+        Buffer::Q8(weight.clone())
+    }
+}
+
+/// Frozen dense linear layer whose weights are used straight from storage.
+pub struct FrozenLinear<W> {
+    weight: Arc<W>,
+}
+
+/// Frozen linear layer with 16-bit weights.
+pub type HalfLinear = FrozenLinear<HalfMatrix>;
+/// Frozen linear layer with 8-bit weights.
+pub type Q8Linear = FrozenLinear<Q8Matrix>;
+
+impl<W> FrozenLinear<W> {
+    pub fn new(weight: Arc<W>) -> Self {
         Self { weight }
     }
 }
 
-impl Module for HalfLinear {
+impl<W: DenseWeight> Module for FrozenLinear<W> {
     fn own_buffers(&self) -> Vec<(String, Buffer)> {
-        vec![(WEIGHT.into(), Buffer::Half(self.weight.clone()))]
+        vec![(WEIGHT.into(), W::buffer(&self.weight))]
     }
 }
 
-impl Forward for HalfLinear {
+impl<W: DenseWeight> Forward for FrozenLinear<W> {
     fn forward(&self, x: &Tensor) -> Tensor {
-        F::half_linear(x, &self.weight)
+        W::linear(x, &self.weight)
     }
 }
 
-impl Projection for HalfLinear {
+impl<W: DenseWeight> Projection for FrozenLinear<W> {
     fn in_features(&self) -> usize {
-        self.weight.cols()
+        self.weight.in_features()
     }
 
     fn out_features(&self) -> usize {
-        self.weight.rows()
+        self.weight.out_features()
     }
 }
 

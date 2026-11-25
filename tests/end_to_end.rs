@@ -123,7 +123,7 @@ fn archival_and_compute_layouts_load_identically() {
     // Loaded weights always use the compute layout.
     assert!(archival.named_buffers().iter().all(|(_, b)| match b {
         trit::nn::Buffer::Packed(p) => p.layout() == TernaryLayout::COMPUTE,
-        trit::nn::Buffer::Half(_) => true,
+        _ => true,
     }));
 }
 
@@ -279,6 +279,36 @@ fn moe_export_matches_latent_model() {
     let packed = load_model(&path, &LoadOptions::default()).unwrap().model;
     assert_eq!(packed.named_buffers().len(), 2 * (4 + 8 * 3));
     assert_same_logits(&packed, &latent, 1e-3);
+}
+
+/// An 8-bit embedding table and output head stay close to the 16-bit ones and
+/// survive a round trip through `.trit`.
+#[test]
+fn q8_head_export() {
+    let dir = TempDir::new("q8");
+    manual_seed(31);
+    let mut cfg = tiny_config(40);
+    cfg.tie_embeddings = false;
+    let model = Transformer::new(cfg).unwrap();
+    let f16 = dir.file("f16.trit");
+    export_trit(&f16, &model, None, &ExportOptions::default()).unwrap();
+    let q8 = dir.file("q8.trit");
+    export_trit(&q8, &model, None, &ExportOptions { head_dtype: Some(DType::Q8), ..Default::default() }).unwrap();
+    let (a, b) = (load_model(&f16, &LoadOptions::default()).unwrap().model, load_model(&q8, &LoadOptions::default()).unwrap().model);
+    let kinds: Vec<&str> = b
+        .named_buffers()
+        .iter()
+        .filter_map(|(n, b)| matches!(b, trit::nn::Buffer::Q8(_)).then_some(n.as_str()))
+        .collect::<Vec<_>>()
+        .into_iter()
+        .map(|_| "q8")
+        .collect();
+    assert_eq!(kinds.len(), 2, "embedding and lm_head are 8-bit");
+    assert_same_logits(&a, &b, 0.05);
+    // Re-exporting keeps the 8-bit tensors as they are.
+    let again = dir.file("again.trit");
+    export_trit(&again, &b, None, &ExportOptions::default()).unwrap();
+    assert_same_logits(&load_model(&again, &LoadOptions::default()).unwrap().model, &b, 0.0);
 }
 
 #[test]
