@@ -19,13 +19,14 @@ use std::sync::OnceLock;
 use rayon::prelude::*;
 
 use super::par::{for_each_output, PAR_ELEMS};
-use super::vector::{axpy_with, dot_with};
+use super::vector::{axpy_with, dot};
 use crate::quant::{quantize_row_i8, PackedTernary, TernaryLayout, PLANAR_BLOCK, PLANAR_BLOCK_BYTES};
 
-/// Which implementation the integer dot product dispatches to.
+/// Which implementation the ternary dot products dispatch to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Isa {
     Scalar,
+    /// AVX2 with FMA (every AVX2 CPU since Haswell / Zen).
     #[cfg(target_arch = "x86_64")]
     Avx2,
 }
@@ -35,7 +36,7 @@ pub fn isa() -> Isa {
     static ISA: OnceLock<Isa> = OnceLock::new();
     *ISA.get_or_init(|| {
         #[cfg(target_arch = "x86_64")]
-        if std::arch::is_x86_feature_detected!("avx2") {
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
             return Isa::Avx2;
         }
         Isa::Scalar
@@ -155,16 +156,86 @@ fn for_each_row(w: &PackedTernary, tokens: usize, y: &mut [f32], f: impl Fn(&[i8
     );
 }
 
+/// `Σ_i x[i] · W[i]` for `f32` activations `x` (exactly the row's `cols`
+/// values, not padded) and one `Planar2` row.
+#[inline]
+pub fn dot_planar2_f32(x: &[f32], row: &[u8]) -> f32 {
+    match isa() {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: AVX2 and FMA support was verified at runtime by `isa()`.
+        Isa::Avx2 => unsafe { dot_planar2_f32_avx2(x, row) },
+        Isa::Scalar => dot_planar2_f32_scalar(x, row),
+    }
+}
+
+pub fn dot_planar2_f32_scalar(x: &[f32], row: &[u8]) -> f32 {
+    planar2_f32_tail(x, row, 0)
+}
+
+/// Scalar `Σ x[i] · W[i]` over columns `from..x.len()` (`from` block-aligned).
+fn planar2_f32_tail(x: &[f32], row: &[u8], from: usize) -> f32 {
+    (from..x.len())
+        .map(|col| {
+            let (byte, shift) = TernaryLayout::Planar2.locate(col);
+            x[col] * (((row[byte] >> shift) & 0b11) as f32 - 1.0)
+        })
+        .sum()
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_planar2_f32_avx2(x: &[f32], row: &[u8]) -> f32 {
+    use std::arch::x86_64::*;
+    let blocks = x.len() / PLANAR_BLOCK;
+    assert!(row.len() >= blocks * PLANAR_BLOCK_BYTES, "row shorter than its activations");
+    let mask = _mm256_set1_epi32(0b11);
+    // Σ x · code and Σ x: the weight is `code - 1`.
+    let (mut acc, mut sum) = ([_mm256_setzero_ps(); 4], _mm256_setzero_ps());
+    for blk in 0..blocks {
+        let (bytes, xb) = (row.as_ptr().add(blk * PLANAR_BLOCK_BYTES), x.as_ptr().add(blk * PLANAR_BLOCK));
+        for group in 0..PLANAR_BLOCK_BYTES / 8 {
+            let codes = _mm256_cvtepu8_epi32(_mm_loadl_epi64(bytes.add(8 * group) as *const __m128i));
+            // Bits 2k..2k+1 of byte j hold weight j + 32k.
+            for (k, a) in acc.iter_mut().enumerate() {
+                let c = _mm256_cvtepi32_ps(_mm256_and_si256(_mm256_srlv_epi32(codes, _mm256_set1_epi32(2 * k as i32)), mask));
+                let xv = _mm256_loadu_ps(xb.add(k * PLANAR_BLOCK_BYTES + 8 * group));
+                *a = _mm256_fmadd_ps(xv, c, *a);
+                sum = _mm256_add_ps(sum, xv);
+            }
+        }
+    }
+    let total = _mm256_sub_ps(_mm256_add_ps(_mm256_add_ps(acc[0], acc[1]), _mm256_add_ps(acc[2], acc[3])), sum);
+    let s = _mm_add_ps(_mm256_castps256_ps128(total), _mm256_extractf128_ps(total, 1));
+    let s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+    let s = _mm_add_ss(s, _mm_shuffle_ps::<1>(s, s));
+    _mm_cvtss_f32(s) + planar2_f32_tail(x, row, blocks * PLANAR_BLOCK)
+}
+
 /// `y[t, j] = scale · Σ_i x[t, i] · W[j, i]` with `f32` activations.
+///
+/// A single token reads each `Planar2` row straight from its 2-bit codes;
+/// larger batches decode each row once to `f32` and reuse it for every token.
 pub fn matmul_f32(x: &[f32], tokens: usize, w: &PackedTernary, y: &mut [f32]) {
     let inp = w.cols();
     assert_eq!(x.len(), tokens * inp, "input buffer has wrong size");
     let scale = w.scale();
-    for_each_row(w, tokens, y, |row, col| {
-        for (t, dst) in col.iter_mut().enumerate() {
-            *dst = scale * dot_with(&x[t * inp..(t + 1) * inp], row);
-        }
-    });
+    if tokens == 1 && w.layout() == TernaryLayout::Planar2 {
+        return for_each_output(w.rows(), inp, 1, y, || (), |_, j, col| col[0] = scale * dot_planar2_f32(x, w.row(j)));
+    }
+    for_each_output(
+        w.rows(),
+        inp,
+        tokens,
+        y,
+        || (vec![0i8; inp], vec![0.0f32; inp]),
+        |(levels, row), j, col| {
+            w.decode_row(j, levels);
+            row.iter_mut().zip(levels.iter()).for_each(|(r, &l)| *r = l as f32);
+            for (t, dst) in col.iter_mut().enumerate() {
+                *dst = scale * dot(&x[t * inp..(t + 1) * inp], row);
+            }
+        },
+    );
 }
 
 /// Activations quantised to int8: one scale and one level sum per token row.
@@ -348,12 +419,27 @@ mod tests {
 
     #[test]
     fn f32_kernel_matches_reference() {
-        for &(tokens, out, inp) in &[(1, 5, 7), (3, 17, 33), (9, 64, 128)] {
-            let w = random_matrix(out, inp, 5);
-            let x = randn_vec(tokens * inp, 6);
-            let mut y = vec![0.0; tokens * out];
-            matmul_f32(&x, tokens, &w, &mut y);
-            assert_close(&y, &reference(&x, tokens, &w), 1e-4);
+        for &(tokens, out, inp) in &[(1, 5, 7), (1, 9, 300), (3, 17, 33), (9, 64, 128)] {
+            for layout in [TernaryLayout::Planar2, TernaryLayout::OneHot3] {
+                let w = random_matrix(out, inp, 5).to_layout(layout);
+                let x = randn_vec(tokens * inp, 6);
+                let mut y = vec![0.0; tokens * out];
+                matmul_f32(&x, tokens, &w, &mut y);
+                assert_close(&y, &reference(&x, tokens, &w), 1e-4);
+            }
+        }
+    }
+
+    #[test]
+    fn planar_f32_dot_matches_scalar_and_decoded() {
+        for cols in [1, 100, 128, 256, 300] {
+            let w = random_matrix(2, cols, 41);
+            let x = randn_vec(cols, 42);
+            let mut row = vec![0i8; cols];
+            w.decode_row(1, &mut row);
+            let want: f32 = x.iter().zip(&row).map(|(&a, &b)| a * b as f32).sum();
+            assert!((dot_planar2_f32(&x, w.row(1)) - want).abs() < 1e-4, "cols {cols}");
+            assert!((dot_planar2_f32_scalar(&x, w.row(1)) - want).abs() < 1e-4, "cols {cols}");
         }
     }
 
