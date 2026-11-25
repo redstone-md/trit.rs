@@ -87,6 +87,7 @@ pub fn matmul(x: &[f32], tokens: usize, w: &HalfMatrix, y: &mut [f32]) {
     assert_eq!(x.len(), tokens * inp, "input buffer has wrong size");
     for_each_output(
         w.rows(),
+        w.cols(),
         tokens,
         y,
         || (),

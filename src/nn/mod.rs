@@ -250,6 +250,24 @@ pub trait Forward: Module {
 pub trait Projection: Forward {
     fn in_features(&self) -> usize;
     fn out_features(&self) -> usize;
+
+    /// Packed weights when this is exactly an int8-activation packed ternary
+    /// map, which lets [`project_all`] fuse it with its siblings.
+    fn packed_int8(&self) -> Option<&Arc<PackedTernary>> {
+        None
+    }
+}
+
+/// Apply projections that share the input `x`. When all of them are packed
+/// int8 maps, the activations are quantised once and evaluated in one kernel
+/// pass; otherwise each projection runs on its own.
+pub fn project_all<const N: usize>(x: &Tensor, projections: [&dyn Projection; N]) -> [Tensor; N] {
+    let packed: Option<Vec<&Arc<PackedTernary>>> = projections.iter().map(|p| p.packed_int8()).collect();
+    let outputs = match packed {
+        Some(weights) if N > 1 => functional::packed_linear_many(x, &weights),
+        _ => projections.iter().map(|p| p.forward(x)).collect(),
+    };
+    outputs.try_into().unwrap_or_else(|_| unreachable!("one output per projection"))
 }
 
 impl<T: Module + ?Sized> Module for Box<T> {

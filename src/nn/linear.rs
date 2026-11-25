@@ -118,7 +118,8 @@ impl Projection for BitLinear {
 }
 
 /// Frozen ternary linear layer backed by packed weights in the compute layout
-/// ([`TernaryLayout::COMPUTE`](crate::quant::TernaryLayout), possibly memory-mapped). Used for inference and as the base of LoRA fine-tuning.
+/// ([`TernaryLayout::COMPUTE`](crate::quant::TernaryLayout), possibly
+/// memory-mapped). Used for inference and as the base of LoRA fine-tuning.
 pub struct PackedBitLinear {
     weight: Arc<PackedTernary>,
     quantize_activations: bool,
@@ -188,6 +189,10 @@ impl Projection for PackedBitLinear {
 
     fn out_features(&self) -> usize {
         self.weight.rows()
+    }
+
+    fn packed_int8(&self) -> Option<&Arc<PackedTernary>> {
+        self.quantize_activations.then_some(&self.weight)
     }
 }
 
