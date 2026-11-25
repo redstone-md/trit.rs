@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::dtype::F32_BYTES;
 use crate::nn::{LoraConfig, ProjectionKind};
-use crate::quant::PackedTernary;
+use crate::quant::TernaryLayout;
 use crate::{bail, Result};
 
 // serde needs functions for field defaults; they all read `TransformerConfig::DEFAULTS`.
@@ -206,11 +206,11 @@ impl TransformerConfig {
         (2 * self.num_layers * batch * seq * self.kv_dim() * F32_BYTES) as u64
     }
 
-    /// Bytes of packed inference weights: ternary projections in the 3-bit
-    /// packing, everything else at `dense_bytes` per element.
+    /// Bytes of packed inference weights: ternary projections in the compute
+    /// layout, everything else at `dense_bytes` per element.
     pub fn packed_bytes(&self, dense_bytes: usize) -> u64 {
         let ternary = if self.projection == ProjectionKind::Ternary {
-            self.num_layers * self.projection_shapes().iter().map(|&(r, c)| PackedTernary::packed_len(r, c)).sum::<usize>()
+            self.num_layers * self.projection_shapes().iter().map(|&(r, c)| TernaryLayout::COMPUTE.packed_len(r, c)).sum::<usize>()
         } else {
             0
         };

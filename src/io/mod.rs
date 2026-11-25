@@ -19,7 +19,7 @@ pub use trit_file::{export_trit, ExportOptions, ExportSummary, TritFile};
 use crate::models::{Transformer, TransformerConfig};
 use crate::nn::names::WEIGHT;
 use crate::nn::{join_path, Init, LoraConfig, ParamBuilder, Projection, ProjectionKind, ProjectionSpec};
-use crate::quant::PackedTernary;
+use crate::quant::{PackedTernary, TernaryLayout};
 use crate::tensor::Tensor;
 use crate::tokenizer::AnyTokenizer;
 use crate::{bail, Result, TritError};
@@ -110,7 +110,7 @@ impl ParamBuilder for SourceBuilder<'_> {
         }
         let weight = self.tensor(&name, &[rows, cols], spec.init)?;
         Ok(match (spec.kind, self.ternary_mode) {
-            (ProjectionKind::Ternary, TernaryMode::Pack) => spec.packed(PackedTernary::from_weight(&weight)?),
+            (ProjectionKind::Ternary, TernaryMode::Pack) => spec.packed(PackedTernary::from_weight(&weight, TernaryLayout::COMPUTE)?),
             _ => spec.latent(weight),
         })
     }

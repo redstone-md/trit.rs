@@ -9,26 +9,29 @@
 //! data      tensor payloads, each 64-byte aligned
 //! ```
 //!
-//! Ternary tensors are stored in the 3-bit popcount-validated packing and are
-//! used straight from the mapping (zero copy); every packed byte is validated
-//! on open. Dense tensors are stored as `f32`, `f16` or `bf16`.
+//! Ternary tensors are stored either in the 2-bit compute layout (`ternary2`,
+//! used straight from the mapping, zero copy) or in the 3-bit popcount-validated
+//! archival layout (`ternary3`, repacked to 2 bits on load). Every payload
+//! carries a CRC-32 and every packed byte is validated on open. Dense tensors
+//! are stored as `f32`, `f16` or `bf16`.
 
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use super::TensorSource;
 use crate::dtype::DType;
 use crate::models::{Transformer, TransformerConfig};
 use crate::nn::{Buffer, Module, ParamKind};
-use crate::quant::PackedTernary;
-use crate::storage::{write_atomic, ByteStorage, MappedFile};
+use crate::quant::{PackedTernary, TernaryLayout};
+use crate::storage::{crc32, write_atomic, ByteStorage, MappedFile};
 use crate::tensor::Tensor;
 use crate::tokenizer::AnyTokenizer;
-use crate::{bail, Result};
+use crate::{bail, Result, TritError};
 
 pub const MAGIC: &[u8; 4] = b"TRIT";
 pub const VERSION: u32 = 2;
@@ -46,6 +49,9 @@ pub struct TensorRecord {
     /// Absmean scale of ternary tensors.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scale: Option<f32>,
+    /// CRC-32 of the payload, verified on open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crc32: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -85,11 +91,19 @@ impl TritFile {
             }
         }
         let trit = Self { file, header, data_start };
-        for name in trit.header.tensors.keys() {
-            if let Some(p) = trit.packed(name) {
-                p.map_err(|e| trit.file.error(format!("tensor '{name}': {e}")))?;
+        trit.header.tensors.par_iter().try_for_each(|(name, r)| {
+            let fail = |e: String| trit.file.error(format!("tensor '{name}': {e}"));
+            if let Some(expected) = r.crc32 {
+                let actual = crc32(&trit.storage(r));
+                if actual != expected {
+                    return Err(fail(format!("checksum mismatch (stored {expected:08x}, computed {actual:08x})")));
+                }
             }
-        }
+            match trit.packed(name) {
+                Some(Err(e)) => Err(fail(e.to_string())),
+                _ => Ok(()),
+            }
+        })?;
         Ok(trit)
     }
 
@@ -140,17 +154,15 @@ impl TensorSource for TritFile {
 
     fn dense(&self, name: &str) -> Option<Result<Tensor>> {
         let r = self.header.tensors.get(name)?;
-        (r.dtype != DType::Ternary3).then(|| Tensor::try_from_vec(r.dtype.decode_f32(&self.storage(r))?, r.shape.clone()))
+        (!r.dtype.is_ternary()).then(|| Tensor::try_from_vec(r.dtype.decode_f32(&self.storage(r))?, r.shape.clone()))
     }
 
     fn packed(&self, name: &str) -> Option<Result<PackedTernary>> {
         let r = self.header.tensors.get(name)?;
-        (r.dtype == DType::Ternary3).then(|| {
-            let (rows, cols) = match r.shape[..] {
-                [rows, cols] => (rows, cols),
-                _ => bail!(Shape, "ternary tensor '{name}' must be 2-D"),
-            };
-            PackedTernary::from_storage(self.storage(r), rows, cols, r.scale.unwrap_or(1.0))
+        let layout = TernaryLayout::from_dtype(r.dtype)?;
+        Some(match r.shape[..] {
+            [rows, cols] => PackedTernary::from_storage(self.storage(r), rows, cols, r.scale.unwrap_or(1.0), layout),
+            _ => Err(TritError::shape(format!("ternary tensor '{name}' must be 2-D"))),
         })
     }
 }
@@ -160,6 +172,8 @@ impl TensorSource for TritFile {
 pub struct ExportOptions {
     /// Storage type of dense tensors (embeddings, norms, adapters).
     pub dense_dtype: DType,
+    /// Bit layout of ternary tensors.
+    pub ternary_layout: TernaryLayout,
     pub metadata: BTreeMap<String, String>,
 }
 
@@ -170,7 +184,7 @@ impl ExportOptions {
 
 impl Default for ExportOptions {
     fn default() -> Self {
-        Self { dense_dtype: Self::DEFAULT_DENSE_DTYPE, metadata: BTreeMap::new() }
+        Self { dense_dtype: Self::DEFAULT_DENSE_DTYPE, ternary_layout: TernaryLayout::COMPUTE, metadata: BTreeMap::new() }
     }
 }
 
@@ -193,12 +207,12 @@ struct Payload {
 
 impl Payload {
     fn new(name: String, dtype: DType, shape: Vec<usize>, scale: Option<f32>, bytes: ByteStorage) -> Self {
-        let record = TensorRecord { dtype, shape, offset: 0, nbytes: bytes.len() as u64, scale };
+        let record = TensorRecord { dtype, shape, offset: 0, nbytes: bytes.len() as u64, scale, crc32: Some(crc32(&bytes)) };
         Self { name, record, bytes }
     }
 
     fn packed(name: String, p: &PackedTernary) -> Self {
-        Self::new(name, DType::Ternary3, vec![p.rows(), p.cols()], Some(p.scale()), p.storage().clone())
+        Self::new(name, p.layout().dtype(), vec![p.rows(), p.cols()], Some(p.scale()), p.storage().clone())
     }
 }
 
@@ -210,7 +224,7 @@ pub fn export_trit(
     tokenizer: Option<&AnyTokenizer>,
     opts: &ExportOptions,
 ) -> Result<ExportSummary> {
-    if opts.dense_dtype == DType::Ternary3 {
+    if opts.dense_dtype.is_ternary() {
         bail!(Config, "dense tensors cannot be stored as ternary");
     }
     let mut summary = ExportSummary::default();
@@ -221,7 +235,7 @@ pub fn export_trit(
             ParamKind::Ternary => {
                 summary.ternary_tensors += 1;
                 summary.ternary_params += t.numel();
-                Payload::packed(p.name, &PackedTernary::from_weight(t)?)
+                Payload::packed(p.name, &PackedTernary::from_weight(t, opts.ternary_layout)?)
             }
             ParamKind::Dense => {
                 summary.dense_tensors += 1;
@@ -234,7 +248,7 @@ pub fn export_trit(
     for (name, Buffer::Packed(packed)) in model.named_buffers() {
         summary.ternary_tensors += 1;
         summary.ternary_params += packed.numel();
-        payloads.push(Payload::packed(name, &packed));
+        payloads.push(Payload::packed(name, &packed.to_layout(opts.ternary_layout)));
     }
 
     let mut tensors = BTreeMap::new();

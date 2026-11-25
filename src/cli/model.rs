@@ -9,8 +9,9 @@ use trit::dtype::DType;
 use trit::io::{export_trit, load_model, Checkpoint, ExportOptions, HfModel, LoadOptions, ModelFormat, TritFile};
 use trit::memory::format_bytes;
 use trit::nn::Module;
+use trit::quant::TernaryLayout;
 use trit::tokenizer::{AnyTokenizer, Tokenizer};
-use trit::{bail, Result};
+use trit::{bail, Result, TritError};
 
 #[derive(Args)]
 pub struct ConvertArgs {
@@ -25,6 +26,10 @@ pub struct ConvertArgs {
     /// Storage type of dense tensors in `.trit` output: f16, bf16 or f32.
     #[arg(long, default_value_t = ExportOptions::DEFAULT_DENSE_DTYPE)]
     pub dense_dtype: DType,
+    /// Packing of ternary tensors: ternary2 (2 bits, compute layout, CRC-checked)
+    /// or ternary3 (3-bit one-hot archival layout with per-bit error detection).
+    #[arg(long, default_value_t = TernaryLayout::COMPUTE.dtype())]
+    pub ternary_dtype: DType,
 }
 
 pub fn convert(a: ConvertArgs) -> Result<()> {
@@ -33,7 +38,9 @@ pub fn convert(a: ConvertArgs) -> Result<()> {
     let (loaded, tokenizer) = load_with_tokenizer(&a.input, a.tokenizer.as_deref(), &opts)?;
     println!("loaded {:?} model: {}", loaded.format, describe(&loaded.model));
     if to_trit {
-        let mut opts = ExportOptions { dense_dtype: a.dense_dtype, ..Default::default() };
+        let ternary_layout = TernaryLayout::from_dtype(a.ternary_dtype)
+            .ok_or_else(|| TritError::config(format!("--ternary-dtype must be ternary2 or ternary3, got {}", a.ternary_dtype)))?;
+        let mut opts = ExportOptions { dense_dtype: a.dense_dtype, ternary_layout, ..Default::default() };
         opts.metadata.insert("source".into(), a.input.display().to_string());
         let s = export_trit(&a.output, &loaded.model, tokenizer.as_ref(), &opts)?;
         println!(
