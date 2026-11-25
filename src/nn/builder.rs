@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use super::names::WEIGHT;
 use super::{join_path, BitLinear, HalfLinear, Linear, PackedBitLinear, Projection};
-use crate::quant::{HalfMatrix, PackedTernary};
+use crate::quant::{ActQuant, HalfMatrix, PackedTernary};
 use crate::tensor::Tensor;
 use crate::Result;
 
@@ -68,7 +68,7 @@ pub struct ProjectionSpec {
     pub in_features: usize,
     pub out_features: usize,
     pub kind: ProjectionKind,
-    pub quantize_activations: bool,
+    pub act_quant: ActQuant,
     pub init: Init,
 }
 
@@ -81,7 +81,7 @@ impl ProjectionSpec {
     /// Layer around latent (or dense) weights of this spec's kind.
     pub fn latent(&self, weight: Tensor) -> Box<dyn Projection> {
         match self.kind {
-            ProjectionKind::Ternary => Box::new(BitLinear::from_weight(weight, self.quantize_activations)),
+            ProjectionKind::Ternary => Box::new(BitLinear::from_weight(weight, self.act_quant)),
             ProjectionKind::Dense => Box::new(Linear::from_parts(weight, None)),
         }
     }
@@ -91,20 +91,23 @@ impl ProjectionSpec {
         match weight {
             Matrix::Tensor(t) => self.latent(t),
             Matrix::Half(h) => Box::new(HalfLinear::new(h)),
+            Matrix::Packed(p) => Box::new(PackedBitLinear::from_shared(p, self.act_quant)),
         }
     }
 
     /// Layer around frozen packed ternary weights.
     pub fn packed(&self, weight: PackedTernary) -> Box<dyn Projection> {
-        Box::new(PackedBitLinear::new(weight, self.quantize_activations))
+        Box::new(PackedBitLinear::new(weight, self.act_quant))
     }
 }
 
-/// A dense weight matrix: a regular tensor, or frozen 16-bit storage.
+/// A weight matrix: a regular tensor, frozen 16-bit storage, or frozen
+/// packed ternary weights (sources that are ternary in groups, e.g. Bonsai).
 #[derive(Clone)]
 pub enum Matrix {
     Tensor(Tensor),
     Half(Arc<HalfMatrix>),
+    Packed(Arc<PackedTernary>),
 }
 
 /// Source of parameters while a model is being constructed.

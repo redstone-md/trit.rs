@@ -5,11 +5,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use super::functional as F;
 use super::names::WEIGHT;
 use super::{Buffer, Forward, Init, Matrix, Module, Param};
+use crate::quant::ActQuant;
 use crate::tensor::Tensor;
 
 /// Token embedding table `[vocab, hidden]` (`torch.nn.Embedding`).
 pub struct Embedding {
     table: Matrix,
+    /// Input quantisation when a packed table is used as the output projection.
+    act: ActQuant,
 }
 
 impl Embedding {
@@ -19,22 +22,28 @@ impl Embedding {
 
     pub fn from_weight(weight: Tensor) -> Self {
         assert_eq!(weight.ndim(), 2, "embedding weight must be [vocab, hidden]");
-        Self { table: Matrix::Tensor(weight) }
+        Self { table: Matrix::Tensor(weight), act: ActQuant::None }
     }
 
-    /// Embedding over a trainable tensor or a frozen 16-bit table.
+    /// Embedding over a trainable tensor or a frozen 16-bit or packed table.
     pub fn from_matrix(table: Matrix) -> Self {
         match table {
             Matrix::Tensor(t) => Self::from_weight(t),
-            half => Self { table: half },
+            frozen => Self { table: frozen, act: ActQuant::None },
         }
     }
 
-    /// The trainable weight (`None` for a frozen 16-bit table).
+    /// Quantise the inputs of the tied output projection like `act` (packed tables only).
+    pub fn with_act_quant(mut self, act: ActQuant) -> Self {
+        self.act = act;
+        self
+    }
+
+    /// The trainable weight (`None` for a frozen table).
     pub fn weight(&self) -> Option<&Tensor> {
         match &self.table {
             Matrix::Tensor(t) => Some(t),
-            Matrix::Half(_) => None,
+            Matrix::Half(_) | Matrix::Packed(_) => None,
         }
     }
 
@@ -50,6 +59,7 @@ impl Embedding {
         match &self.table {
             Matrix::Tensor(t) => (t.size(0), t.size(1)),
             Matrix::Half(h) => h.shape(),
+            Matrix::Packed(p) => p.shape(),
         }
     }
 
@@ -58,6 +68,7 @@ impl Embedding {
         match &self.table {
             Matrix::Tensor(t) => F::embedding(t, ids, dims),
             Matrix::Half(h) => F::half_embedding(h, ids, dims),
+            Matrix::Packed(p) => F::packed_embedding(p, ids, dims),
         }
     }
 
@@ -66,6 +77,7 @@ impl Embedding {
         match &self.table {
             Matrix::Tensor(t) => F::linear(x, t, None),
             Matrix::Half(h) => F::half_linear(x, h),
+            Matrix::Packed(p) => F::packed_linear(x, p, self.act),
         }
     }
 }
@@ -78,6 +90,7 @@ impl Module for Embedding {
     fn own_buffers(&self) -> Vec<(String, Buffer)> {
         match &self.table {
             Matrix::Half(h) => vec![(WEIGHT.into(), Buffer::Half(h.clone()))],
+            Matrix::Packed(p) => vec![(WEIGHT.into(), Buffer::Packed(p.clone()))],
             Matrix::Tensor(_) => Vec::new(),
         }
     }

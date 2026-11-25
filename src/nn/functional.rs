@@ -12,7 +12,7 @@ use crate::kernels::attention::{self, AttentionShape};
 use crate::kernels::softmax::log_sum_exp;
 use crate::kernels::vector::{add_assign, sum_rows_into};
 use crate::kernels::{gemm, half, ternary};
-use crate::quant::{fake_quantize_absmean, fake_quantize_row_i8, HalfMatrix, PackedTernary};
+use crate::quant::{fake_quantize_absmean, fake_quantize_row_i8, ActQuant, HalfMatrix, PackedTernary};
 use crate::rng;
 use crate::tensor::{will_record, Backward, Ctx, PassThrough, Shape, Tensor};
 
@@ -156,22 +156,21 @@ fn frozen_output<W: FrozenWeight>(x: &Tensor, weight: &Arc<W>, y: Vec<f32>) -> T
 /// Linear map with frozen packed ternary weights. With `quantize_activations`
 /// the int8 kernel is used (exactly matching [`activation_quant`] in training);
 /// the input gradient is straight-through over the activation quantisation.
-pub fn packed_linear(x: &Tensor, weight: &Arc<PackedTernary>, quantize_activations: bool) -> Tensor {
-    frozen_linear(x, weight, |xd, tokens, y| {
-        if quantize_activations {
-            ternary::matmul_i8(&ternary::QuantizedRows::quantize(xd, weight.cols()), weight, y);
-        } else {
-            ternary::matmul_f32(xd, tokens, weight, y);
-        }
+pub fn packed_linear(x: &Tensor, weight: &Arc<PackedTernary>, act: impl Into<ActQuant>) -> Tensor {
+    let act = act.into();
+    frozen_linear(x, weight, |xd, tokens, y| match act {
+        ActQuant::None => ternary::matmul_f32(xd, tokens, weight, y),
+        mode => ternary::matmul_i8(&ternary::QuantizedRows::quantize_with(xd, weight.cols(), mode), weight, y),
     })
 }
 
 /// Several int8 [`packed_linear`] maps of the same input: the activations are
 /// quantised once and all matrices are evaluated in one kernel pass.
-pub fn packed_linear_many(x: &Tensor, weights: &[&Arc<PackedTernary>]) -> Vec<Tensor> {
+pub fn packed_linear_many(x: &Tensor, weights: &[&Arc<PackedTernary>], act: ActQuant) -> Vec<Tensor> {
     let (_, k) = rows_of(x);
     assert!(weights.iter().all(|w| w.cols() == k), "packed linear: input features {k} do not match every weight");
-    let q = ternary::QuantizedRows::quantize(&x.data(), k);
+    assert!(act != ActQuant::None, "fused packed projections quantise their input");
+    let q = ternary::QuantizedRows::quantize_with(&x.data(), k, act);
     let matrices: Vec<&PackedTernary> = weights.iter().map(|w| w.as_ref()).collect();
     ternary::matmul_i8_many(&q, &matrices).into_iter().zip(weights).map(|(y, w)| frozen_output(x, w, y)).collect()
 }
@@ -188,6 +187,14 @@ pub fn half_embedding(weight: &HalfMatrix, ids: &[u32], dims: &[usize]) -> Tenso
     Tensor::from_vec(out, shape)
 }
 
+/// Look up rows of a frozen packed ternary table (no gradient).
+pub fn packed_embedding(weight: &PackedTernary, ids: &[u32], dims: &[usize]) -> Tensor {
+    let (vocab, h) = weight.shape();
+    let mut levels = vec![0i8; h];
+    let (out, shape) = gather_rows(ids, dims, vocab, h, |id, row| weight.dequantize_row(id, &mut levels, row));
+    Tensor::from_vec(out, shape)
+}
+
 // ── quantisation (straight-through) ──────────────────────────────────────
 
 /// BitNet b1.58 weight quantisation: `RoundClip(W / mean|W|, -1, 1) · mean|W|`
@@ -199,9 +206,21 @@ pub fn ternary_ste(weight: &Tensor) -> Tensor {
 
 /// Per-token absmax int8 activation quantisation with identity gradient.
 pub fn activation_quant(x: &Tensor) -> Tensor {
+    activation_quant_with(x, ActQuant::Token)
+}
+
+/// Straight-through int8 fake-quantisation with the scale groups of `mode`
+/// (identity for [`ActQuant::None`]).
+pub fn activation_quant_with(x: &Tensor, mode: ActQuant) -> Tensor {
+    if mode == ActQuant::None {
+        return x.clone();
+    }
     let (_, w) = rows_of(x);
+    let group = mode.group(w);
     let mut out = vec![0.0; x.numel()];
-    out.par_chunks_mut(w).zip(x.data().par_chunks(w)).for_each(|(o, row)| fake_quantize_row_i8(row, o));
+    out.par_chunks_mut(w)
+        .zip(x.data().par_chunks(w))
+        .for_each(|(o, row)| o.chunks_mut(group).zip(row.chunks(group)).for_each(|(o, part)| fake_quantize_row_i8(part, o)));
     Tensor::from_op(out, x.shape().clone(), PassThrough("ActivationQuantSTE"), vec![x.clone()])
 }
 
@@ -238,7 +257,7 @@ pub fn embedding(weight: &Tensor, ids: &[u32], dims: &[usize]) -> Tensor {
 }
 
 /// Rows `ids` of a `[vocab, h]` table filled by `fill(id, row)`, shaped `[*dims, h]`.
-fn gather_rows(ids: &[u32], dims: &[usize], vocab: usize, h: usize, fill: impl Fn(usize, &mut [f32])) -> (Vec<f32>, Vec<usize>) {
+fn gather_rows(ids: &[u32], dims: &[usize], vocab: usize, h: usize, mut fill: impl FnMut(usize, &mut [f32])) -> (Vec<f32>, Vec<usize>) {
     assert_eq!(ids.len(), dims.iter().product::<usize>(), "embedding: ids do not match dims");
     let mut out = vec![0.0; ids.len() * h];
     for (row, &id) in out.chunks_mut(h).zip(ids) {
@@ -332,15 +351,21 @@ pub struct RopeTables {
 impl RopeTables {
     pub fn new(head_dim: usize, max_positions: usize, theta: f32) -> Self {
         assert!(head_dim.is_multiple_of(2), "rotary embedding needs an even head dimension");
-        let half = head_dim / 2;
+        let (freqs, gain) = super::RopeScaling::frequencies(None, head_dim, theta);
+        Self::from_frequencies(&freqs, max_positions, gain)
+    }
+
+    /// Tables for explicit rotation frequencies (one per pair of dimensions),
+    /// with `cos`/`sin` multiplied by `gain`.
+    pub fn from_frequencies(freqs: &[f32], max_positions: usize, gain: f32) -> Self {
+        let half = freqs.len();
         let mut cos = Vec::with_capacity(max_positions * half);
         let mut sin = Vec::with_capacity(max_positions * half);
         for pos in 0..max_positions {
-            for i in 0..half {
-                let freq = theta.powf(-((2 * i) as f32) / head_dim as f32);
+            for &freq in freqs {
                 let angle = pos as f32 * freq;
-                cos.push(angle.cos());
-                sin.push(angle.sin());
+                cos.push(angle.cos() * gain);
+                sin.push(angle.sin() * gain);
             }
         }
         Self { cos, sin, half, max_positions }
@@ -621,7 +646,7 @@ mod tests {
             let got = packed_linear(&x, &packed, aq);
             assert!(got.allclose(&want, 1e-4, 1e-4), "act quant {aq}");
         }
-        let fused = packed_linear_many(&x, &[&packed, &packed]);
+        let fused = packed_linear_many(&x, &[&packed, &packed], ActQuant::Token);
         assert!(fused.iter().all(|y| y.allclose(&packed_linear(&x, &packed, true), 0.0, 0.0)));
         x.zero_grad();
         packed_linear(&x, &packed, true).sum().backward();

@@ -27,6 +27,8 @@ pub mod names {
     pub const K_PROJ: &str = "k_proj";
     pub const V_PROJ: &str = "v_proj";
     pub const O_PROJ: &str = "o_proj";
+    pub const Q_NORM: &str = "q_norm";
+    pub const K_NORM: &str = "k_norm";
     pub const GATE_PROJ: &str = "gate_proj";
     pub const UP_PROJ: &str = "up_proj";
     pub const DOWN_PROJ: &str = "down_proj";
@@ -55,7 +57,8 @@ impl LayerFactory<'_> {
             in_features: inp,
             out_features: out,
             kind,
-            quantize_activations: self.cfg.quantize_activations && kind == ProjectionKind::Ternary,
+            // Dense layers ignore it unless their weights turn out to be packed (group-ternary sources).
+            act_quant: self.cfg.act_quant(),
             init: Init::Normal { mean: 0.0, std },
         };
         let base = self.builder.projection(path, &spec)?;
@@ -71,7 +74,11 @@ impl LayerFactory<'_> {
     }
 
     fn norm(&mut self, path: &str) -> Result<RMSNorm> {
-        let w = self.builder.tensor(&join_path(path, WEIGHT), &[self.cfg.hidden_size], Init::Ones)?;
+        self.norm_of(path, self.cfg.hidden_size)
+    }
+
+    fn norm_of(&mut self, path: &str, size: usize) -> Result<RMSNorm> {
+        let w = self.builder.tensor(&join_path(path, WEIGHT), &[size], Init::Ones)?;
         Ok(RMSNorm::from_weight(w, self.cfg.norm_eps))
     }
 }
@@ -82,6 +89,8 @@ pub struct Attention {
     k_proj: Box<dyn Projection>,
     v_proj: Box<dyn Projection>,
     o_proj: Box<dyn Projection>,
+    /// Per-head RMSNorm of queries and keys (Qwen3).
+    qk_norm: Option<(RMSNorm, RMSNorm)>,
     num_heads: usize,
     num_kv_heads: usize,
     head_dim: usize,
@@ -96,6 +105,11 @@ impl Attention {
             k_proj: f.block_projection(&join_path(path, K_PROJ), h, kv, false)?,
             v_proj: f.block_projection(&join_path(path, V_PROJ), h, kv, false)?,
             o_proj: f.block_projection(&join_path(path, O_PROJ), q, h, true)?,
+            qk_norm: if c.qk_norm {
+                Some((f.norm_of(&join_path(path, Q_NORM), c.head_dim)?, f.norm_of(&join_path(path, K_NORM), c.head_dim)?))
+            } else {
+                None
+            },
             num_heads: c.num_heads,
             num_kv_heads: c.num_kv_heads,
             head_dim: c.head_dim,
@@ -105,8 +119,11 @@ impl Attention {
     /// `x: [B, T, H]` → `[B, T, H]`; positions start at `start`.
     pub fn forward(&self, x: &Tensor, rope: &RotaryEmbedding, start: usize, cache: Option<&mut LayerCache>) -> Tensor {
         let [q, k, v] = project_all(x, [&*self.q_proj, &*self.k_proj, &*self.v_proj]);
-        let q = rope.apply(&F::split_heads(&q, self.num_heads), start);
-        let k = rope.apply(&F::split_heads(&k, self.num_kv_heads), start);
+        let (mut q, mut k) = (F::split_heads(&q, self.num_heads), F::split_heads(&k, self.num_kv_heads));
+        if let Some((qn, kn)) = &self.qk_norm {
+            (q, k) = (qn.forward(&q), kn.forward(&k));
+        }
+        let (q, k) = (rope.apply(&q, start), rope.apply(&k, start));
         let v = F::split_heads(&v, self.num_kv_heads);
         let out = match cache {
             None => F::scaled_dot_product_attention(&q, &k, &v, true),
@@ -129,12 +146,16 @@ impl Attention {
 
 impl Module for Attention {
     fn children(&self) -> Vec<(String, &dyn Module)> {
-        vec![
+        let mut children = vec![
             (Q_PROJ.into(), self.q_proj.as_ref() as &dyn Module),
             (K_PROJ.into(), self.k_proj.as_ref() as &dyn Module),
             (V_PROJ.into(), self.v_proj.as_ref() as &dyn Module),
             (O_PROJ.into(), self.o_proj.as_ref() as &dyn Module),
-        ]
+        ];
+        if let Some((qn, kn)) = &self.qk_norm {
+            children.extend([(Q_NORM.into(), qn as &dyn Module), (K_NORM.into(), kn as &dyn Module)]);
+        }
+        children
     }
 }
 
@@ -240,8 +261,15 @@ impl Transformer {
             (0..config.num_layers).map(|i| Block::build(&mut f, &join_path(LAYERS, &i.to_string()))).collect::<Result<Vec<_>>>()?;
         let norm = f.norm(NORM)?;
         let lm_head = if config.tie_embeddings { None } else { Some(f.projection(LM_HEAD, h, v, config.lm_head, INIT_STD)?) };
-        let rope = RotaryEmbedding::new(config.head_dim, config.max_seq_len, config.rope_theta);
-        Ok(Self { embed_tokens: Embedding::from_matrix(embed), layers: ModuleList(layers), norm, lm_head, rope, config })
+        let rope = RotaryEmbedding::with_scaling(config.head_dim, config.max_seq_len, config.rope_theta, config.rope_scaling.as_ref());
+        Ok(Self {
+            embed_tokens: Embedding::from_matrix(embed).with_act_quant(config.act_quant()),
+            layers: ModuleList(layers),
+            norm,
+            lm_head,
+            rope,
+            config,
+        })
     }
 
     pub fn config(&self) -> &TransformerConfig {

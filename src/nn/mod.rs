@@ -18,9 +18,9 @@ pub use builder::{Init, InitBuilder, Matrix, ParamBuilder, ProjectionKind, Proje
 pub use layers::{Activation, Dropout, Embedding, ModuleList, RMSNorm, Sequential};
 pub use linear::{BitLinear, HalfLinear, Linear, PackedBitLinear};
 pub use lora::{LoRA, LoraConfig};
-pub use rope::RotaryEmbedding;
+pub use rope::{RopeScaling, RotaryEmbedding};
 
-use crate::quant::{HalfMatrix, PackedTernary};
+use crate::quant::{ActQuant, HalfMatrix, PackedTernary};
 use crate::tensor::Tensor;
 use crate::{bail, Result};
 
@@ -253,7 +253,7 @@ pub trait Projection: Forward {
 
     /// Packed weights when this is exactly an int8-activation packed ternary
     /// map, which lets [`project_all`] fuse it with its siblings.
-    fn packed_int8(&self) -> Option<&Arc<PackedTernary>> {
+    fn packed_int8(&self) -> Option<(&Arc<PackedTernary>, ActQuant)> {
         None
     }
 }
@@ -262,9 +262,11 @@ pub trait Projection: Forward {
 /// int8 maps, the activations are quantised once and evaluated in one kernel
 /// pass; otherwise each projection runs on its own.
 pub fn project_all<const N: usize>(x: &Tensor, projections: [&dyn Projection; N]) -> [Tensor; N] {
-    let packed: Option<Vec<&Arc<PackedTernary>>> = projections.iter().map(|p| p.packed_int8()).collect();
+    let packed: Option<Vec<(&Arc<PackedTernary>, ActQuant)>> = projections.iter().map(|p| p.packed_int8()).collect();
     let outputs = match packed {
-        Some(weights) if N > 1 => functional::packed_linear_many(x, &weights),
+        Some(weights) if N > 1 && weights.iter().all(|w| w.1 == weights[0].1) => {
+            functional::packed_linear_many(x, &weights.iter().map(|w| w.0).collect::<Vec<_>>(), weights[0].1)
+        }
         _ => projections.iter().map(|p| p.forward(x)).collect(),
     };
     outputs.try_into().unwrap_or_else(|_| unreachable!("one output per projection"))
