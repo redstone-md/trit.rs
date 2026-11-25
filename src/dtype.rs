@@ -84,6 +84,59 @@ impl DType {
     }
 }
 
+/// A 16-bit float encoding, stored little-endian and widened in registers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Half {
+    F16,
+    BF16,
+}
+
+impl Half {
+    /// The encoding of a 16-bit `dtype`.
+    pub fn of(dtype: DType) -> Option<Self> {
+        match dtype {
+            DType::F16 => Some(Self::F16),
+            DType::BF16 => Some(Self::BF16),
+            _ => None,
+        }
+    }
+
+    pub fn dtype(self) -> DType {
+        match self {
+            Self::F16 => DType::F16,
+            Self::BF16 => DType::BF16,
+        }
+    }
+
+    pub fn decode(self, bits: u16) -> f32 {
+        match self {
+            Self::F16 => f16_to_f32(bits),
+            Self::BF16 => bf16_to_f32(bits),
+        }
+    }
+
+    pub fn encode(self, value: f32) -> u16 {
+        match self {
+            Self::F16 => f32_to_f16(value),
+            Self::BF16 => f32_to_bf16(value),
+        }
+    }
+
+    /// Element `i` of little-endian 16-bit data.
+    #[inline]
+    pub fn get(self, data: &[u8], i: usize) -> f32 {
+        self.decode(u16::from_le_bytes([data[2 * i], data[2 * i + 1]]))
+    }
+
+    /// Encode `src` into `dst` (`2 · src.len()` bytes).
+    pub fn encode_into(self, src: &[f32], dst: &mut [u8]) {
+        assert_eq!(dst.len(), src.len() * HALF_BYTES, "destination has wrong size");
+        for (d, &v) in dst.chunks_exact_mut(HALF_BYTES).zip(src) {
+            d.copy_from_slice(&self.encode(v).to_le_bytes());
+        }
+    }
+}
+
 impl std::fmt::Display for DType {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {

@@ -7,6 +7,7 @@ use std::time::Instant;
 pub use sampler::{argmax, Sampler, SamplingConfig};
 
 use crate::data::Tokens;
+use crate::dtype::DType;
 use crate::memory::MemoryBudget;
 use crate::models::{KvCache, Transformer};
 use crate::nn::Module;
@@ -105,13 +106,19 @@ pub struct Generator<'m> {
 }
 
 impl<'m> Generator<'m> {
-    /// Allocate a cache for up to `context` tokens (bounded by the model and
-    /// by available memory).
+    /// Allocate a cache of the default type for up to `context` tokens
+    /// (bounded by the model and by available memory).
     pub fn new(model: &'m Transformer, context: usize) -> Result<Self> {
+        Self::with_cache(model, context, KvCache::DEFAULT_DTYPE)
+    }
+
+    /// [`Generator::new`] with keys and values stored as `dtype` (`f32`, `f16` or `bf16`).
+    pub fn with_cache(model: &'m Transformer, context: usize, dtype: DType) -> Result<Self> {
+        KvCache::check_dtype(dtype)?;
         let context = context.min(model.config().max_seq_len).max(1);
-        MemoryBudget::detect().check(model.config().kv_cache_bytes(1, context), "KV cache")?;
+        MemoryBudget::detect().check(model.config().kv_cache_bytes(1, context, dtype), "KV cache")?;
         model.eval();
-        Ok(Self { model, cache: model.new_cache(1, context), history: Vec::new(), last_logits: None })
+        Ok(Self { model, cache: model.new_cache(1, context, dtype)?, history: Vec::new(), last_logits: None })
     }
 
     pub fn model(&self) -> &Transformer {
@@ -239,7 +246,7 @@ mod tests {
         let m = model();
         let prompt = [3u32, 1, 4, 1, 5];
         let cfg = GenerationConfig { max_new_tokens: 6, sampling: SamplingConfig::greedy(), ..Default::default() };
-        let mut g = Generator::new(&m, 64).unwrap();
+        let mut g = Generator::with_cache(&m, 64, DType::F32).unwrap();
         let gen = g.generate(&prompt, &cfg, |_| true).unwrap();
         assert_eq!(gen.tokens.len(), 6);
 

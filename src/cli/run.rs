@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use clap::Args;
 
-use super::common::{describe, print_stats, ModelArgs, SamplingArgs};
+use super::common::{describe, print_stats, CacheArgs, ModelArgs, SamplingArgs};
 use trit::data::{DataLoader, TokenDataset};
 use trit::inference::{Generation, GenerationConfig, Generator};
 use trit::models::Transformer;
@@ -18,6 +18,8 @@ pub struct GenerateArgs {
     pub model: ModelArgs,
     #[command(flatten)]
     pub sampling: SamplingArgs,
+    #[command(flatten)]
+    pub cache: CacheArgs,
     /// Prompt text.
     #[arg(short, long, default_value = "")]
     pub prompt: String,
@@ -49,7 +51,7 @@ pub fn generate(a: GenerateArgs) -> Result<()> {
     };
     let ids = tok.encode_prompt(&prompt)?;
     let cfg = GenerationConfig::for_tokenizer(a.n_predict, a.sampling.config(), &tok, a.ignore_eos);
-    let mut gen = Generator::new(&model, cfg.context_for(ids.len(), a.ctx.unwrap_or(model.config().max_seq_len))?)?;
+    let mut gen = a.cache.generator(&model, cfg.context_for(ids.len(), a.ctx.unwrap_or(model.config().max_seq_len))?)?;
 
     print!("{prompt}");
     let out = stream(&mut gen, &tok, &ids, &cfg, &[])?;
@@ -75,6 +77,8 @@ pub struct ChatArgs {
     pub model: ModelArgs,
     #[command(flatten)]
     pub sampling: SamplingArgs,
+    #[command(flatten)]
+    pub cache: CacheArgs,
     /// Maximum tokens per reply.
     #[arg(short = 'n', long = "n-predict", default_value_t = 256)]
     pub n_predict: usize,
@@ -91,7 +95,7 @@ pub struct ChatArgs {
 
 pub fn chat(a: ChatArgs) -> Result<()> {
     let (model, tok) = a.model.load_for_inference()?;
-    let mut gen = Generator::new(&model, a.ctx.unwrap_or(model.config().max_seq_len))?;
+    let mut gen = a.cache.generator(&model, a.ctx.unwrap_or(model.config().max_seq_len))?;
     let cfg = GenerationConfig::for_tokenizer(a.n_predict, a.sampling.config(), &tok, false);
     let stops = [format!("\n{}", a.user_prefix.trim_end())];
     eprintln!("model: {}\ncontext: {} tokens. Commands: /reset, /exit", describe(&model), gen.context_capacity());

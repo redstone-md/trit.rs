@@ -4,11 +4,11 @@ use std::path::{Path, PathBuf};
 
 use clap::Args;
 
-use trit::dtype::F32_BYTES;
-use trit::inference::{GenerationStats, SamplingConfig};
+use trit::dtype::{DType, F32_BYTES};
+use trit::inference::{GenerationStats, Generator, SamplingConfig};
 use trit::io::{load_model, ExportOptions, LoadOptions, LoadedModel};
 use trit::memory::format_bytes;
-use trit::models::Transformer;
+use trit::models::{KvCache, Transformer};
 use trit::nn::Module;
 use trit::tokenizer::{AnyTokenizer, Tokenizer};
 use trit::{bail, Result, TritError};
@@ -48,6 +48,28 @@ impl ModelArgs {
         let (loaded, tok) = self.load(&LoadOptions::default())?;
         let tok = tok.ok_or_else(|| TritError::config("no tokenizer embedded in the model; pass --tokenizer"))?;
         Ok((loaded.model, tok))
+    }
+}
+
+/// KV cache storage flags.
+#[derive(Args, Clone)]
+pub struct CacheArgs {
+    /// KV cache element type: f16, bf16 or f32 (16-bit halves memory and
+    /// attention bandwidth).
+    #[arg(long = "cache-type", visible_alias = "ctk", default_value_t = KvCache::DEFAULT_DTYPE, value_parser = parse_cache_type)]
+    pub cache_type: DType,
+}
+
+fn parse_cache_type(s: &str) -> Result<DType> {
+    let dtype: DType = s.parse()?;
+    KvCache::check_dtype(dtype)?;
+    Ok(dtype)
+}
+
+impl CacheArgs {
+    /// Generator over `model` with a cache of this type for `context` tokens.
+    pub fn generator<'m>(&self, model: &'m Transformer, context: usize) -> Result<Generator<'m>> {
+        Generator::with_cache(model, context, self.cache_type)
     }
 }
 

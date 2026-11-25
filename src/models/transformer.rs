@@ -6,7 +6,8 @@
 use super::config::TransformerConfig;
 use super::kv_cache::{KvCache, LayerCache};
 use crate::data::{Batch, Tokens};
-use crate::kernels::attention::{self, AttentionShape};
+use crate::dtype::DType;
+use crate::kernels::attention::AttentionShape;
 use crate::nn::functional as F;
 use crate::nn::join_path;
 use crate::nn::names::WEIGHT;
@@ -121,7 +122,7 @@ impl Attention {
         let mut shape = AttentionShape::contiguous(b, t, cache.len(), self.num_heads, self.num_kv_heads, self.head_dim, true);
         shape.kv_batch_stride = cache.batch_stride();
         let mut out = vec![0.0; q.numel()];
-        attention::forward(&shape, &q.data(), cache.keys(), cache.values(), &mut out, None);
+        cache.attend(&shape, &q.data(), &mut out);
         Tensor::from_vec(out, q.shape().clone())
     }
 }
@@ -283,9 +284,9 @@ impl Transformer {
         F::cross_entropy(&logits.reshape([batch.num_tokens(), v]), &batch.targets.ids, None)
     }
 
-    /// Empty KV cache for `batch` sequences of up to `capacity` tokens.
-    pub fn new_cache(&self, batch: usize, capacity: usize) -> KvCache {
-        KvCache::new(&self.config, batch, capacity.min(self.config.max_seq_len))
+    /// Empty KV cache for `batch` sequences of up to `capacity` tokens, stored as `dtype`.
+    pub fn new_cache(&self, batch: usize, capacity: usize, dtype: DType) -> Result<KvCache> {
+        KvCache::new(&self.config, batch, capacity.min(self.config.max_seq_len), dtype)
     }
 }
 
@@ -333,14 +334,17 @@ mod tests {
         let ids = [1u32, 5, 9, 3, 7, 2];
         no_grad(|| {
             let full = m.forward(&Tokens::single(&ids), None);
-            let mut cache = m.new_cache(1, 16);
-            let first = m.forward(&Tokens::single(&ids[..4]), Some(&mut cache));
-            assert!(first.allclose(&full.narrow(1, 0, 4), 1e-4, 1e-4));
-            for (i, &t) in ids[4..].iter().enumerate() {
-                let step = m.forward(&Tokens::single(&[t]), Some(&mut cache));
-                assert!(step.allclose(&full.narrow(1, 4 + i, 1), 1e-4, 1e-4));
+            for (dtype, tol) in [(DType::F32, 1e-4), (DType::F16, 1e-2), (DType::BF16, 5e-2)] {
+                let mut cache = m.new_cache(1, 16, dtype).unwrap();
+                let first = m.forward(&Tokens::single(&ids[..4]), Some(&mut cache));
+                assert!(first.allclose(&full.narrow(1, 0, 4), tol, tol), "{dtype}");
+                for (i, &t) in ids[4..].iter().enumerate() {
+                    let step = m.forward(&Tokens::single(&[t]), Some(&mut cache));
+                    assert!(step.allclose(&full.narrow(1, 4 + i, 1), tol, tol), "{dtype}");
+                }
+                assert_eq!(cache.len(), 6);
             }
-            assert_eq!(cache.len(), 6);
+            assert!(m.new_cache(1, 16, DType::Ternary2).is_err());
         });
     }
 
