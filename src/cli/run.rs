@@ -5,9 +5,9 @@ use std::path::PathBuf;
 
 use clap::Args;
 
-use super::common::{describe, print_stats, CacheArgs, ModelArgs, SamplingArgs};
+use super::common::{chat_context, describe, print_stats, CacheArgs, ModelArgs, SamplingArgs, TemplateArgs};
 use trit::data::{DataLoader, TokenDataset};
-use trit::inference::{ChatTemplate, Generation, GenerationConfig, Generator, StopReason};
+use trit::inference::{Generation, GenerationConfig, Generator, StopReason};
 use trit::models::Transformer;
 use trit::tokenizer::{AnyTokenizer, Tokenizer};
 use trit::{bail, Result, TritError};
@@ -71,10 +71,6 @@ fn stream(gen: &mut Generator<'_>, tok: &AnyTokenizer, prompt: &[u32], cfg: &Gen
     Ok(out.generation)
 }
 
-/// Context of `trit chat` unless `--ctx` is given: imported models allow 32k
-/// tokens, whose KV cache alone would not fit small boards.
-const DEFAULT_CHAT_CONTEXT: usize = 8192;
-
 #[derive(Args)]
 pub struct ChatArgs {
     #[command(flatten)]
@@ -92,35 +88,14 @@ pub struct ChatArgs {
     /// Text placed before the conversation.
     #[arg(long, default_value = "")]
     pub system: String,
-    #[arg(long, default_value = "User: ")]
-    pub user_prefix: String,
-    #[arg(long, default_value = "Assistant:")]
-    pub assistant_prefix: String,
-    /// Prompt layout: ChatML when the tokenizer has its markers, else the
-    /// plain user/assistant prefixes.
-    #[arg(long, value_enum, default_value_t = TemplateArg::Auto)]
-    pub template: TemplateArg,
-    /// Skip Qwen3-style reasoning (pre-fill an empty `<think>` block).
-    #[arg(long)]
-    pub no_think: bool,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
-pub enum TemplateArg {
-    Auto,
-    Plain,
-    Chatml,
+    #[command(flatten)]
+    pub template: TemplateArgs,
 }
 
 pub fn chat(a: ChatArgs) -> Result<()> {
     let (model, tok) = a.model.load_for_inference()?;
-    let mut gen = a.cache.generator(&model, a.ctx.unwrap_or(model.config().max_seq_len.min(DEFAULT_CHAT_CONTEXT)))?;
-    let plain = ChatTemplate::Plain { user: a.user_prefix.clone(), assistant: a.assistant_prefix.clone() };
-    let template = match a.template {
-        TemplateArg::Auto => ChatTemplate::detect(&tok, !a.no_think, plain),
-        TemplateArg::Plain => plain,
-        TemplateArg::Chatml => ChatTemplate::ChatMl { think: !a.no_think },
-    };
+    let mut gen = a.cache.generator(&model, chat_context(a.ctx, &model))?;
+    let template = a.template.resolve(&tok);
     let mut cfg = GenerationConfig::for_tokenizer(a.n_predict, a.sampling.config(), &tok, false);
     cfg.stop_tokens = template.stop_tokens(&tok);
     let stops = template.stop_strings();

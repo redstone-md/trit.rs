@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use clap::Args;
 
 use trit::dtype::{DType, F32_BYTES};
-use trit::inference::{GenerationStats, Generator, SamplingConfig};
+use trit::inference::{ChatTemplate, GenerationStats, Generator, SamplingConfig};
 use trit::io::{load_model, ExportOptions, LoadOptions, LoadedModel};
 use trit::memory::format_bytes;
 use trit::models::{KvCache, Transformer};
@@ -71,6 +71,54 @@ impl CacheArgs {
     /// Generator over `model` with a cache of this type for `context` tokens.
     pub fn generator<'m>(&self, model: &'m Transformer, context: usize) -> Result<Generator<'m>> {
         Generator::with_cache(model, context, self.cache_type)
+    }
+}
+
+/// Context of `trit chat` and `trit serve` unless `--ctx` is given: imported
+/// models allow 32k tokens, whose KV cache alone would not fit small boards.
+const DEFAULT_CHAT_CONTEXT: usize = 8192;
+
+/// Context size for a chat: `ctx`, else the model's maximum up to 8192 tokens.
+pub fn chat_context(ctx: Option<usize>, model: &Transformer) -> usize {
+    ctx.unwrap_or(model.config().max_seq_len.min(DEFAULT_CHAT_CONTEXT))
+}
+
+/// Chat template choice.
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum TemplateArg {
+    Auto,
+    Plain,
+    Chatml,
+}
+
+/// Chat prompt layout flags.
+#[derive(Args, Clone)]
+pub struct TemplateArgs {
+    /// User prefix of the plain template.
+    #[arg(long, default_value = "User: ")]
+    pub user_prefix: String,
+    /// Assistant prefix of the plain template.
+    #[arg(long, default_value = "Assistant:")]
+    pub assistant_prefix: String,
+    /// Prompt layout: ChatML when the tokenizer has its markers, else the
+    /// plain user/assistant prefixes.
+    #[arg(long, value_enum, default_value_t = TemplateArg::Auto)]
+    pub template: TemplateArg,
+    /// Skip Qwen3-style reasoning (pre-fill an empty `<think>` block).
+    #[arg(long)]
+    pub no_think: bool,
+}
+
+impl TemplateArgs {
+    /// The selected template (`auto` inspects `tokenizer`).
+    pub fn resolve(&self, tokenizer: &dyn Tokenizer) -> ChatTemplate {
+        let plain = ChatTemplate::Plain { user: self.user_prefix.clone(), assistant: self.assistant_prefix.clone() };
+        let think = !self.no_think;
+        match self.template {
+            TemplateArg::Auto => ChatTemplate::detect(tokenizer, think, plain),
+            TemplateArg::Plain => plain,
+            TemplateArg::Chatml => ChatTemplate::ChatMl { think },
+        }
     }
 }
 

@@ -2,10 +2,11 @@
 
 mod chat;
 mod sampler;
+pub mod server;
 
 use std::time::Instant;
 
-pub use chat::ChatTemplate;
+pub use chat::{ChatMessage, ChatTemplate, ReasoningSplitter, ReplyParts, Role};
 pub use sampler::{argmax, Sampler, SamplingConfig};
 
 use crate::data::Tokens;
@@ -147,6 +148,23 @@ impl<'m> Generator<'m> {
         self.last_logits = None;
     }
 
+    /// Prepare to process `prompt` from scratch while keeping as much of the
+    /// cached context as possible: the cache and history are truncated to
+    /// their longest common prefix with `prompt`, and the length of that
+    /// prefix is returned. Feeding `prompt[n..]` next then gives the same
+    /// result as feeding all of `prompt` to a fresh generator.
+    ///
+    /// At least one prompt token is always left to feed, so that logits for
+    /// the next token exist.
+    pub fn resume_from(&mut self, prompt: &[u32]) -> usize {
+        let common = self.history.iter().zip(prompt).take_while(|(a, b)| a == b).count();
+        let keep = common.min(prompt.len().saturating_sub(1));
+        self.cache.truncate(keep);
+        self.history.truncate(keep);
+        self.last_logits = None;
+        keep
+    }
+
     /// Run `tokens` through the model, returning the logits after the last one.
     pub fn feed(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
         if tokens.is_empty() {
@@ -178,22 +196,40 @@ impl<'m> Generator<'m> {
         stops: &[String],
         mut on_text: impl FnMut(&str),
     ) -> Result<TextGeneration> {
+        self.generate_text_while(tokenizer, prompt, cfg, stops, |piece| {
+            on_text(piece);
+            true
+        })
+    }
+
+    /// [`Generator::generate_text`] whose `on_text` may return `false` to
+    /// stop early (e.g. when a streaming client disconnected). Pieces never
+    /// split a UTF-8 character and never contain any part of a stop string.
+    pub fn generate_text_while(
+        &mut self,
+        tokenizer: &dyn Tokenizer,
+        prompt: &[u32],
+        cfg: &GenerationConfig,
+        stops: &[String],
+        mut on_text: impl FnMut(&str) -> bool,
+    ) -> Result<TextGeneration> {
         let mut text = StopText::new(stops.to_vec());
-        let mut emitted = 0;
-        let mut emit = |text: &StopText, emitted: &mut usize| {
-            let end = text.printable();
-            if end > *emitted {
-                on_text(&text.text()[*emitted..end]);
+        let (mut emitted, mut declined) = (0, false);
+        // Pass on the text up to `end` that was not passed on yet.
+        let mut emit = |text: &StopText, end: usize, emitted: &mut usize, declined: &mut bool| {
+            if end > *emitted && !*declined {
+                *declined = !on_text(&text.text()[*emitted..end]);
                 *emitted = end;
             }
+            !*declined
         };
         let generation = self.generate(prompt, cfg, |t| {
             let stopped = text.push(&tokenizer.decode_bytes(&[t]));
-            emit(&text, &mut emitted);
-            !stopped
+            emit(&text, text.printable(), &mut emitted, &mut declined) && !stopped
         })?;
-        text.finish();
-        emit(&text, &mut emitted);
+        // Text held back as a possible stop-string prefix is final now.
+        let end = text.finish().len();
+        emit(&text, end, &mut emitted, &mut declined);
         Ok(TextGeneration { text: text.text().to_string(), generation })
     }
 
@@ -280,6 +316,56 @@ mod tests {
         let again = b.generate(&replay, &cfg, |_| true).unwrap();
         assert_eq!(second.tokens, again.tokens);
         assert_eq!(a.history().len(), replay.len() + 3);
+    }
+
+    #[test]
+    fn prefix_reuse_matches_fresh_generation() {
+        let m = model();
+        let cfg = GenerationConfig { max_new_tokens: 4, sampling: SamplingConfig::greedy(), ..Default::default() };
+        let fresh = |prompt: &[u32]| Generator::with_cache(&m, 64, DType::F32).unwrap().generate(prompt, &cfg, |_| true).unwrap().tokens;
+        let mut g = Generator::with_cache(&m, 64, DType::F32).unwrap();
+        let first = g.generate(&[3, 1, 4, 1, 5], &cfg, |_| true).unwrap();
+
+        // The next request resends the conversation plus a new turn,
+        // a diverging edit, and a prompt fully contained in the history.
+        let mut resent = vec![3, 1, 4, 1, 5];
+        resent.extend(&first.tokens);
+        resent.extend([9, 2, 6]);
+        let cases: [(&[u32], usize); 3] = [(&resent, 9), (&[3, 1, 7, 7], 2), (&[3, 1], 1)];
+        for (prompt, reused) in cases {
+            let n = g.resume_from(prompt);
+            assert_eq!(n, reused, "prompt {prompt:?}");
+            assert_eq!(g.history(), &prompt[..n]);
+            let tokens = g.generate(&prompt[n..], &cfg, |_| true).unwrap().tokens;
+            assert_eq!(tokens, fresh(prompt), "prompt {prompt:?}");
+        }
+        assert_eq!(g.resume_from(&[]), 0);
+        assert!(g.history().is_empty());
+    }
+
+    #[test]
+    fn text_generation_stops_when_callback_declines() {
+        let m = model();
+        let tok = crate::tokenizer::CharTokenizer::from_text("abcdefghijklmnopqr");
+        let cfg = GenerationConfig { max_new_tokens: 10, sampling: SamplingConfig::greedy(), ..Default::default() };
+        let mut g = Generator::new(&m, 64).unwrap();
+        let mut calls = 0;
+        let out = g
+            .generate_text_while(&tok, &[3, 4], &cfg, &[], |_| {
+                calls += 1;
+                false
+            })
+            .unwrap();
+        assert_eq!((calls, out.generation.stop, out.generation.tokens.len()), (1, StopReason::Callback, 1));
+
+        // Text held back for a stop string that never completed is streamed at the end.
+        g.reset();
+        let mut streamed = String::new();
+        let stops = ["never seen in the output".to_string()];
+        let out = g.generate_text(&tok, &[3, 4], &cfg, &stops, |piece| streamed.push_str(piece)).unwrap();
+        assert_eq!(out.generation.stop, StopReason::MaxTokens);
+        assert_eq!(streamed, out.text);
+        assert_eq!(streamed.chars().count(), 10);
     }
 
     #[test]
