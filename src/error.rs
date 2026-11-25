@@ -2,6 +2,8 @@
 
 use std::fmt;
 
+use crate::memory::format_bytes;
+
 /// Every fallible operation in the crate returns this error.
 #[derive(Debug)]
 pub enum TritError {
@@ -47,12 +49,9 @@ impl fmt::Display for TritError {
             Self::Shape(m) => write!(f, "shape error: {m}"),
             Self::MissingTensor(n) => write!(f, "missing tensor '{n}'"),
             Self::Config(m) => write!(f, "configuration error: {m}"),
-            Self::OutOfMemory { requested, available, what } => write!(
-                f,
-                "not enough memory for {what}: need {:.1} MiB, available {:.1} MiB",
-                *requested as f64 / 1048576.0,
-                *available as f64 / 1048576.0
-            ),
+            Self::OutOfMemory { requested, available, what } => {
+                write!(f, "not enough memory for {what}: need {}, available {}", format_bytes(*requested), format_bytes(*available))
+            }
             Self::Io(e) => write!(f, "io error: {e}"),
             Self::Json(e) => write!(f, "json error: {e}"),
         }

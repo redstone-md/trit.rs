@@ -13,15 +13,16 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-pub use autograd::{gradcheck, is_grad_enabled, no_grad, set_grad_enabled, Backward, Ctx, NoGradGuard};
+pub use autograd::{gradcheck, is_grad_enabled, no_grad, set_grad_enabled, will_record, Backward, Ctx, NoGradGuard};
 pub use shape::Shape;
 
-pub(crate) use autograd::Node;
+pub(crate) use autograd::{accumulate_into, Node, PassThrough};
 pub(crate) use ops::softmax_rows;
 pub(crate) use shape::BroadcastMap;
+pub use shape::DimSplit;
 
 use crate::rng;
-use crate::{Result, TritError};
+use crate::{bail, Result};
 
 static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
 
@@ -58,7 +59,7 @@ impl Tensor {
     pub fn try_from_vec(data: Vec<f32>, shape: impl Into<Shape>) -> Result<Self> {
         let shape = shape.into();
         if data.len() != shape.numel() {
-            return Err(TritError::shape(format!("{} values do not fit shape {shape}", data.len())));
+            bail!(Shape, "{} values do not fit shape {shape}", data.len());
         }
         Ok(Self::build(Arc::new(RwLock::new(data)), shape, None, false))
     }
@@ -105,9 +106,7 @@ impl Tensor {
     /// Normal samples with the given mean and standard deviation.
     pub fn normal(shape: impl Into<Shape>, mean: f32, std: f32) -> Self {
         let shape = shape.into();
-        let mut data = vec![0.0; shape.numel()];
-        rng::fill_normal(&mut data, mean, std);
-        Self::from_vec(data, shape)
+        Self::from_vec(rng::normal_vec(shape.numel(), mean, std), shape)
     }
 
     /// Standard normal samples (`torch.randn`).
@@ -144,7 +143,16 @@ impl Tensor {
     }
 
     fn make_node(op: impl Backward + 'static, inputs: Vec<Tensor>) -> Option<Node> {
-        (is_grad_enabled() && inputs.iter().any(Tensor::requires_grad)).then(|| Node { op: Box::new(op), inputs })
+        let refs: Vec<&Tensor> = inputs.iter().collect();
+        will_record(&refs).then(|| Node { op: Box::new(op), inputs })
+    }
+
+    fn grad_read(&self) -> RwLockReadGuard<'_, Option<Vec<f32>>> {
+        self.0.grad.read().expect("tensor grad poisoned")
+    }
+
+    fn grad_write(&self) -> RwLockWriteGuard<'_, Option<Vec<f32>>> {
+        self.0.grad.write().expect("tensor grad poisoned")
     }
 
     // ── metadata ────────────────────────────────────────────────────────
@@ -229,7 +237,7 @@ impl Tensor {
     /// Copy values from `src` (same number of elements) without recording history.
     pub fn copy_(&self, src: &Tensor) -> Result<()> {
         if src.numel() != self.numel() {
-            return Err(TritError::shape(format!("copy_ from {} into {}", src.shape(), self.shape())));
+            bail!(Shape, "copy_ from {} into {}", src.shape(), self.shape());
         }
         if Arc::ptr_eq(&self.0.storage, &src.0.storage) {
             return Ok(());
@@ -258,39 +266,32 @@ impl Tensor {
 
     /// Accumulated gradient of a leaf tensor.
     pub fn grad(&self) -> Option<Tensor> {
-        let g = self.0.grad.read().expect("grad poisoned");
-        g.as_ref().map(|g| Tensor::from_vec(g.clone(), self.shape().clone()))
+        self.with_grad(|g| Tensor::from_vec(g.to_vec(), self.shape().clone()))
     }
 
     /// Run `f` on the raw gradient buffer, if any.
     pub fn with_grad<R>(&self, f: impl FnOnce(&[f32]) -> R) -> Option<R> {
-        let g = self.0.grad.read().expect("grad poisoned");
-        g.as_deref().map(f)
+        self.grad_read().as_deref().map(f)
     }
 
     /// Run `f` on the mutable raw gradient buffer, if any.
     pub fn with_grad_mut<R>(&self, f: impl FnOnce(&mut [f32]) -> R) -> Option<R> {
-        let mut g = self.0.grad.write().expect("grad poisoned");
-        g.as_deref_mut().map(f)
+        self.grad_write().as_deref_mut().map(f)
     }
 
     pub fn set_grad(&self, grad: Option<Vec<f32>>) {
         if let Some(g) = &grad {
             assert_eq!(g.len(), self.numel(), "gradient size mismatch");
         }
-        *self.0.grad.write().expect("grad poisoned") = grad;
+        *self.grad_write() = grad;
     }
 
     pub fn zero_grad(&self) {
         self.set_grad(None);
     }
 
-    pub(crate) fn accumulate_grad(&self, grad: &[f32]) {
-        let mut g = self.0.grad.write().expect("grad poisoned");
-        match g.as_mut() {
-            Some(acc) => acc.iter_mut().zip(grad).for_each(|(a, b)| *a += b),
-            None => *g = Some(grad.to_vec()),
-        }
+    pub(crate) fn accumulate_grad(&self, grad: Vec<f32>) {
+        accumulate_into(&mut self.grad_write(), grad);
     }
 
     /// Back-propagate from a scalar tensor.

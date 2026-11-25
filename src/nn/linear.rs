@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use super::functional as F;
+use super::names::{BIAS, WEIGHT};
 use super::{Buffer, Forward, Init, Module, Param, Projection};
 use crate::quant::PackedTernary;
 use crate::tensor::Tensor;
@@ -38,9 +39,9 @@ impl Linear {
 
 impl Module for Linear {
     fn own_params(&self) -> Vec<Param> {
-        let mut p = vec![Param::dense("weight", &self.weight)];
+        let mut p = vec![Param::dense(WEIGHT, &self.weight)];
         if let Some(b) = &self.bias {
-            p.push(Param::dense("bias", b));
+            p.push(Param::dense(BIAS, b));
         }
         p
     }
@@ -89,15 +90,13 @@ impl BitLinear {
 
     /// Pack the current latent weights.
     pub fn pack(&self) -> Result<PackedBitLinear> {
-        let (out, inp) = (self.weight.size(0), self.weight.size(1));
-        let packed = PackedTernary::quantize(&self.weight.data(), out, inp)?;
-        Ok(PackedBitLinear::new(packed, self.quantize_activations))
+        Ok(PackedBitLinear::new(PackedTernary::from_weight(&self.weight)?, self.quantize_activations))
     }
 }
 
 impl Module for BitLinear {
     fn own_params(&self) -> Vec<Param> {
-        vec![Param::ternary("weight", &self.weight)]
+        vec![Param::ternary(WEIGHT, &self.weight)]
     }
 }
 
@@ -137,7 +136,7 @@ impl PackedBitLinear {
 
 impl Module for PackedBitLinear {
     fn own_buffers(&self) -> Vec<(String, Buffer)> {
-        vec![("weight".into(), Buffer::Packed(self.weight.clone()))]
+        vec![(WEIGHT.into(), Buffer::Packed(self.weight.clone()))]
     }
 }
 
@@ -178,7 +177,7 @@ mod tests {
     #[test]
     fn linear_param_names() {
         let l = Linear::new(3, 2, true);
-        let names: Vec<String> = l.named_parameters().into_iter().map(|(n, _)| n).collect();
+        let names = l.parameter_names();
         assert_eq!(names, vec!["weight", "bias"]);
         assert_eq!(l.num_parameters(), 8);
     }

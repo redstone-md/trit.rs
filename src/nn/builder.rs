@@ -7,7 +7,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{BitLinear, Linear, Projection};
+use super::names::WEIGHT;
+use super::{join_path, BitLinear, Linear, PackedBitLinear, Projection};
+use crate::quant::PackedTernary;
 use crate::tensor::Tensor;
 use crate::Result;
 
@@ -68,6 +70,26 @@ pub struct ProjectionSpec {
     pub init: Init,
 }
 
+impl ProjectionSpec {
+    /// `[out, in]`, the shape of the weight matrix.
+    pub fn weight_shape(&self) -> [usize; 2] {
+        [self.out_features, self.in_features]
+    }
+
+    /// Layer around latent (or dense) weights of this spec's kind.
+    pub fn latent(&self, weight: Tensor) -> Box<dyn Projection> {
+        match self.kind {
+            ProjectionKind::Ternary => Box::new(BitLinear::from_weight(weight, self.quantize_activations)),
+            ProjectionKind::Dense => Box::new(Linear::from_parts(weight, None)),
+        }
+    }
+
+    /// Layer around frozen packed ternary weights.
+    pub fn packed(&self, weight: PackedTernary) -> Box<dyn Projection> {
+        Box::new(PackedBitLinear::new(weight, self.quantize_activations))
+    }
+}
+
 /// Source of parameters while a model is being constructed.
 pub trait ParamBuilder {
     /// A dense tensor at `path` (e.g. `layers.0.input_layernorm.weight`).
@@ -75,11 +97,7 @@ pub trait ParamBuilder {
 
     /// A projection whose weight lives at `{path}.weight`.
     fn projection(&mut self, path: &str, spec: &ProjectionSpec) -> Result<Box<dyn Projection>> {
-        let weight = self.tensor(&format!("{path}.weight"), &[spec.out_features, spec.in_features], spec.init)?;
-        Ok(match spec.kind {
-            ProjectionKind::Ternary => Box::new(BitLinear::from_weight(weight, spec.quantize_activations)),
-            ProjectionKind::Dense => Box::new(Linear::from_parts(weight, None)),
-        })
+        Ok(spec.latent(self.tensor(&join_path(path, WEIGHT), &spec.weight_shape(), spec.init)?))
     }
 }
 

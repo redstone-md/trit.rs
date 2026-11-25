@@ -2,9 +2,10 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::builder::{Init, ParamBuilder};
+use super::builder::{Init, InitBuilder, ParamBuilder};
 use super::functional as F;
-use super::{Forward, Module, Param, Projection};
+use super::names::{LORA_A, LORA_B};
+use super::{join_path, Forward, Module, Param, Projection};
 use crate::tensor::Tensor;
 use crate::Result;
 
@@ -32,13 +33,14 @@ impl LoraConfig {
 
     /// Whether a parameter name belongs to an adapter.
     pub fn is_adapter_param(name: &str) -> bool {
-        name.ends_with(".lora_a") || name.ends_with(".lora_b")
+        matches!(name.rsplit('.').next(), Some(LORA_A | LORA_B))
     }
 }
 
 impl Default for LoraConfig {
     fn default() -> Self {
-        Self { rank: 8, alpha: 16.0, targets: vec!["q_proj".into(), "k_proj".into(), "v_proj".into(), "o_proj".into()] }
+        use crate::models::names::{K_PROJ, O_PROJ, Q_PROJ, V_PROJ};
+        Self { rank: 8, alpha: 16.0, targets: [Q_PROJ, K_PROJ, V_PROJ, O_PROJ].map(String::from).to_vec() }
     }
 }
 
@@ -55,17 +57,15 @@ pub struct LoRA {
 
 impl LoRA {
     pub fn new(base: Box<dyn Projection>, rank: usize, alpha: f32) -> Self {
-        let (inp, out) = (base.in_features(), base.out_features());
-        let a = Init::KaimingUniform { fan_in: inp }.tensor(&[rank, inp]).requires_grad_();
-        let b = Tensor::zeros([out, rank]).requires_grad_();
-        Self::from_parts(base, a, b, alpha / rank as f32)
+        let cfg = LoraConfig { rank, alpha, targets: Vec::new() };
+        Self::build(base, "", &cfg, &mut InitBuilder).expect("fresh initialisation cannot fail")
     }
 
     /// Adapt `base` with adapter tensors obtained from `builder` at `path`.
     pub fn build(base: Box<dyn Projection>, path: &str, cfg: &LoraConfig, builder: &mut dyn ParamBuilder) -> Result<Self> {
         let (inp, out) = (base.in_features(), base.out_features());
-        let a = builder.tensor(&format!("{path}.lora_a"), &[cfg.rank, inp], Init::KaimingUniform { fan_in: inp })?;
-        let b = builder.tensor(&format!("{path}.lora_b"), &[out, cfg.rank], Init::Zeros)?;
+        let a = builder.tensor(&join_path(path, LORA_A), &[cfg.rank, inp], Init::KaimingUniform { fan_in: inp })?;
+        let b = builder.tensor(&join_path(path, LORA_B), &[out, cfg.rank], Init::Zeros)?;
         Ok(Self::from_parts(base, a, b, cfg.scale()))
     }
 
@@ -82,7 +82,7 @@ impl LoRA {
 
 impl Module for LoRA {
     fn own_params(&self) -> Vec<Param> {
-        vec![Param::dense("lora_a", &self.lora_a), Param::dense("lora_b", &self.lora_b)]
+        vec![Param::dense(LORA_A, &self.lora_a), Param::dense(LORA_B, &self.lora_b)]
     }
 
     fn children(&self) -> Vec<(String, &dyn Module)> {
@@ -121,9 +121,9 @@ mod tests {
         let lora = LoRA::new(Box::new(base), 2, 4.0);
         assert!(lora.forward(&x).allclose(&reference, 1e-6, 1e-6));
 
-        let names: Vec<String> = lora.named_parameters().into_iter().map(|(n, _)| n).collect();
+        let names = lora.parameter_names();
         assert_eq!(names, vec!["lora_a", "lora_b", "weight"]);
-        lora.freeze_except(&|n| LoraConfig::is_adapter_param(&format!(".{n}")));
+        lora.freeze_except(&LoraConfig::is_adapter_param);
         assert_eq!(lora.num_trainable_parameters(), 2 * 6 + 4 * 2);
 
         lora.forward(&x).sum().backward();

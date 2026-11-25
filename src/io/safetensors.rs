@@ -1,16 +1,13 @@
 //! Reader and writer for the safetensors format.
 
 use std::collections::BTreeMap;
-use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::Write;
 use std::path::Path;
-use std::sync::Arc;
 
-use memmap2::Mmap;
 use serde_json::{json, Map, Value};
 
 use crate::dtype::DType;
-use crate::storage::ByteStorage;
+use crate::storage::{write_atomic, ByteStorage, MappedFile};
 use crate::tensor::Tensor;
 use crate::{Result, TritError};
 
@@ -24,7 +21,7 @@ struct Entry {
 
 /// A memory-mapped safetensors file.
 pub struct SafeTensors {
-    map: Arc<Mmap>,
+    file: MappedFile,
     data_start: usize,
     entries: BTreeMap<String, Entry>,
     metadata: BTreeMap<String, String>,
@@ -32,17 +29,11 @@ pub struct SafeTensors {
 
 impl SafeTensors {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref();
-        let file = File::open(path)?;
-        // SAFETY: read-only mapping of a file that is not modified while open.
-        let map = unsafe { Mmap::map(&file)? };
-        let err = |m: &str| TritError::format(format!("{}: {m}", path.display()));
-        if map.len() < 8 {
-            return Err(err("file too small"));
-        }
-        let header_len = u64::from_le_bytes(map[..8].try_into().expect("8 bytes")) as usize;
-        let data_start = 8usize.checked_add(header_len).filter(|&e| e <= map.len()).ok_or_else(|| err("header exceeds file"))?;
-        let header: Value = serde_json::from_slice(&map[8..data_start])?;
+        let file = MappedFile::open(path)?;
+        let header_range = file.length_prefixed(0)?;
+        let data_start = header_range.end;
+        let header: Value = serde_json::from_slice(&file.bytes()[header_range])?;
+        let err = |m: &str| file.error(m);
         let obj = header.as_object().ok_or_else(|| err("header is not an object"))?;
 
         let mut entries = BTreeMap::new();
@@ -63,12 +54,12 @@ impl SafeTensors {
                 info["shape"].as_array().ok_or_else(|| err("missing shape"))?.iter().map(|v| v.as_u64().unwrap_or(0) as usize).collect();
             let offs = info["data_offsets"].as_array().ok_or_else(|| err("missing data_offsets"))?;
             let (start, end) = (offs[0].as_u64().unwrap_or(0) as usize, offs[1].as_u64().unwrap_or(0) as usize);
-            if start > end || data_start + end > map.len() {
+            if start > end || data_start + end > file.len() {
                 return Err(err(&format!("tensor '{name}' is out of bounds")));
             }
             entries.insert(name.clone(), Entry { dtype, shape, start, end });
         }
-        Ok(Self { map: Arc::new(map), data_start, entries, metadata })
+        Ok(Self { file, data_start, entries, metadata })
     }
 
     pub fn names(&self) -> impl Iterator<Item = &str> {
@@ -106,13 +97,13 @@ impl SafeTensors {
     /// Zero-copy view of a tensor's bytes.
     pub fn storage(&self, name: &str) -> Result<ByteStorage> {
         let e = self.entry(name)?;
-        Ok(ByteStorage::mapped(self.map.clone(), self.data_start + e.start..self.data_start + e.end))
+        Ok(self.file.storage(self.data_start + e.start..self.data_start + e.end))
     }
 
     /// Decode a floating-point tensor to `f32`.
     pub fn tensor(&self, name: &str) -> Result<Tensor> {
         let e = self.entry(name)?;
-        let bytes = &self.map[self.data_start + e.start..self.data_start + e.end];
+        let bytes = &self.file.bytes()[self.data_start + e.start..self.data_start + e.end];
         Tensor::try_from_vec(e.dtype.decode_f32(bytes)?, e.shape.clone())
     }
 }
@@ -147,14 +138,14 @@ pub fn save(path: impl AsRef<Path>, tensors: &[RawTensor], metadata: &BTreeMap<S
     while header.len() % 8 != 0 {
         header.push(b' ');
     }
-    let mut w = BufWriter::new(File::create(path)?);
-    w.write_all(&(header.len() as u64).to_le_bytes())?;
-    w.write_all(&header)?;
-    for t in tensors {
-        w.write_all(&t.bytes)?;
-    }
-    w.flush()?;
-    Ok(())
+    write_atomic(path, |w| {
+        w.write_all(&(header.len() as u64).to_le_bytes())?;
+        w.write_all(&header)?;
+        for t in tensors {
+            w.write_all(&t.bytes)?;
+        }
+        Ok(())
+    })
 }
 
 #[cfg(test)]
@@ -163,9 +154,8 @@ mod tests {
 
     #[test]
     fn roundtrip_with_metadata() {
-        let dir = std::env::temp_dir().join(format!("trit-st-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("a.safetensors");
+        let dir = crate::testing::TempDir::new("st");
+        let path = dir.file("a.safetensors");
         let a = Tensor::from_vec(vec![1.0, -2.0, 3.5, 0.25], [2, 2]);
         let b = Tensor::from_vec(vec![0.5; 3], [3]);
         let meta = BTreeMap::from([("k".to_string(), "v".to_string())]);
@@ -177,6 +167,5 @@ mod tests {
         assert_eq!(st.dtype("b"), Some(DType::F16));
         assert_eq!(st.metadata()["k"], "v");
         assert!(st.tensor("c").is_err());
-        std::fs::remove_dir_all(dir).ok();
     }
 }

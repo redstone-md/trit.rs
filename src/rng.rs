@@ -19,14 +19,16 @@ pub fn with_rng<R>(f: impl FnOnce(&mut StdRng) -> R) -> R {
     RNG.with(|r| f(&mut r.borrow_mut()))
 }
 
-/// A fresh independent generator derived from the thread generator.
-pub fn fork() -> StdRng {
-    with_rng(|r| StdRng::seed_from_u64(r.gen()))
-}
-
 /// Uniform sample in `[lo, hi)`.
 pub fn uniform(lo: f32, hi: f32) -> f32 {
     with_rng(|r| r.gen_range(lo..hi))
+}
+
+/// `len` normal samples.
+pub fn normal_vec(len: usize, mean: f32, std: f32) -> Vec<f32> {
+    let mut v = vec![0.0; len];
+    fill_normal(&mut v, mean, std);
+    v
 }
 
 /// Fill a buffer with standard normal samples (Box–Muller).

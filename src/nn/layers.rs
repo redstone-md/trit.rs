@@ -3,6 +3,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::functional as F;
+use super::names::WEIGHT;
 use super::{Forward, Init, Module, Param};
 use crate::tensor::Tensor;
 
@@ -46,7 +47,7 @@ impl Embedding {
 
 impl Module for Embedding {
     fn own_params(&self) -> Vec<Param> {
-        vec![Param::dense("weight", &self.weight)]
+        vec![Param::dense(WEIGHT, &self.weight)]
     }
 }
 
@@ -72,7 +73,7 @@ impl RMSNorm {
 
 impl Module for RMSNorm {
     fn own_params(&self) -> Vec<Param> {
-        vec![Param::dense("weight", &self.weight)]
+        vec![Param::dense(WEIGHT, &self.weight)]
     }
 }
 
@@ -197,7 +198,7 @@ mod tests {
     #[test]
     fn sequential_names_and_forward() {
         let net = Sequential::new().push(Linear::new(4, 8, true)).push(Activation::Relu).push(Linear::new(8, 2, true));
-        let names: Vec<String> = net.named_parameters().into_iter().map(|(n, _)| n).collect();
+        let names = net.parameter_names();
         assert_eq!(names, vec!["0.weight", "0.bias", "2.weight", "2.bias"]);
         assert_eq!(net.forward(&Tensor::randn([3, 4])).dims(), &[3, 2]);
     }

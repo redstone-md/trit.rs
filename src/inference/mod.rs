@@ -10,8 +10,10 @@ use crate::data::Tokens;
 use crate::memory::MemoryBudget;
 use crate::models::{KvCache, Transformer};
 use crate::nn::Module;
+use crate::stats::per_second;
 use crate::tensor::NoGradGuard;
-use crate::{Result, TritError};
+use crate::tokenizer::{StopText, Tokenizer};
+use crate::{bail, Result, TritError};
 
 /// Prompt tokens processed per forward pass during prefill.
 const PREFILL_CHUNK: usize = 256;
@@ -25,6 +27,18 @@ pub struct GenerationConfig {
     pub eos_id: Option<u32>,
     /// Additional token ids that end generation.
     pub stop_tokens: Vec<u32>,
+}
+
+impl GenerationConfig {
+    /// Context needed to generate after a `prompt_len`-token prompt, capped at `limit`.
+    pub fn context_for(&self, prompt_len: usize, limit: usize) -> usize {
+        (prompt_len + self.max_new_tokens).min(limit)
+    }
+
+    /// Configuration that stops at `tokenizer`'s end-of-text token unless `ignore_eos`.
+    pub fn for_tokenizer(max_new_tokens: usize, sampling: SamplingConfig, tokenizer: &dyn Tokenizer, ignore_eos: bool) -> Self {
+        Self { max_new_tokens, sampling, eos_id: if ignore_eos { None } else { tokenizer.eos_id() }, stop_tokens: Vec::new() }
+    }
 }
 
 impl Default for GenerationConfig {
@@ -53,11 +67,11 @@ pub struct GenerationStats {
 
 impl GenerationStats {
     pub fn prefill_tokens_per_sec(&self) -> f64 {
-        self.prompt_tokens as f64 / self.prefill_secs.max(1e-9)
+        per_second(self.prompt_tokens, self.prefill_secs)
     }
 
     pub fn decode_tokens_per_sec(&self) -> f64 {
-        self.generated_tokens as f64 / self.decode_secs.max(1e-9)
+        per_second(self.generated_tokens, self.decode_secs)
     }
 }
 
@@ -67,6 +81,14 @@ pub struct Generation {
     pub tokens: Vec<u32>,
     pub stop: StopReason,
     pub stats: GenerationStats,
+}
+
+/// Result of [`Generator::generate_text`].
+#[derive(Debug, Clone)]
+pub struct TextGeneration {
+    /// Generated text, truncated before the first stop string.
+    pub text: String,
+    pub generation: Generation,
 }
 
 /// Stateful generator: the KV cache survives between calls, so a chat can
@@ -118,12 +140,7 @@ impl<'m> Generator<'m> {
             return self.last_logits.clone().ok_or_else(|| TritError::config("nothing to condition on: empty prompt"));
         }
         if tokens.len() > self.cache.remaining() {
-            return Err(TritError::config(format!(
-                "context overflow: {} cached + {} new > {} capacity",
-                self.cache.len(),
-                tokens.len(),
-                self.cache.capacity()
-            )));
+            bail!(Config, "context overflow: {} cached + {} new > {} capacity", self.cache.len(), tokens.len(), self.cache.capacity());
         }
         let _no_grad = NoGradGuard::new();
         let mut hidden = None;
@@ -136,6 +153,35 @@ impl<'m> Generator<'m> {
         self.history.extend_from_slice(tokens);
         self.last_logits = Some(logits.clone());
         Ok(logits)
+    }
+
+    /// Text-level generation: stream decoded text to `on_text` and stop at
+    /// any of `stops` (which are never emitted).
+    pub fn generate_text(
+        &mut self,
+        tokenizer: &dyn Tokenizer,
+        prompt: &[u32],
+        cfg: &GenerationConfig,
+        stops: &[String],
+        mut on_text: impl FnMut(&str),
+    ) -> Result<TextGeneration> {
+        let mut text = StopText::new(stops.to_vec());
+        let mut emitted = 0;
+        let mut emit = |text: &StopText, emitted: &mut usize| {
+            let end = text.printable();
+            if end > *emitted {
+                on_text(&text.text()[*emitted..end]);
+                *emitted = end;
+            }
+        };
+        let generation = self.generate(prompt, cfg, |t| {
+            let stopped = text.push(&tokenizer.decode_bytes(&[t]));
+            emit(&text, &mut emitted);
+            !stopped
+        })?;
+        text.finish();
+        emit(&text, &mut emitted);
+        Ok(TextGeneration { text: text.text().to_string(), generation })
     }
 
     /// Append `prompt` and sample up to `max_new_tokens`. `on_token` receives

@@ -7,6 +7,10 @@ use serde::{Deserialize, Serialize};
 use super::{Tokenizer, EOS_TOKEN};
 
 const UNK_TOKEN: &str = "<unk>";
+/// Special tokens, in id order.
+const SPECIALS: [&str; 2] = [UNK_TOKEN, EOS_TOKEN];
+const UNK_ID: u32 = 0;
+const EOS_ID: u32 = 1;
 
 #[derive(Serialize, Deserialize)]
 struct CharData {
@@ -35,8 +39,6 @@ impl<'de> Deserialize<'de> for CharTokenizer {
 }
 
 impl CharTokenizer {
-    const SPECIALS: usize = 2;
-
     /// Vocabulary of all distinct characters in `text`.
     pub fn from_text(text: &str) -> Self {
         Self::from_chars(text.chars())
@@ -46,7 +48,7 @@ impl CharTokenizer {
         let mut chars: Vec<char> = chars.collect();
         chars.sort_unstable();
         chars.dedup();
-        let index = chars.iter().enumerate().map(|(i, &c)| (c, (i + Self::SPECIALS) as u32)).collect();
+        let index = chars.iter().enumerate().map(|(i, &c)| (c, (i + SPECIALS.len()) as u32)).collect();
         Self { chars, index }
     }
 }
@@ -57,12 +59,12 @@ impl Tokenizer for CharTokenizer {
         let mut rest = text;
         while !rest.is_empty() {
             if let Some(tail) = rest.strip_prefix(EOS_TOKEN) {
-                out.push(1);
+                out.push(EOS_ID);
                 rest = tail;
                 continue;
             }
             let c = rest.chars().next().expect("non-empty");
-            out.push(self.index.get(&c).copied().unwrap_or(0));
+            out.push(self.index.get(&c).copied().unwrap_or(UNK_ID));
             rest = &rest[c.len_utf8()..];
         }
         out
@@ -71,25 +73,20 @@ impl Tokenizer for CharTokenizer {
     fn decode_bytes(&self, ids: &[u32]) -> Vec<u8> {
         let mut s = String::new();
         for &id in ids {
-            match id as usize {
-                0 => s.push_str(UNK_TOKEN),
-                1 => s.push_str(EOS_TOKEN),
-                i => {
-                    if let Some(c) = self.chars.get(i - Self::SPECIALS) {
-                        s.push(*c);
-                    }
-                }
+            match SPECIALS.get(id as usize) {
+                Some(special) => s.push_str(special),
+                None => s.extend(self.chars.get(id as usize - SPECIALS.len())),
             }
         }
         s.into_bytes()
     }
 
     fn vocab_size(&self) -> usize {
-        self.chars.len() + Self::SPECIALS
+        self.chars.len() + SPECIALS.len()
     }
 
     fn eos_id(&self) -> Option<u32> {
-        Some(1)
+        Some(EOS_ID)
     }
 }
 
@@ -102,8 +99,8 @@ mod tests {
         let t = CharTokenizer::from_text("привет, world");
         let ids = t.encode("world, привет");
         assert_eq!(t.decode(&ids), "world, привет");
-        assert_eq!(t.encode("z"), vec![0]);
-        assert_eq!(t.encode(EOS_TOKEN), vec![1]);
+        assert_eq!(t.encode("z"), vec![UNK_ID]);
+        assert_eq!(t.encode(EOS_TOKEN), vec![EOS_ID]);
         assert_eq!(t.vocab_size(), 13 + 2);
     }
 }

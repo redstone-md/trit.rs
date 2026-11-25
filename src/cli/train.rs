@@ -2,18 +2,19 @@
 
 use std::path::{Path, PathBuf};
 
+use clap::builder::PossibleValuesParser;
 use clap::Args;
 
 use super::common::{check_vocab, describe, ModelArgs};
 use trit::data::{DataLoader, Dataset, TokenDataset};
 use trit::io::{export_trit, Checkpoint, ExportOptions, LoadOptions, SourceBuilder};
-use trit::memory::{format_bytes, MemoryBudget};
-use trit::models::{Transformer, TransformerConfig};
+use trit::memory::{format_bytes, MemoryBudget, TrainingFootprint, TrainingShape};
+use trit::models::{preset_names, Transformer, TransformerConfig};
 use trit::nn::{LoraConfig, Module, ProjectionKind, StateDict};
-use trit::optim::{AdamW, AdamWConfig, CosineWithWarmup, Optimizer, ParamGroup};
+use trit::optim::{AdamW, AdamWConfig, CosineWithWarmup, Optimizer, UpdateRule};
 use trit::tokenizer::{AnyTokenizer, Tokenizer};
 use trit::train::{TrainEvent, Trainer, TrainerConfig};
-use trit::{Result, TritError};
+use trit::{bail, Result};
 
 #[derive(Args, Clone)]
 pub struct DataArgs {
@@ -34,28 +35,28 @@ pub struct DataArgs {
 
 #[derive(Args, Clone)]
 pub struct OptimArgs {
-    #[arg(long, default_value_t = 1000)]
+    #[arg(long, default_value_t = TrainerConfig::DEFAULT.max_steps)]
     pub steps: u64,
     /// Peak learning rate.
-    #[arg(long, default_value_t = 2e-3)]
+    #[arg(long, default_value_t = AdamWConfig::DEFAULT.lr)]
     pub lr: f32,
     /// Final learning rate of the cosine schedule.
     #[arg(long, default_value_t = 2e-4)]
     pub min_lr: f32,
     #[arg(long, default_value_t = 100)]
     pub warmup: u64,
-    #[arg(long, default_value_t = 0.1)]
+    #[arg(long, default_value_t = AdamWConfig::DEFAULT.weight_decay)]
     pub weight_decay: f32,
-    #[arg(long, default_value_t = 1)]
+    #[arg(long, default_value_t = TrainerConfig::DEFAULT.grad_accum)]
     pub grad_accum: usize,
     /// Max gradient norm (0 disables clipping).
-    #[arg(long, default_value_t = 1.0)]
+    #[arg(long, default_value_t = TrainerConfig::DEFAULT.grad_clip.unwrap_or(0.0))]
     pub grad_clip: f32,
-    #[arg(long, default_value_t = 10)]
+    #[arg(long, default_value_t = TrainerConfig::DEFAULT.log_every)]
     pub log_every: u64,
     #[arg(long, default_value_t = 200)]
     pub eval_every: u64,
-    #[arg(long, default_value_t = 16)]
+    #[arg(long, default_value_t = TrainerConfig::DEFAULT.eval_batches)]
     pub eval_batches: usize,
     #[arg(long, default_value_t = 500)]
     pub save_every: u64,
@@ -67,8 +68,8 @@ pub struct TrainArgs {
     pub data: DataArgs,
     #[command(flatten)]
     pub optim: OptimArgs,
-    /// Size preset: nano, tiny, small, base, medium, large.
-    #[arg(long, default_value = "tiny")]
+    /// Size preset.
+    #[arg(long, default_value = "tiny", value_parser = PossibleValuesParser::new(preset_names()))]
     pub preset: String,
     /// Model config JSON (overrides --preset).
     #[arg(long)]
@@ -103,13 +104,13 @@ pub struct FinetuneArgs {
     pub data: DataArgs,
     #[command(flatten)]
     pub optim: OptimArgs,
-    #[arg(long, default_value_t = 8)]
+    #[arg(long, default_value_t = LoraConfig::default().rank)]
     pub rank: usize,
-    #[arg(long, default_value_t = 16.0)]
+    #[arg(long, default_value_t = LoraConfig::default().alpha)]
     pub alpha: f32,
-    /// Projections to adapt.
-    #[arg(long, value_delimiter = ',', default_value = "q_proj,k_proj,v_proj,o_proj")]
-    pub targets: Vec<String>,
+    /// Projections to adapt (default: attention projections).
+    #[arg(long, value_delimiter = ',')]
+    pub targets: Option<Vec<String>>,
     /// Output directory.
     #[arg(short, long, default_value = "runs/lora")]
     pub out: PathBuf,
@@ -158,7 +159,7 @@ pub fn train(a: TrainArgs) -> Result<()> {
 
 pub fn finetune(a: FinetuneArgs) -> Result<()> {
     trit::manual_seed(a.data.seed);
-    let lora = LoraConfig { rank: a.rank, alpha: a.alpha, targets: a.targets.clone() };
+    let lora = LoraConfig { rank: a.rank, alpha: a.alpha, targets: a.targets.clone().unwrap_or_else(|| LoraConfig::default().targets) };
     let (loaded, tokenizer) = a.model.load(&LoadOptions { trainable: false, lora: Some(lora), latent: false })?;
     let model = loaded.model;
     model.freeze_except(&LoraConfig::is_adapter_param);
@@ -183,34 +184,36 @@ fn run_training(
     let dataset = TokenDataset::open(&data.data, seq_len)?;
     if let Some(max) = dataset.max_token() {
         if max as usize >= cfg.vocab_size {
-            return Err(TritError::config(format!("data contains token {max} but the vocabulary has {} entries", cfg.vocab_size)));
+            bail!(Config, "data contains token {max} but the vocabulary has {} entries", cfg.vocab_size);
         }
     }
     let (train_ds, val_ds) = dataset.split(data.val_fraction);
     let mut train = DataLoader::new(train_ds, data.batch_size).shuffle(data.seed);
     let mut val = DataLoader::new(val_ds, data.batch_size);
     if train.is_empty() {
-        return Err(TritError::config(format!("not enough tokens for one batch of {}×{}", data.batch_size, seq_len + 1)));
+        bail!(Config, "not enough tokens for one batch of {}×{}", data.batch_size, seq_len + 1);
     }
 
     let budget = MemoryBudget::detect();
-    let need = (model.num_trainable_parameters() * 16 + model.num_parameters() * 4) as u64;
-    budget.check(need, "parameters and optimizer state")?;
+    let shape = TrainingShape { batch: data.batch_size, seq: seq_len };
+    let latent = model.named_buffers().is_empty();
+    let footprint = TrainingFootprint::estimate(cfg, shape, model.num_trainable_parameters(), latent, AdamWConfig::SLOTS.len());
+    budget.check(footprint.total(), "training (weights, optimizer, activations)")?;
 
     println!("model: {}", describe(model));
     println!(
-        "data: {} train / {} val sequences of {} tokens, batch {}×{} (accum), memory {} of {}",
+        "data: {} train / {} val sequences of {} tokens, batch {}×{} (accum)\nmemory: {} of {}",
         train.dataset().len(),
         val.dataset().len(),
         seq_len,
         data.batch_size,
         o.grad_accum,
-        format_bytes(need),
+        footprint.summary(),
         budget.summary()
     );
 
-    let groups = ParamGroup::split_decay(model.trainable_parameters(), o.weight_decay);
-    let mut optimizer = AdamW::new(groups, AdamWConfig { lr: o.lr, weight_decay: o.weight_decay, ..Default::default() });
+    let mut optimizer =
+        AdamW::for_model(model.trainable_parameters(), AdamWConfig { lr: o.lr, weight_decay: o.weight_decay, ..AdamWConfig::DEFAULT });
     if let Some(state) = &optimizer_state {
         optimizer.load_state_dict(state)?;
     }

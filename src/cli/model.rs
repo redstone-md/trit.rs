@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use clap::Args;
 
-use super::common::{check_vocab, describe};
+use super::common::{describe, load_with_tokenizer};
 use trit::dtype::DType;
 use trit::io::{export_trit, load_model, Checkpoint, ExportOptions, HfModel, LoadOptions, ModelFormat, TritFile};
 use trit::memory::format_bytes;
@@ -23,24 +23,17 @@ pub struct ConvertArgs {
     #[arg(long)]
     pub tokenizer: Option<PathBuf>,
     /// Storage type of dense tensors in `.trit` output: f16, bf16 or f32.
-    #[arg(long, default_value = "f16")]
-    pub dense_dtype: String,
+    #[arg(long, default_value_t = ExportOptions::DEFAULT_DENSE_DTYPE)]
+    pub dense_dtype: DType,
 }
 
 pub fn convert(a: ConvertArgs) -> Result<()> {
     let to_trit = a.output.extension().is_some_and(|e| e == "trit");
     let opts = LoadOptions { trainable: !to_trit, latent: !to_trit, lora: None };
-    let loaded = load_model(&a.input, &opts)?;
-    let tokenizer = match &a.tokenizer {
-        Some(p) => Some(AnyTokenizer::load(p)?),
-        None => loaded.tokenizer.clone(),
-    };
-    if let Some(t) = &tokenizer {
-        check_vocab(&loaded.model, t)?;
-    }
+    let (loaded, tokenizer) = load_with_tokenizer(&a.input, a.tokenizer.as_deref(), &opts)?;
     println!("loaded {:?} model: {}", loaded.format, describe(&loaded.model));
     if to_trit {
-        let mut opts = ExportOptions { dense_dtype: a.dense_dtype.parse::<DType>()?, ..Default::default() };
+        let mut opts = ExportOptions { dense_dtype: a.dense_dtype, ..Default::default() };
         opts.metadata.insert("source".into(), a.input.display().to_string());
         let s = export_trit(&a.output, &loaded.model, tokenizer.as_ref(), &opts)?;
         println!(

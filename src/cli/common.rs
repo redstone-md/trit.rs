@@ -4,13 +4,14 @@ use std::path::{Path, PathBuf};
 
 use clap::Args;
 
-use trit::inference::SamplingConfig;
-use trit::io::{load_model, LoadOptions, LoadedModel};
+use trit::dtype::F32_BYTES;
+use trit::inference::{GenerationStats, SamplingConfig};
+use trit::io::{load_model, ExportOptions, LoadOptions, LoadedModel};
 use trit::memory::format_bytes;
 use trit::models::Transformer;
 use trit::nn::Module;
-use trit::tokenizer::AnyTokenizer;
-use trit::{Result, TritError};
+use trit::tokenizer::{AnyTokenizer, Tokenizer};
+use trit::{bail, Result, TritError};
 
 /// Model location and tokenizer override.
 #[derive(Args, Clone)]
@@ -23,17 +24,23 @@ pub struct ModelArgs {
     pub tokenizer: Option<PathBuf>,
 }
 
+/// Load a model with an optional tokenizer override (else the embedded one),
+/// checking that the tokenizer fits the vocabulary.
+pub fn load_with_tokenizer(model: &Path, tokenizer: Option<&Path>, opts: &LoadOptions) -> Result<(LoadedModel, Option<AnyTokenizer>)> {
+    let loaded = load_model(model, opts)?;
+    let tokenizer = match tokenizer {
+        Some(p) => Some(AnyTokenizer::load(p)?),
+        None => loaded.tokenizer.clone(),
+    };
+    if let Some(t) = &tokenizer {
+        check_vocab(&loaded.model, t)?;
+    }
+    Ok((loaded, tokenizer))
+}
+
 impl ModelArgs {
     pub fn load(&self, opts: &LoadOptions) -> Result<(LoadedModel, Option<AnyTokenizer>)> {
-        let loaded = load_model(&self.model, opts)?;
-        let tokenizer = match &self.tokenizer {
-            Some(p) => Some(AnyTokenizer::load(p)?),
-            None => loaded.tokenizer.clone(),
-        };
-        if let Some(t) = &tokenizer {
-            check_vocab(&loaded.model, t)?;
-        }
-        Ok((loaded, tokenizer))
+        load_with_tokenizer(&self.model, self.tokenizer.as_deref(), opts)
     }
 
     /// Load for inference; a tokenizer is mandatory.
@@ -48,17 +55,17 @@ impl ModelArgs {
 #[derive(Args, Clone)]
 pub struct SamplingArgs {
     /// Sampling temperature (0 = greedy).
-    #[arg(long = "temp", default_value_t = 0.8)]
+    #[arg(long = "temp", default_value_t = SamplingConfig::DEFAULT.temperature)]
     pub temperature: f32,
-    #[arg(long, default_value_t = 40)]
+    #[arg(long, default_value_t = SamplingConfig::DEFAULT.top_k)]
     pub top_k: usize,
-    #[arg(long, default_value_t = 0.95)]
+    #[arg(long, default_value_t = SamplingConfig::DEFAULT.top_p)]
     pub top_p: f32,
-    #[arg(long, default_value_t = 0.05)]
+    #[arg(long, default_value_t = SamplingConfig::DEFAULT.min_p)]
     pub min_p: f32,
-    #[arg(long = "repeat-penalty", default_value_t = 1.1)]
+    #[arg(long = "repeat-penalty", default_value_t = SamplingConfig::DEFAULT.repetition_penalty)]
     pub repetition_penalty: f32,
-    #[arg(long = "repeat-last-n", default_value_t = 64)]
+    #[arg(long = "repeat-last-n", default_value_t = SamplingConfig::DEFAULT.repetition_window)]
     pub repetition_window: usize,
     /// Random seed (default: random).
     #[arg(long)]
@@ -81,16 +88,23 @@ impl SamplingArgs {
 
 pub fn check_vocab(model: &Transformer, tok: &AnyTokenizer) -> Result<()> {
     if tok.vocab_size() > model.config().vocab_size {
-        return Err(TritError::config(format!(
-            "tokenizer has {} tokens but the model vocabulary is {}",
-            tok.vocab_size(),
-            model.config().vocab_size
-        )));
+        bail!(Config, "tokenizer has {} tokens but the model vocabulary is {}", tok.vocab_size(), model.config().vocab_size);
     }
     Ok(())
 }
 
-use trit::tokenizer::Tokenizer;
+/// Print llama.cpp-style timing statistics to stderr.
+pub fn print_stats(s: &GenerationStats) {
+    eprintln!(
+        "\nprompt eval: {:>5} tokens in {:>8.1} ms ({:>8.2} tok/s)\n       eval: {:>5} tokens in {:>8.1} ms ({:>8.2} tok/s)",
+        s.prompt_tokens,
+        s.prefill_secs * 1e3,
+        s.prefill_tokens_per_sec(),
+        s.generated_tokens,
+        s.decode_secs * 1e3,
+        s.decode_tokens_per_sec()
+    );
+}
 
 /// Read all text files given directly or found (recursively) in directories.
 pub fn read_corpus(paths: &[PathBuf]) -> Result<Vec<(PathBuf, String)>> {
@@ -99,7 +113,7 @@ pub fn read_corpus(paths: &[PathBuf]) -> Result<Vec<(PathBuf, String)>> {
         collect_files(p, &mut files)?;
     }
     if files.is_empty() {
-        return Err(TritError::config("no input text files found"));
+        bail!(Config, "no input text files found");
     }
     files.sort();
     files.into_iter().map(|p| Ok((p.clone(), std::fs::read_to_string(&p)?))).collect()
@@ -119,7 +133,7 @@ fn collect_files(path: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
             out.push(path.to_path_buf());
         }
     } else {
-        return Err(TritError::config(format!("{} does not exist", path.display())));
+        bail!(Config, "{} does not exist", path.display());
     }
     Ok(())
 }
@@ -144,6 +158,6 @@ pub fn describe(model: &Transformer) -> String {
         lora,
         model.num_parameters() as f64 / 1e6,
         model.num_trainable_parameters() as f64 / 1e6,
-        format_bytes(c.packed_bytes(2)),
+        format_bytes(c.packed_bytes(ExportOptions::DEFAULT_DENSE_DTYPE.float_size().unwrap_or(F32_BYTES))),
     )
 }

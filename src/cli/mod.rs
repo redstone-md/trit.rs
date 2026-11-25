@@ -3,6 +3,7 @@
 mod bench;
 mod common;
 mod model;
+mod plan;
 mod run;
 mod serve;
 mod tokens;
@@ -44,6 +45,8 @@ pub enum Command {
     Serve(serve::ServeArgs),
     /// Measure perplexity on a token file or text file.
     Perplexity(run::PerplexityArgs),
+    /// Find the largest model that can be trained in a memory budget.
+    Plan(plan::PlanArgs),
     /// Inspect a model file.
     Info(model::InfoArgs),
     /// Benchmark kernels and (optionally) generation speed.
@@ -64,6 +67,7 @@ pub fn run(cli: Cli) -> Result<()> {
         Command::Chat(a) => run::chat(a),
         Command::Serve(a) => serve::serve(a),
         Command::Perplexity(a) => run::perplexity(a),
+        Command::Plan(a) => plan::plan(a),
         Command::Info(a) => model::info(a),
         Command::Bench(a) => bench::bench(a),
     }

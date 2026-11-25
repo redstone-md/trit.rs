@@ -17,9 +17,7 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
-use std::sync::Arc;
 
-use memmap2::Mmap;
 use serde::{Deserialize, Serialize};
 
 use super::TensorSource;
@@ -27,15 +25,17 @@ use crate::dtype::DType;
 use crate::models::{Transformer, TransformerConfig};
 use crate::nn::{Buffer, Module, ParamKind};
 use crate::quant::PackedTernary;
-use crate::storage::ByteStorage;
+use crate::storage::{write_atomic, ByteStorage, MappedFile};
 use crate::tensor::Tensor;
 use crate::tokenizer::AnyTokenizer;
-use crate::{Result, TritError};
+use crate::{bail, Result, TritError};
 
 pub const MAGIC: &[u8; 4] = b"TRIT";
 pub const VERSION: u32 = 2;
 const ALIGN: usize = 64;
-const PREAMBLE: usize = 16;
+/// Offset of the header length (after magic and version).
+const LEN_AT: usize = 8;
+const PREAMBLE: usize = LEN_AT + 8;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TensorRecord {
@@ -60,41 +60,37 @@ struct Header {
 
 /// An opened (memory-mapped) `.trit` file.
 pub struct TritFile {
-    map: Arc<Mmap>,
+    file: MappedFile,
     header: Header,
     data_start: usize,
 }
 
 impl TritFile {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref();
-        let file = File::open(path)?;
-        // SAFETY: read-only mapping of a file that is not modified while open.
-        let map = unsafe { Mmap::map(&file)? };
-        let bad = |m: String| TritError::format(format!("{}: {m}", path.display()));
-        if map.len() < PREAMBLE || &map[..4] != MAGIC {
-            return Err(bad("not a .trit file".into()));
+        let file = MappedFile::open(path)?;
+        let map = file.bytes();
+        if map.len() < PREAMBLE || &map[..MAGIC.len()] != MAGIC {
+            return Err(file.error("not a .trit file"));
         }
-        let version = u32::from_le_bytes(map[4..8].try_into().expect("4 bytes"));
+        let version = u32::from_le_bytes(map[MAGIC.len()..LEN_AT].try_into().expect("4 bytes"));
         if version != VERSION {
-            return Err(bad(format!("unsupported version {version} (expected {VERSION})")));
+            return Err(file.error(format!("unsupported version {version} (expected {VERSION})")));
         }
-        let len = u64::from_le_bytes(map[8..16].try_into().expect("8 bytes")) as usize;
-        let end = PREAMBLE.checked_add(len).filter(|&e| e <= map.len()).ok_or_else(|| bad("truncated header".into()))?;
-        let header: Header = serde_json::from_slice(&map[PREAMBLE..end])?;
-        let data_start = end.next_multiple_of(ALIGN);
+        let header_range = file.length_prefixed(LEN_AT)?;
+        let header: Header = serde_json::from_slice(&map[header_range.clone()])?;
+        let data_start = header_range.end.next_multiple_of(ALIGN);
         for (name, r) in &header.tensors {
-            if data_start + (r.offset + r.nbytes) as usize > map.len() {
-                return Err(bad(format!("tensor '{name}' is out of bounds")));
+            if data_start + (r.offset + r.nbytes) as usize > file.len() {
+                return Err(file.error(format!("tensor '{name}' is out of bounds")));
             }
         }
-        let file = Self { map: Arc::new(map), header, data_start };
-        for name in file.header.tensors.keys() {
-            if let Some(p) = file.packed(name) {
-                p.map_err(|e| bad(format!("tensor '{name}': {e}")))?;
+        let trit = Self { file, header, data_start };
+        for name in trit.header.tensors.keys() {
+            if let Some(p) = trit.packed(name) {
+                p.map_err(|e| trit.file.error(format!("tensor '{name}': {e}")))?;
             }
         }
-        Ok(file)
+        Ok(trit)
     }
 
     pub fn config(&self) -> &TransformerConfig {
@@ -114,12 +110,21 @@ impl TritFile {
     }
 
     pub fn file_size(&self) -> usize {
-        self.map.len()
+        self.file.len()
+    }
+
+    /// Absolute byte range of a tensor's payload within the file.
+    pub fn data_range(&self, name: &str) -> Option<std::ops::Range<usize>> {
+        self.header.tensors.get(name).map(|r| self.record_range(r))
+    }
+
+    fn record_range(&self, r: &TensorRecord) -> std::ops::Range<usize> {
+        let start = self.data_start + r.offset as usize;
+        start..start + r.nbytes as usize
     }
 
     fn storage(&self, r: &TensorRecord) -> ByteStorage {
-        let start = self.data_start + r.offset as usize;
-        ByteStorage::mapped(self.map.clone(), start..start + r.nbytes as usize)
+        self.file.storage(self.record_range(r))
     }
 
     /// Load the file as an inference model.
@@ -143,7 +148,7 @@ impl TensorSource for TritFile {
         (r.dtype == DType::Ternary3).then(|| {
             let (rows, cols) = match r.shape[..] {
                 [rows, cols] => (rows, cols),
-                _ => return Err(TritError::shape(format!("ternary tensor '{name}' must be 2-D"))),
+                _ => bail!(Shape, "ternary tensor '{name}' must be 2-D"),
             };
             PackedTernary::from_storage(self.storage(r), rows, cols, r.scale.unwrap_or(1.0))
         })
@@ -158,9 +163,14 @@ pub struct ExportOptions {
     pub metadata: BTreeMap<String, String>,
 }
 
+impl ExportOptions {
+    /// Dense tensors are stored as `f16` unless requested otherwise.
+    pub const DEFAULT_DENSE_DTYPE: DType = DType::F16;
+}
+
 impl Default for ExportOptions {
     fn default() -> Self {
-        Self { dense_dtype: DType::F16, metadata: BTreeMap::new() }
+        Self { dense_dtype: Self::DEFAULT_DENSE_DTYPE, metadata: BTreeMap::new() }
     }
 }
 
@@ -238,29 +248,25 @@ pub fn export_trit(
     let header = Header { config: model.config().clone(), tokenizer, tensors, metadata: opts.metadata.clone() };
     let header = serde_json::to_vec(&header)?;
 
-    let path = path.as_ref();
-    let tmp = path.with_extension("tmp");
-    let mut w = BufWriter::new(File::create(&tmp)?);
-    w.write_all(MAGIC)?;
-    w.write_all(&VERSION.to_le_bytes())?;
-    w.write_all(&(header.len() as u64).to_le_bytes())?;
-    w.write_all(&header)?;
-    let mut written = PREAMBLE + header.len();
-    let pad_to = |w: &mut BufWriter<File>, written: &mut usize| -> Result<()> {
-        let target = written.next_multiple_of(ALIGN);
-        w.write_all(&vec![0u8; target - *written])?;
-        *written = target;
+    let mut written = 0usize;
+    write_atomic(path, |w| {
+        // Each block is followed by zero padding up to the next 64-byte boundary.
+        let mut block = |w: &mut BufWriter<File>, parts: &[&[u8]]| -> Result<()> {
+            for part in parts {
+                w.write_all(part)?;
+                written += part.len();
+            }
+            let pad = written.next_multiple_of(ALIGN) - written;
+            w.write_all(&vec![0u8; pad])?;
+            written += pad;
+            Ok(())
+        };
+        block(w, &[MAGIC, &VERSION.to_le_bytes(), &(header.len() as u64).to_le_bytes(), &header])?;
+        for p in &payloads {
+            block(w, &[&p.bytes])?;
+        }
         Ok(())
-    };
-    pad_to(&mut w, &mut written)?;
-    for p in &payloads {
-        w.write_all(&p.bytes)?;
-        written += p.bytes.len();
-        pad_to(&mut w, &mut written)?;
-    }
-    w.flush()?;
-    drop(w);
-    std::fs::rename(&tmp, path)?;
+    })?;
     summary.file_bytes = written as u64;
     Ok(summary)
 }

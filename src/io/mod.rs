@@ -17,11 +17,12 @@ pub use hf::HfModel;
 pub use trit_file::{export_trit, ExportOptions, ExportSummary, TritFile};
 
 use crate::models::{Transformer, TransformerConfig};
-use crate::nn::{BitLinear, Init, Linear, LoraConfig, PackedBitLinear, ParamBuilder, Projection, ProjectionKind, ProjectionSpec};
+use crate::nn::names::WEIGHT;
+use crate::nn::{join_path, Init, LoraConfig, ParamBuilder, Projection, ProjectionKind, ProjectionSpec};
 use crate::quant::PackedTernary;
 use crate::tensor::Tensor;
 use crate::tokenizer::AnyTokenizer;
-use crate::{Result, TritError};
+use crate::{bail, Result, TritError};
 
 /// Named tensors stored in some file.
 pub trait TensorSource {
@@ -87,7 +88,7 @@ impl ParamBuilder for SourceBuilder<'_> {
             Some(t) => {
                 let t = t?;
                 if t.dims() != shape {
-                    return Err(TritError::shape(format!("'{path}': stored {} but model expects {shape:?}", t.shape())));
+                    bail!(Shape, "'{path}': stored {} but model expects {shape:?}", t.shape());
                 }
                 t.set_requires_grad(self.trainable);
                 Ok(t)
@@ -98,23 +99,19 @@ impl ParamBuilder for SourceBuilder<'_> {
     }
 
     fn projection(&mut self, path: &str, spec: &ProjectionSpec) -> Result<Box<dyn Projection>> {
-        let name = format!("{path}.weight");
-        let expect = (spec.out_features, spec.in_features);
+        let name = join_path(path, WEIGHT);
+        let [rows, cols] = spec.weight_shape();
         if let Some(packed) = self.source.packed(&name) {
             let packed = packed?;
-            if packed.shape() != expect {
-                return Err(TritError::shape(format!("'{name}': stored {:?} but model expects {expect:?}", packed.shape())));
+            if packed.shape() != (rows, cols) {
+                bail!(Shape, "'{name}': stored {:?} but model expects {:?}", packed.shape(), (rows, cols));
             }
-            return Ok(Box::new(PackedBitLinear::new(packed, spec.quantize_activations)));
+            return Ok(spec.packed(packed));
         }
-        let weight = self.tensor(&name, &[expect.0, expect.1], spec.init)?;
+        let weight = self.tensor(&name, &spec.weight_shape(), spec.init)?;
         Ok(match (spec.kind, self.ternary_mode) {
-            (ProjectionKind::Dense, _) => Box::new(Linear::from_parts(weight, None)),
-            (ProjectionKind::Ternary, TernaryMode::Latent) => Box::new(BitLinear::from_weight(weight, spec.quantize_activations)),
-            (ProjectionKind::Ternary, TernaryMode::Pack) => {
-                let packed = PackedTernary::quantize(&weight.data(), expect.0, expect.1)?;
-                Box::new(PackedBitLinear::new(packed, spec.quantize_activations))
-            }
+            (ProjectionKind::Ternary, TernaryMode::Pack) => spec.packed(PackedTernary::from_weight(&weight)?),
+            _ => spec.latent(weight),
         })
     }
 }
@@ -134,10 +131,10 @@ impl ModelFormat {
     /// Detect the format of `path` from its contents.
     pub fn detect(path: &Path) -> Result<Self> {
         if path.is_dir() {
-            return if path.join("config.json").exists() {
+            return if path.join(hf::CONFIG_FILE).exists() {
                 Ok(Self::HuggingFace)
             } else {
-                Err(TritError::format(format!("{}: directory without config.json", path.display())))
+                Err(TritError::format(format!("{}: directory without {}", path.display(), hf::CONFIG_FILE)))
             };
         }
         let mut magic = [0u8; 4];

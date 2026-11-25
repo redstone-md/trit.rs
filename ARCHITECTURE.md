@@ -702,13 +702,28 @@ safetensors-ридер/райтер, BPE-токенизатор и HTTP-серв
 | `quant` | `Ternary`, absmean/absmax-квантизация (единый источник для обучения и инференса), `PackedTernary` |
 | `nn` | `Module` (параметры, буферы, дети; `state_dict`, заморозка, режимы), `Forward`, `Projection`, слои, `ParamBuilder`, `functional` |
 | `models` | `TransformerConfig` (пресеты nano…large), `Transformer`, `Attention`, `Mlp`, `Block`, `KvCache` |
-| `optim` | `Optimizer`, `ParamGroup`, `AdamW`, `Sgd`, `LrScheduler`, `clip_grad_norm` |
+| `optim` | `Optimizer`, `GradientOptimizer<R: UpdateRule>` (общая бухгалтерия), правила `AdamWConfig` / `SgdConfig`, `ParamGroup`, `LrScheduler`, `clip_grad_norm` |
 | `data` | `Dataset`, `DataLoader`, `Batch`, `Tokens`, `TokenDataset` (mmap) |
 | `tokenizer` | `Tokenizer`, `BpeTokenizer` (byte-level, обучаемый), `CharTokenizer`, `StreamDecoder` |
 | `io` | `safetensors`, `Checkpoint`, `TritFile` / `export_trit`, `HfModel`, `load_model` |
 | `inference` | `Generator` (персистентный KV-кэш, чанковый prefill), `Sampler` (temperature, top-k, top-p, min-p, repetition penalty) |
 | `train` | `Trainer` (gradient accumulation, clipping, расписание LR, eval, события сохранения) |
-| `memory` | `MemoryBudget` (определение RAM, pre-flight проверки KV-кэша и обучения) |
+| `memory` | `MemoryBudget` (определение RAM, pre-flight проверки), `TrainingFootprint` (пиковая память шага обучения по графу autograd, сверена с замерами) |
+| `storage` | `ByteStorage` (owned / mmap), `MappedFile` (mmap + заголовки с длиной), `write_atomic` |
+| `stats`, `testing` | общие хелперы метрик и тестов |
+
+### Принцип единого источника (DRY)
+
+* Квантизация (absmean, absmax int8) — одна реализация для обучения (STE) и инференса.
+* Softmax / log-sum-exp, dot / axpy (обобщённые по типу весов), параллельные map/sum —
+  в `kernels::{softmax, vector, par}`; ими пользуются тензоры, attention, loss и сэмплер.
+* Архитектура описана один раз и собирается через `ParamBuilder`; имена параметров —
+  константы `nn::names` и `models::names`, общие для сборки, `children()` и импорта HF.
+* Дефолты: `TransformerConfig::DEFAULTS`, `SamplingConfig::DEFAULT`, `AdamWConfig::DEFAULT`,
+  `TrainerConfig::DEFAULT`, `PRESETS` — CLI и serde берут значения из них.
+* Оптимизаторы различаются только `UpdateRule`; генерация текста со стоп-строками —
+  `Generator::generate_text` для CLI, чата и сервера; оценка памяти — `TrainingFootprint`
+  для проверки перед обучением и `trit plan`.
 
 ### Отличия от первоначального плана
 

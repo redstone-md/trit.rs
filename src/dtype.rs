@@ -4,6 +4,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Result, TritError};
 
+/// Size of one `f32` element in bytes.
+pub const F32_BYTES: usize = std::mem::size_of::<f32>();
+/// Size of one 16-bit float element in bytes.
+pub const HALF_BYTES: usize = std::mem::size_of::<u16>();
+
 /// Element type of a serialised tensor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -38,32 +43,47 @@ impl DType {
     /// Bytes per element for the floating point types.
     pub fn float_size(self) -> Option<usize> {
         match self {
-            Self::F32 => Some(4),
-            Self::F16 | Self::BF16 => Some(2),
+            Self::F32 => Some(F32_BYTES),
+            Self::F16 | Self::BF16 => Some(HALF_BYTES),
             Self::Ternary3 => None,
         }
     }
 
     /// Decode little-endian bytes of this float type into `f32` values.
     pub fn decode_f32(self, bytes: &[u8]) -> Result<Vec<f32>> {
-        let out = match self {
-            Self::F32 => bytes.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect(),
-            Self::F16 => bytes.chunks_exact(2).map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]]))).collect(),
-            Self::BF16 => bytes.chunks_exact(2).map(|c| bf16_to_f32(u16::from_le_bytes([c[0], c[1]]))).collect(),
-            Self::Ternary3 => return Err(TritError::format("ternary data is not a float type")),
-        };
-        Ok(out)
+        let half = |f: fn(u16) -> f32| bytes.chunks_exact(HALF_BYTES).map(|c| f(u16::from_le_bytes([c[0], c[1]]))).collect();
+        Ok(match self {
+            Self::F32 => bytes.chunks_exact(F32_BYTES).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect(),
+            Self::F16 => half(f16_to_f32),
+            Self::BF16 => half(bf16_to_f32),
+            Self::Ternary3 => return Err(Self::not_float()),
+        })
     }
 
     /// Encode `f32` values as little-endian bytes of this float type.
     pub fn encode_f32(self, values: &[f32]) -> Result<Vec<u8>> {
-        let out = match self {
+        let half = |f: fn(f32) -> u16| values.iter().flat_map(|&v| f(v).to_le_bytes()).collect();
+        Ok(match self {
             Self::F32 => values.iter().flat_map(|v| v.to_le_bytes()).collect(),
-            Self::F16 => values.iter().flat_map(|&v| f32_to_f16(v).to_le_bytes()).collect(),
-            Self::BF16 => values.iter().flat_map(|&v| f32_to_bf16(v).to_le_bytes()).collect(),
-            Self::Ternary3 => return Err(TritError::format("ternary data is not a float type")),
-        };
-        Ok(out)
+            Self::F16 => half(f32_to_f16),
+            Self::BF16 => half(f32_to_bf16),
+            Self::Ternary3 => return Err(Self::not_float()),
+        })
+    }
+
+    fn not_float() -> TritError {
+        TritError::format("ternary data is not a float type")
+    }
+}
+
+impl std::fmt::Display for DType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::F32 => "f32",
+            Self::F16 => "f16",
+            Self::BF16 => "bf16",
+            Self::Ternary3 => "ternary3",
+        })
     }
 }
 
@@ -79,6 +99,12 @@ impl std::str::FromStr for DType {
             other => Err(TritError::config(format!("unknown dtype '{other}'"))),
         }
     }
+}
+
+/// Round-to-nearest-even decision for a mantissa truncated below `round_bit`.
+#[inline]
+fn round_up(man: u32, round_bit: u32) -> bool {
+    (man & round_bit) != 0 && (man & (3 * round_bit - 1)) != 0
 }
 
 /// IEEE-754 binary32 → binary16 with round-to-nearest-even and subnormal support.
@@ -105,23 +131,12 @@ pub fn f32_to_f16(value: f32) -> u16 {
         }
         let man = man | 0x0080_0000;
         let shift = (14 - half_exp) as u32;
-        let mut half_man = man >> shift;
-        let round_bit = 1u32 << (shift - 1);
-        if (man & round_bit) != 0 && (man & (3 * round_bit - 1)) != 0 {
-            half_man += 1;
-        }
+        let half_man = (man >> shift) + u32::from(round_up(man, 1 << (shift - 1)));
         return (half_sign | half_man) as u16;
     }
 
-    let half_exp = (half_exp as u32) << 10;
-    let half_man = man >> 13;
-    let round_bit = 0x0000_1000;
-    let base = half_sign | half_exp | half_man;
-    if (man & round_bit) != 0 && (man & (3 * round_bit - 1)) != 0 {
-        (base + 1) as u16
-    } else {
-        base as u16
-    }
+    let base = half_sign | ((half_exp as u32) << 10) | (man >> 13);
+    (base + u32::from(round_up(man, 0x1000))) as u16
 }
 
 /// IEEE-754 binary16 → binary32 (exact).

@@ -38,8 +38,11 @@ pub mod nn;
 pub mod optim;
 pub mod quant;
 pub mod rng;
+pub mod stats;
 pub mod storage;
 pub mod tensor;
+#[doc(hidden)]
+pub mod testing;
 pub mod tokenizer;
 pub mod train;
 

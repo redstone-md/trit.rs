@@ -1,8 +1,11 @@
 //! Memory budgeting and pre-flight checks.
 
+use crate::dtype::F32_BYTES;
 use crate::models::TransformerConfig;
-use crate::{Result, TritError};
+use crate::{bail, Result, TritError};
 
+const KIB: u64 = 1 << 10;
+const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
 
 /// Available RAM and the share reserved for the OS.
@@ -58,6 +61,104 @@ impl MemoryBudget {
     }
 }
 
+/// Shape of one training micro-batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrainingShape {
+    pub batch: usize,
+    pub seq: usize,
+}
+
+/// Peak memory of one training step of [`crate::models::Transformer`].
+///
+/// The terms follow the autograd graph of this crate (all buffers `f32`):
+/// the forward graph — including the fake-quantised copy of every latent
+/// ternary weight and the attention probabilities — stays alive until the
+/// backward pass, which in turn holds per-op gradient temporaries. The model
+/// was checked against allocator measurements of real steps.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TrainingFootprint {
+    /// Model weights (latent `f32`, or packed for a frozen packed base).
+    pub weights: u64,
+    /// Optimiser state of the trainable parameters.
+    pub optimizer: u64,
+    /// Tensors saved by the forward graph.
+    pub activations: u64,
+    /// Largest set of simultaneously live backward temporaries and gradients.
+    pub backward: u64,
+}
+
+impl TrainingFootprint {
+    /// Estimate the footprint of training `cfg` on micro-batches of `shape`.
+    ///
+    /// * `trainable` — number of parameters that receive gradients;
+    /// * `latent_ternary` — ternary projections hold latent `f32` weights
+    ///   (`false` for a frozen packed base, e.g. LoRA on a `.trit` file);
+    /// * `optimizer_slots` — state buffers per trainable parameter (AdamW: 2).
+    pub fn estimate(cfg: &TransformerConfig, shape: TrainingShape, trainable: usize, latent_ternary: bool, optimizer_slots: usize) -> Self {
+        let (b, t) = (shape.batch, shape.seq);
+        let m = b * t;
+        let (h, q, kv, f, v, l) = (cfg.hidden_size, cfg.q_dim(), cfg.kv_dim(), cfg.intermediate_size, cfg.vocab_size, cfg.num_layers);
+        let attention_probs = b * cfg.num_heads * t * t;
+
+        let weights = if latent_ternary { (cfg.num_params() * F32_BYTES) as u64 } else { cfg.packed_bytes(F32_BYTES) };
+
+        let mut per_layer = m * (11 * h + 4 * q + 3 * kv + 5 * f + 2) + attention_probs;
+        if !cfg.quantize_activations {
+            per_layer -= m * (5 * h + q + f);
+        }
+        if cfg.dropout > 0.0 {
+            per_layer += 4 * m * h;
+        }
+        let ste_copies = if latent_ternary { cfg.ternary_params() } else { 0 };
+        let activations = ste_copies + l * per_layer + m * (2 * h + 1) + m * v;
+
+        let embedding_grad = v * h;
+        let backward = [
+            2 * m * v + m * h + embedding_grad,
+            trainable + embedding_grad + m * h,
+            trainable + m * h + attention_probs + 2 * m * (q + kv),
+        ]
+        .into_iter()
+        .max()
+        .unwrap_or(0);
+
+        let floats = |n: usize| (n * F32_BYTES) as u64;
+        Self { weights, optimizer: floats(optimizer_slots * trainable), activations: floats(activations), backward: floats(backward) }
+    }
+
+    pub fn total(&self) -> u64 {
+        self.weights + self.optimizer + self.activations + self.backward
+    }
+
+    pub fn summary(&self) -> String {
+        format!(
+            "{} (weights {}, optimizer {}, activations {}, backward {})",
+            format_bytes(self.total()),
+            format_bytes(self.weights),
+            format_bytes(self.optimizer),
+            format_bytes(self.activations),
+            format_bytes(self.backward)
+        )
+    }
+}
+
+/// Parse sizes such as `12G`, `11.5GiB`, `800M`, `4096` (bytes).
+pub fn parse_bytes(text: &str) -> Result<u64> {
+    let t = text.trim();
+    let split = t.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(t.len());
+    let (num, unit) = t.split_at(split);
+    let value: f64 = num.parse().map_err(|_| TritError::config(format!("invalid size '{text}'")))?;
+    let scale = match unit.trim().to_ascii_lowercase().as_str() {
+        "" | "b" => 1,
+        "k" | "kb" | "kib" => KIB,
+        "m" | "mb" | "mib" => MIB,
+        "g" | "gb" | "gib" => GIB,
+        "t" | "tb" | "tib" => GIB * 1024,
+        other => bail!(Config, "unknown size unit '{other}' in '{text}'"),
+    };
+    Ok((value * scale as f64) as u64)
+}
+
 /// Human-readable byte count.
 pub fn format_bytes(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
@@ -87,6 +188,31 @@ mod tests {
         let cfg = TransformerConfig::new(100, 64, 2, 4, 2, 32);
         assert!(b.max_context(&cfg, 1, 0) > 1_000_000);
         assert!(MemoryBudget::detect().total > 0);
+    }
+
+    #[test]
+    fn training_footprint_grows_with_model_and_batch() {
+        let cfg = TransformerConfig::new(1000, 128, 4, 4, 2, 256);
+        let small = TrainingShape { batch: 1, seq: 64 };
+        let big = TrainingShape { batch: 4, seq: 256 };
+        let n = cfg.num_params();
+        let a = TrainingFootprint::estimate(&cfg, small, n, true, 2);
+        let b = TrainingFootprint::estimate(&cfg, big, n, true, 2);
+        assert!(b.total() > a.total());
+        assert_eq!(a.optimizer, (2 * n * F32_BYTES) as u64);
+        // Persistent state alone is at least 16 bytes per parameter.
+        assert!(a.total() >= (n * 16) as u64);
+        let lora = TrainingFootprint::estimate(&cfg, small, n / 100, false, 2);
+        assert!(lora.weights < a.weights && lora.total() < a.total());
+    }
+
+    #[test]
+    fn size_parsing() {
+        assert_eq!(parse_bytes("12G").unwrap(), 12 * GIB);
+        assert_eq!(parse_bytes("1.5GiB").unwrap(), 3 * GIB / 2);
+        assert_eq!(parse_bytes("800M").unwrap(), 800 * MIB);
+        assert_eq!(parse_bytes("4096").unwrap(), 4096);
+        assert!(parse_bytes("12X").is_err());
     }
 
     #[test]

@@ -9,7 +9,8 @@ mod packed;
 
 pub use packed::{PackedTernary, CODE_NEG, CODE_POS, CODE_ZERO};
 
-use rayon::prelude::*;
+use crate::kernels::par::{par_map, par_sum_by};
+use crate::kernels::softmax::abs_max;
 
 /// Smallest admissible absmean scale; keeps all-zero tensors well defined and
 /// prevents denormal scales from slowing down kernels.
@@ -17,8 +18,6 @@ pub const SCALE_EPS: f32 = 1e-6;
 
 /// Largest int8 magnitude used for activations (symmetric, so `-128` is never produced).
 pub const ACT_QMAX: f32 = 127.0;
-
-const PAR_LEN: usize = 1 << 16;
 
 /// A single ternary value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -82,58 +81,54 @@ pub fn absmean_scale(w: &[f32]) -> f32 {
     if w.is_empty() {
         return 1.0;
     }
-    let sum: f32 = if w.len() >= PAR_LEN {
-        w.par_chunks(4096).map(|c| c.iter().map(|x| x.abs()).sum::<f32>()).sum()
-    } else {
-        w.iter().map(|x| x.abs()).sum()
-    };
-    (sum / w.len() as f32).max(SCALE_EPS)
+    (par_sum_by(w, f32::abs) / w.len() as f32).max(SCALE_EPS)
+}
+
+/// Ternary level of `w` as an integer.
+#[inline]
+fn ternary_level(w: f32, scale: f32) -> i8 {
+    Ternary::quantize(w, scale).to_i8()
 }
 
 /// Quantise weights to ternary values with a shared absmean scale.
 pub fn quantize_absmean(w: &[f32]) -> (Vec<i8>, f32) {
     let scale = absmean_scale(w);
-    let q = w.iter().map(|&x| Ternary::quantize(x, scale).to_i8()).collect();
-    (q, scale)
+    (w.iter().map(|&x| ternary_level(x, scale)).collect(), scale)
 }
 
 /// Fake-quantised weights: `RoundClip(w / s, -1, 1) * s`.
 pub fn fake_quantize_absmean(w: &[f32]) -> (Vec<f32>, f32) {
     let scale = absmean_scale(w);
-    let map = |&x: &f32| Ternary::quantize(x, scale).to_i8() as f32 * scale;
-    let out = if w.len() >= PAR_LEN { w.par_iter().map(map).collect() } else { w.iter().map(map).collect() };
-    (out, scale)
+    (par_map(w, |x| ternary_level(x, scale) as f32 * scale), scale)
 }
 
-/// Symmetric per-row absmax int8 quantisation. Returns the dequantisation scale
-/// (`x ≈ q * scale`).
+/// Symmetric absmax int8 quantisation of one row. `emit(level, scale)` turns
+/// each rounded level into the output element; returns the dequantisation
+/// scale (`x ≈ level * scale`).
 #[inline]
-pub fn quantize_row_i8(x: &[f32], out: &mut [i8]) -> f32 {
-    let absmax = x.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+fn absmax_quantize_row<T>(x: &[f32], out: &mut [T], emit: impl Fn(f32, f32) -> T) -> f32 {
+    let absmax = abs_max(x);
     if absmax == 0.0 {
-        out.fill(0);
+        out.iter_mut().for_each(|o| *o = emit(0.0, 0.0));
         return 0.0;
     }
-    let inv = ACT_QMAX / absmax;
+    let (inv, scale) = (ACT_QMAX / absmax, absmax / ACT_QMAX);
     for (o, &v) in out.iter_mut().zip(x) {
-        *o = (v * inv).round().clamp(-ACT_QMAX, ACT_QMAX) as i8;
+        *o = emit((v * inv).round().clamp(-ACT_QMAX, ACT_QMAX), scale);
     }
-    absmax / ACT_QMAX
+    scale
 }
 
-/// Fake-quantise a row to int8 precision in place (`round(x * 127 / absmax) * absmax / 127`).
+/// Int8 levels of a row; returns the dequantisation scale.
+#[inline]
+pub fn quantize_row_i8(x: &[f32], out: &mut [i8]) -> f32 {
+    absmax_quantize_row(x, out, |q, _| q as i8)
+}
+
+/// Fake-quantise a row to int8 precision (`round(x · 127 / absmax) · absmax / 127`).
 #[inline]
 pub fn fake_quantize_row_i8(x: &[f32], out: &mut [f32]) {
-    let absmax = x.iter().fold(0.0f32, |m, v| m.max(v.abs()));
-    if absmax == 0.0 {
-        out.fill(0.0);
-        return;
-    }
-    let inv = ACT_QMAX / absmax;
-    let scale = absmax / ACT_QMAX;
-    for (o, &v) in out.iter_mut().zip(x) {
-        *o = (v * inv).round().clamp(-ACT_QMAX, ACT_QMAX) * scale;
-    }
+    absmax_quantize_row(x, out, |q, s| q * s);
 }
 
 #[cfg(test)]
