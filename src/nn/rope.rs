@@ -73,8 +73,11 @@ impl RotaryEmbedding {
         Self::with_scaling(head_dim, max_positions, theta, None)
     }
 
-    pub fn with_scaling(head_dim: usize, max_positions: usize, theta: f32, scaling: Option<&RopeScaling>) -> Self {
-        let (freqs, gain) = RopeScaling::frequencies(scaling, head_dim, theta);
+    /// Rotation of the first `rotary_dim` dimensions of every head (all of them
+    /// unless the model uses partial rotary embeddings).
+    pub fn with_scaling(rotary_dim: usize, max_positions: usize, theta: f32, scaling: Option<&RopeScaling>) -> Self {
+        assert!(rotary_dim.is_multiple_of(2), "rotary embedding needs an even dimension");
+        let (freqs, gain) = RopeScaling::frequencies(scaling, rotary_dim, theta);
         Self { tables: Arc::new(RopeTables::from_frequencies(&freqs, max_positions, gain)) }
     }
 

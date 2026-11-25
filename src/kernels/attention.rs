@@ -25,6 +25,9 @@ pub struct AttentionShape {
     pub kv_batch_stride: usize,
     pub causal: bool,
     pub scale: f32,
+    /// Sliding-window attention: a query at position `p` also sees only keys
+    /// `p - window ..= p` (as flash attention's `window_size = (window, 0)`).
+    pub window: Option<usize>,
 }
 
 impl AttentionShape {
@@ -42,7 +45,14 @@ impl AttentionShape {
             kv_batch_stride: kv_len * kv_heads * head_dim,
             causal,
             scale: 1.0 / (head_dim as f32).sqrt(),
+            window: None,
         }
+    }
+
+    /// The same geometry restricted to a sliding window of `window` past keys.
+    pub fn with_window(mut self, window: Option<usize>) -> Self {
+        self.window = window;
+        self
     }
 
     fn group(&self) -> usize {
@@ -57,6 +67,13 @@ impl AttentionShape {
         } else {
             self.kv_len
         }
+    }
+
+    /// Keys query position `t` attends to (causal limit and sliding window).
+    fn visible_range(&self, t: usize) -> std::ops::Range<usize> {
+        let end = self.visible(t);
+        let start = self.window.map_or(0, |w| end.saturating_sub(w + 1));
+        start..end
     }
 
     /// Element offset of the key or value vector of batch `b`, position `j`, kv head `kvh`.
@@ -129,15 +146,16 @@ pub fn forward<K: KvBuffer + ?Sized>(s: &AttentionShape, q: &[f32], k: &K, v: &K
     let head = |i: usize, o: &mut [f32], p: &mut [f32]| {
         let (r, h) = (i / hq, i % hq);
         let (b, t) = (r / s.q_len, r % s.q_len);
-        let (vis, kvh) = (s.visible(t), h / s.group());
+        let (keys, kvh) = (s.visible_range(t), h / s.group());
         let qv = &q[i * d..(i + 1) * d];
-        for (j, pj) in p[..vis].iter_mut().enumerate() {
+        for (j, pj) in keys.clone().zip(&mut p[keys.clone()]) {
             *pj = s.scale * k.dot(qv, s.kv_at(b, j, kvh));
         }
-        softmax_inplace(&mut p[..vis]);
-        p[vis..].fill(0.0);
+        softmax_inplace(&mut p[keys.clone()]);
+        p[..keys.start].fill(0.0);
+        p[keys.end..].fill(0.0);
         o.fill(0.0);
-        for (j, &pj) in p[..vis].iter().enumerate() {
+        for (j, &pj) in keys.clone().zip(&p[keys]) {
             v.axpy(pj, s.kv_at(b, j, kvh), o);
         }
     };
@@ -248,6 +266,21 @@ mod tests {
         let mut out_last = vec![0.0; hq * d];
         forward(&last, &q[(t - 1) * hq * d..], &k[..], &v[..], &mut out_last, None);
         assert_close(&out_last, &out[(t - 1) * hq * d..], 1e-5);
+    }
+
+    #[test]
+    fn sliding_window_matches_explicit_truncation() {
+        let (t, hq, hkv, d, w) = (9, 2, 1, 8, 3);
+        let (q, k, v) = (randn_vec(t * hq * d, 8), randn_vec(t * hkv * d, 9), randn_vec(t * hkv * d, 10));
+        let windowed = AttentionShape::contiguous(1, t, t, hq, hkv, d, true).with_window(Some(w));
+        let mut out = vec![0.0; q.len()];
+        forward(&windowed, &q, &k[..], &v[..], &mut out, None);
+        // The last query sees exactly the last w + 1 keys.
+        let keep = (t - w - 1) * hkv * d;
+        let last = AttentionShape::contiguous(1, 1, w + 1, hq, hkv, d, true);
+        let mut want = vec![0.0; hq * d];
+        forward(&last, &q[(t - 1) * hq * d..], &k[keep..], &v[keep..], &mut want, None);
+        assert_close(&out[(t - 1) * hq * d..], &want, 1e-5);
     }
 
     #[test]
