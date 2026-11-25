@@ -1,6 +1,6 @@
 //! Frozen 16-bit (`f16` / `bf16`) matrices used straight from storage.
 
-use crate::dtype::{bf16_to_f32, f16_to_f32, DType, HALF_BYTES};
+use crate::dtype::{DType, Half, HALF_BYTES};
 use crate::storage::ByteStorage;
 use crate::{bail, Result};
 
@@ -63,11 +63,12 @@ impl HalfMatrix {
     /// Element `i` of a raw row as `f32`.
     #[inline]
     pub fn element(&self, row: &[u8], i: usize) -> f32 {
-        let bits = u16::from_le_bytes([row[2 * i], row[2 * i + 1]]);
-        match self.dtype {
-            DType::BF16 => bf16_to_f32(bits),
-            _ => f16_to_f32(bits),
-        }
+        self.half().get(row, i)
+    }
+
+    /// The 16-bit encoding of the elements.
+    pub fn half(&self) -> Half {
+        Half::of(self.dtype).expect("HalfMatrix holds a 16-bit dtype")
     }
 
     /// Row `r` converted to `f32`.

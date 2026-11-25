@@ -13,8 +13,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use clap::Args;
 use serde_json::{json, Value};
 
-use super::common::{describe, ModelArgs, SamplingArgs};
-use trit::inference::{GenerationConfig, Generator, StopReason};
+use super::common::{describe, CacheArgs, ModelArgs, SamplingArgs};
+use trit::inference::{GenerationConfig, StopReason};
 use trit::models::Transformer;
 use trit::tokenizer::{AnyTokenizer, Tokenizer};
 use trit::{Result, TritError};
@@ -27,6 +27,8 @@ pub struct ServeArgs {
     pub model: ModelArgs,
     #[command(flatten)]
     pub sampling: SamplingArgs,
+    #[command(flatten)]
+    pub cache: CacheArgs,
     #[arg(long, default_value = "127.0.0.1")]
     pub host: String,
     #[arg(long, default_value_t = 8080)]
@@ -111,7 +113,7 @@ impl Server<'_> {
     /// Returns `(text, prompt tokens, generated tokens, finish reason, timings)`.
     fn complete(&self, req: &CompletionRequest) -> Result<(String, usize, usize, &'static str, Value)> {
         let ids = self.tok.encode_prompt(&req.prompt)?;
-        let mut gen = Generator::new(self.model, req.cfg.context_for(ids.len(), self.model.config().max_seq_len)?)?;
+        let mut gen = self.defaults.cache.generator(self.model, req.cfg.context_for(ids.len(), self.model.config().max_seq_len)?)?;
         let out = gen.generate_text(self.tok, &ids, &req.cfg, &req.stop, |_| {})?;
         let g = &out.generation;
         let finish = match g.stop {

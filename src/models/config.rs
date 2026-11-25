@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::dtype::F32_BYTES;
+use crate::dtype::DType;
 use crate::nn::{LoraConfig, ProjectionKind};
 use crate::quant::TernaryLayout;
 use crate::{bail, Result};
@@ -202,8 +202,9 @@ impl TransformerConfig {
     }
 
     /// Bytes of an `f32` KV cache for `batch × seq` tokens.
-    pub fn kv_cache_bytes(&self, batch: usize, seq: usize) -> u64 {
-        (2 * self.num_layers * batch * seq * self.kv_dim() * F32_BYTES) as u64
+    pub fn kv_cache_bytes(&self, batch: usize, seq: usize, dtype: DType) -> u64 {
+        let element = dtype.float_size().expect("KV cache dtype is a float type");
+        (2 * self.num_layers * batch * seq * self.kv_dim() * element) as u64
     }
 
     /// Bytes of packed inference weights: ternary projections in the compute
@@ -245,7 +246,8 @@ mod tests {
     fn sizes() {
         let c = TransformerConfig::new(100, 64, 2, 4, 2, 32);
         assert_eq!(c.intermediate_size, 192);
-        assert_eq!(c.kv_cache_bytes(1, 10), 2 * 2 * 10 * 32 * 4);
+        assert_eq!(c.kv_cache_bytes(1, 10, DType::F32), 2 * 2 * 10 * 32 * 4);
+        assert_eq!(c.kv_cache_bytes(1, 10, DType::F16), 2 * 2 * 10 * 32 * 2);
         assert!(c.packed_bytes(2) < (c.num_params() * 4) as u64);
     }
 }
