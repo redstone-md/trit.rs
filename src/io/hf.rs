@@ -144,7 +144,9 @@ pub fn config_from_hf(v: &Value, has_lm_head: bool) -> Result<TransformerConfig>
     // BitNet checkpoints were trained with per-token int8 activations; other
     // models only have ternary weights (if any), and per-block scales keep
     // their activation outliers.
-    let bitnet = v["quantization_config"]["quant_method"].as_str() == Some("bitnet") || architectures.iter().any(|a| a.contains("BitNet"));
+    let bitnet = v["quantization_config"]["quant_method"].as_str() == Some("bitnet")
+        || architectures.iter().chain([&model_type]).any(|a| a.to_ascii_lowercase().contains("bitnet"))
+        || v["input_bits"].as_u64() == Some(8);
     let cfg = TransformerConfig {
         vocab_size: req("vocab_size")?,
         hidden_size: hidden,
@@ -229,6 +231,9 @@ mod tests {
         });
         let c = config_from_hf(&v, true).unwrap();
         assert!(c.qk_norm && c.activation_blocks && c.head_dim == 32);
+        let bitnet = serde_json::json!({"architectures": ["BitnetForCausalLM"], "hidden_size": 64, "intermediate_size": 176,
+            "num_hidden_layers": 2, "num_attention_heads": 4, "vocab_size": 100, "input_bits": 8});
+        assert!(!config_from_hf(&bitnet, true).unwrap().activation_blocks);
         let Some(RopeScaling::Yarn { factor, original_max_positions, attention_factor, .. }) = c.rope_scaling else { panic!() };
         assert_eq!((factor, original_max_positions), (4.0, 8192));
         assert!((attention_factor - (0.1 * 4f32.ln() + 1.0)).abs() < 1e-6);

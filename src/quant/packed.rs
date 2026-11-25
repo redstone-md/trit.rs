@@ -41,12 +41,12 @@ impl PackedTernary {
         Self::from_ternary(&q, rows, cols, scale, layout)
     }
 
-    /// Quantise a `[out, in]` weight tensor.
+    /// Pack a `[out, in]` weight tensor with [`PackedTernary::from_dense`].
     pub fn from_weight(weight: &Tensor, layout: TernaryLayout) -> Result<Self> {
         if weight.ndim() != 2 {
             bail!(Shape, "ternary weights must be 2-D, got {}", weight.shape());
         }
-        Self::quantize(&weight.data(), weight.size(0), weight.size(1), layout)
+        Self::from_dense(&weight.data(), weight.size(0), weight.size(1), layout)
     }
 
     /// Pack already-ternary values (`-1`, `0`, `1`).
@@ -72,6 +72,15 @@ impl PackedTernary {
         }
         layout.validate(&data)?;
         Ok(Self { data, rows, cols, scale, layout, block_scales: None })
+    }
+
+    /// Pack dense weights: losslessly with block scales when they are ternary
+    /// in groups, else with the BitNet absmean scheme.
+    pub fn from_dense(weights: &[f32], rows: usize, cols: usize, layout: TernaryLayout) -> Result<Self> {
+        match Self::from_ternary_groups(weights, rows, cols, layout)? {
+            Some(p) => Ok(p),
+            None => Self::quantize(weights, rows, cols, layout),
+        }
     }
 
     /// Dense weights whose every [`SCALE_BLOCK`]-column group of a row holds
@@ -102,7 +111,13 @@ impl PackedTernary {
             |(values, levels), (r, (out, s))| {
                 row(r, values);
                 for (b, (group, lv)) in values.chunks(SCALE_BLOCK).zip(levels.chunks_mut(SCALE_BLOCK)).enumerate() {
-                    s[b] = Half::F16.encode(ternary_group(group, lv).ok_or(())?);
+                    let m = ternary_group(group, lv).ok_or(())?;
+                    s[b] = Half::F16.encode(m);
+                    // A non-zero magnitude must survive f16 (no underflow to 0, no overflow).
+                    let back = Half::F16.decode(s[b]);
+                    if m != 0.0 && (back == 0.0 || !back.is_finite()) {
+                        return Err(());
+                    }
                 }
                 layout.encode_row(levels, out).map_err(|_| ())
             },

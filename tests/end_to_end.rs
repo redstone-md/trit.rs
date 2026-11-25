@@ -183,7 +183,12 @@ fn huggingface_directory_import() {
     let latent = load_model(dir.path(), &LoadOptions { latent: true, trainable: true, ..Default::default() }).unwrap();
     assert_eq!(latent.format, ModelFormat::HuggingFace);
     assert!(latent.model.named_buffers().is_empty());
+    // A tokenizer.json of an unsupported kind (SentencePiece-style byte fallback)
+    // is skipped instead of failing the model load.
+    let unsupported = serde_json::json!({"model": {"type": "BPE", "byte_fallback": true, "vocab": {}, "merges": []}});
+    std::fs::write(dir.file(trit::io::hf::TOKENIZER_FILE), unsupported.to_string()).unwrap();
     let packed = load_model(dir.path(), &LoadOptions::default()).unwrap();
+    assert!(packed.tokenizer.is_none());
     // 14 packed projections + the frozen bf16 embedding and lm_head used in place.
     assert_eq!(packed.model.named_buffers().len(), 16);
     // bf16 storage perturbs weights slightly; packing must match the latent model exactly.

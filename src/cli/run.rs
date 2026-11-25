@@ -71,6 +71,10 @@ fn stream(gen: &mut Generator<'_>, tok: &AnyTokenizer, prompt: &[u32], cfg: &Gen
     Ok(out.generation)
 }
 
+/// Context of `trit chat` unless `--ctx` is given: imported models allow 32k
+/// tokens, whose KV cache alone would not fit small boards.
+const DEFAULT_CHAT_CONTEXT: usize = 8192;
+
 #[derive(Args)]
 pub struct ChatArgs {
     #[command(flatten)]
@@ -82,6 +86,7 @@ pub struct ChatArgs {
     /// Maximum tokens per reply.
     #[arg(short = 'n', long = "n-predict", default_value_t = 256)]
     pub n_predict: usize,
+    /// Context size (default: the model's maximum, at most 8192).
     #[arg(short = 'c', long)]
     pub ctx: Option<usize>,
     /// Text placed before the conversation.
@@ -109,7 +114,7 @@ pub enum TemplateArg {
 
 pub fn chat(a: ChatArgs) -> Result<()> {
     let (model, tok) = a.model.load_for_inference()?;
-    let mut gen = a.cache.generator(&model, a.ctx.unwrap_or(model.config().max_seq_len))?;
+    let mut gen = a.cache.generator(&model, a.ctx.unwrap_or(model.config().max_seq_len.min(DEFAULT_CHAT_CONTEXT)))?;
     let plain = ChatTemplate::Plain { user: a.user_prefix.clone(), assistant: a.assistant_prefix.clone() };
     let template = match a.template {
         TemplateArg::Auto => ChatTemplate::detect(&tok, !a.no_think, plain),
@@ -149,7 +154,8 @@ pub fn chat(a: ChatArgs) -> Result<()> {
         }
         first = false;
         let out = stream(&mut gen, &tok, &ids, &cfg, &stops)?;
-        after_reply = out.stop == StopReason::StopToken;
+        // Every reply that was not cut by a full context still needs its end-of-turn marker.
+        after_reply = out.stop != StopReason::ContextFull;
         print_stats(&out.stats);
     }
     Ok(())

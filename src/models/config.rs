@@ -214,15 +214,15 @@ impl TransformerConfig {
         emb + head + self.num_layers * self.block_params() + self.hidden_size
     }
 
-    /// Bytes of a KV cache for `batch × seq` tokens stored as `dtype`.
-    ///
-    /// # Panics
-    /// If `dtype` is not a float type (see [`crate::models::KvCache::check_dtype`]).
     /// Activation quantisation of ternary projections.
     pub fn act_quant(&self) -> ActQuant {
         ActQuant::new(self.quantize_activations, self.activation_blocks)
     }
 
+    /// Bytes of a KV cache for `batch × seq` tokens stored as `dtype`.
+    ///
+    /// # Panics
+    /// If `dtype` is not a float type (see [`crate::models::KvCache::check_dtype`]).
     pub fn kv_cache_bytes(&self, batch: usize, seq: usize, dtype: DType) -> u64 {
         let element = dtype.float_size().expect("KV cache dtype is a float type");
         (2 * self.num_layers * batch * seq * self.kv_dim() * element) as u64
