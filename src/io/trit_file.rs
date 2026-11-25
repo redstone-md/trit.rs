@@ -1,8 +1,8 @@
-//! `.trit` v4: a self-contained, memory-mapped inference file.
+//! `.trit` v5: a self-contained, memory-mapped inference file.
 //!
 //! ```text
 //! 0x00  4   magic "TRIT"
-//! 0x04  4   version (u32 LE) = 4 (2 and 3 are still read)
+//! 0x04  4   version (u32 LE) = 5 (2 to 4 are still read)
 //! 0x08  8   header length N (u64 LE)
 //! 0x10  N   JSON header: config, tokenizer, tensor index, metadata
 //! ...       zero padding to a 64-byte boundary
@@ -38,8 +38,9 @@ use crate::{bail, Result, TritError};
 
 pub const MAGIC: &[u8; 4] = b"TRIT";
 /// Version written by this build: v3 added the `ternary2` dtype and per-tensor
-/// CRC32, v4 per-block scales of ternary tensors (`<name>.block_scales`).
-pub const VERSION: u32 = 4;
+/// CRC32, v4 per-block scales of ternary tensors (`<name>.block_scales`), v5
+/// attention layouts and mixture-of-experts settings in the config.
+pub const VERSION: u32 = 5;
 /// Oldest version that can still be read (v2 files simply lack both additions).
 pub const MIN_VERSION: u32 = 2;
 const ALIGN: usize = 64;

@@ -146,8 +146,13 @@ pub fn config_from_hf(v: &Value, has_lm_head: bool) -> Result<TransformerConfig>
     let sliding = layer_types.contains(&LayerAttention::Sliding);
     let architectures: Vec<&str> = v["architectures"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     let model_type = v["model_type"].as_str().unwrap_or_default();
-    let is =
-        |name: &str| model_type == name.to_lowercase() || architectures.iter().any(|a| a.starts_with(name) && a.ends_with("ForCausalLM"));
+    let is = |name: &str| {
+        model_type.starts_with(&name.to_lowercase()) || architectures.iter().any(|a| a.starts_with(name) && a.ends_with("ForCausalLM"))
+    };
+    // Other sliding-window families (Gemma, Cohere, ...) differ in more than the window.
+    if sliding && !(is("Maple") || is("Qwen2") || is("Qwen3")) {
+        bail!(Config, "sliding-window attention is supported for Maple and Qwen2/Qwen3 models only");
+    }
     // HF v5 nests RoPE settings in `rope_parameters`; older configs use `rope_theta` + `rope_scaling`.
     let rope = if v["rope_parameters"].is_object() { &v["rope_parameters"] } else { &v["rope_scaling"] };
     let theta = v["rope_theta"].as_f64().or(rope["rope_theta"].as_f64());
@@ -171,7 +176,13 @@ pub fn config_from_hf(v: &Value, has_lm_head: bool) -> Result<TransformerConfig>
         qk_norm: is("Qwen3") || v["use_qk_norm"].as_bool() == Some(true),
         activation_blocks: !bitnet,
         rotary_fraction: v["partial_rotary_factor"].as_f64().or(rope["partial_rotary_factor"].as_f64()).map_or(1.0, |f| f as f32),
-        sliding_window: if sliding { Some(req("sliding_window")?) } else { None },
+        // trit's window counts the keys before the query (Maple's flash-attention
+        // `window_size = (w, 0)`); HuggingFace's mask includes the query in `w`.
+        sliding_window: if sliding {
+            Some(if is("Maple") { req("sliding_window")? } else { req("sliding_window")?.saturating_sub(1) })
+        } else {
+            None
+        },
         layer_types: if sliding { layer_types } else { Vec::new() },
         nope_full_attention: v["nope_on_global_attention"].as_bool() == Some(true),
         // Maple's experts clamp their gate and up projections to ±7 (fixed in its modelling code).
@@ -276,6 +287,11 @@ mod tests {
         assert_eq!((factor, original_max_positions), (4.0, 8192));
         assert!((attention_factor - (0.1 * 4f32.ln() + 1.0)).abs() < 1e-6);
         v["layer_types"] = serde_json::json!(["linear_attention", "full_attention"]);
+        assert!(config_from_hf(&v, true).is_err());
+        // HuggingFace's window includes the query; trit's counts keys before it.
+        (v["layer_types"], v["sliding_window"]) = (serde_json::json!(["sliding_attention", "full_attention"]), serde_json::json!(4096));
+        assert_eq!(config_from_hf(&v, true).unwrap().sliding_window, Some(4095));
+        v["architectures"] = serde_json::json!(["Gemma3ForCausalLM"]);
         assert!(config_from_hf(&v, true).is_err());
     }
 }

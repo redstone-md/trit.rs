@@ -214,11 +214,14 @@ pub fn describe(model: &Transformer) -> String {
     let c = model.config();
     let lora = c.lora.as_ref().map(|l| format!(", LoRA r={} on {:?}", l.rank, l.targets)).unwrap_or_default();
     format!(
-        "{} layers, hidden {}, ffn {}, heads {}/{} (q/kv), head dim {}, vocab {}, ctx {}, {:?} projections{}{}\n\
+        "{} layers, hidden {}, {}, heads {}/{} (q/kv), head dim {}, vocab {}, ctx {}, {:?} projections{}{}\n\
          parameters: {:.2} M total, {:.2} M trainable; {}",
         c.num_layers,
         c.hidden_size,
-        c.intermediate_size,
+        match c.moe {
+            Some(m) => format!("{} experts × ffn {} (top-{})", m.num_experts, m.expert_intermediate_size, m.experts_per_token),
+            None => format!("ffn {}", c.intermediate_size),
+        },
         c.num_heads,
         c.num_kv_heads,
         c.head_dim,

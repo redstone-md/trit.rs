@@ -77,7 +77,12 @@ pub struct Server<'m> {
     /// Start time, reported as the model's `created`.
     started: u64,
     requests: u64,
+    /// An event stream was started for the current request.
+    streaming: bool,
 }
+
+/// Generated text pieces between checks that a non-streaming client is still connected.
+const PEER_CHECK_INTERVAL: usize = 16;
 
 /// A failed request: HTTP status, OpenAI error type and message.
 struct Failure(Status, &'static str, String);
@@ -126,7 +131,7 @@ fn route(path: &str) -> String {
 impl<'m> Server<'m> {
     /// Serve with `generator`, whose context capacity bounds every request.
     pub fn new(generator: Generator<'m>, tokenizer: &'m dyn Tokenizer, config: ServerConfig) -> Self {
-        Self { generator, tokenizer, config, started: unix_time(), requests: 0 }
+        Self { generator, tokenizer, config, started: unix_time(), requests: 0, streaming: false }
     }
 
     pub fn config(&self) -> &ServerConfig {
@@ -149,30 +154,39 @@ impl<'m> Server<'m> {
     }
 
     /// Read one request from `stream`, answer it and close the connection.
+    /// A panic anywhere (parser or generation) only drops this connection.
     pub fn handle_connection(&mut self, stream: TcpStream) {
+        self.streaming = false;
+        if catch_unwind(AssertUnwindSafe(|| self.serve_connection(&stream))).is_err() {
+            // The cache may hold a half-processed prompt.
+            self.generator.reset();
+            // Once an event stream has started, a second response would corrupt it;
+            // closing the connection mid-stream tells the client it failed.
+            if !self.streaming {
+                Self::send_failure(&stream, &Failure(500, "server_error", "internal error while generating".into()));
+            }
+            self.log(format_args!("request failed with an internal error"));
+        }
+    }
+
+    fn serve_connection(&mut self, stream: &TcpStream) {
         let t0 = Instant::now();
         // Best effort: a socket without timeouts or Nagle tweaks still works.
-        let _ = stream.set_read_timeout(Some(self.config.io_timeout));
         let _ = stream.set_write_timeout(Some(self.config.io_timeout));
         let _ = stream.set_nodelay(true);
-        let req = match http::read_request(&mut BufReader::new(&stream), &mut &stream) {
+        // The whole request must arrive within one timeout.
+        let mut reader = BufReader::new(http::DeadlineReader::new(stream, self.config.io_timeout));
+        let req = match http::read_request(&mut reader, &mut &*stream) {
             Ok(Some(req)) => req,
             Ok(None) => return,
             Err(e) => {
                 self.log(format_args!("bad request: {e}"));
-                Self::send_failure(&stream, &e.into());
+                Self::send_failure(stream, &e.into());
                 return;
             }
         };
-        let status = match catch_unwind(AssertUnwindSafe(|| self.respond(&req, &stream))) {
-            Ok(status) => status,
-            Err(_) => {
-                // The cache may hold a half-processed prompt.
-                self.generator.reset();
-                Self::send_failure(&stream, &Failure(500, "server_error", "internal error while generating".into()));
-                500
-            }
-        };
+        let _ = stream.set_read_timeout(Some(self.config.io_timeout));
+        let status = self.respond(&req, stream);
         self.log(format_args!("{} {} → {status} in {:.2}s", req.method, req.path, t0.elapsed().as_secs_f64()));
     }
 
@@ -315,10 +329,16 @@ impl<'m> Server<'m> {
     /// written to `out` (then `Ok(None)`).
     fn execute(&mut self, job: &Job, dialect: &mut dyn Dialect, out: &TcpStream) -> Answer {
         if !job.stream {
-            let done = self.generate(job, |_| true)?;
+            // Stop work nobody waits for any more (the request is fully read).
+            let mut pieces = 0usize;
+            let done = self.generate(job, |_| {
+                pieces += 1;
+                !pieces.is_multiple_of(PEER_CHECK_INTERVAL) || !http::peer_closed(out)
+            })?;
             return Ok(Some(dialect.body(&done)));
         }
         let Ok(mut events) = EventStream::start(out) else { return Ok(None) };
+        self.streaming = true;
         let send_all = |events: &mut EventStream<&TcpStream>, values: Vec<Value>| values.iter().all(|v| events.send(&v.to_string()));
         if send_all(&mut events, dialect.head()) {
             // Stop generating as soon as the client is gone.

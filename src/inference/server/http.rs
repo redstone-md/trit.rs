@@ -58,6 +58,45 @@ impl From<io::Error> for HttpError {
     }
 }
 
+/// A read half that fails once `deadline` has passed, so a client trickling
+/// bytes cannot hold the (single-threaded) server beyond one timeout.
+pub struct DeadlineReader<'a> {
+    stream: &'a std::net::TcpStream,
+    deadline: std::time::Instant,
+}
+
+impl<'a> DeadlineReader<'a> {
+    pub fn new(stream: &'a std::net::TcpStream, timeout: std::time::Duration) -> Self {
+        Self { stream, deadline: std::time::Instant::now() + timeout }
+    }
+}
+
+impl Read for DeadlineReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let left = self.deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "request not received in time"));
+        }
+        self.stream.set_read_timeout(Some(left))?;
+        (&mut &*self.stream).read(buf)
+    }
+}
+
+/// Whether the peer of `stream` has closed the connection (checked without
+/// blocking; extra pipelined bytes count as alive).
+pub fn peer_closed(stream: &std::net::TcpStream) -> bool {
+    if stream.set_nonblocking(true).is_err() {
+        return false;
+    }
+    let closed = match stream.peek(&mut [0u8; 1]) {
+        Ok(0) => true,
+        Ok(_) => false,
+        Err(e) => e.kind() != std::io::ErrorKind::WouldBlock,
+    };
+    let _ = stream.set_nonblocking(false);
+    closed
+}
+
 /// Read one request. `interim` receives the `100 Continue` answer to
 /// `Expect: 100-continue`. Returns `None` when the peer closed the
 /// connection without sending anything.
@@ -124,13 +163,17 @@ fn read_chunked(reader: &mut impl BufRead) -> Result<Vec<u8>, HttpError> {
     loop {
         let line = read_line(reader, &mut budget)?.ok_or_else(|| HttpError::bad("connection closed inside the body"))?;
         let size = line.split(';').next().unwrap_or("").trim();
+        // Longer sizes cannot fit the body limit (and could overflow).
+        if size.len() > 8 {
+            return Err(HttpError::new(413, format!("request body exceeds the limit of {MAX_BODY} bytes")));
+        }
         let size = usize::from_str_radix(size, 16).map_err(|_| HttpError::bad(format!("invalid chunk size '{size}'")))?;
         if size == 0 {
             // Skip trailers up to the blank line.
             while read_line(reader, &mut budget)?.is_some_and(|l| !l.is_empty()) {}
             return Ok(body);
         }
-        if body.len() + size > MAX_BODY {
+        if size > MAX_BODY - body.len() {
             return Err(HttpError::new(413, format!("request body exceeds the limit of {MAX_BODY} bytes")));
         }
         body.extend(read_exact(reader, size)?);
@@ -256,6 +299,14 @@ mod tests {
             parse("POST / HTTP/1.1\nExpect: 100-continue\nTransfer-Encoding: chunked\n\n3;x=y\r\nabc\r\n2\r\nde\r\n0\r\n\r\n");
         assert_eq!(r.unwrap().unwrap().body, b"abcde");
         assert_eq!(interim, "HTTP/1.1 100 Continue\r\n\r\n");
+    }
+
+    #[test]
+    fn huge_chunk_sizes_are_rejected_without_overflow() {
+        for size in ["ffffffffffffffff", "7fffffff", "800001"] {
+            let (r, _) = parse(&format!("POST / HTTP/1.1\nTransfer-Encoding: chunked\n\n1\r\na\r\n{size}\r\nb\r\n0\r\n\r\n"));
+            assert_eq!(r.err().map(|e| e.status), Some(413), "{size}");
+        }
     }
 
     #[test]
