@@ -1,224 +1,193 @@
-//! Data preparation utilities.
-//!
-//! Handles tokenization and conversion of text datasets to binary format.
+//! Datasets and batching (`torch.utils.data` analogue).
 
-use std::path::{Path, PathBuf};
-use std::fs::File;
-use std::io::{Read, Write, BufWriter};
+mod tokens;
 
-use crate::{Result, TritError};
+pub use tokens::{write_token_file, TokenDataset};
 
-/// Simple tokenizer for testing (no external dependencies)
-pub struct SimpleTokenizer {
-    vocab: Vec<String>,
-    vocab_rev: std::collections::HashMap<String, u32>,
+use rand::rngs::StdRng;
+use rand::seq::SliceRandom;
+use rand::SeedableRng;
+
+/// A `[batch, seq]` block of token ids.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tokens {
+    pub ids: Vec<u32>,
+    pub batch: usize,
+    pub seq: usize,
 }
 
-impl SimpleTokenizer {
-    /// Create a simple tokenizer from text
-    pub fn from_text(text: &str) -> Self {
-        let mut chars: Vec<char> = text.chars().collect();
-        chars.sort();
-        chars.dedup();
-
-        let mut vocab = vec!["[PAD]".to_string(), "[UNK]".to_string()];
-        for c in chars {
-            vocab.push(c.to_string());
-        }
-
-        let mut vocab_rev = std::collections::HashMap::new();
-        for (i, token) in vocab.iter().enumerate() {
-            vocab_rev.insert(token.clone(), i as u32);
-        }
-
-        Self { vocab, vocab_rev }
+impl Tokens {
+    pub fn new(ids: Vec<u32>, batch: usize, seq: usize) -> Self {
+        assert_eq!(ids.len(), batch * seq, "token block is not [batch, seq]");
+        Self { ids, batch, seq }
     }
 
-    /// Tokenize text
-    pub fn tokenize(&self, text: &str) -> Vec<u32> {
-        text.chars()
-            .map(|c| {
-                self.vocab_rev
-                    .get(&c.to_string())
-                    .copied()
-                    .unwrap_or(1) // UNK
-            })
-            .collect()
+    /// A single sequence (`batch = 1`).
+    pub fn single(ids: &[u32]) -> Self {
+        Self::new(ids.to_vec(), 1, ids.len())
     }
 
-    /// Decode tokens
-    pub fn decode(&self, tokens: &[u32]) -> String {
-        tokens
-            .iter()
-            .filter_map(|&t| self.vocab.get(t as usize))
-            .cloned()
-            .collect()
+    pub fn dims(&self) -> [usize; 2] {
+        [self.batch, self.seq]
     }
 
-    /// Save tokenizer to file
-    pub fn save(&self, path: &Path) -> Result<()> {
-        let json = serde_json::json!({
-            "vocab": self.vocab,
-        });
-
-        let mut file = File::create(path)?;
-        file.write_all(json.to_string().as_bytes())?;
-
-        Ok(())
+    pub fn len(&self) -> usize {
+        self.ids.len()
     }
 
-    /// Load tokenizer from file
-    pub fn load(path: &Path) -> Result<Self> {
-        let mut file = File::open(path)?;
-        let mut contents = String::new();
-        file.read_to_string(&mut contents)?;
-
-        let json: serde_json::Value = serde_json::from_str(&contents)
-            .map_err(|e| TritError::InvalidModelFormat(format!("JSON parse error: {}", e)))?;
-
-        let vocab: Vec<String> = json["vocab"]
-            .as_array()
-            .unwrap_or(&vec![])
-            .iter()
-            .filter_map(|v| v.as_str().map(|s| s.to_string()))
-            .collect();
-
-        let mut vocab_rev = std::collections::HashMap::new();
-        for (i, token) in vocab.iter().enumerate() {
-            vocab_rev.insert(token.clone(), i as u32);
-        }
-
-        Ok(Self { vocab, vocab_rev })
-    }
-
-    /// Get vocabulary size
-    pub fn vocab_size(&self) -> usize {
-        self.vocab.len()
-    }
-
-    /// Get character for a token ID
-    pub fn get_char(&self, id: u32) -> Option<char> {
-        self.vocab.get(id as usize).and_then(|s| s.chars().next())
+    pub fn is_empty(&self) -> bool {
+        self.ids.is_empty()
     }
 }
 
-/// Dataset converter - reads text files and converts to binary token format
-pub struct DatasetConverter {
-    /// Source directory with text files
-    source_dir: PathBuf,
-    /// Output directory
-    output_dir: PathBuf,
-    /// Tokenizer
-    tokenizer: SimpleTokenizer,
+/// Language-modelling sample: inputs and next-token targets of equal shape.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Batch {
+    pub inputs: Tokens,
+    pub targets: Tokens,
 }
 
-impl DatasetConverter {
-    /// Create a new converter
-    pub fn new(
-        source_dir: impl AsRef<Path>,
-        output_dir: impl AsRef<Path>,
-        tokenizer: SimpleTokenizer,
-    ) -> Self {
-        Self {
-            source_dir: source_dir.as_ref().to_path_buf(),
-            output_dir: output_dir.as_ref().to_path_buf(),
-            tokenizer,
+impl Batch {
+    /// Stack `seq + 1`-token windows into a batch of shifted pairs.
+    pub fn from_windows(windows: &[Vec<u32>]) -> Self {
+        let seq = windows.first().map_or(0, |w| w.len().saturating_sub(1));
+        let mut inputs = Vec::with_capacity(windows.len() * seq);
+        let mut targets = Vec::with_capacity(windows.len() * seq);
+        for w in windows {
+            assert_eq!(w.len(), seq + 1, "all windows must have the same length");
+            inputs.extend_from_slice(&w[..seq]);
+            targets.extend_from_slice(&w[1..]);
+        }
+        let b = windows.len();
+        Self { inputs: Tokens::new(inputs, b, seq), targets: Tokens::new(targets, b, seq) }
+    }
+
+    pub fn num_tokens(&self) -> usize {
+        self.targets.len()
+    }
+}
+
+/// Random-access collection of samples.
+pub trait Dataset: Send + Sync {
+    type Item;
+
+    fn len(&self) -> usize;
+
+    fn get(&self, index: usize) -> Self::Item;
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Combine samples into a batch.
+pub trait Collate<T> {
+    type Output;
+
+    fn collate(items: Vec<T>) -> Self::Output;
+}
+
+impl Collate<Vec<u32>> for Batch {
+    type Output = Batch;
+
+    fn collate(items: Vec<Vec<u32>>) -> Batch {
+        Batch::from_windows(&items)
+    }
+}
+
+/// Iterates a dataset in (optionally shuffled) mini-batches, epoch after epoch.
+pub struct DataLoader<D: Dataset> {
+    dataset: D,
+    batch_size: usize,
+    shuffle: bool,
+    drop_last: bool,
+    rng: StdRng,
+    order: Vec<usize>,
+    cursor: usize,
+    epoch: usize,
+}
+
+impl<D: Dataset> DataLoader<D> {
+    pub fn new(dataset: D, batch_size: usize) -> Self {
+        assert!(batch_size > 0, "batch size must be positive");
+        let order = (0..dataset.len()).collect();
+        Self { dataset, batch_size, shuffle: false, drop_last: true, rng: StdRng::seed_from_u64(0), order, cursor: 0, epoch: 0 }
+    }
+
+    /// Shuffle every epoch with a reproducible seed.
+    pub fn shuffle(mut self, seed: u64) -> Self {
+        self.shuffle = true;
+        self.rng = StdRng::seed_from_u64(seed);
+        self.reshuffle();
+        self
+    }
+
+    pub fn drop_last(mut self, drop_last: bool) -> Self {
+        self.drop_last = drop_last;
+        self
+    }
+
+    pub fn dataset(&self) -> &D {
+        &self.dataset
+    }
+
+    pub fn epoch(&self) -> usize {
+        self.epoch
+    }
+
+    pub fn batch_size(&self) -> usize {
+        self.batch_size
+    }
+
+    /// Batches per epoch.
+    pub fn len(&self) -> usize {
+        let n = self.dataset.len();
+        if self.drop_last {
+            n / self.batch_size
+        } else {
+            n.div_ceil(self.batch_size)
         }
     }
 
-    /// Convert dataset to binary format
-    pub fn convert(&self) -> Result<()> {
-        println!("Converting dataset...");
-        println!("  Source: {}", self.source_dir.display());
-        println!("  Output: {}", self.output_dir.display());
-
-        // Create output directory
-        std::fs::create_dir_all(&self.output_dir)?;
-
-        // Find text files
-        let text_files = self.find_text_files()?;
-        println!("  Found {} text files", text_files.len());
-
-        // Process each file
-        let mut all_tokens = Vec::new();
-
-        for (i, path) in text_files.iter().enumerate() {
-            println!("  Processing file {}/{}: {}", i + 1, text_files.len(), path.display());
-
-            match self.process_text_file(path) {
-                Ok(tokens) => {
-                    all_tokens.extend(tokens);
-                    println!("    Total tokens so far: {}", all_tokens.len());
-                }
-                Err(e) => {
-                    println!("    Warning: Failed to process file: {}", e);
-                }
-            }
-        }
-
-        // Save tokens
-        self.save_tokens(&all_tokens)?;
-
-        // Save tokenizer
-        let tokenizer_path = self.output_dir.join("tokenizer.json");
-        self.tokenizer.save(&tokenizer_path)?;
-
-        println!("Conversion complete!");
-        println!("  Total tokens: {}", all_tokens.len());
-        println!("  Tokenizer saved to: {}", tokenizer_path.display());
-
-        Ok(())
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
-    /// Find all text files in source directory
-    fn find_text_files(&self) -> Result<Vec<PathBuf>> {
-        let mut files = Vec::new();
-
-        for entry in std::fs::read_dir(&self.source_dir)
-            .map_err(|e| TritError::Io(format!("Failed to read directory: {}", e)))?
-        {
-            let entry = entry.map_err(|e| TritError::Io(format!("Failed to read entry: {}", e)))?;
-            let path = entry.path();
-
-            if path.is_file() {
-                if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-                    match ext.to_lowercase().as_str() {
-                        "txt" | "md" | "json" | "jsonl" | "csv" => {
-                            files.push(path);
-                        }
-                        _ => {}
-                    }
-                }
-            }
+    fn reshuffle(&mut self) {
+        if self.shuffle {
+            self.order.shuffle(&mut self.rng);
         }
-
-        files.sort();
-        Ok(files)
     }
 
-    /// Process a single text file
-    fn process_text_file(&self, path: &Path) -> Result<Vec<u32>> {
-        let mut file = File::open(path)?;
-        let mut contents = String::new();
-        file.read_to_string(&mut contents)?;
-
-        let tokens = self.tokenizer.tokenize(&contents);
-        Ok(tokens)
+    /// Next batch of the current epoch, or `None` at the epoch boundary.
+    pub fn next_in_epoch<B: Collate<D::Item>>(&mut self) -> Option<B::Output> {
+        let remaining = self.order.len() - self.cursor;
+        if remaining == 0 || (self.drop_last && remaining < self.batch_size) {
+            return None;
+        }
+        let end = (self.cursor + self.batch_size).min(self.order.len());
+        let items = self.order[self.cursor..end].iter().map(|&i| self.dataset.get(i)).collect();
+        self.cursor = end;
+        Some(B::collate(items))
     }
 
-    /// Save tokens to binary file
-    fn save_tokens(&self, tokens: &[u32]) -> Result<()> {
-        let output_path = self.output_dir.join("tokens.bin");
-
-        let mut file = BufWriter::new(File::create(&output_path)?);
-
-        for &token in tokens {
-            file.write_all(&token.to_le_bytes())?;
+    /// Next batch, starting a new epoch transparently when needed.
+    pub fn next_batch<B: Collate<D::Item>>(&mut self) -> Option<B::Output> {
+        if let Some(b) = self.next_in_epoch::<B>() {
+            return Some(b);
         }
+        if self.is_empty() {
+            return None;
+        }
+        self.epoch += 1;
+        self.cursor = 0;
+        self.reshuffle();
+        self.next_in_epoch::<B>()
+    }
 
-        println!("  Saved {} tokens to {}", tokens.len(), output_path.display());
-
-        Ok(())
+    /// Restart from the beginning of the dataset.
+    pub fn reset(&mut self) {
+        self.cursor = 0;
     }
 }
 
@@ -226,29 +195,40 @@ impl DatasetConverter {
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_simple_tokenizer() {
-        let text = "hello world";
-        let tokenizer = SimpleTokenizer::from_text(text);
+    struct Numbers(usize);
 
-        let tokens = tokenizer.tokenize("hello");
-        assert!(!tokens.is_empty());
+    impl Dataset for Numbers {
+        type Item = Vec<u32>;
 
-        let decoded = tokenizer.decode(&tokens);
-        assert!(decoded.contains("hello"));
+        fn len(&self) -> usize {
+            self.0
+        }
+
+        fn get(&self, i: usize) -> Vec<u32> {
+            vec![i as u32, i as u32 + 1]
+        }
     }
 
     #[test]
-    fn test_tokenizer_save_load() {
-        let text = "test data";
-        let tokenizer = SimpleTokenizer::from_text(text);
+    fn loader_epochs_and_shuffle() {
+        let mut dl = DataLoader::new(Numbers(5), 2).shuffle(1);
+        assert_eq!(dl.len(), 2);
+        let mut seen = Vec::new();
+        while let Some(b) = dl.next_in_epoch::<Batch>() {
+            assert_eq!(b.inputs.dims(), [2, 1]);
+            assert_eq!(b.targets.ids.iter().zip(&b.inputs.ids).filter(|(t, i)| **t != **i + 1).count(), 0);
+            seen.extend(b.inputs.ids);
+        }
+        assert_eq!(seen.len(), 4);
+        assert!(dl.next_batch::<Batch>().is_some());
+        assert_eq!(dl.epoch(), 1);
+    }
 
-        let path = Path::new("/tmp/test_tokenizer.json");
-        tokenizer.save(path).unwrap();
-
-        let loaded = SimpleTokenizer::load(path).unwrap();
-        assert_eq!(loaded.vocab.len(), tokenizer.vocab.len());
-
-        std::fs::remove_file(path).ok();
+    #[test]
+    fn keep_last_partial_batch() {
+        let mut dl = DataLoader::new(Numbers(5), 2).drop_last(false);
+        assert_eq!(dl.len(), 3);
+        let sizes: Vec<usize> = std::iter::from_fn(|| dl.next_in_epoch::<Batch>()).map(|b| b.inputs.batch).collect();
+        assert_eq!(sizes, vec![2, 2, 1]);
     }
 }

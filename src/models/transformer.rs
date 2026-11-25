@@ -1,0 +1,343 @@
+//! Llama-style decoder-only transformer with ternary projections.
+//!
+//! Parameter names mirror HuggingFace Llama checkpoints (without the `model.`
+//! prefix), so converted weights map one-to-one.
+
+use super::config::TransformerConfig;
+use super::kv_cache::{KvCache, LayerCache};
+use crate::data::{Batch, Tokens};
+use crate::kernels::attention::{self, AttentionShape};
+use crate::nn::functional as F;
+use crate::nn::{
+    Dropout, Embedding, Forward, Init, InitBuilder, LoRA, Module, ModuleList, ParamBuilder, Projection, ProjectionKind, ProjectionSpec,
+    RMSNorm, RotaryEmbedding,
+};
+use crate::tensor::Tensor;
+use crate::Result;
+
+const INIT_STD: f32 = 0.02;
+
+/// Builds projections for one model, attaching LoRA adapters where configured.
+struct LayerFactory<'a> {
+    cfg: &'a TransformerConfig,
+    builder: &'a mut dyn ParamBuilder,
+}
+
+impl LayerFactory<'_> {
+    fn projection(&mut self, path: &str, inp: usize, out: usize, kind: ProjectionKind, std: f32) -> Result<Box<dyn Projection>> {
+        let spec = ProjectionSpec {
+            in_features: inp,
+            out_features: out,
+            kind,
+            quantize_activations: self.cfg.quantize_activations && kind == ProjectionKind::Ternary,
+            init: Init::Normal { mean: 0.0, std },
+        };
+        let base = self.builder.projection(path, &spec)?;
+        match &self.cfg.lora {
+            Some(lora) if lora.applies_to(path) => Ok(Box::new(LoRA::build(base, path, lora, self.builder)?)),
+            _ => Ok(base),
+        }
+    }
+
+    fn block_projection(&mut self, path: &str, inp: usize, out: usize, residual: bool) -> Result<Box<dyn Projection>> {
+        let std = if residual { INIT_STD / (2.0 * self.cfg.num_layers as f32).sqrt() } else { INIT_STD };
+        self.projection(path, inp, out, self.cfg.projection, std)
+    }
+
+    fn norm(&mut self, path: &str) -> Result<RMSNorm> {
+        let w = self.builder.tensor(&format!("{path}.weight"), &[self.cfg.hidden_size], Init::Ones)?;
+        Ok(RMSNorm::from_weight(w, self.cfg.norm_eps))
+    }
+}
+
+/// Grouped-query self-attention.
+pub struct Attention {
+    q_proj: Box<dyn Projection>,
+    k_proj: Box<dyn Projection>,
+    v_proj: Box<dyn Projection>,
+    o_proj: Box<dyn Projection>,
+    num_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+}
+
+impl Attention {
+    fn build(f: &mut LayerFactory<'_>, path: &str) -> Result<Self> {
+        let c = f.cfg;
+        let (h, q, kv) = (c.hidden_size, c.q_dim(), c.kv_dim());
+        Ok(Self {
+            q_proj: f.block_projection(&format!("{path}.q_proj"), h, q, false)?,
+            k_proj: f.block_projection(&format!("{path}.k_proj"), h, kv, false)?,
+            v_proj: f.block_projection(&format!("{path}.v_proj"), h, kv, false)?,
+            o_proj: f.block_projection(&format!("{path}.o_proj"), q, h, true)?,
+            num_heads: c.num_heads,
+            num_kv_heads: c.num_kv_heads,
+            head_dim: c.head_dim,
+        })
+    }
+
+    /// `x: [B, T, H]` → `[B, T, H]`; positions start at `start`.
+    pub fn forward(&self, x: &Tensor, rope: &RotaryEmbedding, start: usize, cache: Option<&mut LayerCache>) -> Tensor {
+        let q = rope.apply(&F::split_heads(&self.q_proj.forward(x), self.num_heads), start);
+        let k = rope.apply(&F::split_heads(&self.k_proj.forward(x), self.num_kv_heads), start);
+        let v = F::split_heads(&self.v_proj.forward(x), self.num_kv_heads);
+        let out = match cache {
+            None => F::scaled_dot_product_attention(&q, &k, &v, true),
+            Some(cache) => self.attend_cached(&q, &k, &v, cache),
+        };
+        self.o_proj.forward(&F::merge_heads(&out))
+    }
+
+    /// Inference path: append to the KV cache and attend over it in place.
+    fn attend_cached(&self, q: &Tensor, k: &Tensor, v: &Tensor, cache: &mut LayerCache) -> Tensor {
+        let (b, t) = (q.size(0), q.size(1));
+        cache.append(&k.data(), &v.data(), t);
+        let mut shape = AttentionShape::contiguous(b, t, cache.len(), self.num_heads, self.num_kv_heads, self.head_dim, true);
+        shape.kv_batch_stride = cache.batch_stride();
+        let mut out = vec![0.0; q.numel()];
+        attention::forward(&shape, &q.data(), cache.keys(), cache.values(), &mut out, None);
+        Tensor::from_vec(out, q.shape().clone())
+    }
+}
+
+impl Module for Attention {
+    fn children(&self) -> Vec<(String, &dyn Module)> {
+        vec![
+            ("q_proj".into(), self.q_proj.as_ref() as &dyn Module),
+            ("k_proj".into(), self.k_proj.as_ref() as &dyn Module),
+            ("v_proj".into(), self.v_proj.as_ref() as &dyn Module),
+            ("o_proj".into(), self.o_proj.as_ref() as &dyn Module),
+        ]
+    }
+}
+
+/// SwiGLU feed-forward network: `down(silu(gate(x)) · up(x))`.
+pub struct Mlp {
+    gate_proj: Box<dyn Projection>,
+    up_proj: Box<dyn Projection>,
+    down_proj: Box<dyn Projection>,
+}
+
+impl Mlp {
+    fn build(f: &mut LayerFactory<'_>, path: &str) -> Result<Self> {
+        let (h, m) = (f.cfg.hidden_size, f.cfg.intermediate_size);
+        Ok(Self {
+            gate_proj: f.block_projection(&format!("{path}.gate_proj"), h, m, false)?,
+            up_proj: f.block_projection(&format!("{path}.up_proj"), h, m, false)?,
+            down_proj: f.block_projection(&format!("{path}.down_proj"), m, h, true)?,
+        })
+    }
+}
+
+impl Module for Mlp {
+    fn children(&self) -> Vec<(String, &dyn Module)> {
+        vec![
+            ("gate_proj".into(), self.gate_proj.as_ref() as &dyn Module),
+            ("up_proj".into(), self.up_proj.as_ref() as &dyn Module),
+            ("down_proj".into(), self.down_proj.as_ref() as &dyn Module),
+        ]
+    }
+}
+
+impl Forward for Mlp {
+    fn forward(&self, x: &Tensor) -> Tensor {
+        let hidden = self.gate_proj.forward(x).silu().mul(&self.up_proj.forward(x));
+        self.down_proj.forward(&hidden)
+    }
+}
+
+/// Pre-norm transformer block.
+pub struct Block {
+    input_layernorm: RMSNorm,
+    self_attn: Attention,
+    post_attention_layernorm: RMSNorm,
+    mlp: Mlp,
+    dropout: Dropout,
+}
+
+impl Block {
+    fn build(f: &mut LayerFactory<'_>, path: &str) -> Result<Self> {
+        Ok(Self {
+            input_layernorm: f.norm(&format!("{path}.input_layernorm"))?,
+            self_attn: Attention::build(f, &format!("{path}.self_attn"))?,
+            post_attention_layernorm: f.norm(&format!("{path}.post_attention_layernorm"))?,
+            mlp: Mlp::build(f, &format!("{path}.mlp"))?,
+            dropout: Dropout::new(f.cfg.dropout),
+        })
+    }
+
+    pub fn forward(&self, x: &Tensor, rope: &RotaryEmbedding, start: usize, cache: Option<&mut LayerCache>) -> Tensor {
+        let attn = self.self_attn.forward(&self.input_layernorm.forward(x), rope, start, cache);
+        let x = x.add(&self.dropout.forward(&attn));
+        let mlp = self.mlp.forward(&self.post_attention_layernorm.forward(&x));
+        x.add(&self.dropout.forward(&mlp))
+    }
+}
+
+impl Module for Block {
+    fn children(&self) -> Vec<(String, &dyn Module)> {
+        vec![
+            ("input_layernorm".into(), &self.input_layernorm as &dyn Module),
+            ("self_attn".into(), &self.self_attn),
+            ("post_attention_layernorm".into(), &self.post_attention_layernorm),
+            ("mlp".into(), &self.mlp),
+            ("dropout".into(), &self.dropout),
+        ]
+    }
+}
+
+/// Complete language model.
+pub struct Transformer {
+    config: TransformerConfig,
+    embed_tokens: Embedding,
+    layers: ModuleList<Block>,
+    norm: RMSNorm,
+    lm_head: Option<Box<dyn Projection>>,
+    rope: RotaryEmbedding,
+}
+
+impl Transformer {
+    /// Freshly initialised model.
+    pub fn new(config: TransformerConfig) -> Result<Self> {
+        Self::build(config, &mut InitBuilder)
+    }
+
+    /// Construct the architecture, taking every parameter from `builder`.
+    pub fn build(config: TransformerConfig, builder: &mut dyn ParamBuilder) -> Result<Self> {
+        config.validate()?;
+        let (v, h) = (config.vocab_size, config.hidden_size);
+        let mut f = LayerFactory { cfg: &config, builder };
+        let embed = f.builder.tensor("embed_tokens.weight", &[v, h], Init::Normal { mean: 0.0, std: INIT_STD })?;
+        let layers = (0..config.num_layers).map(|i| Block::build(&mut f, &format!("layers.{i}"))).collect::<Result<Vec<_>>>()?;
+        let norm = f.norm("norm")?;
+        let lm_head = if config.tie_embeddings { None } else { Some(f.projection("lm_head", h, v, config.lm_head, INIT_STD)?) };
+        let rope = RotaryEmbedding::new(config.head_dim, config.max_seq_len, config.rope_theta);
+        Ok(Self { embed_tokens: Embedding::from_weight(embed), layers: ModuleList(layers), norm, lm_head, rope, config })
+    }
+
+    pub fn config(&self) -> &TransformerConfig {
+        &self.config
+    }
+
+    /// Final hidden states `[B, T, H]` (after the last norm).
+    pub fn forward_hidden(&self, tokens: &Tokens, mut cache: Option<&mut KvCache>) -> Tensor {
+        let start = cache.as_ref().map_or(0, |c| c.len());
+        assert!(
+            start + tokens.seq <= self.config.max_seq_len,
+            "sequence of {} tokens exceeds max_seq_len {}",
+            start + tokens.seq,
+            self.config.max_seq_len
+        );
+        let mut x = self.embed_tokens.forward_ids(&tokens.ids, &tokens.dims());
+        for (i, layer) in self.layers.iter().enumerate() {
+            x = layer.forward(&x, &self.rope, start, cache.as_deref_mut().map(|c| c.layer_mut(i)));
+        }
+        self.norm.forward(&x)
+    }
+
+    /// Project hidden states to vocabulary logits.
+    pub fn logits(&self, hidden: &Tensor) -> Tensor {
+        match &self.lm_head {
+            Some(head) => head.forward(hidden),
+            None => self.embed_tokens.attend(hidden),
+        }
+    }
+
+    /// Logits `[B, T, V]`.
+    pub fn forward(&self, tokens: &Tokens, cache: Option<&mut KvCache>) -> Tensor {
+        self.logits(&self.forward_hidden(tokens, cache))
+    }
+
+    /// Mean next-token cross-entropy of a batch.
+    pub fn loss(&self, batch: &Batch) -> Tensor {
+        let logits = self.forward(&batch.inputs, None);
+        let v = self.config.vocab_size;
+        F::cross_entropy(&logits.reshape([batch.num_tokens(), v]), &batch.targets.ids, None)
+    }
+
+    /// Empty KV cache for `batch` sequences of up to `capacity` tokens.
+    pub fn new_cache(&self, batch: usize, capacity: usize) -> KvCache {
+        KvCache::new(&self.config, batch, capacity.min(self.config.max_seq_len))
+    }
+}
+
+impl Module for Transformer {
+    fn children(&self) -> Vec<(String, &dyn Module)> {
+        let mut c: Vec<(String, &dyn Module)> =
+            vec![("embed_tokens".into(), &self.embed_tokens), ("layers".into(), &self.layers), ("norm".into(), &self.norm)];
+        if let Some(head) = &self.lm_head {
+            c.push(("lm_head".into(), head.as_ref() as &dyn Module));
+        }
+        c
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nn::{LoraConfig, ParamKind};
+    use crate::tensor::no_grad;
+
+    fn tiny() -> TransformerConfig {
+        let mut c = TransformerConfig::new(17, 16, 2, 4, 2, 32);
+        c.intermediate_size = 24;
+        c
+    }
+
+    #[test]
+    fn parameter_names_follow_llama_layout() {
+        let m = Transformer::new(tiny()).unwrap();
+        let params = m.named_params();
+        let names: Vec<&str> = params.iter().map(|p| p.name.as_str()).collect();
+        assert!(names.contains(&"embed_tokens.weight"));
+        assert!(names.contains(&"layers.1.self_attn.k_proj.weight"));
+        assert!(names.contains(&"layers.0.mlp.down_proj.weight"));
+        assert!(names.contains(&"norm.weight"));
+        let ternary = params.iter().filter(|p| p.kind == ParamKind::Ternary).count();
+        assert_eq!(ternary, 2 * 7);
+        assert_eq!(m.num_parameters(), m.config().num_params());
+    }
+
+    #[test]
+    fn kv_cache_matches_full_forward() {
+        crate::rng::manual_seed(3);
+        let m = Transformer::new(tiny()).unwrap();
+        let ids = [1u32, 5, 9, 3, 7, 2];
+        no_grad(|| {
+            let full = m.forward(&Tokens::single(&ids), None);
+            let mut cache = m.new_cache(1, 16);
+            let first = m.forward(&Tokens::single(&ids[..4]), Some(&mut cache));
+            assert!(first.allclose(&full.narrow(1, 0, 4), 1e-4, 1e-4));
+            for (i, &t) in ids[4..].iter().enumerate() {
+                let step = m.forward(&Tokens::single(&[t]), Some(&mut cache));
+                assert!(step.allclose(&full.narrow(1, 4 + i, 1), 1e-4, 1e-4));
+            }
+            assert_eq!(cache.len(), 6);
+        });
+    }
+
+    #[test]
+    fn loss_backward_reaches_all_params() {
+        let m = Transformer::new(tiny()).unwrap();
+        let batch = Batch::from_windows(&[vec![1, 2, 3, 4, 5], vec![6, 7, 8, 9, 10]]);
+        let loss = m.loss(&batch);
+        assert!((loss.item() - (17f32).ln()).abs() < 0.5);
+        loss.backward();
+        for (name, p) in m.named_parameters() {
+            assert!(p.grad().is_some(), "{name} has no gradient");
+        }
+    }
+
+    #[test]
+    fn lora_config_wraps_targets_and_untied_head() {
+        let mut c = tiny();
+        c.tie_embeddings = false;
+        c.lora = Some(LoraConfig { rank: 2, alpha: 4.0, targets: vec!["q_proj".into(), "v_proj".into()] });
+        let m = Transformer::new(c).unwrap();
+        let names: Vec<String> = m.named_parameters().into_iter().map(|(n, _)| n).collect();
+        assert!(names.contains(&"layers.0.self_attn.q_proj.lora_a".to_string()));
+        assert!(names.contains(&"layers.0.self_attn.q_proj.weight".to_string()));
+        assert!(!names.contains(&"layers.0.self_attn.k_proj.lora_a".to_string()));
+        assert!(names.contains(&"lm_head.weight".to_string()));
+    }
+}

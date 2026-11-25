@@ -1,0 +1,265 @@
+//! Training loop: gradient accumulation, clipping, LR scheduling, evaluation
+//! and checkpoint hooks.
+
+use std::time::Instant;
+
+use crate::data::{Batch, DataLoader, Dataset};
+use crate::models::Transformer;
+use crate::nn::Module;
+use crate::optim::{clip_grad_norm, grad_norm, LrScheduler, Optimizer};
+use crate::tensor::{no_grad, Tensor};
+
+/// A model that can compute a scalar training loss for a batch.
+pub trait LossModel: Module {
+    fn loss(&self, batch: &Batch) -> Tensor;
+}
+
+impl LossModel for Transformer {
+    fn loss(&self, batch: &Batch) -> Tensor {
+        Transformer::loss(self, batch)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TrainerConfig {
+    pub max_steps: u64,
+    /// Micro-batches accumulated per optimiser step.
+    pub grad_accum: usize,
+    pub grad_clip: Option<f32>,
+    pub log_every: u64,
+    /// Evaluate every N steps (0 = never).
+    pub eval_every: u64,
+    pub eval_batches: usize,
+    /// Emit a save event every N steps (0 = only at the end).
+    pub save_every: u64,
+}
+
+impl Default for TrainerConfig {
+    fn default() -> Self {
+        Self { max_steps: 1000, grad_accum: 1, grad_clip: Some(1.0), log_every: 10, eval_every: 0, eval_batches: 8, save_every: 0 }
+    }
+}
+
+/// Metrics of one optimiser step.
+#[derive(Debug, Clone)]
+pub struct StepStats {
+    pub step: u64,
+    pub loss: f32,
+    pub lr: f32,
+    pub grad_norm: f32,
+    pub tokens: usize,
+    pub secs: f64,
+}
+
+impl StepStats {
+    pub fn tokens_per_sec(&self) -> f64 {
+        self.tokens as f64 / self.secs.max(1e-9)
+    }
+}
+
+/// Validation metrics.
+#[derive(Debug, Clone)]
+pub struct EvalStats {
+    pub step: u64,
+    pub loss: f32,
+    pub tokens: usize,
+}
+
+impl EvalStats {
+    pub fn perplexity(&self) -> f32 {
+        self.loss.exp()
+    }
+}
+
+/// Notifications emitted by [`Trainer::fit`].
+pub enum TrainEvent<'a> {
+    /// Logged every `log_every` steps (losses averaged over the interval).
+    Log(&'a StepStats),
+    Eval(&'a EvalStats),
+    /// Time to persist the model (periodic and final).
+    Save {
+        step: u64,
+        optimizer: &'a dyn Optimizer,
+        last: bool,
+    },
+}
+
+/// Drives optimisation of a [`LossModel`].
+pub struct Trainer<'m, M: LossModel> {
+    model: &'m M,
+    optimizer: Box<dyn Optimizer>,
+    scheduler: Box<dyn LrScheduler>,
+    cfg: TrainerConfig,
+}
+
+impl<'m, M: LossModel> Trainer<'m, M> {
+    pub fn new(model: &'m M, optimizer: Box<dyn Optimizer>, scheduler: Box<dyn LrScheduler>, cfg: TrainerConfig) -> Self {
+        assert!(cfg.grad_accum > 0, "grad_accum must be positive");
+        Self { model, optimizer, scheduler, cfg }
+    }
+
+    pub fn optimizer(&self) -> &dyn Optimizer {
+        self.optimizer.as_ref()
+    }
+
+    pub fn optimizer_mut(&mut self) -> &mut dyn Optimizer {
+        self.optimizer.as_mut()
+    }
+
+    pub fn config(&self) -> &TrainerConfig {
+        &self.cfg
+    }
+
+    /// Completed optimiser steps.
+    pub fn step(&self) -> u64 {
+        self.optimizer.steps()
+    }
+
+    /// One optimiser step over `micro_batches` (gradient accumulation).
+    pub fn train_step(&mut self, micro_batches: &[Batch]) -> StepStats {
+        let t0 = Instant::now();
+        let step = self.optimizer.steps();
+        let lr = self.scheduler.lr(step);
+        self.optimizer.set_learning_rate(lr);
+        self.model.train();
+        self.optimizer.zero_grad();
+
+        let scale = 1.0 / micro_batches.len() as f32;
+        let mut loss_sum = 0.0;
+        let mut tokens = 0;
+        for batch in micro_batches {
+            let loss = self.model.loss(batch);
+            loss_sum += loss.item();
+            tokens += batch.num_tokens();
+            loss.mul_scalar(scale).backward();
+        }
+        let params = self.optimizer.parameters();
+        let norm = match self.cfg.grad_clip {
+            Some(max) => clip_grad_norm(&params, max),
+            None => grad_norm(&params),
+        };
+        if norm.is_finite() {
+            self.optimizer.step();
+        }
+        self.optimizer.zero_grad();
+        StepStats { step: step + 1, loss: loss_sum * scale, lr, grad_norm: norm, tokens, secs: t0.elapsed().as_secs_f64() }
+    }
+
+    /// Mean loss over up to `max_batches` batches from the start of `loader`.
+    pub fn evaluate<D: Dataset<Item = Vec<u32>>>(&self, loader: &mut DataLoader<D>, max_batches: usize) -> EvalStats {
+        let stats = evaluate(self.model, loader, max_batches, self.step());
+        self.model.train();
+        stats
+    }
+
+    /// Train until `max_steps`, reporting progress through `on_event`.
+    pub fn fit<D: Dataset<Item = Vec<u32>>>(
+        &mut self,
+        train: &mut DataLoader<D>,
+        mut eval: Option<&mut DataLoader<D>>,
+        mut on_event: impl FnMut(TrainEvent<'_>),
+    ) {
+        let c = self.cfg.clone();
+        let mut window: Vec<StepStats> = Vec::new();
+        while self.step() < c.max_steps {
+            let micro: Vec<Batch> = (0..c.grad_accum).filter_map(|_| train.next_batch::<Batch>()).collect();
+            if micro.is_empty() {
+                break;
+            }
+            let stats = self.train_step(&micro);
+            let step = stats.step;
+            window.push(stats);
+            if c.log_every > 0 && (step.is_multiple_of(c.log_every) || step == c.max_steps) {
+                on_event(TrainEvent::Log(&summarize(&window)));
+                window.clear();
+            }
+            if let Some(ev) = eval.as_deref_mut() {
+                if c.eval_every > 0 && step.is_multiple_of(c.eval_every) {
+                    on_event(TrainEvent::Eval(&self.evaluate(ev, c.eval_batches)));
+                }
+            }
+            if c.save_every > 0 && step.is_multiple_of(c.save_every) && step != c.max_steps {
+                on_event(TrainEvent::Save { step, optimizer: self.optimizer.as_ref(), last: false });
+            }
+        }
+        let evaluated_last = c.eval_every > 0 && self.step().is_multiple_of(c.eval_every);
+        if let Some(ev) = eval.filter(|_| !evaluated_last) {
+            on_event(TrainEvent::Eval(&self.evaluate(ev, c.eval_batches)));
+        }
+        on_event(TrainEvent::Save { step: self.step(), optimizer: self.optimizer.as_ref(), last: true });
+    }
+}
+
+/// Token-weighted mean loss of `model` over up to `max_batches` batches from
+/// the start of `loader` (evaluation mode, no gradients).
+pub fn evaluate<M: LossModel, D: Dataset<Item = Vec<u32>>>(
+    model: &M,
+    loader: &mut DataLoader<D>,
+    max_batches: usize,
+    step: u64,
+) -> EvalStats {
+    model.eval();
+    loader.reset();
+    let (mut sum, mut tokens) = (0.0f64, 0usize);
+    no_grad(|| {
+        for _ in 0..max_batches {
+            let Some(batch) = loader.next_in_epoch::<Batch>() else { break };
+            sum += model.loss(&batch).item() as f64 * batch.num_tokens() as f64;
+            tokens += batch.num_tokens();
+        }
+    });
+    let loss = if tokens == 0 { f32::NAN } else { (sum / tokens as f64) as f32 };
+    EvalStats { step, loss, tokens }
+}
+
+/// Average a logging window into one record.
+fn summarize(window: &[StepStats]) -> StepStats {
+    let n = window.len().max(1) as f32;
+    let last = window.last().expect("non-empty window");
+    StepStats {
+        step: last.step,
+        loss: window.iter().map(|s| s.loss).sum::<f32>() / n,
+        lr: last.lr,
+        grad_norm: window.iter().map(|s| s.grad_norm).sum::<f32>() / n,
+        tokens: window.iter().map(|s| s.tokens).sum(),
+        secs: window.iter().map(|s| s.secs).sum(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data::TokenDataset;
+    use crate::models::TransformerConfig;
+    use crate::optim::{AdamW, AdamWConfig, ConstantLr, ParamGroup};
+
+    #[test]
+    fn ternary_model_learns_a_repeating_pattern() {
+        crate::rng::manual_seed(42);
+        let mut cfg = TransformerConfig::new(8, 32, 2, 4, 2, 32);
+        cfg.intermediate_size = 64;
+        let model = Transformer::new(cfg).unwrap();
+        let tokens: Vec<u32> = (0..2000).map(|i| [1, 2, 3, 4, 5, 6][i % 6]).collect();
+        let (train, val) = TokenDataset::from_tokens(tokens, 16).with_stride(5).split(0.1);
+        let mut train = DataLoader::new(train, 8).shuffle(0);
+        let mut val = DataLoader::new(val, 4);
+
+        let opt = AdamW::new(ParamGroup::split_decay(model.named_parameters(), 0.0), AdamWConfig { lr: 3e-3, ..Default::default() });
+        let tc = TrainerConfig { max_steps: 120, log_every: 20, eval_every: 60, eval_batches: 4, ..Default::default() };
+        let mut trainer = Trainer::new(&model, Box::new(opt), Box::new(ConstantLr(3e-3)), tc);
+
+        let initial = trainer.evaluate(&mut val, 4).loss;
+        let mut logs = Vec::new();
+        let mut saves = 0;
+        trainer.fit(&mut train, Some(&mut val), |e| match e {
+            TrainEvent::Log(s) => logs.push(s.loss),
+            TrainEvent::Eval(_) => {}
+            TrainEvent::Save { last, .. } => saves += usize::from(last),
+        });
+        let fin = trainer.evaluate(&mut val, 4).loss;
+        assert_eq!(trainer.step(), 120);
+        assert_eq!(saves, 1);
+        assert!(logs.len() >= 5);
+        assert!(fin < 0.25 * initial, "loss did not drop enough: {initial} -> {fin}");
+    }
+}

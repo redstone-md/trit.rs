@@ -1,0 +1,122 @@
+//! `trit convert` and `trit info`.
+
+use std::path::PathBuf;
+
+use clap::Args;
+
+use super::common::{check_vocab, describe};
+use trit::dtype::DType;
+use trit::io::{export_trit, load_model, Checkpoint, ExportOptions, HfModel, LoadOptions, ModelFormat, TritFile};
+use trit::memory::format_bytes;
+use trit::nn::Module;
+use trit::tokenizer::{AnyTokenizer, Tokenizer};
+use trit::{Result, TritError};
+
+#[derive(Args)]
+pub struct ConvertArgs {
+    /// Source: HuggingFace directory, checkpoint or `.trit` file.
+    pub input: PathBuf,
+    /// Destination: `*.trit` (packed inference model) or `*.safetensors`
+    /// (training checkpoint with latent weights).
+    pub output: PathBuf,
+    /// Tokenizer to embed.
+    #[arg(long)]
+    pub tokenizer: Option<PathBuf>,
+    /// Storage type of dense tensors in `.trit` output: f16, bf16 or f32.
+    #[arg(long, default_value = "f16")]
+    pub dense_dtype: String,
+}
+
+pub fn convert(a: ConvertArgs) -> Result<()> {
+    let to_trit = a.output.extension().is_some_and(|e| e == "trit");
+    let opts = LoadOptions { trainable: !to_trit, latent: !to_trit, lora: None };
+    let loaded = load_model(&a.input, &opts)?;
+    let tokenizer = match &a.tokenizer {
+        Some(p) => Some(AnyTokenizer::load(p)?),
+        None => loaded.tokenizer.clone(),
+    };
+    if let Some(t) = &tokenizer {
+        check_vocab(&loaded.model, t)?;
+    }
+    println!("loaded {:?} model: {}", loaded.format, describe(&loaded.model));
+    if to_trit {
+        let mut opts = ExportOptions { dense_dtype: a.dense_dtype.parse::<DType>()?, ..Default::default() };
+        opts.metadata.insert("source".into(), a.input.display().to_string());
+        let s = export_trit(&a.output, &loaded.model, tokenizer.as_ref(), &opts)?;
+        println!(
+            "wrote {} ({}): {} ternary tensors ({:.2} M weights), {} dense tensors ({:.2} M values)",
+            a.output.display(),
+            format_bytes(s.file_bytes),
+            s.ternary_tensors,
+            s.ternary_params as f64 / 1e6,
+            s.dense_tensors,
+            s.dense_params as f64 / 1e6
+        );
+    } else {
+        if loaded.format == ModelFormat::Trit {
+            return Err(TritError::config("a packed .trit model cannot be turned back into latent weights"));
+        }
+        Checkpoint::save(&a.output, &loaded.model, None, loaded.step, tokenizer.as_ref())?;
+        println!("wrote checkpoint {}", a.output.display());
+    }
+    Ok(())
+}
+
+#[derive(Args)]
+pub struct InfoArgs {
+    /// Model file or directory.
+    pub path: PathBuf,
+    /// List every tensor.
+    #[arg(long)]
+    pub tensors: bool,
+}
+
+fn print_tokenizer(t: Option<AnyTokenizer>) {
+    match t {
+        Some(t) => println!("tokenizer: {} ({} tokens, eos = {:?})", t.kind(), t.vocab_size(), t.eos_id()),
+        None => println!("tokenizer: none"),
+    }
+}
+
+pub fn info(a: InfoArgs) -> Result<()> {
+    let format = ModelFormat::detect(&a.path)?;
+    println!("file: {} ({format:?})", a.path.display());
+    match format {
+        ModelFormat::Trit => {
+            let f = TritFile::open(&a.path)?;
+            println!("size: {} — all packed weights passed popcount validation", format_bytes(f.file_size() as u64));
+            println!("config: {}", serde_json::to_string_pretty(f.config())?);
+            print_tokenizer(f.tokenizer()?);
+            for (k, v) in f.metadata() {
+                println!("meta.{k} = {v}");
+            }
+            if a.tensors {
+                for (name, r) in f.tensors() {
+                    let scale = r.scale.map(|s| format!(" scale={s:.5}")).unwrap_or_default();
+                    println!("  {name:<48} {:<9} {:?} {}{scale}", format!("{:?}", r.dtype), r.shape, format_bytes(r.nbytes));
+                }
+            }
+        }
+        ModelFormat::Checkpoint => {
+            let c = Checkpoint::open(&a.path)?;
+            println!("step: {}", c.step());
+            println!("config: {}", serde_json::to_string_pretty(c.config())?);
+            print_tokenizer(c.tokenizer()?);
+            println!("optimizer state: {}", if c.optimizer_state()?.is_some() { "yes" } else { "no" });
+            if a.tensors {
+                for (name, t) in c.model_state()? {
+                    println!("  {name:<48} {}", t.shape());
+                }
+            }
+        }
+        ModelFormat::HuggingFace => {
+            let h = HfModel::open(&a.path)?;
+            println!("shards: {}", h.num_shards());
+            println!("mapped config: {}", serde_json::to_string_pretty(h.config())?);
+        }
+    }
+    let loaded = load_model(&a.path, &LoadOptions::default())?;
+    println!("model: {}", describe(&loaded.model));
+    println!("buffers: {} packed tensors", loaded.model.named_buffers().len());
+    Ok(())
+}

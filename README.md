@@ -1,0 +1,168 @@
+# trit
+
+**trit** — тернарный аналог PyTorch и движок LLM в духе llama.cpp, написанный на Rust.
+Модели с весами `{-1, 0, +1}` (BitNet b1.58) можно обучать с нуля, дообучать LoRA,
+конвертировать из HuggingFace, запускать в терминале, в чате и через HTTP-сервер —
+на обычном CPU, без внешних BLAS и GPU.
+
+* **Tensor + autograd** — N-мерные тензоры с обратным распространением, broadcasting,
+  `matmul`, `softmax`, `permute`, `narrow`, `cat`, операторы `+ - * /`, `no_grad`,
+  `gradcheck`.
+* **nn** — `Module`/`Forward`, `Linear`, `BitLinear` (STE-квантизация весов и int8-активаций),
+  `PackedBitLinear`, `Embedding`, `RMSNorm`, `Dropout`, `Sequential`, `ModuleList`, `LoRA`,
+  `RotaryEmbedding`; `state_dict` / `load_state_dict`, `train()` / `eval()`, заморозка.
+* **functional** — слитые операции с собственным backward: linear, attention (GQA, causal),
+  RoPE, RMSNorm, embedding, cross-entropy, dropout, BCE/MSE.
+* **optim** — AdamW (decoupled weight decay), SGD (momentum/Nesterov), группы параметров,
+  cosine/linear warmup, `clip_grad_norm`, сохранение состояния.
+* **data / tokenizer** — mmap-датасеты токенов, `DataLoader` с перемешиванием и эпохами,
+  обучаемый byte-level BPE и символьный токенизатор.
+* **models** — Llama-подобный трансформер (GQA, RoPE, SwiGLU, RMSNorm) с тернарными
+  проекциями и KV-кэшем; имена параметров совпадают с HuggingFace.
+* **kernels** — f32 GEMM, тернарные ядра (LUT-распаковка, AVX2 `vpsignb` для int8),
+  attention; всё распараллелено через rayon.
+* **io** — safetensors, чекпоинты обучения, упакованный `.trit` (mmap, zero-copy,
+  popcount-валидация), импорт HuggingFace (включая шардированные модели и bf16).
+
+## Сборка
+
+```bash
+cargo build --release
+```
+
+Бинарник: `target/release/trit`. Тесты: `cargo test`.
+
+## Быстрый старт (CLI)
+
+Обучить токенизатор и подготовить данные:
+
+```bash
+trit tokenizer -i corpus/ -o tok.json --vocab-size 4096
+```
+
+```bash
+trit tokenize -i corpus/ -o data.bin --tokenizer tok.json
+```
+
+Обучить тернарную модель с нуля (чекпоинт и `model.trit` появятся в `runs/tiny`):
+
+```bash
+trit train -d data.bin --tokenizer tok.json --preset tiny --seq-len 256 -b 16 --steps 2000 -o runs/tiny
+```
+
+Продолжить обучение:
+
+```bash
+trit train -d data.bin --resume runs/tiny/checkpoint.safetensors --steps 4000 -o runs/tiny
+```
+
+Генерация, чат, perplexity:
+
+```bash
+trit generate -m runs/tiny/model.trit -p "Once upon a time" -n 200 --temp 0.8 --top-k 40 --top-p 0.95
+```
+
+```bash
+trit chat -m runs/tiny/model.trit --system "You are a helpful assistant."
+```
+
+```bash
+trit perplexity -m runs/tiny/model.trit --text valid.txt
+```
+
+HTTP-сервер (OpenAI-совместимый `/v1/completions` и llama.cpp-стиль `/completion`):
+
+```bash
+trit serve -m runs/tiny/model.trit --port 8080
+```
+
+```bash
+curl -s localhost:8080/v1/completions -d '{"prompt": "Hello", "max_tokens": 32, "temperature": 0.7}'
+```
+
+Импорт модели HuggingFace (Llama/Mistral/BitNet b1.58-совместимая архитектура) с упаковкой
+в `.trit`, либо в чекпоинт с латентными весами для дообучения:
+
+```bash
+trit convert path/to/hf-model model.trit --tokenizer tok.json
+```
+
+```bash
+trit convert path/to/hf-model latent.safetensors
+```
+
+LoRA поверх замороженных тернарных весов (база может быть `.trit`, чекпоинтом или HF-папкой):
+
+```bash
+trit finetune -m model.trit -d data.bin --rank 8 --alpha 16 --targets q_proj,v_proj --steps 500 -o runs/lora
+```
+
+Информация о модели и бенчмарк ядер/генерации:
+
+```bash
+trit info model.trit --tensors
+```
+
+```bash
+trit bench --preset small
+```
+
+Общий флаг `-t N` задаёт число потоков.
+
+## Библиотека: API в стиле PyTorch
+
+```rust
+use trit::prelude::*;
+
+let net = Sequential::new()
+    .push(BitLinear::new(2, 16, false))   // тернарные веса, STE
+    .push(Activation::Gelu)
+    .push(Linear::new(16, 1, true))
+    .push(Activation::Sigmoid);
+let mut opt = AdamW::from_params(net.named_parameters(), AdamWConfig { lr: 0.05, ..Default::default() });
+
+let x = Tensor::from_vec(vec![0., 0., 0., 1., 1., 0., 1., 1.], [4, 2]);
+let y = Tensor::from_vec(vec![0., 1., 1., 0.], [4, 1]);
+for _ in 0..500 {
+    opt.zero_grad();
+    let loss = F::binary_cross_entropy(&net.forward(&x), &y);
+    loss.backward();
+    opt.step();
+}
+```
+
+Языковая модель целиком (см. `examples/tiny_lm.rs`):
+
+```rust
+let model = Transformer::new(TransformerConfig::preset("tiny", tokenizer.vocab_size())?)?;
+let mut trainer = Trainer::new(&model, Box::new(optimizer), Box::new(schedule), TrainerConfig::default());
+trainer.fit(&mut train_loader, Some(&mut val_loader), |event| { /* логирование, сохранение */ });
+
+export_trit("model.trit", &model, Some(&tokenizer), &ExportOptions::default())?;
+let packed = load_model("model.trit", &LoadOptions::default())?.model;
+let mut generator = Generator::new(&packed, 512)?;
+let out = generator.generate(&tokenizer.encode("The "), &GenerationConfig::default(), |_| true)?;
+```
+
+Примеры: `cargo run --release --example xor`, `cargo run --release --example tiny_lm -- text.txt`.
+
+## Как это устроено
+
+* **Квантизация.** Веса тернаризуются по absmean (`RoundClip(W / mean|W|, -1, 1)`),
+  активации — по absmax в int8 на токен. При обучении это fake-quant с
+  straight-through estimator поверх латентных f32-весов, при инференсе — упакованные
+  веса и целочисленные ядра. Обе ветки используют одни и те же функции квантизации,
+  поэтому упакованная модель воспроизводит обученную численно.
+* **Упаковка.** 2 веса на байт, каждый — one-hot 3-битный код (`001=-1`, `010=0`, `100=+1`).
+  Любой одиночный flip бита даёт невалидный код и ловится popcount-проверкой при загрузке.
+* **Один граф модели.** Архитектура описана один раз и собирается через `ParamBuilder`:
+  случайная инициализация, чекпоинт, `.trit` или HuggingFace — это лишь разные источники
+  тензоров. LoRA задаётся в конфиге и прозрачно оборачивает нужные проекции.
+* **`.trit` v2.** `TRIT` + версия + JSON-заголовок (конфиг, токенизатор, таблица тензоров)
+  + выровненные по 64 байтам данные. Файл отображается в память; тернарные веса не копируются.
+
+Подробности — в [ARCHITECTURE.md](ARCHITECTURE.md).
+
+## Лицензия
+
+MIT OR Apache-2.0

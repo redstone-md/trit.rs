@@ -1,0 +1,222 @@
+//! Basic layers and containers.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use super::functional as F;
+use super::{Forward, Init, Module, Param};
+use crate::tensor::Tensor;
+
+/// Token embedding table `[vocab, hidden]` (`torch.nn.Embedding`).
+pub struct Embedding {
+    weight: Tensor,
+}
+
+impl Embedding {
+    pub fn new(vocab: usize, hidden: usize) -> Self {
+        Self { weight: Init::Normal { mean: 0.0, std: 1.0 }.tensor(&[vocab, hidden]).requires_grad_() }
+    }
+
+    pub fn from_weight(weight: Tensor) -> Self {
+        assert_eq!(weight.ndim(), 2, "embedding weight must be [vocab, hidden]");
+        Self { weight }
+    }
+
+    pub fn weight(&self) -> &Tensor {
+        &self.weight
+    }
+
+    pub fn vocab_size(&self) -> usize {
+        self.weight.size(0)
+    }
+
+    pub fn hidden_size(&self) -> usize {
+        self.weight.size(1)
+    }
+
+    /// Embed `ids` arranged as `dims` (e.g. `[batch, seq]`).
+    pub fn forward_ids(&self, ids: &[u32], dims: &[usize]) -> Tensor {
+        F::embedding(&self.weight, ids, dims)
+    }
+
+    /// Use the table as a tied output projection: `x · Eᵀ`.
+    pub fn attend(&self, x: &Tensor) -> Tensor {
+        F::linear(x, &self.weight, None)
+    }
+}
+
+impl Module for Embedding {
+    fn own_params(&self) -> Vec<Param> {
+        vec![Param::dense("weight", &self.weight)]
+    }
+}
+
+/// Root-mean-square layer normalisation.
+pub struct RMSNorm {
+    weight: Tensor,
+    eps: f32,
+}
+
+impl RMSNorm {
+    pub fn new(hidden: usize, eps: f32) -> Self {
+        Self { weight: Tensor::ones([hidden]).requires_grad_(), eps }
+    }
+
+    pub fn from_weight(weight: Tensor, eps: f32) -> Self {
+        Self { weight, eps }
+    }
+
+    pub fn weight(&self) -> &Tensor {
+        &self.weight
+    }
+}
+
+impl Module for RMSNorm {
+    fn own_params(&self) -> Vec<Param> {
+        vec![Param::dense("weight", &self.weight)]
+    }
+}
+
+impl Forward for RMSNorm {
+    fn forward(&self, x: &Tensor) -> Tensor {
+        F::rms_norm(x, &self.weight, self.eps)
+    }
+}
+
+/// Parameter-free activation functions as modules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Activation {
+    Relu,
+    Silu,
+    Gelu,
+    Tanh,
+    Sigmoid,
+}
+
+impl Module for Activation {}
+
+impl Forward for Activation {
+    fn forward(&self, x: &Tensor) -> Tensor {
+        match self {
+            Self::Relu => x.relu(),
+            Self::Silu => x.silu(),
+            Self::Gelu => x.gelu(),
+            Self::Tanh => x.tanh(),
+            Self::Sigmoid => x.sigmoid(),
+        }
+    }
+}
+
+/// Inverted dropout that is active only in training mode.
+pub struct Dropout {
+    p: f32,
+    training: AtomicBool,
+}
+
+impl Dropout {
+    pub fn new(p: f32) -> Self {
+        Self { p, training: AtomicBool::new(true) }
+    }
+
+    pub fn is_training(&self) -> bool {
+        self.training.load(Ordering::Relaxed)
+    }
+}
+
+impl Module for Dropout {
+    fn on_mode_change(&self, training: bool) {
+        self.training.store(training, Ordering::Relaxed);
+    }
+}
+
+impl Forward for Dropout {
+    fn forward(&self, x: &Tensor) -> Tensor {
+        F::dropout(x, self.p, self.is_training())
+    }
+}
+
+/// Indexed list of sub-modules (`torch.nn.ModuleList`).
+pub struct ModuleList<T>(pub Vec<T>);
+
+impl<T> std::ops::Deref for ModuleList<T> {
+    type Target = [T];
+
+    fn deref(&self) -> &[T] {
+        &self.0
+    }
+}
+
+impl<T: Module> Module for ModuleList<T> {
+    fn children(&self) -> Vec<(String, &dyn Module)> {
+        self.0.iter().enumerate().map(|(i, m)| (i.to_string(), m as &dyn Module)).collect()
+    }
+}
+
+/// Chain of single-input modules (`torch.nn.Sequential`).
+#[derive(Default)]
+pub struct Sequential {
+    layers: Vec<Box<dyn Forward>>,
+}
+
+impl Sequential {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Append a layer (builder style).
+    pub fn push(mut self, layer: impl Forward + 'static) -> Self {
+        self.layers.push(Box::new(layer));
+        self
+    }
+
+    pub fn len(&self) -> usize {
+        self.layers.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.layers.is_empty()
+    }
+}
+
+impl Module for Sequential {
+    fn children(&self) -> Vec<(String, &dyn Module)> {
+        self.layers.iter().enumerate().map(|(i, m)| (i.to_string(), m.as_ref() as &dyn Module)).collect()
+    }
+}
+
+impl Forward for Sequential {
+    fn forward(&self, x: &Tensor) -> Tensor {
+        self.layers.iter().fold(x.clone(), |h, layer| layer.forward(&h))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nn::Linear;
+
+    #[test]
+    fn sequential_names_and_forward() {
+        let net = Sequential::new().push(Linear::new(4, 8, true)).push(Activation::Relu).push(Linear::new(8, 2, true));
+        let names: Vec<String> = net.named_parameters().into_iter().map(|(n, _)| n).collect();
+        assert_eq!(names, vec!["0.weight", "0.bias", "2.weight", "2.bias"]);
+        assert_eq!(net.forward(&Tensor::randn([3, 4])).dims(), &[3, 2]);
+    }
+
+    #[test]
+    fn dropout_follows_eval_mode() {
+        let net = Sequential::new().push(Dropout::new(0.9));
+        net.eval();
+        let x = Tensor::ones([64]);
+        assert_eq!(net.forward(&x).to_vec(), x.to_vec());
+    }
+
+    #[test]
+    fn state_dict_roundtrip_and_freeze() {
+        let a = Sequential::new().push(Linear::new(3, 3, true));
+        let b = Sequential::new().push(Linear::new(3, 3, true));
+        b.load_state_dict(&a.state_dict(), true).unwrap();
+        assert_eq!(a.parameters()[0].to_vec(), b.parameters()[0].to_vec());
+        b.freeze_except(&|n| n.ends_with("bias"));
+        assert_eq!(b.num_trainable_parameters(), 3);
+    }
+}

@@ -1,0 +1,257 @@
+//! Neural-network building blocks (`torch.nn` analogue).
+//!
+//! Every layer implements [`Module`], which exposes its own parameters and
+//! children; all tree-wide functionality (named parameters, `state_dict`,
+//! freezing, train/eval mode) is provided once by the trait.
+
+pub mod builder;
+pub mod functional;
+mod layers;
+mod linear;
+mod lora;
+mod rope;
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+pub use builder::{Init, InitBuilder, ParamBuilder, ProjectionKind, ProjectionSpec};
+pub use layers::{Activation, Dropout, Embedding, ModuleList, RMSNorm, Sequential};
+pub use linear::{BitLinear, Linear, PackedBitLinear};
+pub use lora::{LoRA, LoraConfig};
+pub use rope::RotaryEmbedding;
+
+use crate::quant::PackedTernary;
+use crate::tensor::Tensor;
+use crate::{Result, TritError};
+
+/// Named tensors (`model.state_dict()`), ordered by name.
+pub type StateDict = BTreeMap<String, Tensor>;
+
+/// How a parameter is stored once a model is packed for inference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParamKind {
+    /// Kept in floating point (norms, embeddings, adapters).
+    Dense,
+    /// Latent weight that is ternarised in the forward pass and packed on export.
+    Ternary,
+}
+
+/// A trainable tensor with its (relative) name.
+#[derive(Clone)]
+pub struct Param {
+    pub name: String,
+    pub tensor: Tensor,
+    pub kind: ParamKind,
+}
+
+impl Param {
+    pub fn dense(name: &str, tensor: &Tensor) -> Self {
+        Self { name: name.to_string(), tensor: tensor.clone(), kind: ParamKind::Dense }
+    }
+
+    pub fn ternary(name: &str, tensor: &Tensor) -> Self {
+        Self { name: name.to_string(), tensor: tensor.clone(), kind: ParamKind::Ternary }
+    }
+}
+
+/// Non-trainable state that is persisted with the model.
+#[derive(Clone)]
+pub enum Buffer {
+    /// Frozen 3-bit packed ternary weights.
+    Packed(Arc<PackedTernary>),
+}
+
+/// Join a parent path and a child name (empty names flatten into the parent).
+pub fn join_path(prefix: &str, name: &str) -> String {
+    match (prefix.is_empty(), name.is_empty()) {
+        (true, _) => name.to_string(),
+        (_, true) => prefix.to_string(),
+        _ => format!("{prefix}.{name}"),
+    }
+}
+
+/// Outcome of [`Module::load_state_dict`].
+#[derive(Debug, Default, Clone)]
+pub struct LoadReport {
+    pub loaded: Vec<String>,
+    pub missing: Vec<String>,
+    pub unexpected: Vec<String>,
+}
+
+/// Base trait of all layers and models.
+pub trait Module: Send + Sync {
+    /// Parameters owned directly by this module.
+    fn own_params(&self) -> Vec<Param> {
+        Vec::new()
+    }
+
+    /// Buffers owned directly by this module.
+    fn own_buffers(&self) -> Vec<(String, Buffer)> {
+        Vec::new()
+    }
+
+    /// Direct sub-modules with their attribute names.
+    fn children(&self) -> Vec<(String, &dyn Module)> {
+        Vec::new()
+    }
+
+    /// Hook for layers whose behaviour depends on train/eval mode.
+    fn on_mode_change(&self, _training: bool) {}
+
+    // ── provided ───────────────────────────────────────────────────────
+
+    /// All parameters of the tree with fully-qualified names.
+    fn named_params(&self) -> Vec<Param> {
+        let mut out = Vec::new();
+        self.collect_params("", &mut out);
+        out
+    }
+
+    #[doc(hidden)]
+    fn collect_params(&self, prefix: &str, out: &mut Vec<Param>) {
+        for mut p in self.own_params() {
+            p.name = join_path(prefix, &p.name);
+            out.push(p);
+        }
+        for (name, child) in self.children() {
+            child.collect_params(&join_path(prefix, &name), out);
+        }
+    }
+
+    /// All buffers of the tree with fully-qualified names.
+    fn named_buffers(&self) -> Vec<(String, Buffer)> {
+        let mut out = Vec::new();
+        self.collect_buffers("", &mut out);
+        out
+    }
+
+    #[doc(hidden)]
+    fn collect_buffers(&self, prefix: &str, out: &mut Vec<(String, Buffer)>) {
+        out.extend(self.own_buffers().into_iter().map(|(n, b)| (join_path(prefix, &n), b)));
+        for (name, child) in self.children() {
+            child.collect_buffers(&join_path(prefix, &name), out);
+        }
+    }
+
+    fn named_parameters(&self) -> Vec<(String, Tensor)> {
+        self.named_params().into_iter().map(|p| (p.name, p.tensor)).collect()
+    }
+
+    fn parameters(&self) -> Vec<Tensor> {
+        self.named_params().into_iter().map(|p| p.tensor).collect()
+    }
+
+    /// Parameters that currently require gradients.
+    fn trainable_parameters(&self) -> Vec<(String, Tensor)> {
+        self.named_parameters().into_iter().filter(|(_, t)| t.requires_grad()).collect()
+    }
+
+    /// Number of scalar parameters (including packed weights).
+    fn num_parameters(&self) -> usize {
+        let dense: usize = self.parameters().iter().map(Tensor::numel).sum();
+        let packed: usize = self.named_buffers().iter().map(|(_, Buffer::Packed(p))| p.numel()).sum();
+        dense + packed
+    }
+
+    fn num_trainable_parameters(&self) -> usize {
+        self.trainable_parameters().iter().map(|(_, t)| t.numel()).sum()
+    }
+
+    fn zero_grad(&self) {
+        self.parameters().iter().for_each(Tensor::zero_grad);
+    }
+
+    /// Enable or disable gradients for every parameter.
+    fn requires_grad_(&self, requires_grad: bool) {
+        self.parameters().iter().for_each(|t| t.set_requires_grad(requires_grad));
+    }
+
+    /// Freeze everything except parameters whose name satisfies `keep`.
+    fn freeze_except(&self, keep: &dyn Fn(&str) -> bool) {
+        for (name, t) in self.named_parameters() {
+            t.set_requires_grad(keep(&name));
+        }
+    }
+
+    fn set_training(&self, training: bool) {
+        self.on_mode_change(training);
+        for (_, child) in self.children() {
+            child.set_training(training);
+        }
+    }
+
+    fn train(&self) {
+        self.set_training(true);
+    }
+
+    fn eval(&self) {
+        self.set_training(false);
+    }
+
+    /// Parameter values keyed by name (sharing storage with the module).
+    fn state_dict(&self) -> StateDict {
+        self.named_parameters().into_iter().map(|(n, t)| (n, t.detach())).collect()
+    }
+
+    /// Copy matching tensors into this module's parameters.
+    fn load_state_dict(&self, state: &StateDict, strict: bool) -> Result<LoadReport> {
+        let mut report = LoadReport::default();
+        let params = self.named_parameters();
+        for (name, t) in &params {
+            match state.get(name) {
+                Some(src) if src.shape() != t.shape() => {
+                    return Err(TritError::shape(format!("'{name}': checkpoint {} vs model {}", src.shape(), t.shape())));
+                }
+                Some(src) => {
+                    t.copy_(src)?;
+                    report.loaded.push(name.clone());
+                }
+                None => report.missing.push(name.clone()),
+            }
+        }
+        let known: std::collections::HashSet<&str> = params.iter().map(|(n, _)| n.as_str()).collect();
+        report.unexpected = state.keys().filter(|k| !known.contains(k.as_str())).cloned().collect();
+        if strict && !(report.missing.is_empty() && report.unexpected.is_empty()) {
+            return Err(TritError::format(format!(
+                "state dict mismatch: missing {:?}, unexpected {:?}",
+                report.missing, report.unexpected
+            )));
+        }
+        Ok(report)
+    }
+}
+
+/// A module with a single tensor input and output.
+pub trait Forward: Module {
+    fn forward(&self, x: &Tensor) -> Tensor;
+}
+
+/// A linear map `[..., in] → [..., out]` (dense, ternary, packed or adapted).
+pub trait Projection: Forward {
+    fn in_features(&self) -> usize;
+    fn out_features(&self) -> usize;
+}
+
+impl<T: Module + ?Sized> Module for Box<T> {
+    fn own_params(&self) -> Vec<Param> {
+        (**self).own_params()
+    }
+
+    fn own_buffers(&self) -> Vec<(String, Buffer)> {
+        (**self).own_buffers()
+    }
+
+    fn children(&self) -> Vec<(String, &dyn Module)> {
+        (**self).children()
+    }
+
+    fn on_mode_change(&self, training: bool) {
+        (**self).on_mode_change(training)
+    }
+}
+
+impl<T: Forward + ?Sized> Forward for Box<T> {
+    fn forward(&self, x: &Tensor) -> Tensor {
+        (**self).forward(x)
+    }
+}

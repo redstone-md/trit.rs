@@ -1,0 +1,236 @@
+//! Cross-module scenarios: export/import round trips, HuggingFace import,
+//! LoRA on packed weights and corruption detection.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use trit::data::{Batch, DataLoader, TokenDataset, Tokens};
+use trit::dtype::DType;
+use trit::io::safetensors::{self, RawTensor};
+use trit::io::{export_trit, load_model, Checkpoint, ExportOptions, LoadOptions, ModelFormat, TritFile};
+use trit::nn::{LoraConfig, Module};
+use trit::optim::{AdamW, AdamWConfig, ConstantLr, Optimizer};
+use trit::prelude::*;
+use trit::train::{evaluate, TrainerConfig};
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        let p = std::env::temp_dir().join(format!("trit-e2e-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&p).unwrap();
+        Self(p)
+    }
+
+    fn path(&self, f: &str) -> PathBuf {
+        self.0.join(f)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.0).ok();
+    }
+}
+
+fn tiny_config(vocab: usize) -> TransformerConfig {
+    let mut c = TransformerConfig::new(vocab, 32, 2, 4, 2, 64);
+    c.intermediate_size = 48;
+    c
+}
+
+fn logits(model: &Transformer, ids: &[u32]) -> Tensor {
+    no_grad(|| model.forward(&Tokens::single(ids), None))
+}
+
+const PROBE: [u32; 7] = [3, 1, 4, 1, 5, 9, 2];
+
+#[test]
+fn trit_export_reproduces_latent_model() {
+    let dir = TempDir::new("export");
+    manual_seed(1);
+    let mut cfg = tiny_config(40);
+    cfg.tie_embeddings = false;
+    let model = Transformer::new(cfg).unwrap();
+    let tok: AnyTokenizer = CharTokenizer::from_text("abcdefghijklmnopqrstuvwxyz .,").into();
+    let path = dir.path("m.trit");
+    let opts = ExportOptions { dense_dtype: DType::F32, ..Default::default() };
+    let summary = export_trit(&path, &model, Some(&tok), &opts).unwrap();
+    assert_eq!(summary.ternary_tensors, 14);
+
+    let loaded = load_model(&path, &LoadOptions::default()).unwrap();
+    assert_eq!(loaded.format, ModelFormat::Trit);
+    assert_eq!(loaded.model.named_buffers().len(), 14);
+    assert_eq!(loaded.tokenizer.unwrap().encode("abc"), tok.encode("abc"));
+    assert!(logits(&loaded.model, &PROBE).allclose(&logits(&model, &PROBE), 1e-3, 1e-3));
+
+    // Packed models re-export losslessly.
+    let again = dir.path("again.trit");
+    export_trit(&again, &loaded.model, None, &opts).unwrap();
+    let reloaded = TritFile::open(&again).unwrap().to_model().unwrap();
+    assert!(logits(&reloaded, &PROBE).allclose(&logits(&loaded.model, &PROBE), 1e-6, 1e-6));
+}
+
+#[test]
+fn corrupted_trit_file_is_rejected() {
+    let dir = TempDir::new("corrupt");
+    manual_seed(2);
+    let model = Transformer::new(tiny_config(20)).unwrap();
+    let path = dir.path("m.trit");
+    export_trit(&path, &model, None, &ExportOptions::default()).unwrap();
+    let file = TritFile::open(&path).unwrap();
+    let (name, record) = file.tensors().iter().find(|(_, r)| r.dtype == DType::Ternary3).map(|(n, r)| (n.clone(), r.clone())).unwrap();
+    let header_end = 16 + u64::from_le_bytes(std::fs::read(&path).unwrap()[8..16].try_into().unwrap()) as usize;
+    let data_start = header_end.next_multiple_of(64);
+    drop(file);
+
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[data_start + record.offset as usize + 3] ^= 0b0010_0000;
+    std::fs::write(&path, &bytes).unwrap();
+    let err = TritFile::open(&path).err().expect("corruption must be detected").to_string();
+    assert!(err.contains(&name) && err.contains("invalid packed ternary weight"), "{err}");
+}
+
+#[test]
+fn checkpoint_roundtrip_and_resume() {
+    let dir = TempDir::new("ckpt");
+    manual_seed(3);
+    let model = Transformer::new(tiny_config(16)).unwrap();
+    let data: Vec<u32> = (0..600).map(|i| (i * 7 % 13) as u32).collect();
+    let mut loader = DataLoader::new(TokenDataset::from_tokens(data, 16), 4);
+    let mut opt = AdamW::from_params(model.named_parameters(), AdamWConfig::default());
+    for _ in 0..3 {
+        let b = loader.next_batch::<Batch>().unwrap();
+        opt.zero_grad();
+        model.loss(&b).backward();
+        opt.step();
+    }
+    let path = dir.path("c.safetensors");
+    Checkpoint::save(&path, &model, Some(&opt), opt.steps(), None).unwrap();
+
+    let ckpt = Checkpoint::open(&path).unwrap();
+    assert_eq!(ckpt.step(), 3);
+    let loaded = load_model(&path, &LoadOptions { trainable: true, ..Default::default() }).unwrap();
+    assert!(logits(&loaded.model, &PROBE).allclose(&logits(&model, &PROBE), 0.0, 0.0));
+    let mut resumed = AdamW::from_params(loaded.model.named_parameters(), AdamWConfig::default());
+    resumed.load_state_dict(&ckpt.optimizer_state().unwrap().unwrap()).unwrap();
+    assert_eq!(resumed.steps(), 3);
+
+    // One more identical step on both copies keeps them identical.
+    let b = loader.next_batch::<Batch>().unwrap();
+    for (m, o) in [(&model, &mut opt), (&loaded.model, &mut resumed)] {
+        o.zero_grad();
+        m.loss(&b).backward();
+        o.step();
+    }
+    assert!(logits(&loaded.model, &PROBE).allclose(&logits(&model, &PROBE), 1e-6, 1e-6));
+}
+
+#[test]
+fn huggingface_directory_import() {
+    let dir = TempDir::new("hf");
+    manual_seed(4);
+    let mut cfg = tiny_config(24);
+    cfg.tie_embeddings = false;
+    let source = Transformer::new(cfg.clone()).unwrap();
+
+    let config = serde_json::json!({
+        "architectures": ["LlamaForCausalLM"], "hidden_size": cfg.hidden_size, "intermediate_size": cfg.intermediate_size,
+        "num_hidden_layers": cfg.num_layers, "num_attention_heads": cfg.num_heads, "num_key_value_heads": cfg.num_kv_heads,
+        "vocab_size": cfg.vocab_size, "max_position_embeddings": cfg.max_seq_len, "rms_norm_eps": cfg.norm_eps,
+        "rope_theta": cfg.rope_theta, "tie_word_embeddings": false
+    });
+    std::fs::write(dir.path("config.json"), config.to_string()).unwrap();
+    let mut tensors: Vec<RawTensor> = source
+        .named_parameters()
+        .into_iter()
+        .map(|(n, t)| {
+            let hf = if n.starts_with("lm_head") { n } else { format!("model.{n}") };
+            RawTensor::from_tensor(hf, &t, DType::BF16).unwrap()
+        })
+        .collect();
+    let second = tensors.split_off(tensors.len() / 2);
+    safetensors::save(dir.path("model-00001-of-00002.safetensors"), &tensors, &BTreeMap::new()).unwrap();
+    safetensors::save(dir.path("model-00002-of-00002.safetensors"), &second, &BTreeMap::new()).unwrap();
+
+    let latent = load_model(&dir.0, &LoadOptions { latent: true, ..Default::default() }).unwrap();
+    assert_eq!(latent.format, ModelFormat::HuggingFace);
+    assert!(latent.model.named_buffers().is_empty());
+    let packed = load_model(&dir.0, &LoadOptions::default()).unwrap();
+    assert_eq!(packed.model.named_buffers().len(), 14);
+    // bf16 storage perturbs weights slightly; packing must match the latent model exactly.
+    assert!(logits(&packed.model, &PROBE).allclose(&logits(&latent.model, &PROBE), 1e-3, 1e-3));
+    assert!(logits(&latent.model, &PROBE).allclose(&logits(&source, &PROBE), 0.1, 0.1));
+}
+
+#[test]
+fn lora_finetuning_on_packed_base() {
+    let dir = TempDir::new("lora");
+    manual_seed(5);
+    let base = Transformer::new(tiny_config(12)).unwrap();
+    // A random frozen embedding of std 0.02 bounds tied logits to ±0.6; give the
+    // base the scale a pretrained model would have.
+    let emb = base.state_dict()["embed_tokens.weight"].clone();
+    emb.data_mut().iter_mut().for_each(|v| *v *= 25.0);
+    let base_path = dir.path("base.trit");
+    export_trit(&base_path, &base, None, &ExportOptions { dense_dtype: DType::F32, ..Default::default() }).unwrap();
+
+    let lora = LoraConfig { rank: 4, alpha: 8.0, targets: vec![] };
+    let model = load_model(&base_path, &LoadOptions { lora: Some(lora), ..Default::default() }).unwrap().model;
+    model.freeze_except(&LoraConfig::is_adapter_param);
+    let trainable: Vec<String> = model.trainable_parameters().into_iter().map(|(n, _)| n).collect();
+    assert_eq!(trainable.len(), 2 * 7 * 2);
+    assert!(trainable.iter().all(|n| LoraConfig::is_adapter_param(n)));
+    // Zero-initialised B: the adapted model starts exactly at the base.
+    let packed_base = load_model(&base_path, &LoadOptions::default()).unwrap().model;
+    assert!(logits(&model, &PROBE).allclose(&logits(&packed_base, &PROBE), 1e-6, 1e-6));
+
+    let data: Vec<u32> = (0..800).map(|i| [2, 7, 7, 3][i % 4]).collect();
+    let mut train = DataLoader::new(TokenDataset::from_tokens(data, 16).with_stride(3), 8).shuffle(1);
+    let before = evaluate(&model, &mut train, 4, 0).loss;
+    let opt = AdamW::from_params(model.trainable_parameters(), AdamWConfig { lr: 1e-2, weight_decay: 0.0, ..Default::default() });
+    let mut trainer = Trainer::new(
+        &model,
+        Box::new(opt),
+        Box::new(ConstantLr(2e-2)),
+        TrainerConfig { max_steps: 150, log_every: 0, ..Default::default() },
+    );
+    trainer.fit(&mut train, None, |_| {});
+    let after = evaluate(&model, &mut train, 4, 0).loss;
+    assert!(after < 0.6 * before, "LoRA did not learn: {before} -> {after}");
+
+    let tuned_path = dir.path("tuned.trit");
+    export_trit(&tuned_path, &model, None, &ExportOptions { dense_dtype: DType::F32, ..Default::default() }).unwrap();
+    let tuned = load_model(&tuned_path, &LoadOptions::default()).unwrap().model;
+    assert!(tuned.config().lora.is_some());
+    assert!(logits(&tuned, &PROBE).allclose(&logits(&model, &PROBE), 1e-5, 1e-5));
+}
+
+#[test]
+fn generator_streams_from_exported_model() {
+    let dir = TempDir::new("gen");
+    manual_seed(6);
+    let tok = BpeTokenizer::train(["hello world hello trit world"], 270, 1);
+    let model = Transformer::new(tiny_config(tok.vocab_size())).unwrap();
+    let path = dir.path("g.trit");
+    export_trit(&path, &model, Some(&tok.clone().into()), &ExportOptions::default()).unwrap();
+    let loaded = load_model(&path, &LoadOptions::default()).unwrap();
+    let tok = loaded.tokenizer.unwrap();
+    let mut gen = Generator::new(&loaded.model, 64).unwrap();
+    let cfg = GenerationConfig {
+        max_new_tokens: 10,
+        sampling: SamplingConfig { seed: Some(1), ..Default::default() },
+        eos_id: None,
+        stop_tokens: vec![],
+    };
+    let mut seen = 0;
+    let out = gen
+        .generate(&tok.encode("hello"), &cfg, |_| {
+            seen += 1;
+            true
+        })
+        .unwrap();
+    assert_eq!(out.tokens.len(), 10);
+    assert_eq!(seen, 10);
+    assert!(out.stats.decode_tokens_per_sec() > 0.0);
+}

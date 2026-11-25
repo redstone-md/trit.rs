@@ -1,7 +1,7 @@
-# TRIT — Architecture Specification (v3 — Final)
+# TRIT — Architecture Specification (v4)
 
-**Проект**: Trit — аналог llama.cpp для тернарных (1-bit) ИИ-моделей
-**Статус**: Архитектура утверждена после Red Teaming, готов к реализации
+**Проект**: Trit — тернарный аналог PyTorch (тензоры, autograd, nn, optim) и движок уровня llama.cpp для тернарных (1.58-bit) ИИ-моделей
+**Статус**: Реализовано (см. раздел «Реализация» в конце документа)
 **Язык**: Rust
 **Целевое железо**: i5-14400f, 8GB RAM (x86-64, AVX2)
 **Приоритет**: Inference-first, LoRA fine-tuning second, full training — niche
@@ -607,50 +607,55 @@ LoRA FT                                                   HF Converter
 
 ---
 
-## Файл .trit — Спецификация формата
+## Файл .trit — Спецификация формата (v2)
 
 ```
 Offset  Size    Field
 ─────────────────────────────────────────────
 0x00    4       Magic: "TRIT"
-0x04    4       Version: 1
-0x08    4       Flags: [HAS_SCALE=1, BIT_WIDTH=3]
-0x0C    4       n_layers: u32
-0x10    4       hidden_dim: u32
-0x14    4       n_heads: u32
-0x18    4       n_kv_heads: u32
-0x1C    4       head_dim: u32
-0x20    4       vocab_size: u32
-0x24    4       max_seq_len: u32
-0x28    4       reserved: u32
-─────────────────────────────────────────────
-0x30    var     tensor_table: Vec<TensorEntry>
-─────────────────────────────────────────────
-0x30+   var     tensor_data: packed 3-bit weights + fp16 scales
+0x04    4       Version: 2 (u32 LE)
+0x08    8       Header length N (u64 LE)
+0x10    N       JSON header
+...             zero padding до границы 64 байт
+data    var     payload тензоров, каждый выровнен по 64 байтам
 ```
 
-**TensorEntry (16 bytes)**:
+**JSON header**:
+
+```json
+{
+  "config":    { "vocab_size": 4096, "hidden_size": 512, "num_layers": 8, "...": "..." },
+  "tokenizer": { "type": "bpe", "merges": [[101, 32], "..."], "specials": ["<|endoftext|>"] },
+  "tensors": {
+    "layers.0.self_attn.q_proj.weight": { "dtype": "ternary3", "shape": [512, 512], "offset": 0, "nbytes": 131072, "scale": 0.0213 },
+    "embed_tokens.weight":              { "dtype": "f16",      "shape": [4096, 512], "offset": 131072, "nbytes": 4194304 }
+  },
+  "metadata": { "source": "..." }
+}
 ```
-0x00    8       data_offset: u64
-0x08    8       data_size: u64 (packed 3-bit)
-0x10    8       scale_offset: u64 (fp16 scale)
-0x18    4       rows: u32
-0x1C    4       cols: u32
-```
+
+* `ternary3` — 3-битная упаковка (2 веса на байт, строки дополняются до целого байта
+  нулевым весом), один absmean-scale на тензор. Используется прямо из mmap без копирования.
+  Каждый байт проверяется popcount-валидацией при открытии файла.
+* `f32` / `f16` / `bf16` — плотные тензоры (эмбеддинги, нормы, LoRA-адаптеры).
+* Конфиг полностью описывает архитектуру, включая LoRA, поэтому файл самодостаточен.
+
+**Чекпоинт обучения** — safetensors: тензоры `model.*` (латентные f32-веса), `optim.*`
+(моменты AdamW и номер шага), метаданные `format=trit-checkpoint`, `config`, `step`, `tokenizer`.
 
 ---
 
 ## Зависимости (Rust crates)
 
-| Crate | Назначение | Этап |
-|---|---|---|
-| `memmap2` | Memory-mapped файлы | 3 |
-| `rayon` | Параллелизм (work-stealing) | 2, 4, 5, 6, 7 |
-| `safetensors` | Парсинг HuggingFace формата | 8 |
-| `tokenizers` | BPE токенизатор | 5 |
-| `bumpalo` | Arena allocator | 0 |
-| `clap` | CLI аргументы | 6 |
-| `toml` | Конфигурация | 6 |
+| Crate | Назначение |
+|---|---|
+| `memmap2` | Memory-mapped файлы (`.trit`, safetensors, датасеты) |
+| `rayon` | Параллелизм (GEMM, attention, поэлементные операции, оптимизаторы) |
+| `rand` | Инициализация, сэмплирование, перемешивание |
+| `serde`, `serde_json` | Конфиги, заголовки форматов, токенизаторы |
+| `clap` | CLI |
+
+safetensors-ридер/райтер, BPE-токенизатор и HTTP-сервер реализованы внутри проекта.
 
 ---
 
@@ -658,21 +663,57 @@ Offset  Size    Field
 
 | Режим | Модель | Weights | Optimizer | KV-cache | Activations | **ИТОГО** |
 |---|---|---|---|---|---|---|
-| **Inference** | 3B | 1.1GB | 0 | 256MB | 100MB | **1.5GB** |
-| **Inference** | 1B | 375MB | 0 | 128MB | 50MB | **553MB** |
-| **LoRA FT** | 3B | 1.1GB (frozen) | 768MB | 0 | 200MB | **2.1GB** |
-| **LoRA FT** | 1B | 375MB (frozen) | 256MB | 0 | 100MB | **731MB** |
-| **Full Train** | 0.5B | 188MB (fp16) | 4GB (fp32) | 0 | 500MB | **4.7GB** |
-| **Full Train** | 3B | 6GB (fp16) | 24GB (fp32) | 0 | 3GB | **33GB** (needs 32GB+ RAM) |
+| **Inference** | 3B | 1.5GB (4 бит/вес) | 0 | 256MB | 100MB | **~1.9GB** |
+| **Inference** | 1B | 500MB | 0 | 128MB | 50MB | **~0.7GB** |
+| **LoRA FT** | 3B | 1.5GB (frozen, mmap) | ~100MB | 0 | 200MB | **~1.8GB** |
+| **Full Train** | 0.5B | 2GB (latent f32) | 4GB (fp32) | 0 | 500MB | **~6.5GB** |
 
 ---
 
-## Статус
+## Реализация
 
-| Фаза | Статус |
+### Слои системы
+
+```
+            CLI (trit train | finetune | convert | generate | chat | serve | perplexity | info | bench)
+                                          │
+      ┌───────────────────┬───────────────┼────────────────┬──────────────────┐
+      ▼                   ▼               ▼                ▼                  ▼
+   train::Trainer   inference::Generator  io (formats)   tokenizer        memory
+      │                   │               │  TensorSource → SourceBuilder
+      ▼                   ▼               ▼
+            models::Transformer (одно описание архитектуры, сборка через ParamBuilder)
+                                          │
+                     nn (Module, BitLinear, PackedBitLinear, LoRA, RMSNorm, ...)
+                                          │
+                 nn::functional (слитые операции с autograd) │ optim (AdamW, SGD)
+                                          │
+                         tensor (Tensor, autograd, broadcasting)
+                                          │
+                kernels (gemm, ternary: LUT + AVX2 vpsignb, attention) │ quant (absmean, packing)
+```
+
+### Модули
+
+| Модуль | Содержимое |
 |---|---|
-| ФАЗА 1: Распаковка и Анализ | ✅ Завершена |
-| ФАЗА 2: Архитектурный черновик | ✅ Завершена |
-| ФАЗА 3: Краш-тест (Red Teaming) | ✅ Завершена |
-| ФАЗА 4: Пошаговый Roadmap | ✅ Завершена |
-| **Готовность к реализации** | **✅ READY FOR EXECUTE** |
+| `tensor` | `Tensor` (Arc-хэндл, contiguous row-major), autograd-движок (топологическая сортировка, `Backward`), `no_grad`, broadcasting, `gradcheck` |
+| `kernels` | `gemm` (nn/nt/tn, rayon), `ternary` (f32 и int8 ядра, транспонированное ядро для backward, AVX2), `attention` (GQA, causal, KV-stride) |
+| `quant` | `Ternary`, absmean/absmax-квантизация (единый источник для обучения и инференса), `PackedTernary` |
+| `nn` | `Module` (параметры, буферы, дети; `state_dict`, заморозка, режимы), `Forward`, `Projection`, слои, `ParamBuilder`, `functional` |
+| `models` | `TransformerConfig` (пресеты nano…large), `Transformer`, `Attention`, `Mlp`, `Block`, `KvCache` |
+| `optim` | `Optimizer`, `ParamGroup`, `AdamW`, `Sgd`, `LrScheduler`, `clip_grad_norm` |
+| `data` | `Dataset`, `DataLoader`, `Batch`, `Tokens`, `TokenDataset` (mmap) |
+| `tokenizer` | `Tokenizer`, `BpeTokenizer` (byte-level, обучаемый), `CharTokenizer`, `StreamDecoder` |
+| `io` | `safetensors`, `Checkpoint`, `TritFile` / `export_trit`, `HfModel`, `load_model` |
+| `inference` | `Generator` (персистентный KV-кэш, чанковый prefill), `Sampler` (temperature, top-k, top-p, min-p, repetition penalty) |
+| `train` | `Trainer` (gradient accumulation, clipping, расписание LR, eval, события сохранения) |
+| `memory` | `MemoryBudget` (определение RAM, pre-flight проверки KV-кэша и обучения) |
+
+### Отличия от первоначального плана
+
+* KV-кэш непрерывный (а не paged), с pre-flight проверкой памяти и ограничением контекста.
+* RoPE в варианте «rotate half» — совместим с весами Llama-семейства из HuggingFace.
+* Эмбеддинги и LM-head по умолчанию плотные (как в BitNet b1.58); тернарными являются
+  все проекции attention и MLP. Тип LM-head настраивается в конфиге.
+* Латентные веса при обучении хранятся в f32 (в `.trit` плотные тензоры — f16 по умолчанию).
