@@ -124,9 +124,12 @@ impl ParamBuilder for SourceBuilder<'_> {
     fn matrix(&mut self, path: &str, shape: [usize; 2], init: Init) -> Result<Matrix> {
         // Frozen packed and 16-bit tensors stay in their storage (no f32 copy);
         // 16-bit tables that are exactly ternary in groups are packed.
+        if self.trainable && self.source.packed(path).is_some() {
+            bail!(Config, "'{path}' is stored packed and cannot be made trainable");
+        }
         if !self.trainable {
             if let Some(p) = self.packed_source(path, shape)? {
-                return Ok(Matrix::Packed(Arc::new(p)));
+                return Ok(Matrix::Packed(Arc::new(p.into_layout(TernaryLayout::COMPUTE))));
             }
             if let Some(h) = self.source.half(path) {
                 let h = h?;
@@ -155,10 +158,7 @@ impl ParamBuilder for SourceBuilder<'_> {
         }
         let weight = self.tensor(&name, &[rows, cols], spec.init)?;
         Ok(match self.ternary_mode {
-            TernaryMode::Pack => spec.packed(
-                PackedTernary::from_ternary_groups(&weight.data(), rows, cols, TernaryLayout::COMPUTE)?
-                    .map_or_else(|| PackedTernary::from_weight(&weight, TernaryLayout::COMPUTE), Ok)?,
-            ),
+            TernaryMode::Pack => spec.packed(PackedTernary::from_weight(&weight, TernaryLayout::COMPUTE)?),
             TernaryMode::Latent => spec.latent(weight),
         })
     }
@@ -247,7 +247,13 @@ pub fn load_model(path: impl AsRef<Path>, opts: &LoadOptions) -> Result<LoadedMo
             let hf = HfModel::open(path)?;
             let mode = if opts.latent { TernaryMode::Latent } else { TernaryMode::Pack };
             let model = build(&hf, with_lora(hf.config().clone()), mode)?;
-            Ok(LoadedModel { model, tokenizer: hf.tokenizer()?, format, step: 0 })
+            // The directory's tokenizer is optional: an unsupported kind must not
+            // prevent loading the weights (a tokenizer can be given separately).
+            let tokenizer = hf.tokenizer().unwrap_or_else(|e| {
+                eprintln!("warning: ignoring {}: {e}", hf::TOKENIZER_FILE);
+                None
+            });
+            Ok(LoadedModel { model, tokenizer, format, step: 0 })
         }
     }
 }

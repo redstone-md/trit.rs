@@ -17,7 +17,8 @@
   cosine/linear warmup, `clip_grad_norm`, сохранение состояния.
 * **data / tokenizer** — mmap-датасеты токенов, `DataLoader` с перемешиванием и эпохами,
   обучаемый byte-level BPE, символьный токенизатор и HuggingFace `tokenizer.json` (byte-level BPE:
-  GPT-2, Qwen2/Qwen3, Llama 3) с id, совпадающими с библиотекой `tokenizers`.
+  GPT-2, Qwen2/Qwen3, Llama 3) с id, совпадающими с библиотекой `tokenizers` (post-processor
+  не применяется: BOS, который добавляет Llama 3, нужно ставить в промпт самому).
 * **models** — Llama-подобный трансформер (GQA, RoPE, SwiGLU, RMSNorm) с тернарными
   проекциями и KV-кэшем; имена параметров совпадают с HuggingFace.
 * **kernels** — f32 GEMM, fused 2-битные тернарные ядра (AVX2 `maddubs` по int8-активациям и
@@ -111,6 +112,8 @@ trit convert path/to/hf-model model.trit --tokenizer tok.json
 
 Везде, где принимается `--tokenizer`, можно передать и `tokenizer.json` модели HuggingFace
 (byte-level BPE: GPT-2, Qwen2/Qwen3, Llama 3); в `.trit` он встраивается в компактном виде.
+Токенизаторы других видов (SentencePiece-style с `byte_fallback`, как у Llama 2 и Mistral) не
+поддерживаются: веса такой модели загрузятся, токенизатор будет пропущен с предупреждением.
 
 ```bash
 trit convert path/to/hf-model latent.safetensors
@@ -234,8 +237,8 @@ let out = generator.generate(&tokenizer.encode("The "), &GenerationConfig::defau
 * **Один граф модели.** Архитектура описана один раз и собирается через `ParamBuilder`:
   случайная инициализация, чекпоинт, `.trit` или HuggingFace — это лишь разные источники
   тензоров. LoRA задаётся в конфиге и прозрачно оборачивает нужные проекции.
-* **`.trit` v3.** `TRIT` + версия + JSON-заголовок (конфиг, токенизатор, таблица тензоров)
-  + выровненные по 64 байтам данные. Файл отображается в память; `ternary2` и 16-битные
+* **`.trit` v4.** `TRIT` + версия + JSON-заголовок (конфиг, токенизатор, таблица тензоров)
+  + выровненные по 64 байтам данные; у тернаризованных группами тензоров есть f16-масштабы блоков. Файл отображается в память; `ternary2` и 16-битные
   веса не копируются, архивный `ternary3` переупаковывается при загрузке.
 
 Подробности — в [ARCHITECTURE.md](ARCHITECTURE.md).

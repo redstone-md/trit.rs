@@ -26,8 +26,8 @@ impl ChatTemplate {
     }
 
     /// Text of one user turn and the start of the reply. `system` is only
-    /// used on the first turn; `after_reply` closes the previous reply when
-    /// generation stopped at its end-of-turn token (which is not fed back).
+    /// used on the first turn; `after_reply` closes the previous reply (its
+    /// end-of-turn token, if generated, is not fed back).
     pub fn turn(&self, system: &str, first: bool, after_reply: bool, message: &str) -> String {
         let mut out = String::new();
         match self {
