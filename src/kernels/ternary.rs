@@ -415,10 +415,18 @@ fn blockwise(x: &QuantizedRows, w: &PackedTernary) -> bool {
     x.mode == ActQuant::Block || w.block_scales().is_some()
 }
 
+/// Per-task scratch of the block-scaled kernels.
+#[derive(Default)]
+struct BlockScratch {
+    /// Effective weight scale of every block of the current row.
+    weight: Vec<f32>,
+    /// Weight × activation scale of every block for the current token.
+    combined: Vec<f32>,
+}
+
 /// Output `j` of a `Planar2` matrix for every token:
 /// `col[t] = Σ_b s_x(t, b) · s_w(j, b) · Σ_{i ∈ b} q[t, i] · W[j, i]`.
-/// `scales` is scratch for one scale per block.
-fn planar2_output(x: &QuantizedRows, w: &PackedTernary, j: usize, col: &mut [f32], scales: &mut Vec<f32>) {
+fn planar2_output(x: &QuantizedRows, w: &PackedTernary, j: usize, col: &mut [f32], scratch: &mut BlockScratch) {
     let row = w.row(j);
     if !blockwise(x, w) {
         for (t, dst) in col.iter_mut().enumerate() {
@@ -426,14 +434,17 @@ fn planar2_output(x: &QuantizedRows, w: &PackedTernary, j: usize, col: &mut [f32
         }
         return;
     }
-    scales.resize(x.blocks(), 0.0);
+    let blocks = x.blocks();
+    scratch.weight.clear();
+    scratch.weight.extend((0..blocks).map(|b| w.scale_of(j, b)));
+    scratch.combined.resize(blocks, 0.0);
     for (t, dst) in col.iter_mut().enumerate() {
         let mut offset = 0.0;
-        for (b, (s, &sum)) in scales.iter_mut().zip(x.row_block_sums(t)).enumerate() {
-            *s = x.scale(t, b) * w.scale_of(j, b);
+        for (b, ((s, &sw), &sum)) in scratch.combined.iter_mut().zip(&scratch.weight).zip(x.row_block_sums(t)).enumerate() {
+            *s = x.scale(t, b) * sw;
             offset += *s * sum as f32;
         }
-        *dst = dot_planar2_scaled(x.padded_row(t), row, scales) - offset;
+        *dst = dot_planar2_scaled(x.padded_row(t), row, &scratch.combined) - offset;
     }
 }
 
@@ -457,9 +468,9 @@ fn decoded_output(x: &QuantizedRows, w: &PackedTernary, j: usize, row: &[i8], co
 pub fn matmul_i8(x: &QuantizedRows, w: &PackedTernary, y: &mut [f32]) {
     assert_eq!(x.width, w.cols(), "activation width mismatch");
     match w.layout() {
-        TernaryLayout::Planar2 => {
-            for_each_output(w.rows(), w.cols(), x.tokens(), y, Vec::new, |scales, j, col| planar2_output(x, w, j, col, scales))
-        }
+        TernaryLayout::Planar2 => for_each_output(w.rows(), w.cols(), x.tokens(), y, BlockScratch::default, |scratch, j, col| {
+            planar2_output(x, w, j, col, scratch)
+        }),
         TernaryLayout::OneHot3 => for_each_output(
             w.rows(),
             w.cols(),
@@ -494,9 +505,9 @@ pub fn matmul_i8_many(x: &QuantizedRows, ws: &[&PackedTernary]) -> Vec<Vec<f32>>
     let starts: Vec<usize> = ws.iter().scan(0, |at, w| Some(std::mem::replace(at, *at + w.rows()))).collect();
     let total: usize = ws.iter().map(|w| w.rows()).sum();
     let mut fused = vec![0.0; tokens * total];
-    for_each_output(total, x.width, tokens, &mut fused, Vec::new, |scales, j, col| {
+    for_each_output(total, x.width, tokens, &mut fused, BlockScratch::default, |scratch, j, col| {
         let m = starts.partition_point(|&s| s <= j) - 1;
-        planar2_output(x, ws[m], j - starts[m], col, scales)
+        planar2_output(x, ws[m], j - starts[m], col, scratch)
     });
     ws.iter().zip(&starts).map(|(w, &start)| fused.chunks(total).flat_map(|row| &row[start..start + w.rows()]).copied().collect()).collect()
 }

@@ -70,6 +70,14 @@ impl Buffer {
             Self::Half(h) => h.numel(),
         }
     }
+
+    /// Bytes of storage (packed codes plus block scales, or 16-bit values).
+    pub fn bytes(&self) -> usize {
+        match self {
+            Self::Packed(p) => p.bytes().len() + p.block_scales().map_or(0, |s| s.len()),
+            Self::Half(h) => h.storage().len(),
+        }
+    }
 }
 
 /// Leaf names of parameters, shared by modules (`own_params`) and builders

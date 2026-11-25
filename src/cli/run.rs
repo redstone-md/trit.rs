@@ -7,7 +7,7 @@ use clap::Args;
 
 use super::common::{describe, print_stats, CacheArgs, ModelArgs, SamplingArgs};
 use trit::data::{DataLoader, TokenDataset};
-use trit::inference::{Generation, GenerationConfig, Generator};
+use trit::inference::{ChatTemplate, Generation, GenerationConfig, Generator, StopReason};
 use trit::models::Transformer;
 use trit::tokenizer::{AnyTokenizer, Tokenizer};
 use trit::{bail, Result, TritError};
@@ -91,15 +91,36 @@ pub struct ChatArgs {
     pub user_prefix: String,
     #[arg(long, default_value = "Assistant:")]
     pub assistant_prefix: String,
+    /// Prompt layout: ChatML when the tokenizer has its markers, else the
+    /// plain user/assistant prefixes.
+    #[arg(long, value_enum, default_value_t = TemplateArg::Auto)]
+    pub template: TemplateArg,
+    /// Skip Qwen3-style reasoning (pre-fill an empty `<think>` block).
+    #[arg(long)]
+    pub no_think: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum TemplateArg {
+    Auto,
+    Plain,
+    Chatml,
 }
 
 pub fn chat(a: ChatArgs) -> Result<()> {
     let (model, tok) = a.model.load_for_inference()?;
     let mut gen = a.cache.generator(&model, a.ctx.unwrap_or(model.config().max_seq_len))?;
-    let cfg = GenerationConfig::for_tokenizer(a.n_predict, a.sampling.config(), &tok, false);
-    let stops = [format!("\n{}", a.user_prefix.trim_end())];
+    let plain = ChatTemplate::Plain { user: a.user_prefix.clone(), assistant: a.assistant_prefix.clone() };
+    let template = match a.template {
+        TemplateArg::Auto => ChatTemplate::detect(&tok, !a.no_think, plain),
+        TemplateArg::Plain => plain,
+        TemplateArg::Chatml => ChatTemplate::ChatMl { think: !a.no_think },
+    };
+    let mut cfg = GenerationConfig::for_tokenizer(a.n_predict, a.sampling.config(), &tok, false);
+    cfg.stop_tokens = template.stop_tokens(&tok);
+    let stops = template.stop_strings();
     eprintln!("model: {}\ncontext: {} tokens. Commands: /reset, /exit", describe(&model), gen.context_capacity());
-    let mut first = true;
+    let (mut first, mut after_reply) = (true, false);
     let stdin = std::io::stdin();
     loop {
         print!("\n> ");
@@ -113,26 +134,22 @@ pub fn chat(a: ChatArgs) -> Result<()> {
             "/exit" | "/quit" => break,
             "/reset" => {
                 gen.reset();
-                first = true;
+                (first, after_reply) = (true, false);
                 eprintln!("(context cleared)");
                 continue;
             }
             "" => continue,
             _ => {}
         }
-        let mut turn = String::new();
-        if first && !a.system.is_empty() {
-            turn.push_str(&a.system);
-            turn.push('\n');
-        }
-        turn.push_str(&format!("{}{line}\n{}", a.user_prefix, a.assistant_prefix));
-        let ids = tok.encode(&turn);
+        let mut ids = tok.encode(&template.turn(&a.system, first, after_reply, line));
         if ids.len() + 1 > gen.context_capacity() - gen.history().len() {
             eprintln!("(context full — resetting)");
             gen.reset();
+            ids = tok.encode(&template.turn(&a.system, true, false, line));
         }
         first = false;
         let out = stream(&mut gen, &tok, &ids, &cfg, &stops)?;
+        after_reply = out.stop == StopReason::StopToken;
         print_stats(&out.stats);
     }
     Ok(())

@@ -2,7 +2,7 @@
 
 use super::layout::{TernaryLayout, PLANAR_BLOCK};
 use crate::dtype::{Half, HALF_BYTES};
-use crate::quant::{exact_ternary_group, quantize_absmean, Ternary};
+use crate::quant::{quantize_absmean, ternary_group, Ternary};
 use rayon::prelude::*;
 
 use crate::storage::ByteStorage;
@@ -75,8 +75,8 @@ impl PackedTernary {
     }
 
     /// Dense weights whose every [`SCALE_BLOCK`]-column group of a row holds
-    /// exactly `{-m, 0, +m}` (models ternarised in groups), packed losslessly
-    /// with `m` as the block scale. `None` if any group is not of that form.
+    /// `{-m, 0, +m}` (models ternarised in groups; see [`ternary_group`]),
+    /// packed with `m` as the block scale. `None` if any group is not ternary.
     pub fn from_ternary_groups(weights: &[f32], rows: usize, cols: usize, layout: TernaryLayout) -> Result<Option<Self>> {
         if weights.len() != rows * cols {
             bail!(Shape, "expected {} values for [{rows}, {cols}], got {}", rows * cols, weights.len());
@@ -102,11 +102,7 @@ impl PackedTernary {
             |(values, levels), (r, (out, s))| {
                 row(r, values);
                 for (b, (group, lv)) in values.chunks(SCALE_BLOCK).zip(levels.chunks_mut(SCALE_BLOCK)).enumerate() {
-                    let m = exact_ternary_group(group, lv).ok_or(())?;
-                    s[b] = Half::F16.encode(m);
-                    if Half::F16.decode(s[b]) != m {
-                        return Err(());
-                    }
+                    s[b] = Half::F16.encode(ternary_group(group, lv).ok_or(())?);
                 }
                 layout.encode_row(levels, out).map_err(|_| ())
             },

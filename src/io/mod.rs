@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 pub use checkpoint::Checkpoint;
 pub use hf::HfModel;
-pub use trit_file::{export_trit, ExportOptions, ExportSummary, TritFile, MIN_VERSION, VERSION};
+pub use trit_file::{export_trit, ExportOptions, ExportSummary, TritFile, BLOCK_SCALES_SUFFIX, MIN_VERSION, VERSION};
 
 use crate::models::{Transformer, TransformerConfig};
 use crate::nn::names::WEIGHT;
@@ -247,7 +247,7 @@ pub fn load_model(path: impl AsRef<Path>, opts: &LoadOptions) -> Result<LoadedMo
             let hf = HfModel::open(path)?;
             let mode = if opts.latent { TernaryMode::Latent } else { TernaryMode::Pack };
             let model = build(&hf, with_lora(hf.config().clone()), mode)?;
-            Ok(LoadedModel { model, tokenizer: None, format, step: 0 })
+            Ok(LoadedModel { model, tokenizer: hf.tokenizer()?, format, step: 0 })
         }
     }
 }
