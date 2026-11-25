@@ -14,7 +14,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::unicode::is_letter;
+use super::unicode::{is_letter, is_mark};
 
 /// Pre-tokenisation pattern of a supported tokenizer family.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,12 +26,19 @@ pub enum Pattern {
     Qwen2,
     /// Llama 3: like Qwen2 but with runs of up to three digits.
     Llama3,
+    /// Qwen3.5: like Qwen2 with combining marks (`\p{M}`) counted as letters.
+    Qwen35,
 }
 
 const GPT2_REGEX: &str = r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+";
 const QWEN2_REGEX: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+const QWEN35_REGEX: &str =
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 const LLAMA3_REGEX: &str =
     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+
+/// A character class predicate.
+type CharClass = fn(char) -> bool;
 
 /// Suffixes of English contractions, in pattern order.
 const CONTRACTIONS: [&str; 7] = ["s", "t", "re", "ve", "m", "ll", "d"];
@@ -51,6 +58,16 @@ fn is_newline(c: char) -> bool {
 /// `[^\s\p{L}\p{N}]`
 fn is_other(c: char) -> bool {
     !is_space(c) && !is_letter(c) && !is_number(c)
+}
+
+/// `[\p{L}\p{M}]`
+fn is_letter_or_mark(c: char) -> bool {
+    is_letter(c) || is_mark(c)
+}
+
+/// `[^\s\p{L}\p{M}\p{N}]`
+fn is_other_than_mark(c: char) -> bool {
+    is_other(c) && !is_mark(c)
 }
 
 /// Byte length of the longest prefix of `s` of at most `max` characters
@@ -95,20 +112,20 @@ fn space_prefixed(s: &str, pred: fn(char) -> bool) -> Option<usize> {
     nonzero(run(&s[prefix..], pred)).map(|n| prefix + n)
 }
 
-/// `[^\r\n\p{L}\p{N}]?\p{L}+`
-fn prefixed_letters(s: &str) -> Option<usize> {
+/// `[^\r\n\p{L}\p{N}]?L+` for the letter class `letters`.
+fn prefixed_letters(s: &str, letters: fn(char) -> bool) -> Option<usize> {
     let c = s.chars().next()?;
     if !is_newline(c) && !is_letter(c) && !is_number(c) {
-        if let Some(n) = nonzero(run(&s[c.len_utf8()..], is_letter)) {
+        if let Some(n) = nonzero(run(&s[c.len_utf8()..], letters)) {
             return Some(c.len_utf8() + n);
         }
     }
-    nonzero(run(s, is_letter))
+    nonzero(run(s, letters))
 }
 
-/// ` ?[^\s\p{L}\p{N}]+[\r\n]*`
-fn symbols_then_newlines(s: &str) -> Option<usize> {
-    space_prefixed(s, is_other).map(|n| n + run(&s[n..], is_newline))
+/// ` ?O+[\r\n]*` for the symbol class `other`.
+fn symbols_then_newlines(s: &str, other: fn(char) -> bool) -> Option<usize> {
+    space_prefixed(s, other).map(|n| n + run(&s[n..], is_newline))
 }
 
 /// `\s*[\r\n]+`: whitespace up to and including its last line break.
@@ -130,7 +147,7 @@ fn space_not_before_text(s: &str) -> Option<usize> {
 impl Pattern {
     /// The pattern a `Split` pre-tokenizer regex stands for, if supported.
     pub fn from_regex(regex: &str) -> Option<Self> {
-        [(GPT2_REGEX, Self::Gpt2), (QWEN2_REGEX, Self::Qwen2), (LLAMA3_REGEX, Self::Llama3)]
+        [(GPT2_REGEX, Self::Gpt2), (QWEN2_REGEX, Self::Qwen2), (LLAMA3_REGEX, Self::Llama3), (QWEN35_REGEX, Self::Qwen35)]
             .into_iter()
             .find(|(r, _)| *r == regex)
             .map(|(_, p)| p)
@@ -143,11 +160,16 @@ impl Pattern {
                 .or_else(|| space_prefixed(s, is_letter))
                 .or_else(|| space_prefixed(s, is_number))
                 .or_else(|| space_prefixed(s, is_other)),
-            Self::Qwen2 | Self::Llama3 => contraction(s, true)
-                .or_else(|| prefixed_letters(s))
-                .or_else(|| nonzero(run_max(s, self.max_digits(), is_number)))
-                .or_else(|| symbols_then_newlines(s))
-                .or_else(|| through_newline(s)),
+            Self::Qwen2 | Self::Llama3 | Self::Qwen35 => {
+                let qwen35 = self == Self::Qwen35;
+                let letters: CharClass = if qwen35 { is_letter_or_mark } else { is_letter };
+                let other: CharClass = if qwen35 { is_other_than_mark } else { is_other };
+                contraction(s, true)
+                    .or_else(|| prefixed_letters(s, letters))
+                    .or_else(|| nonzero(run_max(s, self.max_digits(), is_number)))
+                    .or_else(|| symbols_then_newlines(s, other))
+                    .or_else(|| through_newline(s))
+            }
         };
         // `\s+(?!\S)|\s+`; every character is in some class, so the fallback
         // only guards against an infinite loop.
