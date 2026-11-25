@@ -132,6 +132,19 @@ impl ParamBuilder for SourceBuilder<'_> {
         }
     }
 
+    fn optional(&mut self, path: &str, shape: &[usize]) -> Result<Option<Tensor>> {
+        match self.source.dense(path) {
+            Some(t) => {
+                let t = t?;
+                if t.dims() != shape {
+                    bail!(Shape, "'{path}': stored {} but model expects {shape:?}", t.shape());
+                }
+                Ok(Some(t))
+            }
+            None => Ok(None),
+        }
+    }
+
     fn matrix(&mut self, path: &str, shape: [usize; 2], init: Init) -> Result<Matrix> {
         // Frozen packed and 16-bit tensors stay in their storage (no f32 copy);
         // 16-bit tables that are exactly ternary in groups are packed.

@@ -127,6 +127,12 @@ pub trait ParamBuilder {
     fn projection(&mut self, path: &str, spec: &ProjectionSpec) -> Result<Box<dyn Projection>> {
         Ok(spec.latent(self.tensor(&join_path(path, WEIGHT), &spec.weight_shape(), spec.init)?))
     }
+
+    /// A frozen tensor that only some checkpoints carry (e.g. rotation signs);
+    /// `None` when absent. Fresh models have none.
+    fn optional(&mut self, _path: &str, _shape: &[usize]) -> Result<Option<Tensor>> {
+        Ok(None)
+    }
 }
 
 /// Builds freshly initialised, trainable parameters.

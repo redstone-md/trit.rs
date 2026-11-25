@@ -10,6 +10,7 @@ mod layers;
 mod linear;
 mod lora;
 mod rope;
+mod rotation;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -19,6 +20,7 @@ pub use layers::{Activation, Dropout, Embedding, ModuleList, RMSNorm, Sequential
 pub use linear::{BitLinear, DenseWeight, FrozenLinear, HalfLinear, Linear, PackedBitLinear, Q8Linear};
 pub use lora::{LoRA, LoraConfig};
 pub use rope::{RopeScaling, RotaryEmbedding};
+pub use rotation::{RotatedProjection, Rotation, SIGNS};
 
 use crate::quant::{ActQuant, HalfMatrix, PackedTernary, Q8Matrix};
 use crate::tensor::Tensor;
@@ -268,12 +270,26 @@ pub trait Projection: Forward {
     fn packed_int8(&self) -> Option<(&Arc<PackedTernary>, ActQuant)> {
         None
     }
+
+    /// The input rotation of a [`RotatedProjection`] and the projection it wraps.
+    fn rotation(&self) -> Option<(&Rotation, &dyn Projection)> {
+        None
+    }
 }
 
 /// Apply projections that share the input `x`. When all of them are packed
 /// int8 maps, the activations are quantised once and evaluated in one kernel
 /// pass; otherwise each projection runs on its own.
 pub fn project_all<const N: usize>(x: &Tensor, projections: [&dyn Projection; N]) -> [Tensor; N] {
+    // Projections expecting the same rotated input share one rotation.
+    if let Some((first, _)) = projections[0].rotation() {
+        let inner: Option<Vec<&dyn Projection>> =
+            projections.iter().map(|p| p.rotation().filter(|(r, _)| r.same_as(first)).map(|(_, inner)| inner)).collect();
+        if let Some(inner) = inner {
+            let inner: [&dyn Projection; N] = inner.try_into().unwrap_or_else(|_| unreachable!("one projection each"));
+            return project_all(&first.rotate(x, false), inner);
+        }
+    }
     let packed: Option<Vec<(&Arc<PackedTernary>, ActQuant)>> = projections.iter().map(|p| p.packed_int8()).collect();
     let outputs = match packed {
         Some(weights) if N > 1 && weights.iter().all(|w| w.1 == weights[0].1) => {
