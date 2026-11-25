@@ -5,7 +5,7 @@ use std::sync::Arc;
 use super::functional as F;
 use super::names::{BIAS, WEIGHT};
 use super::{Buffer, Forward, Init, Module, Param, Projection};
-use crate::quant::PackedTernary;
+use crate::quant::{PackedTernary, TernaryLayout};
 use crate::tensor::Tensor;
 use crate::Result;
 
@@ -90,7 +90,7 @@ impl BitLinear {
 
     /// Pack the current latent weights.
     pub fn pack(&self) -> Result<PackedBitLinear> {
-        Ok(PackedBitLinear::new(PackedTernary::from_weight(&self.weight)?, self.quantize_activations))
+        Ok(PackedBitLinear::new(PackedTernary::from_weight(&self.weight, TernaryLayout::COMPUTE)?, self.quantize_activations))
     }
 }
 
@@ -125,8 +125,10 @@ pub struct PackedBitLinear {
 }
 
 impl PackedBitLinear {
+    /// Wrap packed weights, converting them to the compute layout if needed
+    /// (archival 3-bit files are repacked to 2 bits per weight on load).
     pub fn new(weight: PackedTernary, quantize_activations: bool) -> Self {
-        Self { weight: Arc::new(weight), quantize_activations }
+        Self { weight: Arc::new(weight.into_layout(TernaryLayout::COMPUTE)), quantize_activations }
     }
 
     pub fn packed(&self) -> &PackedTernary {

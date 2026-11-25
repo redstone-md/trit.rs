@@ -10,6 +10,7 @@ use trit::io::{export_trit, load_model, Checkpoint, ExportOptions, HfModel, Load
 use trit::nn::{LoraConfig, Module};
 use trit::optim::{AdamW, AdamWConfig, ConstantLr, Optimizer};
 use trit::prelude::*;
+use trit::quant::TernaryLayout;
 use trit::testing::TempDir;
 use trit::train::{evaluate, TrainerConfig};
 
@@ -74,18 +75,38 @@ fn corrupted_trit_file_is_rejected() {
     let dir = TempDir::new("corrupt");
     manual_seed(2);
     let model = Transformer::new(tiny_config(20)).unwrap();
-    let path = dir.file("m.trit");
-    export_trit(&path, &model, None, &ExportOptions::default()).unwrap();
-    let file = TritFile::open(&path).unwrap();
-    let name = file.tensors().iter().find(|(_, r)| r.dtype == DType::Ternary3).map(|(n, _)| n.clone()).unwrap();
-    let range = file.data_range(&name).unwrap();
-    drop(file);
+    for layout in [TernaryLayout::Planar2, TernaryLayout::OneHot3] {
+        let path = dir.file("m.trit");
+        export_trit(&path, &model, None, &ExportOptions { ternary_layout: layout, ..Default::default() }).unwrap();
+        let file = TritFile::open(&path).unwrap();
+        let name = file.tensors().iter().find(|(_, r)| r.dtype == layout.dtype()).map(|(n, _)| n.clone()).unwrap();
+        let range = file.data_range(&name).unwrap();
+        drop(file);
 
-    let mut bytes = std::fs::read(&path).unwrap();
-    bytes[range.start + 3] ^= 0b0010_0000;
-    std::fs::write(&path, &bytes).unwrap();
-    let err = TritFile::open(&path).err().expect("corruption must be detected").to_string();
-    assert!(err.contains(&name) && err.contains("invalid packed ternary weight"), "{err}");
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[range.start + 3] ^= 0b0000_0100;
+        std::fs::write(&path, &bytes).unwrap();
+        let err = TritFile::open(&path).err().expect("corruption must be detected").to_string();
+        assert!(err.contains(&name) && err.contains("checksum mismatch"), "{layout:?}: {err}");
+    }
+}
+
+#[test]
+fn archival_and_compute_layouts_load_identically() {
+    let dir = TempDir::new("layouts");
+    manual_seed(7);
+    let model = Transformer::new(tiny_config(30)).unwrap();
+    let load = |layout: TernaryLayout| {
+        let path = dir.file(&format!("{layout:?}.trit"));
+        export_trit(&path, &model, None, &ExportOptions { ternary_layout: layout, ..lossless() }).unwrap();
+        load_model(&path, &LoadOptions::default()).unwrap().model
+    };
+    let archival = load(TernaryLayout::OneHot3);
+    let compute = load(TernaryLayout::Planar2);
+    assert_same_logits(&archival, &compute, 1e-6);
+    assert_same_logits(&compute, &model, 1e-3);
+    // Loaded weights always use the compute layout.
+    assert!(archival.named_buffers().iter().all(|(_, trit::nn::Buffer::Packed(p))| p.layout() == TernaryLayout::COMPUTE));
 }
 
 #[test]

@@ -537,7 +537,7 @@ mod tests {
     fn packed_linear_matches_ste_linear() {
         let w = p(&[7, 10], 17);
         let x = p(&[3, 10], 18);
-        let packed = Arc::new(PackedTernary::quantize(&w.data(), 7, 10).unwrap());
+        let packed = Arc::new(PackedTernary::quantize(&w.data(), 7, 10, crate::quant::TernaryLayout::COMPUTE).unwrap());
         for aq in [false, true] {
             let xin = if aq { activation_quant(&x) } else { x.clone() };
             let want = linear(&xin, &ternary_ste(&w), None);

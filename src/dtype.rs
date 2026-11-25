@@ -18,6 +18,8 @@ pub enum DType {
     BF16,
     /// Ternary weights in the 3-bit popcount-validated packing (2 weights per byte).
     Ternary3,
+    /// Ternary weights in the 2-bit planar compute packing (4 weights per byte).
+    Ternary2,
 }
 
 impl DType {
@@ -27,7 +29,7 @@ impl DType {
             Self::F32 => "F32",
             Self::F16 => "F16",
             Self::BF16 => "BF16",
-            Self::Ternary3 => "U8",
+            Self::Ternary3 | Self::Ternary2 => "U8",
         }
     }
 
@@ -40,12 +42,17 @@ impl DType {
         }
     }
 
+    /// Whether this is a packed ternary type.
+    pub fn is_ternary(self) -> bool {
+        matches!(self, Self::Ternary3 | Self::Ternary2)
+    }
+
     /// Bytes per element for the floating point types.
     pub fn float_size(self) -> Option<usize> {
         match self {
             Self::F32 => Some(F32_BYTES),
             Self::F16 | Self::BF16 => Some(HALF_BYTES),
-            Self::Ternary3 => None,
+            Self::Ternary3 | Self::Ternary2 => None,
         }
     }
 
@@ -56,7 +63,7 @@ impl DType {
             Self::F32 => bytes.chunks_exact(F32_BYTES).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect(),
             Self::F16 => half(f16_to_f32),
             Self::BF16 => half(bf16_to_f32),
-            Self::Ternary3 => return Err(Self::not_float()),
+            Self::Ternary3 | Self::Ternary2 => return Err(Self::not_float()),
         })
     }
 
@@ -67,7 +74,7 @@ impl DType {
             Self::F32 => values.iter().flat_map(|v| v.to_le_bytes()).collect(),
             Self::F16 => half(f32_to_f16),
             Self::BF16 => half(f32_to_bf16),
-            Self::Ternary3 => return Err(Self::not_float()),
+            Self::Ternary3 | Self::Ternary2 => return Err(Self::not_float()),
         })
     }
 
@@ -83,6 +90,7 @@ impl std::fmt::Display for DType {
             Self::F16 => "f16",
             Self::BF16 => "bf16",
             Self::Ternary3 => "ternary3",
+            Self::Ternary2 => "ternary2",
         })
     }
 }
@@ -95,7 +103,8 @@ impl std::str::FromStr for DType {
             "f32" | "fp32" | "float32" => Ok(Self::F32),
             "f16" | "fp16" | "float16" => Ok(Self::F16),
             "bf16" | "bfloat16" => Ok(Self::BF16),
-            "ternary" | "ternary3" | "t3" => Ok(Self::Ternary3),
+            "ternary3" | "t3" => Ok(Self::Ternary3),
+            "ternary" | "ternary2" | "t2" => Ok(Self::Ternary2),
             other => Err(TritError::config(format!("unknown dtype '{other}'"))),
         }
     }

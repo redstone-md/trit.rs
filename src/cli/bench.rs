@@ -13,7 +13,7 @@ use trit::io::{export_trit, load_model, ExportOptions, LoadOptions};
 use trit::kernels::{gemm, ternary};
 use trit::memory::format_bytes;
 use trit::models::{preset_names, Transformer, TransformerConfig};
-use trit::quant::PackedTernary;
+use trit::quant::{PackedTernary, TernaryLayout};
 use trit::Result;
 
 #[derive(Args)]
@@ -51,25 +51,36 @@ fn kernels(dim: usize) {
     println!("kernels: [{dim} × {dim}] weights, ISA {:?}, {} threads", ternary::isa(), rayon::current_num_threads());
     trit::manual_seed(0);
     let w = trit::Tensor::randn([dim, dim]).to_vec();
-    let packed = PackedTernary::quantize(&w, dim, dim).expect("valid shape");
+    let planar = PackedTernary::quantize(&w, dim, dim, TernaryLayout::Planar2).expect("valid shape");
+    let onehot = planar.to_layout(TernaryLayout::OneHot3);
+    let f32_bytes = dim * dim * F32_BYTES;
     println!(
-        "  weight memory: f32 {} | packed ternary {}",
-        format_bytes((dim * dim * F32_BYTES) as u64),
-        format_bytes(packed.bytes().len() as u64)
+        "  weight memory: f32 {} | ternary 3-bit {} | ternary 2-bit {}",
+        format_bytes(f32_bytes as u64),
+        format_bytes(onehot.bytes().len() as u64),
+        format_bytes(planar.bytes().len() as u64)
     );
-    println!("  {:<10} {:>8} {:>12} {:>12}", "kernel", "tokens", "ms", "GOP/s");
+    println!("  {:<16} {:>6} {:>10} {:>10} {:>12} {:>9}", "kernel", "tokens", "ms", "GOP/s", "weights GB/s", "vs f32");
     for tokens in [1usize, 32] {
         let x = trit::Tensor::randn([tokens, dim]).to_vec();
         let mut y = vec![0.0; tokens * dim];
         let ops = 2.0 * (tokens * dim * dim) as f64 / 1e9;
         let q = ternary::QuantizedRows::quantize(&x, dim);
-        let rows: [(&str, f64); 3] = [
-            ("f32 dense", time(5, || gemm::matmul_nt(&x, &w, &mut y, tokens, dim, dim, false))),
-            ("tern f32", time(5, || ternary::matmul_f32(&x, tokens, &packed, &mut y))),
-            ("tern i8", time(5, || ternary::matmul_i8(&q, &packed, &mut y))),
+        let rows: [(&str, usize, f64); 4] = [
+            ("f32 dense", f32_bytes, time(5, || gemm::matmul_nt(&x, &w, &mut y, tokens, dim, dim, false))),
+            ("tern f32 act", planar.bytes().len(), time(5, || ternary::matmul_f32(&x, tokens, &planar, &mut y))),
+            ("tern i8 3-bit", onehot.bytes().len(), time(5, || ternary::matmul_i8(&q, &onehot, &mut y))),
+            ("tern i8 2-bit", planar.bytes().len(), time(5, || ternary::matmul_i8(&q, &planar, &mut y))),
         ];
-        for (name, secs) in rows {
-            println!("  {name:<10} {tokens:>8} {:>12.3} {:>12.2}", secs * 1e3, ops / secs);
+        let base = rows[0].2;
+        for (name, bytes, secs) in rows {
+            println!(
+                "  {name:<16} {tokens:>6} {:>10.3} {:>10.2} {:>12.2} {:>8.1}×",
+                secs * 1e3,
+                ops / secs,
+                bytes as f64 / secs / 1e9,
+                base / secs
+            );
         }
     }
 }
