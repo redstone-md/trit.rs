@@ -1,0 +1,357 @@
+//! OpenAI-compatible HTTP completion server.
+//!
+//! Endpoints (the `/v1` prefix is optional):
+//! * `GET  /health`
+//! * `GET  /v1/models`, `GET /v1/models/{id}`
+//! * `POST /v1/chat/completions` — OpenAI chat, streamed or not
+//! * `POST /v1/completions` — OpenAI text completion, streamed or not
+//! * `POST /completion` — llama.cpp style (`prompt`, `n_predict`, ...)
+//!
+//! Requests are served one at a time by one persistent [`Generator`]: on a
+//! small CPU, decoding two requests in parallel would only slow both down.
+//! Coding assistants resend the whole conversation every turn, so the KV
+//! cache of the longest common prefix with the previous request is kept
+//! ([`Generator::resume_from`]) and only the new tail is processed.
+
+pub mod api;
+pub mod http;
+
+use std::io::BufReader;
+use std::net::{TcpListener, TcpStream};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde_json::{json, Value};
+
+use self::api::{ChatDialect, Dialect, Finished, LlamaDialect, Meta, Params, Prompt, TextDialect};
+use self::http::{EventStream, HttpError, Request};
+use crate::inference::{ChatTemplate, GenerationConfig, Generator, SamplingConfig};
+use crate::tokenizer::Tokenizer;
+use crate::{Result, TritError};
+
+/// Server settings.
+#[derive(Debug, Clone)]
+pub struct ServerConfig {
+    /// Model name reported by `/v1/models` and in responses (requests may name any model).
+    pub model_id: String,
+    /// Layout of chat conversations.
+    pub template: ChatTemplate,
+    /// Sampling used unless a request overrides it.
+    pub sampling: SamplingConfig,
+    /// Token limit of text completions that do not set one. Chat
+    /// completions run to the end of the reply, bounded by the context.
+    pub max_tokens: usize,
+    /// When set, requests must carry `Authorization: Bearer <key>` (or `x-api-key`).
+    pub api_key: Option<String>,
+    /// Read and write timeout of client connections.
+    pub io_timeout: Duration,
+    /// Log one line per request to stderr.
+    pub log: bool,
+}
+
+impl ServerConfig {
+    pub fn new(model_id: impl Into<String>, template: ChatTemplate) -> Self {
+        Self {
+            model_id: model_id.into(),
+            template,
+            sampling: SamplingConfig::DEFAULT,
+            max_tokens: 128,
+            api_key: None,
+            io_timeout: Duration::from_secs(60),
+            log: false,
+        }
+    }
+}
+
+/// Outcome of an endpoint: a JSON body to send, `None` once a stream was written, or a failure.
+type Answer = std::result::Result<Option<Value>, Failure>;
+
+/// Status of a request that was answered.
+type Status = u16;
+
+/// The completion server: owns the generator whose KV cache persists across requests.
+pub struct Server<'m> {
+    generator: Generator<'m>,
+    tokenizer: &'m dyn Tokenizer,
+    config: ServerConfig,
+    /// Start time, reported as the model's `created`.
+    started: u64,
+    requests: u64,
+}
+
+/// A failed request: HTTP status, OpenAI error type and message.
+struct Failure(Status, &'static str, String);
+
+impl Failure {
+    fn bad(message: impl Into<String>) -> Self {
+        Self(400, "invalid_request_error", message.into())
+    }
+}
+
+impl From<TritError> for Failure {
+    fn from(e: TritError) -> Self {
+        match e {
+            TritError::Config(m) => Self::bad(m),
+            TritError::Json(e) => Self::bad(format!("invalid JSON: {e}")),
+            e => Self(500, "server_error", e.to_string()),
+        }
+    }
+}
+
+impl From<HttpError> for Failure {
+    fn from(e: HttpError) -> Self {
+        Self(e.status, "invalid_request_error", e.message)
+    }
+}
+
+/// A tokenized request ready to run.
+struct Job {
+    ids: Vec<u32>,
+    cfg: GenerationConfig,
+    stops: Vec<String>,
+    stream: bool,
+}
+
+fn unix_time() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// Route of a path: `/v1` prefix, duplicate and trailing slashes removed.
+fn route(path: &str) -> String {
+    let path = path.split('/').filter(|s| !s.is_empty()).collect::<Vec<_>>().join("/");
+    let path = path.strip_prefix("v1").filter(|r| r.is_empty() || r.starts_with('/')).unwrap_or(&path);
+    format!("/{}", path.trim_start_matches('/'))
+}
+
+impl<'m> Server<'m> {
+    /// Serve with `generator`, whose context capacity bounds every request.
+    pub fn new(generator: Generator<'m>, tokenizer: &'m dyn Tokenizer, config: ServerConfig) -> Self {
+        Self { generator, tokenizer, config, started: unix_time(), requests: 0 }
+    }
+
+    pub fn config(&self) -> &ServerConfig {
+        &self.config
+    }
+
+    pub fn context_capacity(&self) -> usize {
+        self.generator.context_capacity()
+    }
+
+    /// Accept and serve connections one at a time, forever.
+    pub fn run(&mut self, listener: &TcpListener) -> Result<()> {
+        for conn in listener.incoming() {
+            match conn {
+                Ok(stream) => self.handle_connection(stream),
+                Err(e) => eprintln!("connection failed: {e}"),
+            }
+        }
+        Ok(())
+    }
+
+    /// Read one request from `stream`, answer it and close the connection.
+    pub fn handle_connection(&mut self, stream: TcpStream) {
+        let t0 = Instant::now();
+        // Best effort: a socket without timeouts or Nagle tweaks still works.
+        let _ = stream.set_read_timeout(Some(self.config.io_timeout));
+        let _ = stream.set_write_timeout(Some(self.config.io_timeout));
+        let _ = stream.set_nodelay(true);
+        let req = match http::read_request(&mut BufReader::new(&stream), &mut &stream) {
+            Ok(Some(req)) => req,
+            Ok(None) => return,
+            Err(e) => {
+                self.log(format_args!("bad request: {e}"));
+                Self::send_failure(&stream, &e.into());
+                return;
+            }
+        };
+        let status = match catch_unwind(AssertUnwindSafe(|| self.respond(&req, &stream))) {
+            Ok(status) => status,
+            Err(_) => {
+                // The cache may hold a half-processed prompt.
+                self.generator.reset();
+                Self::send_failure(&stream, &Failure(500, "server_error", "internal error while generating".into()));
+                500
+            }
+        };
+        self.log(format_args!("{} {} → {status} in {:.2}s", req.method, req.path, t0.elapsed().as_secs_f64()));
+    }
+
+    fn log(&self, line: std::fmt::Arguments<'_>) {
+        if self.config.log {
+            eprintln!("{line}");
+        }
+    }
+
+    fn send_json(mut out: &TcpStream, status: Status, body: &Value) {
+        // A client that went away cannot be told anything.
+        let _ = http::write_response(&mut out, status, "application/json", body.to_string().as_bytes());
+    }
+
+    fn send_failure(out: &TcpStream, f: &Failure) {
+        Self::send_json(out, f.0, &api::error_body(&f.2, f.1));
+    }
+
+    /// Answer `req`, returning the status sent.
+    fn respond(&mut self, req: &Request, out: &TcpStream) -> Status {
+        if req.method == "OPTIONS" {
+            let _ = http::write_preflight(&mut { out }, req);
+            return 204;
+        }
+        let route = route(&req.path);
+        if route != "/health" && !self.authorized(req) {
+            Self::send_failure(out, &Failure(401, "authentication_error", "invalid or missing API key".into()));
+            return 401;
+        }
+        let result = match (req.method.as_str(), route.as_str()) {
+            ("GET", "/health") => Ok(Some(json!({ "status": "ok" }))),
+            ("GET", "/models") => Ok(Some(json!({ "object": "list", "data": [self.model_card()] }))),
+            ("GET", r) if r.starts_with("/models/") => Ok(Some(self.model_card())),
+            ("POST", "/chat/completions") => self.chat(req, out),
+            ("POST", "/completions") => self.text(req, out, false),
+            ("POST", "/completion") => self.text(req, out, true),
+            (_, "/health" | "/models" | "/chat/completions" | "/completions" | "/completion") => {
+                Err(Failure(405, "invalid_request_error", format!("{} is not supported on {}", req.method, req.path)))
+            }
+            _ => Err(Failure(404, "invalid_request_error", format!("no route for {} {}", req.method, req.path))),
+        };
+        match result {
+            Ok(Some(body)) => {
+                Self::send_json(out, 200, &body);
+                200
+            }
+            Ok(None) => 200,
+            Err(f) => {
+                Self::send_failure(out, &f);
+                f.0
+            }
+        }
+    }
+
+    fn authorized(&self, req: &Request) -> bool {
+        let Some(key) = &self.config.api_key else { return true };
+        let bearer = req.header("authorization").and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")));
+        bearer.or_else(|| req.header("x-api-key")).is_some_and(|given| given.trim() == key)
+    }
+
+    fn model_card(&self) -> Value {
+        json!({
+            "id": self.config.model_id, "object": "model", "created": self.started, "owned_by": "trit",
+            "meta": { "n_ctx": self.generator.context_capacity(), "n_vocab": self.generator.model().config().vocab_size },
+        })
+    }
+
+    fn meta(&mut self, prefix: &str) -> Meta {
+        self.requests += 1;
+        let created = unix_time();
+        Meta { id: format!("{prefix}-{created:x}{:04x}", self.requests), created, model: self.config.model_id.clone() }
+    }
+
+    /// `/v1/chat/completions`. `Ok(None)` means the response was streamed.
+    fn chat(&mut self, req: &Request, out: &TcpStream) -> Answer {
+        let body: Value = serde_json::from_slice(&req.body).map_err(TritError::from)?;
+        let params = Params::parse(&body, &self.config.sampling)?;
+        let messages = api::parse_messages(&body)?;
+        let template = &self.config.template;
+        let reasoning = template.reasoning();
+        let ids = self.tokenizer.encode_prompt(&template.render(&messages))?;
+        let mut job = self.job(ids, &params, self.generator.context_capacity())?;
+        job.cfg.stop_tokens = template.stop_tokens(self.tokenizer);
+        job.stops.extend(template.stop_strings());
+        let mut dialect = ChatDialect::new(self.meta("chatcmpl"), reasoning, params.include_usage);
+        self.execute(&job, &mut dialect, out)
+    }
+
+    /// `/v1/completions`, or llama.cpp's `/completion` when `llama`.
+    fn text(&mut self, req: &Request, out: &TcpStream, llama: bool) -> Answer {
+        let body: Value = serde_json::from_slice(&req.body).map_err(TritError::from)?;
+        let params = Params::parse(&body, &self.config.sampling)?;
+        let ids = match api::parse_prompt(&body)? {
+            Prompt::Text(text) => self.tokenizer.encode_prompt(&text)?,
+            Prompt::Tokens(ids) => ids,
+        };
+        let vocab = self.generator.model().config().vocab_size;
+        if ids.is_empty() || ids.iter().any(|&t| t as usize >= vocab) {
+            return Err(Failure::bad(format!("prompt token ids must be non-empty and below the vocabulary size {vocab}")));
+        }
+        let job = self.job(ids, &params, self.config.max_tokens)?;
+        if llama {
+            self.execute(&job, &mut LlamaDialect, out)
+        } else {
+            let mut dialect = TextDialect::new(self.meta("cmpl"), params.include_usage);
+            self.execute(&job, &mut dialect, out)
+        }
+    }
+
+    /// Check that `ids` fit the context and build the generation settings.
+    fn job(&self, ids: Vec<u32>, params: &Params, default_max: usize) -> std::result::Result<Job, Failure> {
+        let capacity = self.generator.context_capacity();
+        if ids.len() >= capacity {
+            return Err(Failure::bad(format!(
+                "the prompt has {} tokens but the context holds {capacity}; shorten it or restart the server with a larger --ctx",
+                ids.len()
+            )));
+        }
+        let max = params.max_tokens.unwrap_or(default_max);
+        let cfg = GenerationConfig::for_tokenizer(max, params.sampling.clone(), self.tokenizer, false);
+        Ok(Job { ids, cfg, stops: params.stop.clone(), stream: params.stream })
+    }
+
+    /// Generate from the longest cached prefix of `job.ids`, calling `on_text` with new text.
+    fn generate(&mut self, job: &Job, on_text: impl FnMut(&str) -> bool) -> Result<Finished> {
+        let cached = self.generator.resume_from(&job.ids);
+        let out = self.generator.generate_text_while(self.tokenizer, &job.ids[cached..], &job.cfg, &job.stops, on_text)?;
+        let g = out.generation;
+        Ok(Finished {
+            text: out.text,
+            finish: api::finish_reason(g.stop),
+            prompt_tokens: job.ids.len(),
+            cached_tokens: cached,
+            completion_tokens: g.tokens.len(),
+            stats: g.stats,
+        })
+    }
+
+    /// Run `job` and answer in `dialect`: a JSON body, or an event stream
+    /// written to `out` (then `Ok(None)`).
+    fn execute(&mut self, job: &Job, dialect: &mut dyn Dialect, out: &TcpStream) -> Answer {
+        if !job.stream {
+            let done = self.generate(job, |_| true)?;
+            return Ok(Some(dialect.body(&done)));
+        }
+        let Ok(mut events) = EventStream::start(out) else { return Ok(None) };
+        let send_all = |events: &mut EventStream<&TcpStream>, values: Vec<Value>| values.iter().all(|v| events.send(&v.to_string()));
+        if send_all(&mut events, dialect.head()) {
+            // Stop generating as soon as the client is gone.
+            match self.generate(job, |piece| send_all(&mut events, dialect.delta(piece))) {
+                Ok(done) => {
+                    send_all(&mut events, dialect.tail(&done));
+                }
+                Err(e) => {
+                    let f = Failure::from(e);
+                    events.send(&api::error_body(&f.2, f.1).to_string());
+                }
+            }
+        }
+        if dialect.done_marker() {
+            events.send("[DONE]");
+        }
+        events.finish();
+        Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn routes_are_normalised() {
+        assert_eq!(route("/v1/chat/completions"), "/chat/completions");
+        assert_eq!(route("/v1//chat/completions/"), "/chat/completions");
+        assert_eq!(route("/chat/completions"), "/chat/completions");
+        assert_eq!(route("/v1"), "/");
+        assert_eq!(route("/v1models"), "/v1models");
+        assert_eq!(route("/completion"), "/completion");
+        assert_eq!(route("/"), "/");
+    }
+}
