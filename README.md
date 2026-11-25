@@ -195,9 +195,11 @@ trit serve -m maple.trit --host 0.0.0.0
 
 ## Сервер для coding-инструментов
 
-`trit serve` — OpenAI-совместимый сервер без внешних зависимостей: к нему подключаются
-Continue.dev, aider, Cline, opencode, SDK `openai` для Python/JS и curl, в том числе когда
-модель работает на Raspberry Pi.
+`trit serve` — OpenAI-совместимый сервер без внешних зависимостей: чат-режим Continue.dev,
+aider, Cline (его XML-инструменты идут обычным текстом), SDK `openai` для Python/JS и curl,
+в том числе когда модель работает на Raspberry Pi. Нативный function calling (`tools` /
+`tool_calls`) не реализован, поэтому агентные режимы, которым он обязателен (opencode,
+агент Continue), не заработают.
 
 ```bash
 trit serve -m bonsai-1.7b.trit --host 0.0.0.0 --port 8080 --ctx 8192 --no-think
@@ -212,7 +214,9 @@ trit serve -m bonsai-1.7b.trit --host 0.0.0.0 --port 8080 --ctx 8192 --no-think
 | `GET /health` | проверка живости (без ключа) |
 
 Префикс `/v1` можно опускать. Незнакомые поля (`tools`, `presence_penalty`, …) игнорируются;
-ошибки возвращаются в формате OpenAI `{"error": {"message", "type"}}`.
+ошибки возвращаются в формате OpenAI `{"error": {"message", "type"}}`. Запросы обслуживаются
+по одному; весь запрос должен прийти за 60 с, а генерация без стриминга прерывается, если
+клиент отключился. Чат без `max_tokens` генерирует до конца ответа (в пределах контекста).
 
 * **Шаблон чата** — `--template auto|plain|chatml`: `auto` выбирает ChatML, если в токенизаторе
   есть `<|im_start|>`/`<|im_end|>` (Qwen), иначе префиксы `--user-prefix`/`--assistant-prefix`.
@@ -260,7 +264,7 @@ print(reply.choices[0].message.content)
 OPENAI_API_BASE=http://raspberrypi.local:8080/v1 OPENAI_API_KEY=anything aider --model openai/bonsai
 ```
 
-В Continue.dev, Cline и opencode выберите провайдера «OpenAI compatible» с тем же базовым URL,
+В Continue.dev (чат) и Cline выберите провайдера «OpenAI compatible» с тем же базовым URL,
 любым ключом и любым именем модели.
 
 ## Библиотека: API в стиле PyTorch
