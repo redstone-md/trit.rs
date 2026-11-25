@@ -7,6 +7,7 @@
 
 use rayon::prelude::*;
 
+use super::pool;
 use super::softmax::softmax_inplace;
 use super::vector::{axpy, dot};
 
@@ -79,35 +80,47 @@ pub fn forward(s: &AttentionShape, q: &[f32], k: &[f32], v: &[f32], out: &mut [f
     let (hq, d, tk) = (s.q_heads, s.head_dim, s.kv_len);
     assert_eq!(q.len(), s.q_numel());
     assert_eq!(out.len(), s.q_numel());
-    let g = s.group();
-    let row = |r: usize, o: &mut [f32], p: &mut [f32]| {
+    // Query head `i = r · Hq + h`: probabilities into `p` (`Tk` long), output into `o`.
+    let head = |i: usize, o: &mut [f32], p: &mut [f32]| {
+        let (r, h) = (i / hq, i % hq);
         let (b, t) = (r / s.q_len, r % s.q_len);
-        let vis = s.visible(t);
-        for h in 0..hq {
-            let kvh = h / g;
-            let qv = &q[(r * hq + h) * d..(r * hq + h + 1) * d];
-            let pr = &mut p[h * tk..(h + 1) * tk];
-            for (j, pj) in pr[..vis].iter_mut().enumerate() {
-                *pj = s.scale * dot(qv, s.kv_row(k, b, j, kvh));
-            }
-            softmax_inplace(&mut pr[..vis]);
-            pr[vis..].fill(0.0);
-            let oh = &mut o[h * d..(h + 1) * d];
-            oh.fill(0.0);
-            for (j, &pj) in pr[..vis].iter().enumerate() {
-                axpy(pj, s.kv_row(v, b, j, kvh), oh);
-            }
+        let (vis, kvh) = (s.visible(t), h / s.group());
+        let qv = &q[i * d..(i + 1) * d];
+        for (j, pj) in p[..vis].iter_mut().enumerate() {
+            *pj = s.scale * dot(qv, s.kv_row(k, b, j, kvh));
+        }
+        softmax_inplace(&mut p[..vis]);
+        p[vis..].fill(0.0);
+        o.fill(0.0);
+        for (j, &pj) in p[..vis].iter().enumerate() {
+            axpy(pj, s.kv_row(v, b, j, kvh), o);
         }
     };
     match probs {
         Some(p) => {
             assert_eq!(p.len(), s.probs_numel());
-            out.par_chunks_mut(hq * d).zip(p.par_chunks_mut(hq * tk)).enumerate().for_each(|(r, (o, p))| row(r, o, p));
+            out.par_chunks_mut(d).zip(p.par_chunks_mut(tk)).enumerate().for_each(|(i, (o, p))| head(i, o, p));
         }
+        // Inference: one task per query row and kv head, so a single decoded
+        // token still spreads over all threads while the query heads sharing
+        // a kv head read its keys and values from the same core's cache.
         None => {
-            out.par_chunks_mut(hq * d).enumerate().for_each_init(|| vec![0.0; hq * tk], |p, (r, o)| row(r, o, p));
+            let g = s.group();
+            pool::for_each_chunk(out, g * d, |c, o| {
+                SCRATCH.with_borrow_mut(|p| {
+                    p.resize(tk, 0.0);
+                    for (k, oh) in o.chunks_mut(d).enumerate() {
+                        head(c * g + k, oh, &mut p[..tk]);
+                    }
+                })
+            })
         }
     }
+}
+
+thread_local! {
+    /// Per-thread probability row for inference attention.
+    static SCRATCH: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Gradients `(dq, dk, dv)` for contiguous keys/values.
