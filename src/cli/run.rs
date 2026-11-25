@@ -10,7 +10,7 @@ use trit::data::{DataLoader, TokenDataset};
 use trit::inference::{Generation, GenerationConfig, Generator};
 use trit::models::Transformer;
 use trit::tokenizer::{AnyTokenizer, Tokenizer};
-use trit::{Result, TritError};
+use trit::{bail, Result, TritError};
 
 #[derive(Args)]
 pub struct GenerateArgs {
@@ -49,7 +49,7 @@ pub fn generate(a: GenerateArgs) -> Result<()> {
     };
     let ids = tok.encode_prompt(&prompt)?;
     let cfg = GenerationConfig::for_tokenizer(a.n_predict, a.sampling.config(), &tok, a.ignore_eos);
-    let mut gen = Generator::new(&model, cfg.context_for(ids.len(), a.ctx.unwrap_or(model.config().max_seq_len)))?;
+    let mut gen = Generator::new(&model, cfg.context_for(ids.len(), a.ctx.unwrap_or(model.config().max_seq_len))?)?;
 
     print!("{prompt}");
     let out = stream(&mut gen, &tok, &ids, &cfg, &[])?;
@@ -163,17 +163,16 @@ pub fn perplexity(a: PerplexityArgs) -> Result<()> {
             let tok = tok.ok_or_else(|| TritError::config("--text needs a tokenizer"))?;
             TokenDataset::from_tokens(tok.encode(&std::fs::read_to_string(t)?), seq)
         }
-        (None, None) => return Err(TritError::config("pass --data or --text")),
+        (None, None) => bail!(Config, "pass --data or --text"),
     };
     let mut loader = DataLoader::new(dataset, a.batch_size).drop_last(false);
-    let t0 = std::time::Instant::now();
     let stats = trit::train::evaluate(&model, &mut loader, a.max_batches, 0);
     println!(
         "tokens: {} | loss: {:.4} | perplexity: {:.3} | {:.0} tok/s",
         stats.tokens,
         stats.loss,
         stats.perplexity(),
-        stats.tokens as f64 / t0.elapsed().as_secs_f64()
+        stats.tokens_per_sec()
     );
     Ok(())
 }

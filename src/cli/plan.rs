@@ -19,20 +19,29 @@ pub struct PlanArgs {
     pub seq_len: usize,
     #[arg(long, default_value_t = 32000)]
     pub vocab: usize,
-    #[arg(long, default_value_t = 64)]
+    #[arg(long, default_value_t = 64, value_parser = positive)]
     pub head_dim: usize,
     /// Query heads per key/value head.
-    #[arg(long, default_value_t = 2)]
+    #[arg(long, default_value_t = 2, value_parser = positive)]
     pub kv_ratio: usize,
     /// Smallest allowed hidden size per layer (limits depth).
-    #[arg(long, default_value_t = 32)]
+    #[arg(long, default_value_t = 32, value_parser = positive)]
     pub min_aspect: usize,
     /// Largest allowed hidden size per layer (limits width; Llama 7B uses 128).
-    #[arg(long, default_value_t = 128)]
+    #[arg(long, default_value_t = 128, value_parser = positive)]
     pub max_aspect: usize,
     /// Number of configurations to list.
     #[arg(long, default_value_t = 8)]
     pub top: usize,
+}
+
+/// Parse a strictly positive integer flag.
+fn positive(text: &str) -> std::result::Result<usize, String> {
+    match text.parse::<usize>() {
+        Ok(0) => Err("must be at least 1".into()),
+        Ok(v) => Ok(v),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 const WIDTH_STEP: usize = 128;
@@ -48,7 +57,7 @@ struct Candidate {
 impl PlanArgs {
     fn config(&self, hidden: usize, layers: usize) -> Option<TransformerConfig> {
         let heads = hidden / self.head_dim;
-        let cfg = TransformerConfig::new(self.vocab, hidden, layers, heads, heads / self.kv_ratio.max(1), self.seq_len);
+        let cfg = TransformerConfig::new(self.vocab, hidden, layers, heads, heads / self.kv_ratio, self.seq_len);
         (hidden.is_multiple_of(self.head_dim) && cfg.validate().is_ok()).then_some(cfg)
     }
 
@@ -72,10 +81,10 @@ impl PlanArgs {
         }
         // Keep a sensible width/depth ratio: not shallower than hidden/max_aspect,
         // not deeper than hidden/min_aspect.
-        if lo < hidden.div_ceil(self.max_aspect.max(1)) {
+        if lo < hidden.div_ceil(self.max_aspect) {
             return None;
         }
-        let cfg = self.config(hidden, lo.min(hidden / self.min_aspect.max(1)).max(1))?;
+        let cfg = self.config(hidden, lo.min(hidden / self.min_aspect).max(1))?;
         let footprint = self.footprint(&cfg);
         Some(Candidate { cfg, footprint })
     }

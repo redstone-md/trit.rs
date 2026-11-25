@@ -129,27 +129,21 @@ impl StreamDecoder {
     pub fn push(&mut self, bytes: &[u8]) -> String {
         self.pending.extend_from_slice(bytes);
         match std::str::from_utf8(&self.pending) {
-            Ok(s) => {
-                let out = s.to_string();
-                self.pending.clear();
-                out
-            }
+            // An incomplete trailing character: keep it until more bytes arrive.
             Err(e) if e.error_len().is_none() => {
-                let valid = e.valid_up_to();
-                let out = String::from_utf8_lossy(&self.pending[..valid]).into_owned();
-                self.pending.drain(..valid);
+                let tail = self.pending.split_off(e.valid_up_to());
+                let out = self.finish();
+                self.pending = tail;
                 out
             }
-            // Invalid bytes can never become valid: flush them lossily.
-            Err(_) => self.finish(),
+            // Complete, or invalid bytes that can never become valid.
+            _ => self.finish(),
         }
     }
 
     /// Flush whatever is left (lossily).
     pub fn finish(&mut self) -> String {
-        let out = String::from_utf8_lossy(&self.pending).into_owned();
-        self.pending.clear();
-        out
+        String::from_utf8_lossy(&std::mem::take(&mut self.pending)).into_owned()
     }
 }
 
@@ -185,16 +179,18 @@ impl StopText {
         &self.text
     }
 
+    /// End of the text that can no longer be the start of a stop string.
+    fn stable_end(&self) -> usize {
+        self.text.floor_char_boundary(self.text.len().saturating_sub(self.hold))
+    }
+
     fn append(&mut self, piece: &str) -> bool {
         if self.stopped {
             return true;
         }
-        let search_from = self.text.len().saturating_sub(self.hold);
+        // Earlier text was already searched; a new match can only start here.
+        let from = self.stable_end();
         self.text.push_str(piece);
-        let mut from = search_from;
-        while !self.text.is_char_boundary(from) {
-            from -= 1;
-        }
         if let Some(pos) = self.stops.iter().filter_map(|s| self.text[from..].find(s.as_str())).min() {
             self.text.truncate(from + pos);
             self.stopped = true;
@@ -205,13 +201,10 @@ impl StopText {
     /// Length of the prefix that can no longer change.
     pub fn printable(&self) -> usize {
         if self.stopped {
-            return self.text.len();
+            self.text.len()
+        } else {
+            self.stable_end()
         }
-        let mut end = self.text.len().saturating_sub(self.hold);
-        while !self.text.is_char_boundary(end) {
-            end -= 1;
-        }
-        end
     }
 
     pub fn text(&self) -> &str {

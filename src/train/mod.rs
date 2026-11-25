@@ -69,9 +69,14 @@ pub struct EvalStats {
     pub step: u64,
     pub loss: f32,
     pub tokens: usize,
+    pub secs: f64,
 }
 
 impl EvalStats {
+    pub fn tokens_per_sec(&self) -> f64 {
+        per_second(self.tokens, self.secs)
+    }
+
     pub fn perplexity(&self) -> f32 {
         self.loss.exp()
     }
@@ -158,6 +163,12 @@ impl<'m, M: LossModel> Trainer<'m, M> {
         stats
     }
 
+    fn emit_eval<D: Dataset<Item = Vec<u32>>>(&self, loader: Option<&mut DataLoader<D>>, on_event: &mut impl FnMut(TrainEvent<'_>)) {
+        if let Some(ev) = loader {
+            on_event(TrainEvent::Eval(&self.evaluate(ev, self.cfg.eval_batches)));
+        }
+    }
+
     /// Train until `max_steps`, reporting progress through `on_event`.
     pub fn fit<D: Dataset<Item = Vec<u32>>>(
         &mut self,
@@ -179,18 +190,15 @@ impl<'m, M: LossModel> Trainer<'m, M> {
                 on_event(TrainEvent::Log(&summarize(&window)));
                 window.clear();
             }
-            if let Some(ev) = eval.as_deref_mut() {
-                if every(c.eval_every, step) {
-                    on_event(TrainEvent::Eval(&self.evaluate(ev, c.eval_batches)));
-                }
+            if every(c.eval_every, step) {
+                self.emit_eval(eval.as_deref_mut(), &mut on_event);
             }
             if every(c.save_every, step) && step != c.max_steps {
                 on_event(TrainEvent::Save { step, optimizer: self.optimizer.as_ref(), last: false });
             }
         }
-        let evaluated_last = every(c.eval_every, self.step());
-        if let Some(ev) = eval.filter(|_| !evaluated_last) {
-            on_event(TrainEvent::Eval(&self.evaluate(ev, c.eval_batches)));
+        if !every(c.eval_every, self.step()) {
+            self.emit_eval(eval, &mut on_event);
         }
         on_event(TrainEvent::Save { step: self.step(), optimizer: self.optimizer.as_ref(), last: true });
     }
@@ -209,6 +217,7 @@ pub fn evaluate<M: LossModel, D: Dataset<Item = Vec<u32>>>(
     max_batches: usize,
     step: u64,
 ) -> EvalStats {
+    let t0 = Instant::now();
     model.eval();
     loader.reset();
     let (mut sum, mut tokens) = (0.0f64, 0usize);
@@ -220,7 +229,7 @@ pub fn evaluate<M: LossModel, D: Dataset<Item = Vec<u32>>>(
         }
     });
     let loss = if tokens == 0 { f32::NAN } else { (sum / tokens as f64) as f32 };
-    EvalStats { step, loss, tokens }
+    EvalStats { step, loss, tokens, secs: t0.elapsed().as_secs_f64() }
 }
 
 /// Average a logging window into one record.

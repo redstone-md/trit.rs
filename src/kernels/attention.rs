@@ -164,7 +164,7 @@ pub fn backward(s: &AttentionShape, q: &[f32], k: &[f32], v: &[f32], probs: &[f3
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::randn_vec;
+    use crate::testing::{assert_close, randn_vec};
 
     #[test]
     fn causal_first_token_copies_value() {
@@ -189,8 +189,6 @@ mod tests {
         let last = AttentionShape::contiguous(1, 1, t, hq, hkv, d, true);
         let mut out_last = vec![0.0; hq * d];
         forward(&last, &q[(t - 1) * hq * d..], &k, &v, &mut out_last, None);
-        for (a, b) in out_last.iter().zip(&out[(t - 1) * hq * d..]) {
-            assert!((a - b).abs() < 1e-5);
-        }
+        assert_close(&out_last, &out[(t - 1) * hq * d..], 1e-5);
     }
 }

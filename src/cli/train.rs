@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use clap::builder::PossibleValuesParser;
 use clap::Args;
 
-use super::common::{check_vocab, describe, ModelArgs};
+use super::common::{describe, ModelArgs};
 use trit::data::{DataLoader, Dataset, TokenDataset};
 use trit::io::{export_trit, Checkpoint, ExportOptions, LoadOptions, SourceBuilder};
 use trit::memory::{format_bytes, MemoryBudget, TrainingFootprint, TrainingShape};
@@ -33,12 +33,18 @@ pub struct DataArgs {
     pub seed: u64,
 }
 
+/// Peak learning rate of CLI runs (small ternary models tolerate a higher
+/// rate than the library-wide AdamW default).
+const CLI_PEAK_LR: f32 = 2e-3;
+/// Validation batches per evaluation in CLI runs.
+const CLI_EVAL_BATCHES: usize = 16;
+
 #[derive(Args, Clone)]
 pub struct OptimArgs {
     #[arg(long, default_value_t = TrainerConfig::DEFAULT.max_steps)]
     pub steps: u64,
     /// Peak learning rate.
-    #[arg(long, default_value_t = AdamWConfig::DEFAULT.lr)]
+    #[arg(long, default_value_t = CLI_PEAK_LR)]
     pub lr: f32,
     /// Final learning rate of the cosine schedule.
     #[arg(long, default_value_t = 2e-4)]
@@ -56,7 +62,7 @@ pub struct OptimArgs {
     pub log_every: u64,
     #[arg(long, default_value_t = 200)]
     pub eval_every: u64,
-    #[arg(long, default_value_t = TrainerConfig::DEFAULT.eval_batches)]
+    #[arg(long, default_value_t = CLI_EVAL_BATCHES)]
     pub eval_batches: usize,
     #[arg(long, default_value_t = 500)]
     pub save_every: u64,
@@ -176,9 +182,6 @@ fn run_training(
     optimizer_state: Option<StateDict>,
 ) -> Result<()> {
     std::fs::create_dir_all(out)?;
-    if let Some(t) = tokenizer {
-        check_vocab(model, t)?;
-    }
     let cfg = model.config();
     let seq_len = data.seq_len.min(cfg.max_seq_len);
     let dataset = TokenDataset::open(&data.data, seq_len)?;

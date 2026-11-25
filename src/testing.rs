@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::rng;
+use crate::stats::all_close;
 use crate::tensor::Tensor;
 
 /// A uniquely named temporary directory, removed on drop.
@@ -54,11 +55,8 @@ pub fn naive_matmul(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Vec<f
     c
 }
 
-/// Assert element-wise `|a - b| <= tol · (1 + |b|)`.
+/// Assert `|a - b| <= tol · (1 + |b|)` element-wise.
 #[track_caller]
 pub fn assert_close(a: &[f32], b: &[f32], tol: f32) {
-    assert_eq!(a.len(), b.len(), "length mismatch");
-    for (i, (x, y)) in a.iter().zip(b).enumerate() {
-        assert!((x - y).abs() <= tol * (1.0 + y.abs()), "element {i}: {x} vs {y}");
-    }
+    assert!(all_close(a, b, tol, tol), "slices differ beyond {tol}: {a:?} vs {b:?}");
 }

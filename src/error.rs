@@ -30,6 +30,11 @@ impl TritError {
         Self::Format(msg.into())
     }
 
+    /// Format error about a specific file.
+    pub fn format_at(path: &std::path::Path, msg: impl fmt::Display) -> Self {
+        Self::Format(format!("{}: {msg}", path.display()))
+    }
+
     pub fn shape(msg: impl Into<String>) -> Self {
         Self::Shape(msg.into())
     }

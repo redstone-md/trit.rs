@@ -169,9 +169,8 @@ mod tests {
         let s = quantize_row_i8(&x, &mut q);
         let mut f = [0f32; 4];
         fake_quantize_row_i8(&x, &mut f);
-        for i in 0..4 {
-            assert!((q[i] as f32 * s - f[i]).abs() < 1e-6);
-        }
+        let dequant: Vec<f32> = q.iter().map(|&v| v as f32 * s).collect();
+        crate::testing::assert_close(&dequant, &f, 1e-6);
         assert_eq!(q[3], 127);
     }
 }

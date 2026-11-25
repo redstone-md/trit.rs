@@ -44,24 +44,31 @@ impl SamplingConfig {
         Self { temperature: 0.0, ..Self::UNFILTERED }
     }
 
-    /// Copy with fields replaced by the matching keys of a JSON object
-    /// (unknown keys are ignored; llama.cpp spellings are accepted).
+    /// Copy with fields replaced by the matching keys of a JSON object.
+    ///
+    /// Unknown keys and values that do not fit a field (`null`, `-1` used by
+    /// clients as "unset", wrong types) are ignored. llama.cpp spellings
+    /// (`repeat_penalty`, `repeat_last_n`) take precedence over the canonical ones.
     pub fn with_overrides(&self, overrides: &Value) -> Result<Self> {
-        let mut fields = match serde_json::to_value(self)? {
-            Value::Object(m) => m,
-            _ => unreachable!("a struct serialises to an object"),
-        };
-        for (key, value) in overrides.as_object().into_iter().flatten() {
-            let key = match key.as_str() {
-                "repeat_penalty" => "repetition_penalty",
-                "repeat_last_n" => "repetition_window",
-                other => other,
+        const ALIASES: [(&str, &str); 2] = [("repeat_penalty", "repetition_penalty"), ("repeat_last_n", "repetition_window")];
+        let Some(obj) = overrides.as_object() else { return Ok(self.clone()) };
+        let canonical = obj.iter().filter(|(k, _)| !ALIASES.iter().any(|(a, _)| a == k)).map(|(k, v)| (k.as_str(), v));
+        let aliased = ALIASES.iter().filter_map(|(alias, field)| obj.get(*alias).map(|v| (*field, v)));
+        let mut current = self.clone();
+        for (key, value) in canonical.chain(aliased) {
+            let mut fields = match serde_json::to_value(&current)? {
+                Value::Object(m) => m,
+                _ => unreachable!("a struct serialises to an object"),
             };
-            if let Some(slot) = fields.get_mut(key) {
-                *slot = value.clone();
+            match fields.get_mut(key) {
+                Some(slot) if !value.is_null() => *slot = value.clone(),
+                _ => continue,
+            }
+            if let Ok(updated) = serde_json::from_value(Value::Object(fields)) {
+                current = updated;
             }
         }
-        Ok(serde_json::from_value(Value::Object(fields))?)
+        Ok(current)
     }
 }
 
@@ -166,6 +173,14 @@ mod tests {
         let logits = [0.0, (3.0f32).ln()];
         let ones = (0..4000).filter(|_| s.sample(&logits, &[]) == 1).count();
         assert!((ones as f32 / 4000.0 - 0.75).abs() < 0.03);
+    }
+
+    #[test]
+    fn json_overrides_ignore_unset_values() {
+        let d = SamplingConfig::DEFAULT;
+        assert_eq!(d.with_overrides(&serde_json::json!({ "seed": -1, "top_k": -1, "temperature": null, "top_p": "x" })).unwrap(), d);
+        let c = d.with_overrides(&serde_json::json!({ "repetition_penalty": 1.2, "repeat_penalty": 1.5, "seed": 7 })).unwrap();
+        assert_eq!((c.repetition_penalty, c.seed), (1.5, Some(7)));
     }
 
     #[test]

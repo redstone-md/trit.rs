@@ -31,6 +31,13 @@ pub fn normal_vec(len: usize, mean: f32, std: f32) -> Vec<f32> {
     v
 }
 
+/// `len` uniform samples in `[lo, hi)`.
+pub fn uniform_vec(len: usize, lo: f32, hi: f32) -> Vec<f32> {
+    let mut v = vec![0.0; len];
+    fill_uniform(&mut v, lo, hi);
+    v
+}
+
 /// Fill a buffer with standard normal samples (Box–Muller).
 pub fn fill_normal(out: &mut [f32], mean: f32, std: f32) {
     with_rng(|r| {

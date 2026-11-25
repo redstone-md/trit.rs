@@ -96,15 +96,18 @@ impl SafeTensors {
 
     /// Zero-copy view of a tensor's bytes.
     pub fn storage(&self, name: &str) -> Result<ByteStorage> {
-        let e = self.entry(name)?;
-        Ok(self.file.storage(self.data_start + e.start..self.data_start + e.end))
+        Ok(self.file.storage(self.range(self.entry(name)?)))
     }
 
     /// Decode a floating-point tensor to `f32`.
     pub fn tensor(&self, name: &str) -> Result<Tensor> {
         let e = self.entry(name)?;
-        let bytes = &self.file.bytes()[self.data_start + e.start..self.data_start + e.end];
-        Tensor::try_from_vec(e.dtype.decode_f32(bytes)?, e.shape.clone())
+        Tensor::try_from_vec(e.dtype.decode_f32(&self.file.bytes()[self.range(e)])?, e.shape.clone())
+    }
+
+    /// Absolute byte range of an entry in the file.
+    fn range(&self, e: &Entry) -> std::ops::Range<usize> {
+        self.data_start + e.start..self.data_start + e.end
     }
 }
 
