@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::functional as F;
 use super::names::WEIGHT;
+use super::Rotation;
 use super::{Buffer, Forward, Init, Matrix, Module, Param};
 use crate::quant::ActQuant;
 use crate::tensor::Tensor;
@@ -13,6 +14,8 @@ pub struct Embedding {
     table: Matrix,
     /// Input quantisation when a packed table is used as the output projection.
     act: ActQuant,
+    /// Rows are stored rotated (see [`Rotation`]) and rotated back on lookup.
+    rotation: Option<Rotation>,
 }
 
 impl Embedding {
@@ -22,15 +25,21 @@ impl Embedding {
 
     pub fn from_weight(weight: Tensor) -> Self {
         assert_eq!(weight.ndim(), 2, "embedding weight must be [vocab, hidden]");
-        Self { table: Matrix::Tensor(weight), act: ActQuant::None }
+        Self { table: Matrix::Tensor(weight), act: ActQuant::None, rotation: None }
     }
 
     /// Embedding over a trainable tensor or a frozen 16-bit or packed table.
     pub fn from_matrix(table: Matrix) -> Self {
         match table {
             Matrix::Tensor(t) => Self::from_weight(t),
-            frozen => Self { table: frozen, act: ActQuant::None },
+            frozen => Self { table: frozen, act: ActQuant::None, rotation: None },
         }
+    }
+
+    /// The table's rows are stored rotated by `rotation`.
+    pub fn with_rotation(mut self, rotation: Option<Rotation>) -> Self {
+        self.rotation = rotation;
+        self
     }
 
     /// Quantise the inputs of the tied output projection like `act` (packed tables only).
@@ -66,16 +75,29 @@ impl Embedding {
 
     /// Embed `ids` arranged as `dims` (e.g. `[batch, seq]`).
     pub fn forward_ids(&self, ids: &[u32], dims: &[usize]) -> Tensor {
-        match &self.table {
+        let rows = match &self.table {
             Matrix::Tensor(t) => F::embedding(t, ids, dims),
             Matrix::Half(h) => F::half_embedding(h, ids, dims),
             Matrix::Q8(q) => F::q8_embedding(q, ids, dims),
             Matrix::Packed(p) => F::packed_embedding(p, ids, dims),
+        };
+        match &self.rotation {
+            Some(r) => r.rotate(&rows, true),
+            None => rows,
         }
     }
 
-    /// Use the table as a tied output projection: `x · Eᵀ`.
+    /// Use the table as a tied output projection: `x · Eᵀ` (for a rotated
+    /// table `E = E' H S`, so `x · Eᵀ = (H (s ⊙ x)) · E'ᵀ`).
     pub fn attend(&self, x: &Tensor) -> Tensor {
+        let rotated;
+        let x = match &self.rotation {
+            Some(r) => {
+                rotated = r.rotate(x, false);
+                &rotated
+            }
+            None => x,
+        };
         match &self.table {
             Matrix::Tensor(t) => F::linear(x, t, None),
             Matrix::Half(h) => F::half_linear(x, h),
@@ -87,7 +109,8 @@ impl Embedding {
 
 impl Module for Embedding {
     fn own_params(&self) -> Vec<Param> {
-        self.weight().map(|w| Param::dense(WEIGHT, w)).into_iter().collect()
+        let signs = self.rotation.as_ref().map(|r| Param::dense(super::SIGNS, r.signs()));
+        self.weight().map(|w| Param::dense(WEIGHT, w)).into_iter().chain(signs).collect()
     }
 
     fn own_buffers(&self) -> Vec<(String, Buffer)> {
