@@ -18,7 +18,8 @@ pub enum DType {
     BF16,
     /// Ternary weights in the 3-bit popcount-validated packing (2 weights per byte).
     Ternary3,
-    /// Ternary weights in the 2-bit planar compute packing (4 weights per byte).
+    /// Ternary weights in the 2-bit planar compute packing (4 weights per byte,
+    /// rows padded to 128-weight blocks).
     Ternary2,
 }
 

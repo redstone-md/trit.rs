@@ -10,8 +10,8 @@
 //!   byte-level BPE tokenizers.
 //! * [`models`] — a Llama-style transformer whose projections are BitNet b1.58
 //!   ternary layers, with a KV cache.
-//! * [`quant`] / [`kernels`] — absmean ternarisation, 3-bit popcount-validated
-//!   packing, AVX2 ternary GEMM.
+//! * [`quant`] / [`kernels`] — absmean ternarisation, 2-bit compute and 3-bit
+//!   archival packing, fused AVX2 ternary GEMM, f16/bf16 dense kernels.
 //! * [`io`] — safetensors, training checkpoints, packed `.trit` files and
 //!   HuggingFace import.
 //! * [`inference`] / [`train`] — text generation and the training loop.

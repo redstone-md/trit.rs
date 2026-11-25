@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 pub use checkpoint::Checkpoint;
 pub use hf::HfModel;
-pub use trit_file::{export_trit, ExportOptions, ExportSummary, TritFile};
+pub use trit_file::{export_trit, ExportOptions, ExportSummary, TritFile, MIN_VERSION, VERSION};
 
 use crate::models::{Transformer, TransformerConfig};
 use crate::nn::names::WEIGHT;

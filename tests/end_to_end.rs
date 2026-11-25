@@ -92,6 +92,21 @@ fn corrupted_trit_file_is_rejected() {
 }
 
 #[test]
+fn trit_versions_are_checked() {
+    let dir = TempDir::new("versions");
+    manual_seed(3);
+    let path = dir.file("m.trit");
+    let opts = ExportOptions { ternary_layout: TernaryLayout::OneHot3, ..Default::default() };
+    export_trit(&path, &Transformer::new(tiny_config(20)).unwrap(), None, &opts).unwrap();
+    let mut bytes = std::fs::read(&path).unwrap();
+    for (version, ok) in [(trit::io::MIN_VERSION, true), (trit::io::VERSION + 1, false)] {
+        bytes[4..8].copy_from_slice(&version.to_le_bytes());
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(TritFile::open(&path).is_ok(), ok, "version {version}");
+    }
+}
+
+#[test]
 fn archival_and_compute_layouts_load_identically() {
     let dir = TempDir::new("layouts");
     manual_seed(7);

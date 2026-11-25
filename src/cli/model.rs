@@ -84,7 +84,7 @@ pub fn info(a: InfoArgs) -> Result<()> {
     match format {
         ModelFormat::Trit => {
             let f = TritFile::open(&a.path)?;
-            println!("size: {} — all packed weights passed popcount validation", format_bytes(f.file_size() as u64));
+            println!("size: {} — all tensors passed CRC-32 and packed-code validation", format_bytes(f.file_size() as u64));
             println!("config: {}", serde_json::to_string_pretty(f.config())?);
             print_tokenizer(f.tokenizer()?);
             for (k, v) in f.metadata() {
