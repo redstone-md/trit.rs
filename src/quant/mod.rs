@@ -11,7 +11,9 @@ mod packed;
 
 pub use half::HalfMatrix;
 pub use layout::{TernaryLayout, CODE_NEG, CODE_POS, CODE_ZERO, PLANAR_BLOCK, PLANAR_BLOCK_BYTES};
-pub use packed::PackedTernary;
+pub use packed::{PackedTernary, SCALE_BLOCK};
+
+use serde::{Deserialize, Serialize};
 
 use crate::kernels::par::{par_map, par_sum_by};
 use crate::kernels::softmax::abs_max;
@@ -22,6 +24,52 @@ pub const SCALE_EPS: f32 = 1e-6;
 
 /// Largest int8 magnitude used for activations (symmetric, so `-128` is never produced).
 pub const ACT_QMAX: f32 = 127.0;
+
+/// Elements per activation scale in [`ActQuant::Block`] mode; equal to the
+/// weight block of the `Planar2` layout, so one block is one scale pair.
+pub const ACT_BLOCK: usize = PLANAR_BLOCK;
+
+/// How the inputs of a ternary projection are quantised.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ActQuant {
+    /// Full-precision activations.
+    None,
+    /// BitNet b1.58: int8 absmax with one scale per token.
+    #[default]
+    Token,
+    /// int8 absmax with one scale per [`ACT_BLOCK`] elements of a token (as
+    /// llama.cpp's Q8 activations); for models trained with ternary weights
+    /// only, whose activations carry outliers.
+    Block,
+}
+
+impl From<bool> for ActQuant {
+    /// `true` is BitNet's per-token int8, `false` keeps full precision.
+    fn from(quantize: bool) -> Self {
+        Self::new(quantize, false)
+    }
+}
+
+impl ActQuant {
+    /// The mode for a model that quantises activations (`quantize`) per token
+    /// or per block (`blocks`).
+    pub fn new(quantize: bool, blocks: bool) -> Self {
+        match (quantize, blocks) {
+            (false, _) => Self::None,
+            (true, false) => Self::Token,
+            (true, true) => Self::Block,
+        }
+    }
+
+    /// Elements sharing one scale in a `width`-wide row.
+    pub fn group(self, width: usize) -> usize {
+        match self {
+            Self::Block => ACT_BLOCK,
+            _ => width.max(1),
+        }
+    }
+}
 
 /// A single ternary value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -135,6 +183,24 @@ pub fn fake_quantize_row_i8(x: &[f32], out: &mut [f32]) {
     absmax_quantize_row(x, out, |q, s| q * s);
 }
 
+/// The ternary levels and scale of a group whose values are exactly
+/// `{-m, 0, +m}`, or `None` if it holds more than one magnitude.
+pub fn exact_ternary_group(values: &[f32], levels: &mut [i8]) -> Option<f32> {
+    let magnitude = values.iter().map(|v| v.abs()).find(|&m| m > 0.0).unwrap_or(0.0);
+    for (l, &v) in levels.iter_mut().zip(values) {
+        *l = if v == 0.0 {
+            0
+        } else if v == magnitude {
+            1
+        } else if v == -magnitude {
+            -1
+        } else {
+            return None;
+        };
+    }
+    Some(magnitude)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -147,6 +213,17 @@ mod tests {
         }
         assert_eq!(Ternary::from_i8(2), None);
         assert_eq!(Ternary::from_code(0b011), None);
+    }
+
+    #[test]
+    fn exact_groups_are_recognised() {
+        let mut levels = [0i8; 4];
+        assert_eq!(exact_ternary_group(&[0.5, -0.5, 0.0, 0.5], &mut levels), Some(0.5));
+        assert_eq!(levels, [1, -1, 0, 1]);
+        assert_eq!(exact_ternary_group(&[0.0; 4], &mut levels), Some(0.0));
+        assert_eq!(exact_ternary_group(&[0.5, 0.25, 0.0, 0.5], &mut levels), None);
+        assert_eq!(ActQuant::new(true, true), ActQuant::Block);
+        assert_eq!(ActQuant::Token.group(300), 300);
     }
 
     #[test]

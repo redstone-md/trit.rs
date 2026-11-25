@@ -3,8 +3,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::dtype::DType;
-use crate::nn::{LoraConfig, ProjectionKind};
-use crate::quant::TernaryLayout;
+use crate::nn::{LoraConfig, ProjectionKind, RopeScaling};
+use crate::quant::{ActQuant, TernaryLayout};
 use crate::{bail, Result};
 
 // serde needs functions for field defaults; they all read `TransformerConfig::DEFAULTS`.
@@ -59,6 +59,12 @@ pub struct TransformerConfig {
     pub rope_theta: f32,
     #[serde(default = "default_norm_eps")]
     pub norm_eps: f32,
+    /// Context extension of the rotary embedding (e.g. YaRN).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rope_scaling: Option<RopeScaling>,
+    /// RMS-normalise every query and key head before RoPE (Qwen3).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub qk_norm: bool,
     /// Share the embedding matrix with the output projection.
     #[serde(default = "default_tie_embeddings")]
     pub tie_embeddings: bool,
@@ -71,6 +77,10 @@ pub struct TransformerConfig {
     /// Quantise projection inputs to int8 (BitNet b1.58 "W1.58A8").
     #[serde(default = "default_quantize_activations")]
     pub quantize_activations: bool,
+    /// With `quantize_activations`, use one scale per 128 inputs instead of
+    /// one per token (for models trained with ternary weights only).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub activation_blocks: bool,
     #[serde(default)]
     pub dropout: f32,
     /// Low-rank adapters attached to projections.
@@ -96,10 +106,13 @@ impl TransformerConfig {
         max_seq_len: 0,
         rope_theta: 10_000.0,
         norm_eps: 1e-5,
+        rope_scaling: None,
+        qk_norm: false,
         tie_embeddings: true,
         projection: ProjectionKind::Ternary,
         lm_head: ProjectionKind::Dense,
         quantize_activations: true,
+        activation_blocks: false,
         dropout: 0.0,
         lora: None,
     };
@@ -205,6 +218,11 @@ impl TransformerConfig {
     ///
     /// # Panics
     /// If `dtype` is not a float type (see [`crate::models::KvCache::check_dtype`]).
+    /// Activation quantisation of ternary projections.
+    pub fn act_quant(&self) -> ActQuant {
+        ActQuant::new(self.quantize_activations, self.activation_blocks)
+    }
+
     pub fn kv_cache_bytes(&self, batch: usize, seq: usize, dtype: DType) -> u64 {
         let element = dtype.float_size().expect("KV cache dtype is a float type");
         (2 * self.num_layers * batch * seq * self.kv_dim() * element) as u64

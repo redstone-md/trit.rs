@@ -62,6 +62,23 @@ pub struct SourceBuilder<'a> {
 }
 
 impl<'a> SourceBuilder<'a> {
+    /// `path` as packed ternary weights: stored packed, or stored as 16-bit
+    /// values that are exactly ternary in 128-column groups (lossless).
+    fn packed_source(&self, path: &str, shape: [usize; 2]) -> Result<Option<PackedTernary>> {
+        if let Some(p) = self.source.packed(path) {
+            let p = p?;
+            check_shape(path, p.shape(), shape)?;
+            return Ok(Some(p));
+        }
+        if self.ternary_mode != TernaryMode::Pack {
+            return Ok(None);
+        }
+        let Some(h) = self.source.half(path) else { return Ok(None) };
+        let h = h?;
+        check_shape(path, h.shape(), shape)?;
+        PackedTernary::from_ternary_group_rows(shape[0], shape[1], TernaryLayout::COMPUTE, |r, out| h.row_f32(r, out))
+    }
+
     pub fn new(source: &'a dyn TensorSource) -> Self {
         Self { source, trainable: false, ternary_mode: TernaryMode::Latent, init_missing_adapters: false }
     }
@@ -105,13 +122,15 @@ impl ParamBuilder for SourceBuilder<'_> {
     }
 
     fn matrix(&mut self, path: &str, shape: [usize; 2], init: Init) -> Result<Matrix> {
-        // Frozen 16-bit tensors stay in their storage (no f32 copy).
+        // Frozen packed and 16-bit tensors stay in their storage (no f32 copy);
+        // 16-bit tables that are exactly ternary in groups are packed.
         if !self.trainable {
+            if let Some(p) = self.packed_source(path, shape)? {
+                return Ok(Matrix::Packed(Arc::new(p)));
+            }
             if let Some(h) = self.source.half(path) {
                 let h = h?;
-                if h.shape() != (shape[0], shape[1]) {
-                    bail!(Shape, "'{path}': stored {:?} but model expects {shape:?}", h.shape());
-                }
+                check_shape(path, h.shape(), shape)?;
                 return Ok(Matrix::Half(Arc::new(h)));
             }
         }
@@ -123,20 +142,33 @@ impl ParamBuilder for SourceBuilder<'_> {
         let [rows, cols] = spec.weight_shape();
         if let Some(packed) = self.source.packed(&name) {
             let packed = packed?;
-            if packed.shape() != (rows, cols) {
-                bail!(Shape, "'{name}': stored {:?} but model expects {:?}", packed.shape(), (rows, cols));
-            }
+            check_shape(&name, packed.shape(), [rows, cols])?;
             return Ok(spec.packed(packed));
         }
         if spec.kind == ProjectionKind::Dense {
             return Ok(spec.dense(self.matrix(&name, [rows, cols], spec.init)?));
         }
+        if !self.trainable && self.ternary_mode == TernaryMode::Pack {
+            if let Some(p) = self.packed_source(&name, [rows, cols])? {
+                return Ok(spec.packed(p));
+            }
+        }
         let weight = self.tensor(&name, &[rows, cols], spec.init)?;
         Ok(match self.ternary_mode {
-            TernaryMode::Pack => spec.packed(PackedTernary::from_weight(&weight, TernaryLayout::COMPUTE)?),
+            TernaryMode::Pack => spec.packed(
+                PackedTernary::from_ternary_groups(&weight.data(), rows, cols, TernaryLayout::COMPUTE)?
+                    .map_or_else(|| PackedTernary::from_weight(&weight, TernaryLayout::COMPUTE), Ok)?,
+            ),
             TernaryMode::Latent => spec.latent(weight),
         })
     }
+}
+
+fn check_shape(path: &str, stored: (usize, usize), expected: [usize; 2]) -> Result<()> {
+    if stored != (expected[0], expected[1]) {
+        bail!(Shape, "'{path}': stored {stored:?} but model expects {expected:?}");
+    }
+    Ok(())
 }
 
 /// On-disk model formats understood by [`load_model`].

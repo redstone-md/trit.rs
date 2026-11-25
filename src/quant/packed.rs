@@ -1,12 +1,20 @@
 //! Packed ternary matrices (see [`TernaryLayout`] for the bit formats).
 
-use super::layout::TernaryLayout;
-use crate::quant::{quantize_absmean, Ternary};
+use super::layout::{TernaryLayout, PLANAR_BLOCK};
+use crate::dtype::{Half, HALF_BYTES};
+use crate::quant::{exact_ternary_group, quantize_absmean, Ternary};
+use rayon::prelude::*;
+
 use crate::storage::ByteStorage;
 use crate::tensor::Tensor;
 use crate::{bail, Result};
 
-/// A `[rows, cols]` ternary matrix with a single absmean scale.
+/// A `[rows, cols]` ternary matrix with a tensor scale and optional block scales.
+///
+/// Weight `(r, c)` is `t(r, c) · scale · block_scale(r, c / 128)`, where the
+/// block scales (one `f16` per row and [`PLANAR_BLOCK`] columns, stored
+/// little-endian) are 1 when absent. BitNet b1.58 models use the tensor scale
+/// alone; models ternarised in groups (e.g. Bonsai) carry block scales.
 #[derive(Clone, Debug)]
 pub struct PackedTernary {
     data: ByteStorage,
@@ -14,13 +22,17 @@ pub struct PackedTernary {
     cols: usize,
     scale: f32,
     layout: TernaryLayout,
+    block_scales: Option<ByteStorage>,
 }
+
+/// Columns sharing one block scale.
+pub const SCALE_BLOCK: usize = PLANAR_BLOCK;
 
 impl PackedTernary {
     /// All-zero matrix with scale 1.
     pub fn zeros(rows: usize, cols: usize, layout: TernaryLayout) -> Self {
         let data = vec![layout.zero_byte(); layout.packed_len(rows, cols)];
-        Self { data: ByteStorage::owned(data), rows, cols, scale: 1.0, layout }
+        Self { data: ByteStorage::owned(data), rows, cols, scale: 1.0, layout, block_scales: None }
     }
 
     /// Quantise dense row-major weights with the absmean scheme and pack them.
@@ -49,7 +61,7 @@ impl PackedTernary {
                 layout.encode_row(row, out)?;
             }
         }
-        Ok(Self { data: ByteStorage::owned(data), rows, cols, scale, layout })
+        Ok(Self { data: ByteStorage::owned(data), rows, cols, scale, layout, block_scales: None })
     }
 
     /// Wrap existing packed bytes, validating every byte.
@@ -59,7 +71,103 @@ impl PackedTernary {
             bail!(Shape, "packed [{rows}, {cols}] needs {expected} bytes, got {}", data.len());
         }
         layout.validate(&data)?;
-        Ok(Self { data, rows, cols, scale, layout })
+        Ok(Self { data, rows, cols, scale, layout, block_scales: None })
+    }
+
+    /// Dense weights whose every [`SCALE_BLOCK`]-column group of a row holds
+    /// exactly `{-m, 0, +m}` (models ternarised in groups), packed losslessly
+    /// with `m` as the block scale. `None` if any group is not of that form.
+    pub fn from_ternary_groups(weights: &[f32], rows: usize, cols: usize, layout: TernaryLayout) -> Result<Option<Self>> {
+        if weights.len() != rows * cols {
+            bail!(Shape, "expected {} values for [{rows}, {cols}], got {}", rows * cols, weights.len());
+        }
+        Self::from_ternary_group_rows(rows, cols, layout, |r, out| out.copy_from_slice(&weights[r * cols..(r + 1) * cols]))
+    }
+
+    /// [`PackedTernary::from_ternary_groups`] over rows produced by `row(r, out)`,
+    /// so large matrices never exist in `f32` all at once. When every group
+    /// shares one magnitude, it becomes the tensor scale and no block scales
+    /// are stored.
+    pub fn from_ternary_group_rows(
+        rows: usize,
+        cols: usize,
+        layout: TernaryLayout,
+        row: impl Fn(usize, &mut [f32]) + Sync,
+    ) -> Result<Option<Self>> {
+        let (rb, blocks) = (layout.row_bytes(cols), Self::blocks_of(cols));
+        let mut data = vec![0u8; rows * rb];
+        let mut scales = vec![0u16; rows * blocks];
+        let ok = data.par_chunks_mut(rb.max(1)).zip(scales.par_chunks_mut(blocks.max(1))).enumerate().take(rows).try_for_each_init(
+            || (vec![0.0f32; cols], vec![0i8; cols]),
+            |(values, levels), (r, (out, s))| {
+                row(r, values);
+                for (b, (group, lv)) in values.chunks(SCALE_BLOCK).zip(levels.chunks_mut(SCALE_BLOCK)).enumerate() {
+                    let m = exact_ternary_group(group, lv).ok_or(())?;
+                    s[b] = Half::F16.encode(m);
+                    if Half::F16.decode(s[b]) != m {
+                        return Err(());
+                    }
+                }
+                layout.encode_row(levels, out).map_err(|_| ())
+            },
+        );
+        if ok.is_err() {
+            return Ok(None);
+        }
+        let mut nonzero = scales.iter().copied().filter(|&s| s != 0);
+        let first = nonzero.next().unwrap_or(0);
+        let packed = Self { data: ByteStorage::owned(data), rows, cols, scale: 1.0, layout, block_scales: None };
+        if nonzero.all(|s| s == first) {
+            return Ok(Some(Self { scale: if first == 0 { 1.0 } else { Half::F16.decode(first) }, ..packed }));
+        }
+        let bytes = scales.iter().flat_map(|s| s.to_le_bytes()).collect();
+        packed.with_block_scales(ByteStorage::owned(bytes)).map(Some)
+    }
+
+    /// Attach block scales (`f16`, `[rows, ceil(cols / 128)]`, little-endian).
+    pub fn with_block_scales(mut self, scales: ByteStorage) -> Result<Self> {
+        let expected = self.rows * self.blocks() * HALF_BYTES;
+        if scales.len() != expected {
+            bail!(Shape, "block scales of [{}, {}] need {expected} bytes, got {}", self.rows, self.cols, scales.len());
+        }
+        self.block_scales = Some(scales);
+        Ok(self)
+    }
+
+    fn blocks_of(cols: usize) -> usize {
+        cols.div_ceil(SCALE_BLOCK)
+    }
+
+    /// Scale blocks per row.
+    pub fn blocks(&self) -> usize {
+        Self::blocks_of(self.cols)
+    }
+
+    /// All block scales, if any.
+    pub fn block_scales(&self) -> Option<&ByteStorage> {
+        self.block_scales.as_ref()
+    }
+
+    /// Raw block scales of one row (`f16`, little-endian), if any.
+    #[inline]
+    pub fn row_block_scales(&self, row: usize) -> Option<&[u8]> {
+        let n = self.blocks() * HALF_BYTES;
+        self.block_scales.as_ref().map(|s| &s[row * n..(row + 1) * n])
+    }
+
+    /// Effective scale of block `block` in row `row` (tensor × block scale).
+    #[inline]
+    pub fn scale_of(&self, row: usize, block: usize) -> f32 {
+        self.row_block_scales(row).map_or(self.scale, |s| self.scale * Half::F16.get(s, block))
+    }
+
+    /// Dequantised row `row` into `out` (`out.len() >= cols`).
+    pub fn dequantize_row(&self, row: usize, levels: &mut [i8], out: &mut [f32]) {
+        self.decode_row(row, levels);
+        for (b, (o, l)) in out[..self.cols].chunks_mut(SCALE_BLOCK).zip(levels[..self.cols].chunks(SCALE_BLOCK)).enumerate() {
+            let s = self.scale_of(row, b);
+            o.iter_mut().zip(l).for_each(|(o, &l)| *o = l as f32 * s);
+        }
     }
 
     /// The same weights in another layout (shares storage when it already matches).
@@ -67,7 +175,9 @@ impl PackedTernary {
         if layout == self.layout {
             return self.clone();
         }
-        Self::from_ternary(&self.to_i8(), self.rows, self.cols, self.scale, layout).expect("decoded values are ternary")
+        let mut out = Self::from_ternary(&self.to_i8(), self.rows, self.cols, self.scale, layout).expect("decoded values are ternary");
+        out.block_scales = self.block_scales.clone();
+        out
     }
 
     /// Consuming form of [`PackedTernary::to_layout`].
@@ -150,9 +260,13 @@ impl PackedTernary {
         out
     }
 
-    /// Dequantised weights (`ternary * scale`).
+    /// Dequantised weights (row-major).
     pub fn to_f32(&self) -> Vec<f32> {
-        self.to_i8().into_iter().map(|v| v as f32 * self.scale).collect()
+        let (mut levels, mut out) = (vec![0i8; self.cols], vec![0.0; self.numel()]);
+        for (r, row) in out.chunks_exact_mut(self.cols.max(1)).enumerate().take(self.rows) {
+            self.dequantize_row(r, &mut levels, row);
+        }
+        out
     }
 
     /// Fraction of zero weights.
@@ -188,6 +302,26 @@ mod tests {
             layout.validate(m.bytes()).unwrap();
         }
         assert_eq!(TernaryLayout::OneHot3.packed_len(3, 3), 6);
+    }
+
+    #[test]
+    fn ternary_groups_pack_losslessly() {
+        let (rows, cols) = (3, 300);
+        let w: Vec<f32> = (0..rows * cols)
+            .map(|i| {
+                let m = [0.5, 0.125, 2.0][(i % cols) / SCALE_BLOCK];
+                [m, 0.0, -m][(i * 7) % 3]
+            })
+            .collect();
+        for layout in BOTH {
+            let p = PackedTernary::from_ternary_groups(&w, rows, cols, layout).unwrap().unwrap();
+            assert_eq!(p.blocks(), 3);
+            assert_eq!(p.to_f32(), w);
+            assert_eq!(p.to_layout(TernaryLayout::Planar2).to_f32(), w);
+        }
+        let mut bad = w.clone();
+        bad[1] = 0.3;
+        assert!(PackedTernary::from_ternary_groups(&bad, rows, cols, TernaryLayout::Planar2).unwrap().is_none());
     }
 
     #[test]
