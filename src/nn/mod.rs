@@ -16,11 +16,11 @@ use std::sync::Arc;
 
 pub use builder::{Init, InitBuilder, Matrix, ParamBuilder, ProjectionKind, ProjectionSpec};
 pub use layers::{Activation, Dropout, Embedding, ModuleList, RMSNorm, Sequential};
-pub use linear::{BitLinear, HalfLinear, Linear, PackedBitLinear};
+pub use linear::{BitLinear, DenseWeight, FrozenLinear, HalfLinear, Linear, PackedBitLinear, Q8Linear};
 pub use lora::{LoRA, LoraConfig};
 pub use rope::{RopeScaling, RotaryEmbedding};
 
-use crate::quant::{ActQuant, HalfMatrix, PackedTernary};
+use crate::quant::{ActQuant, HalfMatrix, PackedTernary, Q8Matrix};
 use crate::tensor::Tensor;
 use crate::{bail, Result};
 
@@ -61,6 +61,8 @@ pub enum Buffer {
     Packed(Arc<PackedTernary>),
     /// Frozen 16-bit dense weights.
     Half(Arc<HalfMatrix>),
+    /// Frozen 8-bit dense weights.
+    Q8(Arc<Q8Matrix>),
 }
 
 impl Buffer {
@@ -68,6 +70,7 @@ impl Buffer {
         match self {
             Self::Packed(p) => p.numel(),
             Self::Half(h) => h.numel(),
+            Self::Q8(q) => q.numel(),
         }
     }
 
@@ -76,6 +79,7 @@ impl Buffer {
         match self {
             Self::Packed(p) => p.bytes().len() + p.block_scales().map_or(0, |s| s.len()),
             Self::Half(h) => h.storage().len(),
+            Self::Q8(q) => q.codes().len() + q.scales().len(),
         }
     }
 }
