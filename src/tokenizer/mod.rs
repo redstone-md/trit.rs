@@ -30,6 +30,11 @@ pub trait Tokenizer: Send + Sync {
 
     fn eos_id(&self) -> Option<u32>;
 
+    /// Id of a special (added) token such as `<|im_end|>`, if the tokenizer has one.
+    fn token_id(&self, _token: &str) -> Option<u32> {
+        None
+    }
+
     fn decode(&self, ids: &[u32]) -> String {
         String::from_utf8_lossy(&self.decode_bytes(ids)).into_owned()
     }
@@ -78,6 +83,13 @@ impl Tokenizer for AnyTokenizer {
 
     fn eos_id(&self) -> Option<u32> {
         dispatch!(self, t => t.eos_id())
+    }
+
+    fn token_id(&self, token: &str) -> Option<u32> {
+        match self {
+            Self::Hf(t) => t.token_id(token),
+            _ => None,
+        }
     }
 }
 

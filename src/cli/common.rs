@@ -10,6 +10,7 @@ use trit::io::{load_model, ExportOptions, LoadOptions, LoadedModel};
 use trit::memory::format_bytes;
 use trit::models::{KvCache, Transformer};
 use trit::nn::Module;
+use trit::quant::ActQuant;
 use trit::tokenizer::{AnyTokenizer, Tokenizer};
 use trit::{bail, Result, TritError};
 
@@ -166,7 +167,7 @@ pub fn describe(model: &Transformer) -> String {
     let lora = c.lora.as_ref().map(|l| format!(", LoRA r={} on {:?}", l.rank, l.targets)).unwrap_or_default();
     format!(
         "{} layers, hidden {}, ffn {}, heads {}/{} (q/kv), head dim {}, vocab {}, ctx {}, {:?} projections{}{}\n\
-         parameters: {:.2} M total, {:.2} M trainable; packed size ≈ {}",
+         parameters: {:.2} M total, {:.2} M trainable; {}",
         c.num_layers,
         c.hidden_size,
         c.intermediate_size,
@@ -176,10 +177,28 @@ pub fn describe(model: &Transformer) -> String {
         c.vocab_size,
         c.max_seq_len,
         c.projection,
-        if c.quantize_activations { " + int8 activations" } else { "" },
+        match c.act_quant() {
+            ActQuant::None => "",
+            ActQuant::Token => " + int8 activations",
+            ActQuant::Block => " + int8 activations (per 128-block scales)",
+        },
         lora,
         model.num_parameters() as f64 / 1e6,
         model.num_trainable_parameters() as f64 / 1e6,
-        format_bytes(c.packed_bytes(ExportOptions::DEFAULT_DENSE_DTYPE.float_size().unwrap_or(F32_BYTES))),
+        weight_memory(model),
     )
+}
+
+/// Weight memory of a loaded inference model, or the packed size a latent one would have.
+fn weight_memory(model: &Transformer) -> String {
+    let buffers = model.named_buffers();
+    if buffers.is_empty() {
+        let c = model.config();
+        return format!(
+            "packed size ≈ {}",
+            format_bytes(c.packed_bytes(ExportOptions::DEFAULT_DENSE_DTYPE.float_size().unwrap_or(F32_BYTES)))
+        );
+    }
+    let dense: usize = model.named_parameters().iter().map(|(_, t)| t.numel() * F32_BYTES).sum();
+    format!("weights in memory {}", format_bytes((buffers.iter().map(|(_, b)| b.bytes()).sum::<usize>() + dense) as u64))
 }

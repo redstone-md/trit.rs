@@ -1,9 +1,11 @@
 //! Autoregressive text generation with a persistent KV cache.
 
+mod chat;
 mod sampler;
 
 use std::time::Instant;
 
+pub use chat::ChatTemplate;
 pub use sampler::{argmax, Sampler, SamplingConfig};
 
 use crate::data::Tokens;
