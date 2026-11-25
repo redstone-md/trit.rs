@@ -93,14 +93,11 @@ KV-кэш по умолчанию хранится в f16 (на CPU с F16C), `-
 trit perplexity -m runs/tiny/model.trit --text valid.txt
 ```
 
-HTTP-сервер (OpenAI-совместимый `/v1/completions` и llama.cpp-стиль `/completion`):
+OpenAI-совместимый HTTP-сервер (подробнее — в разделе
+[«Сервер для coding-инструментов»](#сервер-для-coding-инструментов)):
 
 ```bash
 trit serve -m runs/tiny/model.trit --port 8080
-```
-
-```bash
-curl -s localhost:8080/v1/completions -d '{"prompt": "Hello", "max_tokens": 32, "temperature": 0.7}'
 ```
 
 Импорт модели HuggingFace (Llama/Mistral/BitNet b1.58-совместимая архитектура) с упаковкой
@@ -169,6 +166,76 @@ trit chat -m bonsai-8b.trit --no-think
 элементов (как Q8 в llama.cpp); точное f32-вычисление совпадает с `transformers`
 до 0.002 по логитам. Гибридные модели Qwen3.5/3.6/3.8 (Gated DeltaNet), в том числе
 Bonsai 27B, пока не поддерживаются.
+
+## Сервер для coding-инструментов
+
+`trit serve` — OpenAI-совместимый сервер без внешних зависимостей: к нему подключаются
+Continue.dev, aider, Cline, opencode, SDK `openai` для Python/JS и curl, в том числе когда
+модель работает на Raspberry Pi.
+
+```bash
+trit serve -m bonsai-1.7b.trit --host 0.0.0.0 --port 8080 --ctx 8192 --no-think
+```
+
+| Эндпоинт | Что делает |
+|---|---|
+| `POST /v1/chat/completions` | чат: `messages` (`system`/`user`/`assistant`/`tool`, строка или массив `{type: "text", text}`), `max_tokens`/`max_completion_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `stop`, `stream`, `stream_options.include_usage` |
+| `POST /v1/completions` | продолжение текста (`prompt` — строка или id токенов), те же параметры |
+| `POST /completion` | llama.cpp-стиль (`prompt`, `n_predict`, `stream`) |
+| `GET /v1/models`, `GET /v1/models/{id}` | id модели — имя файла без расширения; поле `model` в запросах может быть любым |
+| `GET /health` | проверка живости (без ключа) |
+
+Префикс `/v1` можно опускать. Незнакомые поля (`tools`, `presence_penalty`, …) игнорируются;
+ошибки возвращаются в формате OpenAI `{"error": {"message", "type"}}`.
+
+* **Шаблон чата** — `--template auto|plain|chatml`: `auto` выбирает ChatML, если в токенизаторе
+  есть `<|im_start|>`/`<|im_end|>` (Qwen), иначе префиксы `--user-prefix`/`--assistant-prefix`.
+  У Qwen3 рассуждение `<think>…</think>` отдаётся отдельно в `message.reasoning_content`
+  (как в DeepSeek/vLLM), ответ — в `content`; `--no-think` отключает рассуждение совсем.
+* **Кэш префикса** — coding-ассистенты каждый ход присылают весь диалог заново. Сервер держит
+  один KV-кэш на `--ctx` токенов (по умолчанию максимум модели, не больше 8192), находит
+  самый длинный общий префикс с прошлым запросом и считает только новый хвост. Сколько
+  токенов взято из кэша, видно в `usage.prompt_tokens_details.cached_tokens` и
+  `timings.cache_n`; результат совпадает с вычислением с нуля.
+* **Стриминг** — `"stream": true` даёт Server-Sent Events (`data: {chunk}` … `data: [DONE]`);
+  куски текста не режут UTF-8-символы и никогда не содержат стоп-строк. Если клиент
+  отключился, генерация останавливается.
+* **Ключ** — заголовок `Authorization: Bearer …` принимается с любым ключом; с `--api-key KEY`
+  сервер требует именно его (кроме `/health`).
+* **Сеть** — по умолчанию сервер слушает только `127.0.0.1`; `--host 0.0.0.0` открывает его
+  в локальной сети. Запросы обслуживаются по одному (на 4 ядрах Pi параллельное
+  декодирование только замедлило бы оба), у сокетов есть таймауты чтения и записи, CORS
+  разрешён.
+* `-n` задаёт длину ответа по умолчанию для `/v1/completions` и `/completion`; чат без
+  `max_tokens` генерирует до конца реплики (в пределах контекста).
+
+```bash
+curl -s http://raspberrypi.local:8080/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"model": "bonsai", "messages": [{"role": "user", "content": "Write a Rust hello world"}]}'
+```
+
+```bash
+curl -sN http://raspberrypi.local:8080/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"messages": [{"role": "user", "content": "Explain borrowing"}], "stream": true, "max_tokens": 200}'
+```
+
+Любой OpenAI-совместимый клиент настраивается на базовый URL `http://<pi>:8080/v1` с
+произвольным ключом:
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://raspberrypi.local:8080/v1", api_key="anything")
+reply = client.chat.completions.create(model="bonsai", messages=[{"role": "user", "content": "Hi"}])
+print(reply.choices[0].message.content)
+```
+
+```bash
+OPENAI_API_BASE=http://raspberrypi.local:8080/v1 OPENAI_API_KEY=anything aider --model openai/bonsai
+```
+
+В Continue.dev, Cline и opencode выберите провайдера «OpenAI compatible» с тем же базовым URL,
+любым ключом и любым именем модели.
 
 ## Библиотека: API в стиле PyTorch
 
