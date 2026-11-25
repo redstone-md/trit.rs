@@ -12,6 +12,8 @@
 //! so uneven tasks balance themselves. When the pool is already busy (another
 //! thread is running a job) or the caller is itself a pool worker, loops fall
 //! back to rayon or run inline, so nesting and concurrent callers stay correct.
+//! The pool matches rayon's global pool in size (`--threads`); loops started
+//! inside a differently sized `ThreadPool::install` run on that rayon pool.
 
 use std::cell::Cell;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
@@ -74,7 +76,8 @@ impl Job {
 }
 
 struct Pool {
-    workers: usize,
+    /// Worker threads started (the caller makes one more).
+    workers: AtomicUsize,
     /// Bumped once per submitted job.
     generation: AtomicU64,
     job: Mutex<Option<Arc<Job>>>,
@@ -89,9 +92,11 @@ impl Pool {
     fn global() -> &'static Arc<Pool> {
         static POOL: OnceLock<Arc<Pool>> = OnceLock::new();
         POOL.get_or_init(|| {
-            let workers = rayon::current_num_threads().saturating_sub(1);
+            // Size of rayon's global pool, even when first called from inside
+            // a pool installed with a different size.
+            let threads = std::thread::spawn(rayon::current_num_threads).join().unwrap_or(1);
             let pool = Arc::new(Pool {
-                workers,
+                workers: AtomicUsize::new(0),
                 generation: AtomicU64::new(0),
                 job: Mutex::new(None),
                 submit: Mutex::new(()),
@@ -99,13 +104,14 @@ impl Pool {
                 wake: Condvar::new(),
                 sleepers: AtomicUsize::new(0),
             });
-            for i in 0..workers {
-                let pool = pool.clone();
-                std::thread::Builder::new()
-                    .name(format!("trit-worker-{i}"))
-                    .spawn(move || pool.worker())
-                    .expect("failed to spawn a worker thread");
-            }
+            // A spawn failure (thread limits) just leaves a smaller pool.
+            let started = (0..threads.saturating_sub(1))
+                .take_while(|i| {
+                    let pool = pool.clone();
+                    std::thread::Builder::new().name(format!("trit-worker-{i}")).spawn(move || pool.worker()).is_ok()
+                })
+                .count();
+            pool.workers.store(started, Ordering::Relaxed);
             pool
         })
     }
@@ -192,7 +198,13 @@ pub fn run(tasks: usize, f: impl Fn(usize) + Sync) {
         return;
     }
     let pool = Pool::global();
-    if pool.workers == 0 {
+    let workers = pool.workers.load(Ordering::Relaxed);
+    // Inside a rayon pool other than the global one (`ThreadPool::install`),
+    // honour that pool's size.
+    let foreign = rayon::current_thread_index().is_some() && rayon::current_num_threads() != workers + 1;
+    if foreign {
+        (0..tasks).into_par_iter().for_each(&f);
+    } else if workers == 0 {
         (0..tasks).for_each(f);
     } else if !pool.try_run(tasks, &f) {
         (0..tasks).into_par_iter().for_each(&f);
@@ -265,6 +277,18 @@ mod tests {
             }
         });
         assert_eq!(total.load(Ordering::Relaxed), 4 * 50 * 8 * 4);
+    }
+
+    #[test]
+    fn installed_rayon_pools_are_honoured() {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let threads = std::sync::Mutex::new(std::collections::HashSet::new());
+        pool.install(|| {
+            run(64, |_| {
+                threads.lock().unwrap().insert(std::thread::current().id());
+            })
+        });
+        assert_eq!(threads.lock().unwrap().len(), 1);
     }
 
     #[test]

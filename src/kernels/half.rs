@@ -9,11 +9,13 @@ use std::sync::OnceLock;
 use rayon::prelude::*;
 
 use super::par::for_each_output;
+use super::vector;
 use crate::dtype::{Half, HALF_BYTES};
 use crate::quant::HalfMatrix;
 
-/// AVX2 + FMA + F16C available (detected once).
-fn simd() -> bool {
+/// Whether the 16-bit kernels have a SIMD implementation on this CPU
+/// (x86-64 with AVX2 + FMA + F16C; detected once).
+pub fn has_simd() -> bool {
     static SIMD: OnceLock<bool> = OnceLock::new();
     *SIMD.get_or_init(|| {
         #[cfg(target_arch = "x86_64")]
@@ -34,15 +36,35 @@ fn simd() -> bool {
 pub fn dot(half: Half, x: &[f32], w: &[u8]) -> f32 {
     assert!(w.len() >= x.len() * HALF_BYTES, "16-bit operand too short");
     #[cfg(target_arch = "x86_64")]
-    if simd() {
+    if has_simd() {
         // SAFETY: AVX2, FMA and F16C were verified at runtime; `w` holds `x.len()` elements.
         return unsafe { dot_avx2(x, w, half == Half::BF16) };
     }
     dot_scalar(half, x, w)
 }
 
+/// Elements widened per step of the portable path.
+const SCALAR_CHUNK: usize = 64;
+
+/// Widen the first `out.len()` elements of `w`.
+fn widen(half: Half, w: &[u8], out: &mut [f32]) {
+    for (o, b) in out.iter_mut().zip(w.chunks_exact(HALF_BYTES)) {
+        *o = half.decode(u16::from_le_bytes([b[0], b[1]]));
+    }
+}
+
+/// Portable `dot`: widen chunks into a stack buffer, then use the
+/// auto-vectorised `f32` routine.
 pub fn dot_scalar(half: Half, x: &[f32], w: &[u8]) -> f32 {
-    x.iter().enumerate().map(|(i, &v)| v * half.get(w, i)).sum()
+    let mut buf = [0.0f32; SCALAR_CHUNK];
+    x.chunks(SCALAR_CHUNK)
+        .zip(w.chunks(SCALAR_CHUNK * HALF_BYTES))
+        .map(|(xc, wc)| {
+            let b = &mut buf[..xc.len()];
+            widen(half, wc, b);
+            vector::dot(xc, b)
+        })
+        .sum()
 }
 
 /// `y[i] += a · w[i]` over the first `y.len()` elements of `w`.
@@ -50,15 +72,21 @@ pub fn dot_scalar(half: Half, x: &[f32], w: &[u8]) -> f32 {
 pub fn axpy(half: Half, a: f32, w: &[u8], y: &mut [f32]) {
     assert!(w.len() >= y.len() * HALF_BYTES, "16-bit operand too short");
     #[cfg(target_arch = "x86_64")]
-    if simd() {
+    if has_simd() {
         // SAFETY: as in `dot`.
         return unsafe { axpy_avx2(a, w, y, half == Half::BF16) };
     }
     axpy_scalar(half, a, w, y)
 }
 
+/// Portable `axpy`, chunked like [`dot_scalar`].
 pub fn axpy_scalar(half: Half, a: f32, w: &[u8], y: &mut [f32]) {
-    y.iter_mut().enumerate().for_each(|(i, v)| *v += a * half.get(w, i));
+    let mut buf = [0.0f32; SCALAR_CHUNK];
+    for (yc, wc) in y.chunks_mut(SCALAR_CHUNK).zip(w.chunks(SCALAR_CHUNK * HALF_BYTES)) {
+        let b = &mut buf[..yc.len()];
+        widen(half, wc, b);
+        vector::axpy(a, b, yc);
+    }
 }
 
 /// Load 8 little-endian 16-bit floats starting at element `i` as `f32`.
@@ -143,12 +171,21 @@ pub fn matmul_transposed(dy: &[f32], tokens: usize, w: &HalfMatrix, dx: &mut [f3
     let per_task = tokens.div_ceil(rayon::current_num_threads()).max(1);
     dx.par_chunks_mut(per_task * inp).enumerate().for_each(|(c, chunk)| {
         let t0 = c * per_task;
+        // Without SIMD, widen each row once instead of once per token.
+        let mut widened = if has_simd() { Vec::new() } else { vec![0.0f32; inp] };
         for j in 0..out {
-            let row = w.row(j);
+            if !widened.is_empty() {
+                w.row_f32(j, &mut widened);
+            }
             for (tt, dst) in chunk.chunks_mut(inp).enumerate() {
                 let g = dy[(t0 + tt) * out + j];
-                if g != 0.0 {
-                    axpy(w.half(), g, row, dst);
+                if g == 0.0 {
+                    continue;
+                }
+                if widened.is_empty() {
+                    axpy(w.half(), g, w.row(j), dst);
+                } else {
+                    vector::axpy(g, &widened, dst);
                 }
             }
         }

@@ -50,7 +50,8 @@ impl MemoryBudget {
         Ok(())
     }
 
-    /// Longest KV cache (tokens) that fits next to `reserved` bytes.
+    /// Longest KV cache (tokens) stored as `dtype` that fits next to `reserved`
+    /// bytes. Panics like [`TransformerConfig::kv_cache_bytes`].
     pub fn max_context(&self, cfg: &TransformerConfig, batch: usize, reserved: u64, dtype: DType) -> usize {
         let per_token = cfg.kv_cache_bytes(batch, 1, dtype).max(1);
         (self.available.saturating_sub(reserved) / per_token) as usize
