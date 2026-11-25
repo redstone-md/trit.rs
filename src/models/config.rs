@@ -157,6 +157,10 @@ pub struct TransformerConfig {
     /// Shape of [`LayerAttention::Linear`] layers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub linear_attention: Option<LinearAttentionConfig>,
+    /// Block size of signed Walsh–Hadamard input rotations of projections
+    /// that carry a `<module>.signs` vector (PrismML folded packs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hadamard_block: Option<usize>,
     /// Full-attention outputs are multiplied by `sigmoid` of a per-head gate
     /// produced by `q_proj` alongside the queries (Qwen3.5 / Qwen3-Next).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -212,6 +216,7 @@ impl TransformerConfig {
         moe: None,
         linear_attention: None,
         attn_output_gate: false,
+        hadamard_block: None,
         tie_embeddings: true,
         projection: ProjectionKind::Ternary,
         lm_head: ProjectionKind::Dense,

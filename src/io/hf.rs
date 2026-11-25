@@ -120,7 +120,18 @@ impl HfModel {
         let has_lm_head = has(&format!("{head_prefix}{LM_HEAD}"));
         // Multimodal checkpoints nest the language model's settings.
         let text = if raw["text_config"].is_object() { &raw["text_config"] } else { &raw };
-        let config = config_from_hf(text, has_lm_head)?;
+        let mut config = config_from_hf(text, has_lm_head)?;
+        // Folded PrismML packs rotate the inputs of listed weights (signs stored
+        // next to them); the block size comes from the pack's Hadamard manifest.
+        if let Some(file) = raw["hadamard_config"].as_str() {
+            let manifest: Value = serde_json::from_str(&std::fs::read_to_string(dir.join(file))?)?;
+            if manifest["prism.hadamard.transform"].as_str() != Some("normalized-sylvester-walsh-hadamard")
+                || manifest["prism.hadamard.axis"].as_str() != Some("input-last-dimension")
+            {
+                bail!(Config, "unsupported Hadamard manifest {file}");
+            }
+            config.hadamard_block = manifest["prism.hadamard.block_size"].as_u64().map(|b| b as usize);
+        }
         let model_type = text["model_type"].as_str().unwrap_or_default();
         let q = &raw["quantization"];
         let mlx =

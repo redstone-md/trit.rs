@@ -15,7 +15,7 @@ use crate::nn::join_path;
 use crate::nn::names::WEIGHT;
 use crate::nn::{
     project_all, Dropout, Embedding, Forward, Init, InitBuilder, LoRA, Module, ModuleList, ParamBuilder, Projection, ProjectionKind,
-    ProjectionSpec, RMSNorm, RotaryEmbedding,
+    ProjectionSpec, RMSNorm, RotaryEmbedding, RotatedProjection, Rotation, SIGNS,
 };
 use crate::tensor::Tensor;
 use crate::Result;
@@ -65,10 +65,20 @@ impl LayerFactory<'_> {
             init: Init::Normal { mean: 0.0, std },
         };
         let base = self.builder.projection(path, &spec)?;
-        match &self.cfg.lora {
-            Some(lora) if lora.applies_to(path) => Ok(Box::new(LoRA::build(base, path, lora, self.builder)?)),
-            _ => Ok(base),
-        }
+        let base: Box<dyn Projection> = match &self.cfg.lora {
+            Some(lora) if lora.applies_to(path) => Box::new(LoRA::build(base, path, lora, self.builder)?),
+            _ => base,
+        };
+        Ok(match self.rotation(path, inp)? {
+            Some(r) => Box::new(RotatedProjection::new(r, base)),
+            None => base,
+        })
+    }
+
+    /// The input rotation stored for the module at `path` (`<path>.signs`), if any.
+    pub(super) fn rotation(&mut self, path: &str, width: usize) -> Result<Option<Rotation>> {
+        let Some(block) = self.cfg.hadamard_block else { return Ok(None) };
+        self.builder.optional(&join_path(path, SIGNS), &[width])?.map(|signs| Rotation::new(block, signs)).transpose()
     }
 
     pub(super) fn block_projection(&mut self, path: &str, inp: usize, out: usize, residual: bool) -> Result<Box<dyn Projection>> {
@@ -360,10 +370,11 @@ impl Transformer {
         let layers =
             (0..config.num_layers).map(|i| Block::build(&mut f, &join_path(LAYERS, &i.to_string()), i)).collect::<Result<Vec<_>>>()?;
         let norm = f.norm(NORM)?;
+        let embed_rotation = f.rotation(EMBED_TOKENS, h)?;
         let lm_head = if config.tie_embeddings { None } else { Some(f.projection(LM_HEAD, h, v, config.lm_head, INIT_STD)?) };
         let rope = RotaryEmbedding::with_scaling(config.rotary_dim(), config.max_seq_len, config.rope_theta, config.rope_scaling.as_ref());
         Ok(Self {
-            embed_tokens: Embedding::from_matrix(embed).with_act_quant(config.act_quant()),
+            embed_tokens: Embedding::from_matrix(embed).with_act_quant(config.act_quant()).with_rotation(embed_rotation),
             layers: ModuleList(layers),
             norm,
             lm_head,

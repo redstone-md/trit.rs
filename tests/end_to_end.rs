@@ -311,6 +311,49 @@ fn q8_head_export() {
     assert_same_logits(&load_model(&again, &LoadOptions::default()).unwrap().model, &b, 0.0);
 }
 
+/// Weights folded with signed Hadamard rotations (`W' = W S H`, rows of the
+/// embedding table `e' = H (s ⊙ e)`) reproduce the original model once the
+/// signs are loaded with them.
+#[test]
+fn hadamard_folded_checkpoint_matches_original() {
+    use trit::nn::{ProjectionKind, Rotation};
+    let dir = TempDir::new("hadamard");
+    manual_seed(41);
+    let mut cfg = tiny_config(24);
+    (cfg.tie_embeddings, cfg.projection, cfg.lm_head, cfg.quantize_activations) =
+        (false, ProjectionKind::Dense, ProjectionKind::Dense, false);
+    let source = Transformer::new(cfg.clone()).unwrap();
+    let config = serde_json::json!({
+        "architectures": ["LlamaForCausalLM"], "hidden_size": cfg.hidden_size, "intermediate_size": cfg.intermediate_size,
+        "num_hidden_layers": cfg.num_layers, "num_attention_heads": cfg.num_heads, "num_key_value_heads": cfg.num_kv_heads,
+        "vocab_size": cfg.vocab_size, "max_position_embeddings": cfg.max_seq_len, "rms_norm_eps": cfg.norm_eps,
+        "rope_theta": cfg.rope_theta, "tie_word_embeddings": false, "hadamard_config": "hadamard.json"
+    });
+    std::fs::write(dir.file(trit::io::hf::CONFIG_FILE), config.to_string()).unwrap();
+    let manifest = serde_json::json!({"prism.hadamard.block_size": 16, "prism.hadamard.transform": "normalized-sylvester-walsh-hadamard", "prism.hadamard.axis": "input-last-dimension"});
+    std::fs::write(dir.file("hadamard.json"), manifest.to_string()).unwrap();
+    let signs = |width: usize| Tensor::from_vec((0..width).map(|i| if (i * 7 + width) % 5 < 2 { -1.0 } else { 1.0 }).collect(), [width]);
+    let mut tensors = Vec::new();
+    for (name, t) in source.named_parameters() {
+        let rotate = t.ndim() == 2;
+        let mut data = t.to_vec();
+        if rotate {
+            let s = signs(t.size(1));
+            Rotation::new(16, s.clone()).unwrap().apply(&mut data, false);
+            let base = name.trim_end_matches(".weight");
+            tensors.push(RawTensor::from_tensor(HfModel::hf_name(&format!("{base}.signs")), &s, DType::F32).unwrap());
+        }
+        tensors.push(RawTensor::from_tensor(HfModel::hf_name(&name), &Tensor::from_vec(data, t.shape().clone()), DType::F32).unwrap());
+    }
+    safetensors::save(dir.file("model.safetensors"), &tensors, &BTreeMap::new()).unwrap();
+    let mut loaded_cfg = HfModel::open(dir.path()).unwrap().config().clone();
+    assert_eq!(loaded_cfg.hadamard_block, Some(16));
+    (loaded_cfg.projection, loaded_cfg.lm_head, loaded_cfg.quantize_activations) = (ProjectionKind::Dense, ProjectionKind::Dense, false);
+    let hf = HfModel::open(dir.path()).unwrap();
+    let folded = Transformer::build(loaded_cfg, &mut trit::io::SourceBuilder::new(&hf).trainable(true)).unwrap();
+    assert_same_logits(&folded, &source, 1e-4);
+}
+
 #[test]
 fn lora_finetuning_on_packed_base() {
     let dir = TempDir::new("lora");
