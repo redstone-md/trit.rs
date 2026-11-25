@@ -11,8 +11,8 @@ use crate::nn::functional as F;
 use crate::nn::join_path;
 use crate::nn::names::WEIGHT;
 use crate::nn::{
-    Dropout, Embedding, Forward, Init, InitBuilder, LoRA, Module, ModuleList, ParamBuilder, Projection, ProjectionKind, ProjectionSpec,
-    RMSNorm, RotaryEmbedding,
+    project_all, Dropout, Embedding, Forward, Init, InitBuilder, LoRA, Module, ModuleList, ParamBuilder, Projection, ProjectionKind,
+    ProjectionSpec, RMSNorm, RotaryEmbedding,
 };
 use crate::tensor::Tensor;
 use crate::Result;
@@ -103,9 +103,10 @@ impl Attention {
 
     /// `x: [B, T, H]` → `[B, T, H]`; positions start at `start`.
     pub fn forward(&self, x: &Tensor, rope: &RotaryEmbedding, start: usize, cache: Option<&mut LayerCache>) -> Tensor {
-        let q = rope.apply(&F::split_heads(&self.q_proj.forward(x), self.num_heads), start);
-        let k = rope.apply(&F::split_heads(&self.k_proj.forward(x), self.num_kv_heads), start);
-        let v = F::split_heads(&self.v_proj.forward(x), self.num_kv_heads);
+        let [q, k, v] = project_all(x, [&*self.q_proj, &*self.k_proj, &*self.v_proj]);
+        let q = rope.apply(&F::split_heads(&q, self.num_heads), start);
+        let k = rope.apply(&F::split_heads(&k, self.num_kv_heads), start);
+        let v = F::split_heads(&v, self.num_kv_heads);
         let out = match cache {
             None => F::scaled_dot_product_attention(&q, &k, &v, true),
             Some(cache) => self.attend_cached(&q, &k, &v, cache),
@@ -166,7 +167,8 @@ impl Module for Mlp {
 
 impl Forward for Mlp {
     fn forward(&self, x: &Tensor) -> Tensor {
-        let hidden = self.gate_proj.forward(x).silu().mul(&self.up_proj.forward(x));
+        let [gate, up] = project_all(x, [&*self.gate_proj, &*self.up_proj]);
+        let hidden = gate.silu().mul(&up);
         self.down_proj.forward(&hidden)
     }
 }
