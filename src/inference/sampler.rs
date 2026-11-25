@@ -90,6 +90,69 @@ impl Sampler {
 
     /// Pick the next token from `logits` given the generation `history`.
     pub fn sample(&mut self, logits: &[f32], history: &[u32]) -> u32 {
+        let logits = self.penalized(logits, history);
+        self.pick(&logits)
+    }
+
+    /// Pick the next token among those that `accept` approves, or `None`
+    /// when it approves none.
+    ///
+    /// The sampled token is usually acceptable, so up to [`SAMPLE_TRIES`]
+    /// samples are drawn, each time without the tokens rejected before.
+    /// Then the most likely remaining tokens are checked in order (at most
+    /// [`SCAN_LIMIT`] of them) and the first [`SCAN_KEEP`] acceptable ones
+    /// are sampled from; only if none of them is acceptable is the rest of
+    /// the vocabulary scanned for the most likely acceptable token.
+    pub fn sample_where(&mut self, logits: &[f32], history: &[u32], mut accept: impl FnMut(u32) -> bool) -> Option<u32> {
+        let mut logits = self.penalized(logits, history);
+        for _ in 0..SAMPLE_TRIES {
+            let token = self.pick(&logits);
+            if logits[token as usize] == f32::NEG_INFINITY {
+                break;
+            }
+            if accept(token) {
+                return Some(token);
+            }
+            logits[token as usize] = f32::NEG_INFINITY;
+        }
+        let mut order: Vec<u32> = (0..logits.len() as u32).filter(|&t| logits[t as usize] > f32::NEG_INFINITY).collect();
+        let by_logit = |a: &u32, b: &u32| logits[*b as usize].total_cmp(&logits[*a as usize]);
+        let head = SCAN_LIMIT.min(order.len());
+        if head > 0 && head < order.len() {
+            order.select_nth_unstable_by(head - 1, by_logit);
+        }
+        order[..head].sort_unstable_by(by_logit);
+        let mut found: Vec<u32> = Vec::new();
+        for &t in &order[..head] {
+            if accept(t) {
+                found.push(t);
+                if found.len() == SCAN_KEEP {
+                    break;
+                }
+            }
+        }
+        if found.is_empty() {
+            let mut rest = order.split_off(head);
+            rest.sort_unstable_by(by_logit);
+            return rest.into_iter().find(|&t| accept(t));
+        }
+        if self.cfg.temperature <= 0.0 {
+            return Some(found[0]);
+        }
+        let mut probs: Vec<f32> = found.iter().map(|&t| logits[t as usize] / self.cfg.temperature).collect();
+        softmax_inplace(&mut probs);
+        let mut r = self.rng.gen::<f32>();
+        for (i, p) in probs.iter().enumerate() {
+            r -= p;
+            if r <= 0.0 {
+                return Some(found[i]);
+            }
+        }
+        found.last().copied()
+    }
+
+    /// `logits` with the repetition penalty applied.
+    fn penalized(&self, logits: &[f32], history: &[u32]) -> Vec<f32> {
         let c = &self.cfg;
         let mut logits = logits.to_vec();
         if c.repetition_penalty != 1.0 {
@@ -100,8 +163,14 @@ impl Sampler {
                 }
             }
         }
+        logits
+    }
+
+    /// Sample from (penalised) `logits` with temperature, top-k, min-p and top-p.
+    fn pick(&mut self, logits: &[f32]) -> u32 {
+        let c = &self.cfg;
         if c.temperature <= 0.0 {
-            return argmax(&logits);
+            return argmax(logits);
         }
 
         let mut cand: Vec<(u32, f32)> = logits.iter().enumerate().map(|(i, &l)| (i as u32, l / c.temperature)).collect();
@@ -141,6 +210,13 @@ impl Sampler {
         cand[keep - 1].0
     }
 }
+
+/// Samples drawn by [`Sampler::sample_where`] before it scans candidates.
+pub const SAMPLE_TRIES: usize = 4;
+/// Most likely tokens [`Sampler::sample_where`] checks before the whole vocabulary.
+pub const SCAN_LIMIT: usize = 2048;
+/// Acceptable tokens [`Sampler::sample_where`] samples from after a scan.
+pub const SCAN_KEEP: usize = 16;
 
 /// Index of the largest value.
 pub fn argmax(values: &[f32]) -> u32 {
@@ -188,6 +264,31 @@ mod tests {
         let c =
             SamplingConfig::DEFAULT.with_overrides(&serde_json::json!({ "temperature": 0.1, "repeat_penalty": 1.3, "foo": 1 })).unwrap();
         assert_eq!((c.temperature, c.repetition_penalty, c.top_k), (0.1, 1.3, SamplingConfig::DEFAULT.top_k));
+    }
+
+    #[test]
+    fn constrained_sampling() {
+        let logits = [5.0, 4.0, 3.0, 2.0, 1.0];
+        let mut greedy = Sampler::new(SamplingConfig::greedy());
+        assert_eq!(greedy.sample_where(&logits, &[], |t| t >= 2), Some(2));
+        assert_eq!(greedy.sample_where(&logits, &[], |t| t == 4), Some(4));
+        assert_eq!(greedy.sample_where(&logits, &[], |_| false), None);
+        let mut s = Sampler::new(SamplingConfig { seed: Some(4), ..SamplingConfig::UNFILTERED });
+        for _ in 0..50 {
+            assert!([1, 3].contains(&s.sample_where(&logits, &[], |t| t % 2 == 1).unwrap()));
+        }
+        // Only the vocabulary beyond the scanned head is acceptable.
+        let big: Vec<f32> = (0..SCAN_LIMIT + 10).map(|i| -(i as f32)).collect();
+        let mut calls = 0;
+        let last = (SCAN_LIMIT + 9) as u32;
+        assert_eq!(
+            greedy.sample_where(&big, &[], |t| {
+                calls += 1;
+                t == last
+            }),
+            Some(last)
+        );
+        assert_eq!(calls, SAMPLE_TRIES + SCAN_LIMIT + 10 - SAMPLE_TRIES);
     }
 
     #[test]

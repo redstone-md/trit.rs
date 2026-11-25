@@ -223,43 +223,50 @@ trit convert path/to/maple-preview maple.trit --head-dtype q8
 же, но имеет смысл только для тернарных чекпоинтов: тернаризация обычной bf16-модели без
 дообучения разрушает её качество. Общие (shared) эксперты и обучение MoE не поддерживаются.
 
-## Сервер для coding-инструментов
+## Сервер для coding-инструментов и агентов
 
-`trit serve` — OpenAI-совместимый сервер без внешних зависимостей: чат-режим Continue.dev,
-aider, Cline (его XML-инструменты идут обычным текстом), SDK `openai` для Python/JS и curl,
-в том числе когда модель работает на Raspberry Pi. Нативный function calling (`tools` /
-`tool_calls`) не реализован, поэтому агентные режимы, которым он обязателен (opencode,
-агент Continue), не заработают.
+`trit serve` — OpenAI-совместимый сервер без внешних зависимостей, в том числе когда модель
+работает на Raspberry Pi. Он поддерживает нативный function calling (`tools` / `tool_calls`)
+и структурированный вывод (`response_format`), поэтому работают и агентные клиенты:
+opencode, агентный режим Continue, Cline (нативные и XML-инструменты), aider, OpenAI
+Agents SDK, LangChain, SDK `openai` для Python/JS и curl.
 
 ```bash
-trit serve -m bonsai-1.7b.trit --host 0.0.0.0 --port 8080 --ctx 8192 --no-think
+trit serve -m bonsai-8b.trit --host 0.0.0.0 --port 8080 --ctx 8192 --no-think
 ```
 
 | Эндпоинт | Что делает |
 |---|---|
-| `POST /v1/chat/completions` | чат: `messages` (`system`/`user`/`assistant`/`tool`, строка или массив `{type: "text", text}`), `max_tokens`/`max_completion_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `stop`, `stream`, `stream_options.include_usage` |
-| `POST /v1/completions` | продолжение текста (`prompt` — строка или id токенов), те же параметры |
+| `POST /v1/chat/completions` | чат: `messages` (`system`/`developer`/`user`/`assistant`/`tool`, строка или массив `{type: "text", text}`; у `assistant` — `tool_calls` и `reasoning_content`), `tools`, `tool_choice`, `parallel_tool_calls`, `response_format`, устаревшие `functions`/`function_call`, `max_tokens`/`max_completion_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `stop`, `stream`, `stream_options.include_usage` |
+| `POST /v1/completions` | продолжение текста (`prompt` — строка или id токенов), те же параметры сэмплинга |
 | `POST /completion` | llama.cpp-стиль (`prompt`, `n_predict`, `stream`) |
 | `GET /v1/models`, `GET /v1/models/{id}` | id модели — имя файла без расширения; поле `model` в запросах может быть любым |
 | `GET /health` | проверка живости (без ключа) |
 
-Префикс `/v1` можно опускать. Незнакомые поля (`tools`, `presence_penalty`, …) игнорируются;
-ошибки возвращаются в формате OpenAI `{"error": {"message", "type"}}`. Запросы обслуживаются
+Префикс `/v1` можно опускать. Незнакомые поля (`presence_penalty`, `store`, …) игнорируются;
+ошибки возвращаются в формате OpenAI `{"error": {"message", "type"}}` (400 — например, для
+`tool_choice` с неизвестной функцией или некорректной JSON-схемы). Запросы обслуживаются
 по одному; весь запрос должен прийти за 60 с, а генерация без стриминга прерывается, если
 клиент отключился. Чат без `max_tokens` генерирует до конца ответа (в пределах контекста).
 
 * **Шаблон чата** — `--template auto|plain|chatml`: `auto` выбирает ChatML, если в токенизаторе
   есть `<|im_start|>`/`<|im_end|>` (Qwen), иначе префиксы `--user-prefix`/`--assistant-prefix`.
-  У Qwen3 рассуждение `<think>…</think>` отдаётся отдельно в `message.reasoning_content`
-  (как в DeepSeek/vLLM), ответ — в `content`; `--no-think` отключает рассуждение совсем.
+  У моделей с токеном `<think>` ответ по умолчанию начинается с рассуждения (`<think>\n`
+  в конце промпта — раскладка шаблона Maple); рассуждение отдаётся отдельно в
+  `message.reasoning_content` (как в DeepSeek/vLLM), ответ — в `content`. `--no-think`
+  подставляет пустой блок `<think>\n\n</think>\n\n` — раскладка шаблона Ternary-Bonsai,
+  которая обучена без рассуждений, поэтому **Bonsai запускайте с `--no-think`**. Шаблон из
+  `.trit` не читается, семейство выбирается этим флагом.
 * **Кэш префикса** — coding-ассистенты каждый ход присылают весь диалог заново. Сервер держит
   один KV-кэш на `--ctx` токенов (по умолчанию максимум модели, не больше 8192), находит
   самый длинный общий префикс с прошлым запросом и считает только новый хвост. Сколько
   токенов взято из кэша, видно в `usage.prompt_tokens_details.cached_tokens` и
-  `timings.cache_n`; результат совпадает с вычислением с нуля.
+  `timings.cache_n`; результат совпадает с вычислением с нуля. Описание инструментов стоит
+  в начале системного промпта и зависит только от `tools`, так что длинный список
+  инструментов агента считается один раз.
 * **Стриминг** — `"stream": true` даёт Server-Sent Events (`data: {chunk}` … `data: [DONE]`);
-  куски текста не режут UTF-8-символы и никогда не содержат стоп-строк. Если клиент
-  отключился, генерация останавливается.
+  куски текста не режут UTF-8-символы и никогда не содержат стоп-строк и разметки вызовов.
+  Если клиент отключился, генерация останавливается.
 * **Ключ** — заголовок `Authorization: Bearer …` принимается с любым ключом; с `--api-key KEY`
   сервер требует именно его (кроме `/health`).
 * **Сеть** — по умолчанию сервер слушает только `127.0.0.1`; `--host 0.0.0.0` открывает его
@@ -269,18 +276,73 @@ trit serve -m bonsai-1.7b.trit --host 0.0.0.0 --port 8080 --ctx 8192 --no-think
 * `-n` задаёт длину ответа по умолчанию для `/v1/completions` и `/completion`; чат без
   `max_tokens` генерирует до конца реплики (в пределах контекста).
 
-```bash
-curl -s http://raspberrypi.local:8080/v1/chat/completions -H 'Content-Type: application/json' \
-  -d '{"model": "bonsai", "messages": [{"role": "user", "content": "Write a Rust hello world"}]}'
+### Вызов инструментов (function calling)
+
+Инструменты передаются модели так, как её учили: промпт побайтно совпадает с выводом её
+собственного Jinja-шаблона в `transformers` (Qwen3/Bonsai и Maple; сверка —
+`tests/chat_templates.rs`). Описания функций идут в системный промпт в формате Hermes
+(`<tools>…</tools>`), модель отвечает блоками
+
+```text
+<tool_call>
+{"name": "get_weather", "arguments": {"city": "Paris"}}
+</tool_call>
 ```
 
-```bash
-curl -sN http://raspberrypi.local:8080/v1/chat/completions -H 'Content-Type: application/json' \
-  -d '{"messages": [{"role": "user", "content": "Explain borrowing"}], "stream": true, "max_tokens": 200}'
-```
+а сервер возвращает их как OpenAI `message.tool_calls` (`id` вида `call_…`, `type: "function"`,
+`function.arguments` — JSON-строка) с `finish_reason: "tool_calls"`; текст вне вызовов идёт в
+`content` (`null`, если его нет). Результаты инструментов (`role: "tool"`) возвращаются
+модели блоками `<tool_response>`, несколько подряд — в одном ходе.
+
+**Ограниченное декодирование.** Маленькие модели часто ошибаются в JSON, поэтому каждый
+сэмплированный токен проверяется автоматом: как только модель открыла `<tool_call>`,
+допускается только объект `{"name": <одна из функций>, "arguments": <объект по её схеме
+parameters>}` и закрывающий тег. Поддерживаются `type` (в том числе массивы типов),
+`properties`, `required`, `additionalProperties`, `items`, `enum`, `const`, `anyOf`/`oneOf`,
+`nullable` и локальные `$ref` (`#/$defs/…`); прочие ключевые слова игнорируются. Обычно
+модель и так выбирает допустимый токен (на Bonsai-1.7B скорость декодирования с ограничением
+и без одинакова, ~14 tok/s); если нет, токен маскируется и сэмплируется заново, а затем
+перебираются самые вероятные кандидаты.
+Конец ответа возможен, только когда JSON завершён; если до `max_tokens` или конца
+контекста остаётся мало токенов, сервер сам дописывает кратчайшее корректное завершение,
+так что вызов всегда разбирается.
+
+| `tool_choice` | Поведение |
+|---|---|
+| `"auto"` (по умолчанию) | модель решает сама: текст и/или вызовы |
+| `"none"` | инструменты видны модели, но `<tool_call>` запрещён |
+| `"required"` | ответ обязан начаться с вызова (`<tool_call>` подставляется в промпт, после рассуждения — навязывается) |
+| `{"type": "function", "function": {"name": "f"}}` | вызов именно `f` (имя тоже подставляется) |
+
+`parallel_tool_calls: false` разрешает не больше одного вызова за ответ (по умолчанию —
+сколько угодно, через перевод строки, как в шаблоне Qwen). При стриминге вызов приходит
+в `delta.tool_calls`: сначала `{index, id, type, function: {name, arguments: ""}}`, как только
+известно имя, затем куски `function.arguments` по мере генерации. Без `tools` в запросе
+текст ответа не разбирается.
+
+**Структурированный вывод.** `response_format: {"type": "json_object"}` делает весь ответ
+JSON-объектом, `{"type": "json_schema", "json_schema": {"schema": …}}` — объектом по схеме
+(после рассуждения, если оно включено). В системный промпт добавляется короткая инструкция
+«Respond with a JSON object only…» со схемой.
+
+Проверено на Ternary-Bonsai-8B и 1.7B (`--no-think`) с SDK `openai`, OpenAI Agents SDK и
+LangChain (`bind_tools`, в том числе стриминг): модель вызывает `get_weather`/`read_file`,
+получает результат и отвечает текстом; стриминг вызова и `json_schema` тоже работают. Ограничения: модели других семейств (Llama 3, Mistral) со
+своим форматом вызовов не поддерживаются — используется только формат Hermes/Qwen; схема
+задаёт структуру, но не `pattern`, `format`, `minLength`, `minimum` и подобные ограничения.
+
+### Клиенты
 
 Любой OpenAI-совместимый клиент настраивается на базовый URL `http://<pi>:8080/v1` с
 произвольным ключом:
+
+```bash
+curl -s http://raspberrypi.local:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "messages": [{"role": "user", "content": "Weather in Paris?"}],
+  "tools": [{"type": "function", "function": {"name": "get_weather",
+    "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}]
+}'
+```
 
 ```python
 from openai import OpenAI
@@ -290,12 +352,75 @@ reply = client.chat.completions.create(model="bonsai", messages=[{"role": "user"
 print(reply.choices[0].message.content)
 ```
 
+**opencode** (`opencode.json`):
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "provider": {
+    "trit": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "trit",
+      "options": { "baseURL": "http://raspberrypi.local:8080/v1", "apiKey": "anything" },
+      "models": { "bonsai-8b": { "name": "Bonsai 8B (trit)", "limit": { "context": 8192, "output": 2048 } } }
+    }
+  }
+}
+```
+
+**Continue** (агентный режим, `config.yaml`):
+
+```yaml
+models:
+  - name: Bonsai 8B (trit)
+    provider: openai
+    model: bonsai-8b
+    apiBase: http://raspberrypi.local:8080/v1
+    apiKey: anything
+    roles: [chat, edit, apply]
+    capabilities: [tool_use]
+```
+
+**Cline** — провайдер «OpenAI Compatible», тот же базовый URL, любой ключ и имя модели;
+работают и нативные вызовы инструментов, и XML-инструменты Cline (они идут обычным текстом).
+
+**aider** (правки идут текстом, function calling не нужен):
+
 ```bash
 OPENAI_API_BASE=http://raspberrypi.local:8080/v1 OPENAI_API_KEY=anything aider --model openai/bonsai
 ```
 
-В Continue.dev (чат) и Cline выберите провайдера «OpenAI compatible» с тем же базовым URL,
-любым ключом и любым именем модели.
+**OpenAI Agents SDK**:
+
+```python
+from agents import Agent, OpenAIChatCompletionsModel, Runner, function_tool, set_tracing_disabled
+from openai import AsyncOpenAI
+
+set_tracing_disabled(True)
+client = AsyncOpenAI(base_url="http://raspberrypi.local:8080/v1", api_key="anything")
+
+@function_tool
+def get_weather(city: str) -> str:
+    return f"18°C and sunny in {city}"
+
+agent = Agent(name="assistant", tools=[get_weather], model=OpenAIChatCompletionsModel(model="bonsai", openai_client=client))
+print(Runner.run_sync(agent, "What's the weather in Paris?").final_output)
+```
+
+**LangChain**:
+
+```python
+from langchain_core.tools import tool
+from langchain_openai import ChatOpenAI
+
+@tool
+def get_weather(city: str) -> str:
+    """Get the current weather in a city."""
+    return f"18°C in {city}"
+
+llm = ChatOpenAI(base_url="http://raspberrypi.local:8080/v1", api_key="anything", model="bonsai")
+print(llm.bind_tools([get_weather]).invoke("Weather in Paris?").tool_calls)
+```
 
 ## Библиотека: API в стиле PyTorch
 
