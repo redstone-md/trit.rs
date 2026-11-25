@@ -5,7 +5,7 @@ use std::sync::Arc;
 use super::functional as F;
 use super::names::{BIAS, WEIGHT};
 use super::{Buffer, Forward, Init, Module, Param, Projection};
-use crate::quant::{PackedTernary, TernaryLayout};
+use crate::quant::{HalfMatrix, PackedTernary, TernaryLayout};
 use crate::tensor::Tensor;
 use crate::Result;
 
@@ -145,6 +145,39 @@ impl Module for PackedBitLinear {
 impl Forward for PackedBitLinear {
     fn forward(&self, x: &Tensor) -> Tensor {
         F::packed_linear(x, &self.weight, self.quantize_activations)
+    }
+}
+
+/// Frozen dense linear layer with 16-bit weights used straight from storage.
+pub struct HalfLinear {
+    weight: Arc<HalfMatrix>,
+}
+
+impl HalfLinear {
+    pub fn new(weight: Arc<HalfMatrix>) -> Self {
+        Self { weight }
+    }
+}
+
+impl Module for HalfLinear {
+    fn own_buffers(&self) -> Vec<(String, Buffer)> {
+        vec![(WEIGHT.into(), Buffer::Half(self.weight.clone()))]
+    }
+}
+
+impl Forward for HalfLinear {
+    fn forward(&self, x: &Tensor) -> Tensor {
+        F::half_linear(x, &self.weight)
+    }
+}
+
+impl Projection for HalfLinear {
+    fn in_features(&self) -> usize {
+        self.weight.cols()
+    }
+
+    fn out_features(&self) -> usize {
+        self.weight.rows()
     }
 }
 

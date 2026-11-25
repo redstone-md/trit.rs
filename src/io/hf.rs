@@ -12,6 +12,7 @@ use crate::models::names::LM_HEAD;
 use crate::models::TransformerConfig;
 use crate::nn::join_path;
 use crate::nn::names::WEIGHT;
+use crate::quant::HalfMatrix;
 use crate::tensor::Tensor;
 use crate::{bail, Result, TritError};
 
@@ -57,6 +58,13 @@ impl HfModel {
         self.shards.len()
     }
 
+    /// Shard and HuggingFace name holding the trit parameter `name`.
+    fn locate(&self, name: &str) -> Option<(&SafeTensors, String)> {
+        let hf = Self::hf_name(name);
+        let shard = *self.index.get(&hf)?;
+        Some((&self.shards[shard], hf))
+    }
+
     /// HuggingFace tensor name of a trit parameter: decoder tensors live
     /// under `model.`, the output head at the top level.
     pub fn hf_name(name: &str) -> String {
@@ -74,9 +82,13 @@ impl TensorSource for HfModel {
     }
 
     fn dense(&self, name: &str) -> Option<Result<Tensor>> {
-        let hf = Self::hf_name(name);
-        let shard = *self.index.get(&hf)?;
-        Some(self.shards[shard].tensor(&hf))
+        let (shard, hf) = self.locate(name)?;
+        Some(shard.tensor(&hf))
+    }
+
+    fn half(&self, name: &str) -> Option<Result<HalfMatrix>> {
+        let (shard, hf) = self.locate(name)?;
+        shard.half(&hf)
     }
 }
 

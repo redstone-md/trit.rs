@@ -11,8 +11,8 @@ use rayon::prelude::*;
 use crate::kernels::attention::{self, AttentionShape};
 use crate::kernels::softmax::log_sum_exp;
 use crate::kernels::vector::{add_assign, sum_rows_into};
-use crate::kernels::{gemm, ternary};
-use crate::quant::{fake_quantize_absmean, fake_quantize_row_i8, PackedTernary};
+use crate::kernels::{gemm, half, ternary};
+use crate::quant::{fake_quantize_absmean, fake_quantize_row_i8, HalfMatrix, PackedTernary};
 use crate::rng;
 use crate::tensor::{will_record, Backward, Ctx, PassThrough, Shape, Tensor};
 
@@ -79,43 +79,97 @@ pub fn linear(x: &Tensor, weight: &Tensor, bias: Option<&Tensor>) -> Tensor {
     Tensor::from_op(y, dims, LinearBackward { m, k, n }, inputs)
 }
 
-// ── packed ternary linear ────────────────────────────────────────────────
+// ── frozen linear layers (packed ternary, 16-bit) ────────────────────────
 
-struct PackedLinearBackward {
-    weight: Arc<PackedTernary>,
+/// A frozen `[out, in]` weight matrix with its own input-gradient kernel.
+pub trait FrozenWeight: Send + Sync + 'static {
+    /// Name of the backward node.
+    const BACKWARD: &'static str;
+    fn out_features(&self) -> usize;
+    fn in_features(&self) -> usize;
+    /// `dx += dy · W`.
+    fn input_grad(&self, dy: &[f32], tokens: usize, dx: &mut [f32]);
+}
+
+impl FrozenWeight for PackedTernary {
+    const BACKWARD: &'static str = "PackedLinearBackward";
+    fn out_features(&self) -> usize {
+        self.rows()
+    }
+    fn in_features(&self) -> usize {
+        self.cols()
+    }
+    fn input_grad(&self, dy: &[f32], tokens: usize, dx: &mut [f32]) {
+        ternary::matmul_transposed_f32(dy, tokens, self, dx);
+    }
+}
+
+impl FrozenWeight for HalfMatrix {
+    const BACKWARD: &'static str = "HalfLinearBackward";
+    fn out_features(&self) -> usize {
+        self.rows()
+    }
+    fn in_features(&self) -> usize {
+        self.cols()
+    }
+    fn input_grad(&self, dy: &[f32], tokens: usize, dx: &mut [f32]) {
+        half::matmul_transposed(dy, tokens, self, dx);
+    }
+}
+
+struct FrozenLinearBackward<W> {
+    weight: Arc<W>,
     tokens: usize,
 }
 
-impl Backward for PackedLinearBackward {
+impl<W: FrozenWeight> Backward for FrozenLinearBackward<W> {
     fn name(&self) -> &'static str {
-        "PackedLinearBackward"
+        W::BACKWARD
     }
 
     fn backward(&self, _ctx: &Ctx<'_>, grad: &[f32]) -> Vec<Option<Vec<f32>>> {
-        let mut dx = vec![0.0; self.tokens * self.weight.cols()];
-        ternary::matmul_transposed_f32(grad, self.tokens, &self.weight, &mut dx);
+        let mut dx = vec![0.0; self.tokens * self.weight.in_features()];
+        self.weight.input_grad(grad, self.tokens, &mut dx);
         vec![Some(dx)]
     }
 }
 
-/// Linear map with frozen packed ternary weights. With `quantize_activations`
-/// the int8 kernel is used (exactly matching [`activation_quant`] in training).
-/// Gradients flow to the input only (straight-through over activation quant).
-pub fn packed_linear(x: &Tensor, weight: &Arc<PackedTernary>, quantize_activations: bool) -> Tensor {
+/// `x · Wᵀ` for a frozen weight, computed by `forward(x, tokens, y)`;
+/// gradients flow to the input only.
+fn frozen_linear<W: FrozenWeight>(x: &Tensor, weight: &Arc<W>, forward: impl FnOnce(&[f32], usize, &mut [f32])) -> Tensor {
     let (tokens, k) = rows_of(x);
-    assert_eq!(k, weight.cols(), "packed_linear: input features {k} vs weight {}x{}", weight.rows(), weight.cols());
-    let mut y = vec![0.0; tokens * weight.rows()];
-    {
-        let xd = x.data();
-        if quantize_activations {
-            ternary::matmul_i8(&ternary::QuantizedRows::quantize(&xd, k), weight, &mut y);
-        } else {
-            ternary::matmul_f32(&xd, tokens, weight, &mut y);
-        }
-    }
+    let (out, inp) = (weight.out_features(), weight.in_features());
+    assert_eq!(k, inp, "frozen linear: input features {k} vs weight {out}x{inp}");
+    let mut y = vec![0.0; tokens * out];
+    forward(&x.data(), tokens, &mut y);
     let mut dims = x.dims().to_vec();
-    *dims.last_mut().expect("rank >= 1") = weight.rows();
-    Tensor::from_op(y, dims, PackedLinearBackward { weight: weight.clone(), tokens }, vec![x.clone()])
+    *dims.last_mut().expect("rank >= 1") = out;
+    Tensor::from_op(y, dims, FrozenLinearBackward { weight: weight.clone(), tokens }, vec![x.clone()])
+}
+
+/// Linear map with frozen packed ternary weights. With `quantize_activations`
+/// the int8 kernel is used (exactly matching [`activation_quant`] in training);
+/// the input gradient is straight-through over the activation quantisation.
+pub fn packed_linear(x: &Tensor, weight: &Arc<PackedTernary>, quantize_activations: bool) -> Tensor {
+    frozen_linear(x, weight, |xd, tokens, y| {
+        if quantize_activations {
+            ternary::matmul_i8(&ternary::QuantizedRows::quantize(xd, weight.cols()), weight, y);
+        } else {
+            ternary::matmul_f32(xd, tokens, weight, y);
+        }
+    })
+}
+
+/// Linear map with frozen 16-bit weights (`x · Wᵀ`).
+pub fn half_linear(x: &Tensor, weight: &Arc<HalfMatrix>) -> Tensor {
+    frozen_linear(x, weight, |xd, tokens, y| half::matmul(xd, tokens, weight, y))
+}
+
+/// Look up rows of a frozen 16-bit table (no gradient).
+pub fn half_embedding(weight: &HalfMatrix, ids: &[u32], dims: &[usize]) -> Tensor {
+    let (vocab, h) = weight.shape();
+    let (out, shape) = gather_rows(ids, dims, vocab, h, |id, row| weight.row_f32(id, row));
+    Tensor::from_vec(out, shape)
 }
 
 // ── quantisation (straight-through) ──────────────────────────────────────
@@ -160,17 +214,24 @@ impl Backward for EmbeddingBackward {
 /// Look up rows of `weight: [V, H]`; the result has shape `[*dims, H]`.
 pub fn embedding(weight: &Tensor, ids: &[u32], dims: &[usize]) -> Tensor {
     let (vocab, h) = (weight.size(0), weight.size(1));
+    let (out, shape) = {
+        let wd = weight.data();
+        gather_rows(ids, dims, vocab, h, |id, row| row.copy_from_slice(&wd[id * h..(id + 1) * h]))
+    };
+    Tensor::from_op(out, shape, EmbeddingBackward { ids: ids.to_vec() }, vec![weight.clone()])
+}
+
+/// Rows `ids` of a `[vocab, h]` table filled by `fill(id, row)`, shaped `[*dims, h]`.
+fn gather_rows(ids: &[u32], dims: &[usize], vocab: usize, h: usize, fill: impl Fn(usize, &mut [f32])) -> (Vec<f32>, Vec<usize>) {
     assert_eq!(ids.len(), dims.iter().product::<usize>(), "embedding: ids do not match dims");
-    let wd = weight.data();
     let mut out = vec![0.0; ids.len() * h];
     for (row, &id) in out.chunks_mut(h).zip(ids) {
         assert!((id as usize) < vocab, "token id {id} out of range for vocabulary of {vocab}");
-        row.copy_from_slice(&wd[id as usize * h..(id as usize + 1) * h]);
+        fill(id as usize, row);
     }
-    drop(wd);
     let mut shape = dims.to_vec();
     shape.push(h);
-    Tensor::from_op(out, shape, EmbeddingBackward { ids: ids.to_vec() }, vec![weight.clone()])
+    (out, shape)
 }
 
 // ── RMSNorm ──────────────────────────────────────────────────────────────

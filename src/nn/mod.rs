@@ -14,13 +14,13 @@ mod rope;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-pub use builder::{Init, InitBuilder, ParamBuilder, ProjectionKind, ProjectionSpec};
+pub use builder::{Init, InitBuilder, Matrix, ParamBuilder, ProjectionKind, ProjectionSpec};
 pub use layers::{Activation, Dropout, Embedding, ModuleList, RMSNorm, Sequential};
-pub use linear::{BitLinear, Linear, PackedBitLinear};
+pub use linear::{BitLinear, HalfLinear, Linear, PackedBitLinear};
 pub use lora::{LoRA, LoraConfig};
 pub use rope::RotaryEmbedding;
 
-use crate::quant::PackedTernary;
+use crate::quant::{HalfMatrix, PackedTernary};
 use crate::tensor::Tensor;
 use crate::{bail, Result};
 
@@ -57,8 +57,19 @@ impl Param {
 /// Non-trainable state that is persisted with the model.
 #[derive(Clone)]
 pub enum Buffer {
-    /// Frozen 3-bit packed ternary weights.
+    /// Frozen packed ternary weights.
     Packed(Arc<PackedTernary>),
+    /// Frozen 16-bit dense weights.
+    Half(Arc<HalfMatrix>),
+}
+
+impl Buffer {
+    pub fn numel(&self) -> usize {
+        match self {
+            Self::Packed(p) => p.numel(),
+            Self::Half(h) => h.numel(),
+        }
+    }
 }
 
 /// Leaf names of parameters, shared by modules (`own_params`) and builders
@@ -162,8 +173,7 @@ pub trait Module: Send + Sync {
     /// Number of scalar parameters (including packed weights).
     fn num_parameters(&self) -> usize {
         let dense: usize = self.parameters().iter().map(Tensor::numel).sum();
-        let packed: usize = self.named_buffers().iter().map(|(_, Buffer::Packed(p))| p.numel()).sum();
-        dense + packed
+        dense + self.named_buffers().iter().map(|(_, b)| b.numel()).sum::<usize>()
     }
 
     fn num_trainable_parameters(&self) -> usize {

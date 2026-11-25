@@ -27,7 +27,7 @@ use super::TensorSource;
 use crate::dtype::DType;
 use crate::models::{Transformer, TransformerConfig};
 use crate::nn::{Buffer, Module, ParamKind};
-use crate::quant::{PackedTernary, TernaryLayout};
+use crate::quant::{HalfMatrix, PackedTernary, TernaryLayout};
 use crate::storage::{crc32, write_atomic, ByteStorage, MappedFile};
 use crate::tensor::Tensor;
 use crate::tokenizer::AnyTokenizer;
@@ -157,6 +157,14 @@ impl TensorSource for TritFile {
         (!r.dtype.is_ternary()).then(|| Tensor::try_from_vec(r.dtype.decode_f32(&self.storage(r))?, r.shape.clone()))
     }
 
+    fn half(&self, name: &str) -> Option<Result<HalfMatrix>> {
+        let r = self.header.tensors.get(name)?;
+        match (r.dtype, &r.shape[..]) {
+            (DType::F16 | DType::BF16, &[rows, cols]) => Some(HalfMatrix::from_storage(self.storage(r), rows, cols, r.dtype)),
+            _ => None,
+        }
+    }
+
     fn packed(&self, name: &str) -> Option<Result<PackedTernary>> {
         let r = self.header.tensors.get(name)?;
         let layout = TernaryLayout::from_dtype(r.dtype)?;
@@ -245,10 +253,25 @@ pub fn export_trit(
         };
         payloads.push(payload);
     }
-    for (name, Buffer::Packed(packed)) in model.named_buffers() {
-        summary.ternary_tensors += 1;
-        summary.ternary_params += packed.numel();
-        payloads.push(Payload::packed(name, &packed.to_layout(opts.ternary_layout)));
+    for (name, buffer) in model.named_buffers() {
+        let payload = match buffer {
+            Buffer::Packed(packed) => {
+                summary.ternary_tensors += 1;
+                summary.ternary_params += packed.numel();
+                Payload::packed(name, &packed.to_layout(opts.ternary_layout))
+            }
+            Buffer::Half(h) => {
+                summary.dense_tensors += 1;
+                summary.dense_params += h.numel();
+                let bytes = if h.dtype() == opts.dense_dtype {
+                    h.storage().clone()
+                } else {
+                    ByteStorage::owned(opts.dense_dtype.encode_f32(&h.to_f32())?)
+                };
+                Payload::new(name, opts.dense_dtype, vec![h.rows(), h.cols()], None, bytes)
+            }
+        };
+        payloads.push(payload);
     }
 
     let mut tensors = BTreeMap::new();

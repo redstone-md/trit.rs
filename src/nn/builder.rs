@@ -5,11 +5,13 @@
 //! file, a HuggingFace checkpoint, etc. This keeps a single architecture
 //! definition for training, inference and conversion.
 
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 
 use super::names::WEIGHT;
-use super::{join_path, BitLinear, Linear, PackedBitLinear, Projection};
-use crate::quant::PackedTernary;
+use super::{join_path, BitLinear, HalfLinear, Linear, PackedBitLinear, Projection};
+use crate::quant::{HalfMatrix, PackedTernary};
 use crate::tensor::Tensor;
 use crate::Result;
 
@@ -84,16 +86,37 @@ impl ProjectionSpec {
         }
     }
 
+    /// Dense layer around a weight matrix in either precision.
+    pub fn dense(&self, weight: Matrix) -> Box<dyn Projection> {
+        match weight {
+            Matrix::Tensor(t) => self.latent(t),
+            Matrix::Half(h) => Box::new(HalfLinear::new(h)),
+        }
+    }
+
     /// Layer around frozen packed ternary weights.
     pub fn packed(&self, weight: PackedTernary) -> Box<dyn Projection> {
         Box::new(PackedBitLinear::new(weight, self.quantize_activations))
     }
 }
 
+/// A dense weight matrix: a regular tensor, or frozen 16-bit storage.
+#[derive(Clone)]
+pub enum Matrix {
+    Tensor(Tensor),
+    Half(Arc<HalfMatrix>),
+}
+
 /// Source of parameters while a model is being constructed.
 pub trait ParamBuilder {
     /// A dense tensor at `path` (e.g. `layers.0.input_layernorm.weight`).
     fn tensor(&mut self, path: &str, shape: &[usize], init: Init) -> Result<Tensor>;
+
+    /// A dense `[rows, cols]` matrix that may stay in 16-bit storage when it
+    /// is frozen (inference); by default a regular tensor.
+    fn matrix(&mut self, path: &str, shape: [usize; 2], init: Init) -> Result<Matrix> {
+        Ok(Matrix::Tensor(self.tensor(path, &shape, init)?))
+    }
 
     /// A projection whose weight lives at `{path}.weight`.
     fn projection(&mut self, path: &str, spec: &ProjectionSpec) -> Result<Box<dyn Projection>> {

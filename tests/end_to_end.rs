@@ -106,7 +106,10 @@ fn archival_and_compute_layouts_load_identically() {
     assert_same_logits(&archival, &compute, 1e-6);
     assert_same_logits(&compute, &model, 1e-3);
     // Loaded weights always use the compute layout.
-    assert!(archival.named_buffers().iter().all(|(_, trit::nn::Buffer::Packed(p))| p.layout() == TernaryLayout::COMPUTE));
+    assert!(archival.named_buffers().iter().all(|(_, b)| match b {
+        trit::nn::Buffer::Packed(p) => p.layout() == TernaryLayout::COMPUTE,
+        trit::nn::Buffer::Half(_) => true,
+    }));
 }
 
 #[test]
@@ -162,11 +165,12 @@ fn huggingface_directory_import() {
     safetensors::save(dir.file("model-00001-of-00002.safetensors"), &tensors, &BTreeMap::new()).unwrap();
     safetensors::save(dir.file("model-00002-of-00002.safetensors"), &second, &BTreeMap::new()).unwrap();
 
-    let latent = load_model(dir.path(), &LoadOptions { latent: true, ..Default::default() }).unwrap();
+    let latent = load_model(dir.path(), &LoadOptions { latent: true, trainable: true, ..Default::default() }).unwrap();
     assert_eq!(latent.format, ModelFormat::HuggingFace);
     assert!(latent.model.named_buffers().is_empty());
     let packed = load_model(dir.path(), &LoadOptions::default()).unwrap();
-    assert_eq!(packed.model.named_buffers().len(), 14);
+    // 14 packed projections + the frozen bf16 embedding and lm_head used in place.
+    assert_eq!(packed.model.named_buffers().len(), 16);
     // bf16 storage perturbs weights slightly; packing must match the latent model exactly.
     assert_same_logits(&packed.model, &latent.model, 1e-3);
     assert_same_logits(&latent.model, &source, 0.1);

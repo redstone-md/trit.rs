@@ -4,50 +4,82 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::functional as F;
 use super::names::WEIGHT;
-use super::{Forward, Init, Module, Param};
+use super::{Buffer, Forward, Init, Matrix, Module, Param};
 use crate::tensor::Tensor;
 
 /// Token embedding table `[vocab, hidden]` (`torch.nn.Embedding`).
 pub struct Embedding {
-    weight: Tensor,
+    table: Matrix,
 }
 
 impl Embedding {
     pub fn new(vocab: usize, hidden: usize) -> Self {
-        Self { weight: Init::Normal { mean: 0.0, std: 1.0 }.tensor(&[vocab, hidden]).requires_grad_() }
+        Self::from_weight(Init::Normal { mean: 0.0, std: 1.0 }.tensor(&[vocab, hidden]).requires_grad_())
     }
 
     pub fn from_weight(weight: Tensor) -> Self {
         assert_eq!(weight.ndim(), 2, "embedding weight must be [vocab, hidden]");
-        Self { weight }
+        Self { table: Matrix::Tensor(weight) }
     }
 
-    pub fn weight(&self) -> &Tensor {
-        &self.weight
+    /// Embedding over a trainable tensor or a frozen 16-bit table.
+    pub fn from_matrix(table: Matrix) -> Self {
+        match table {
+            Matrix::Tensor(t) => Self::from_weight(t),
+            half => Self { table: half },
+        }
+    }
+
+    /// The trainable weight (`None` for a frozen 16-bit table).
+    pub fn weight(&self) -> Option<&Tensor> {
+        match &self.table {
+            Matrix::Tensor(t) => Some(t),
+            Matrix::Half(_) => None,
+        }
     }
 
     pub fn vocab_size(&self) -> usize {
-        self.weight.size(0)
+        self.shape().0
     }
 
     pub fn hidden_size(&self) -> usize {
-        self.weight.size(1)
+        self.shape().1
+    }
+
+    fn shape(&self) -> (usize, usize) {
+        match &self.table {
+            Matrix::Tensor(t) => (t.size(0), t.size(1)),
+            Matrix::Half(h) => h.shape(),
+        }
     }
 
     /// Embed `ids` arranged as `dims` (e.g. `[batch, seq]`).
     pub fn forward_ids(&self, ids: &[u32], dims: &[usize]) -> Tensor {
-        F::embedding(&self.weight, ids, dims)
+        match &self.table {
+            Matrix::Tensor(t) => F::embedding(t, ids, dims),
+            Matrix::Half(h) => F::half_embedding(h, ids, dims),
+        }
     }
 
     /// Use the table as a tied output projection: `x · Eᵀ`.
     pub fn attend(&self, x: &Tensor) -> Tensor {
-        F::linear(x, &self.weight, None)
+        match &self.table {
+            Matrix::Tensor(t) => F::linear(x, t, None),
+            Matrix::Half(h) => F::half_linear(x, h),
+        }
     }
 }
 
 impl Module for Embedding {
     fn own_params(&self) -> Vec<Param> {
-        vec![Param::dense(WEIGHT, &self.weight)]
+        self.weight().map(|w| Param::dense(WEIGHT, w)).into_iter().collect()
+    }
+
+    fn own_buffers(&self) -> Vec<(String, Buffer)> {
+        match &self.table {
+            Matrix::Half(h) => vec![(WEIGHT.into(), Buffer::Half(h.clone()))],
+            Matrix::Tensor(_) => Vec::new(),
+        }
     }
 }
 
