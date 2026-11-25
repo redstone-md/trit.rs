@@ -18,6 +18,8 @@ use std::sync::OnceLock;
 
 use rayon::prelude::*;
 
+#[cfg(target_arch = "aarch64")]
+use super::neon;
 use super::par::{for_each_output, PAR_ELEMS};
 use super::vector::{axpy_with, dot};
 use crate::quant::{quantize_row_i8, PackedTernary, TernaryLayout, PLANAR_BLOCK, PLANAR_BLOCK_BYTES};
@@ -29,6 +31,12 @@ pub enum Isa {
     /// AVX2 with FMA (every AVX2 CPU since Haswell / Zen).
     #[cfg(target_arch = "x86_64")]
     Avx2,
+    /// Baseline AArch64 NEON (e.g. Cortex-A72 in the Raspberry Pi 4).
+    #[cfg(target_arch = "aarch64")]
+    Neon,
+    /// NEON with the ARMv8.2 `sdot` dot product (e.g. Cortex-A76 in the Pi 5).
+    #[cfg(target_arch = "aarch64")]
+    NeonDot,
 }
 
 /// Best instruction set available on this CPU (detected once).
@@ -39,6 +47,9 @@ pub fn isa() -> Isa {
         if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
             return Isa::Avx2;
         }
+        #[cfg(target_arch = "aarch64")]
+        return if std::arch::is_aarch64_feature_detected!("dotprod") { Isa::NeonDot } else { Isa::Neon };
+        #[allow(unreachable_code)]
         Isa::Scalar
     })
 }
@@ -50,6 +61,9 @@ pub fn dot_i8(x: &[i8], w: &[i8]) -> i32 {
         #[cfg(target_arch = "x86_64")]
         // SAFETY: AVX2 support was verified at runtime by `isa()`.
         Isa::Avx2 => unsafe { dot_i8_avx2(x, w) },
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is part of every AArch64 CPU.
+        Isa::Neon | Isa::NeonDot => unsafe { neon::dot_i8(x, w) },
         Isa::Scalar => dot_i8_scalar(x, w),
     }
 }
@@ -97,6 +111,12 @@ pub fn dot_planar2(x: &[i8], row: &[u8]) -> i32 {
         #[cfg(target_arch = "x86_64")]
         // SAFETY: AVX2 support was verified at runtime by `isa()`.
         Isa::Avx2 => unsafe { dot_planar2_avx2(x, row) },
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is baseline on AArch64.
+        Isa::Neon => unsafe { neon::dot_planar2(x, row) },
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: `dotprod` was detected at runtime by `isa()`.
+        Isa::NeonDot => unsafe { neon::dot_planar2_dotprod(x, row) },
         Isa::Scalar => dot_planar2_scalar(x, row),
     }
 }
@@ -164,12 +184,22 @@ pub fn dot_planar2_f32(x: &[f32], row: &[u8]) -> f32 {
         #[cfg(target_arch = "x86_64")]
         // SAFETY: AVX2 and FMA support was verified at runtime by `isa()`.
         Isa::Avx2 => unsafe { dot_planar2_f32_avx2(x, row) },
+        #[cfg(target_arch = "aarch64")]
+        Isa::Neon | Isa::NeonDot => dot_planar2_f32_scalar(x, row),
         Isa::Scalar => dot_planar2_f32_scalar(x, row),
     }
 }
 
 pub fn dot_planar2_f32_scalar(x: &[f32], row: &[u8]) -> f32 {
     planar2_f32_tail(x, row, 0)
+}
+
+/// Whether [`dot_planar2_f32`] has a SIMD implementation on this CPU.
+fn has_fused_f32() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    return isa() == Isa::Avx2;
+    #[cfg(not(target_arch = "x86_64"))]
+    false
 }
 
 /// Scalar `Σ x[i] · W[i]` over columns `from..x.len()` (`from` block-aligned).
@@ -219,8 +249,8 @@ pub fn matmul_f32(x: &[f32], tokens: usize, w: &PackedTernary, y: &mut [f32]) {
     let inp = w.cols();
     assert_eq!(x.len(), tokens * inp, "input buffer has wrong size");
     let scale = w.scale();
-    // The portable path is faster decoding whole rows (block LUT + vectorised dot).
-    if tokens == 1 && w.layout() == TernaryLayout::Planar2 && isa() != Isa::Scalar {
+    // Elsewhere decoding whole rows (block LUT + vectorised dot) is faster.
+    if tokens == 1 && w.layout() == TernaryLayout::Planar2 && has_fused_f32() {
         return for_each_output(w.rows(), inp, 1, y, || (), |_, j, col| col[0] = scale * dot_planar2_f32(x, w.row(j)));
     }
     for_each_output(

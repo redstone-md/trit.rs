@@ -33,6 +33,23 @@ cargo build --release
 
 Бинарник: `target/release/trit`. Тесты: `cargo test`.
 
+SIMD-ядра выбираются во время работы: AVX2+FMA(+F16C) на x86-64, NEON на AArch64
+(Raspberry Pi 4/5, Apple silicon, Graviton), а при наличии ARMv8.2 `sdot` (Cortex-A76 в Pi 5)
+тернарное ядро использует его. `trit bench` печатает выбранный ISA.
+
+Кросс-сборка для Raspberry Pi (64-битная ОС) с x86-машины:
+
+```bash
+rustup target add aarch64-unknown-linux-gnu
+```
+
+```bash
+CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc cargo build --release --target aarch64-unknown-linux-gnu
+```
+
+Бинарник: `target/aarch64-unknown-linux-gnu/release/trit`. На самой Pi достаточно
+`cargo build --release`.
+
 ## Быстрый старт (CLI)
 
 Обучить токенизатор и подготовить данные:

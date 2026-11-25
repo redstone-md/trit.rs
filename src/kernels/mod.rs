@@ -8,6 +8,8 @@
 pub mod attention;
 pub mod gemm;
 pub mod half;
+#[cfg(target_arch = "aarch64")]
+mod neon;
 pub mod par;
 pub mod pool;
 pub mod softmax;
