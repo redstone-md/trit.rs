@@ -8,8 +8,8 @@ use serde_json::Value;
 
 use super::safetensors::SafeTensors;
 use super::TensorSource;
-use crate::models::names::LM_HEAD;
-use crate::models::TransformerConfig;
+use crate::models::names::{EMBED_TOKENS, LM_HEAD};
+use crate::models::{LayerAttention, MoeConfig, TransformerConfig};
 use crate::nn::join_path;
 use crate::nn::names::WEIGHT;
 use crate::nn::RopeScaling;
@@ -64,9 +64,9 @@ impl HfModel {
 
     /// Shard and HuggingFace name holding the trit parameter `name`.
     fn locate(&self, name: &str) -> Option<(&SafeTensors, String)> {
-        let hf = Self::hf_name(name);
-        let shard = *self.index.get(&hf)?;
-        Some((&self.shards[shard], hf))
+        // Some architectures (Maple) call the token embedding `word_embeddings`.
+        let aliases = [Self::hf_name(name), Self::hf_name(&name.replacen(EMBED_TOKENS, "word_embeddings", 1))];
+        aliases.into_iter().find_map(|hf| self.index.get(&hf).map(|&shard| (&self.shards[shard], hf)))
     }
 
     /// HuggingFace tensor name of a trit parameter: decoder tensors live
@@ -130,10 +130,20 @@ pub fn config_from_hf(v: &Value, has_lm_head: bool) -> Result<TransformerConfig>
     if v["attention_bias"].as_bool() == Some(true) || v["mlp_bias"].as_bool() == Some(true) {
         bail!(Config, "models with projection biases are not supported");
     }
-    let layer_types = v["layer_types"].as_array().into_iter().flatten().filter_map(Value::as_str);
-    if let Some(other) = layer_types.into_iter().find(|t| *t != "full_attention") {
-        bail!(Config, "layers of type '{other}' (hybrid linear-attention models such as Qwen3.5) are not supported");
-    }
+    let layer_types = v["layer_types"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|t| match t {
+            "full_attention" => Ok(LayerAttention::Full),
+            "sliding_attention" => Ok(LayerAttention::Sliding),
+            other => Err(TritError::config(format!(
+                "layers of type '{other}' (hybrid linear-attention models such as Qwen3.5) are not supported"
+            ))),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let sliding = layer_types.contains(&LayerAttention::Sliding);
     let architectures: Vec<&str> = v["architectures"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     let model_type = v["model_type"].as_str().unwrap_or_default();
     let is =
@@ -158,8 +168,15 @@ pub fn config_from_hf(v: &Value, has_lm_head: bool) -> Result<TransformerConfig>
         max_seq_len: opt("max_position_embeddings").unwrap_or(2048).min(MAX_IMPORTED_CONTEXT),
         rope_theta: theta.map_or(TransformerConfig::DEFAULTS.rope_theta, |x| x as f32),
         rope_scaling: rope_scaling_from_hf(rope, v["max_position_embeddings"].as_u64())?,
-        qk_norm: is("Qwen3"),
+        qk_norm: is("Qwen3") || v["use_qk_norm"].as_bool() == Some(true),
         activation_blocks: !bitnet,
+        rotary_fraction: v["partial_rotary_factor"].as_f64().or(rope["partial_rotary_factor"].as_f64()).map_or(1.0, |f| f as f32),
+        sliding_window: if sliding { Some(req("sliding_window")?) } else { None },
+        layer_types: if sliding { layer_types } else { Vec::new() },
+        nope_full_attention: v["nope_on_global_attention"].as_bool() == Some(true),
+        // Maple's experts clamp their gate and up projections to ±7 (fixed in its modelling code).
+        mlp_clamp: is("Maple").then_some(7.0),
+        moe: moe_from_hf(v)?,
         norm_eps: v["rms_norm_eps"].as_f64().map_or(TransformerConfig::DEFAULTS.norm_eps, |x| x as f32),
         // A checkpoint without an output head can only be used with tied embeddings.
         tie_embeddings: !has_lm_head || v["tie_word_embeddings"].as_bool().unwrap_or(false),
@@ -167,6 +184,27 @@ pub fn config_from_hf(v: &Value, has_lm_head: bool) -> Result<TransformerConfig>
     };
     cfg.validate()?;
     Ok(cfg)
+}
+
+/// Mixture-of-experts settings (Qwen3-MoE / Maple naming), if the model has experts.
+fn moe_from_hf(v: &Value) -> Result<Option<MoeConfig>> {
+    let Some(num_experts) = v["num_experts"].as_u64().filter(|&n| n > 0) else { return Ok(None) };
+    if v["num_shared_experts"].as_u64().unwrap_or(0) > 0 || v["shared_expert_intermediate_size"].as_u64().unwrap_or(0) > 0 {
+        bail!(Config, "mixture-of-experts models with shared experts are not supported");
+    }
+    if v["decoder_sparse_step"].as_u64().unwrap_or(1) != 1 || v["mlp_only_layers"].as_array().is_some_and(|l| !l.is_empty()) {
+        bail!(Config, "mixing dense and expert layers is not supported");
+    }
+    if v["moe_router_enable_expert_bias"].as_bool() == Some(true) {
+        bail!(Config, "expert routing biases are not supported");
+    }
+    let field = |k: &str| v[k].as_u64().map(|x| x as usize).ok_or_else(|| TritError::format(format!("config.json: missing '{k}'")));
+    Ok(Some(MoeConfig {
+        num_experts: num_experts as usize,
+        experts_per_token: field("num_experts_per_tok")?,
+        expert_intermediate_size: field("moe_intermediate_size")?,
+        normalize_weights: v["norm_topk_prob"].as_bool().unwrap_or(false),
+    }))
 }
 
 /// RoPE scaling of a HuggingFace `rope_scaling` / `rope_parameters` object.

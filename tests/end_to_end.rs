@@ -264,6 +264,23 @@ fn group_ternary_qwen3_import() {
     assert_same_logits(&file.to_model().unwrap(), &packed, 0.0);
 }
 
+/// Packed mixture-of-experts models (grouped expert kernels) reproduce the
+/// latent model they were exported from.
+#[test]
+fn moe_export_matches_latent_model() {
+    let dir = TempDir::new("moe");
+    manual_seed(21);
+    let mut cfg = tiny_config(30);
+    cfg.moe = Some(trit::models::MoeConfig { num_experts: 8, experts_per_token: 3, expert_intermediate_size: 24, normalize_weights: true });
+    cfg.mlp_clamp = Some(0.1);
+    let latent = Transformer::new(cfg).unwrap();
+    let path = dir.file("moe.trit");
+    export_trit(&path, &latent, None, &lossless()).unwrap();
+    let packed = load_model(&path, &LoadOptions::default()).unwrap().model;
+    assert_eq!(packed.named_buffers().len(), 2 * (4 + 8 * 3));
+    assert_same_logits(&packed, &latent, 1e-3);
+}
+
 #[test]
 fn lora_finetuning_on_packed_base() {
     let dir = TempDir::new("lora");
