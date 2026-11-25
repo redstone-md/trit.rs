@@ -8,26 +8,27 @@ use std::sync::OnceLock;
 
 use rayon::prelude::*;
 
+#[cfg(target_arch = "aarch64")]
+use super::neon;
 use super::par::for_each_output;
 use super::vector;
 use crate::dtype::{Half, HALF_BYTES};
 use crate::quant::HalfMatrix;
 
-/// Whether the 16-bit kernels have a SIMD implementation on this CPU
-/// (x86-64 with AVX2 + FMA + F16C; detected once).
+/// Whether the 16-bit kernels have a SIMD implementation on this CPU:
+/// x86-64 with AVX2 + FMA + F16C (detected once), or any little-endian
+/// AArch64 (NEON and half conversion are baseline).
 pub fn has_simd() -> bool {
     static SIMD: OnceLock<bool> = OnceLock::new();
     *SIMD.get_or_init(|| {
         #[cfg(target_arch = "x86_64")]
-        {
-            std::arch::is_x86_feature_detected!("avx2")
-                && std::arch::is_x86_feature_detected!("fma")
-                && std::arch::is_x86_feature_detected!("f16c")
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            false
-        }
+        return std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+            && std::arch::is_x86_feature_detected!("f16c");
+        #[cfg(target_arch = "aarch64")]
+        return cfg!(target_endian = "little");
+        #[allow(unreachable_code)]
+        false
     })
 }
 
@@ -39,6 +40,12 @@ pub fn dot(half: Half, x: &[f32], w: &[u8]) -> f32 {
     if has_simd() {
         // SAFETY: AVX2, FMA and F16C were verified at runtime; `w` holds `x.len()` elements.
         return unsafe { dot_avx2(x, w, half == Half::BF16) };
+    }
+    #[cfg(target_arch = "aarch64")]
+    if has_simd() {
+        // SAFETY: NEON is baseline; `w` holds `x.len()` elements.
+        let (sum, done) = unsafe { neon::half_dot(x, w, half == Half::BF16) };
+        return sum + dot_scalar(half, &x[done..], &w[done * HALF_BYTES..]);
     }
     dot_scalar(half, x, w)
 }
@@ -75,6 +82,12 @@ pub fn axpy(half: Half, a: f32, w: &[u8], y: &mut [f32]) {
     if has_simd() {
         // SAFETY: as in `dot`.
         return unsafe { axpy_avx2(a, w, y, half == Half::BF16) };
+    }
+    #[cfg(target_arch = "aarch64")]
+    if has_simd() {
+        // SAFETY: as in `dot`.
+        let done = unsafe { neon::half_axpy(a, w, y, half == Half::BF16) };
+        return axpy_scalar(half, a, &w[done * HALF_BYTES..], &mut y[done..]);
     }
     axpy_scalar(half, a, w, y)
 }
