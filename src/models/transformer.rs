@@ -232,13 +232,13 @@ impl Transformer {
         config.validate()?;
         let (v, h) = (config.vocab_size, config.hidden_size);
         let mut f = LayerFactory { cfg: &config, builder };
-        let embed = f.builder.tensor(&join_path(EMBED_TOKENS, WEIGHT), &[v, h], Init::Normal { mean: 0.0, std: INIT_STD })?;
+        let embed = f.builder.matrix(&join_path(EMBED_TOKENS, WEIGHT), [v, h], Init::Normal { mean: 0.0, std: INIT_STD })?;
         let layers =
             (0..config.num_layers).map(|i| Block::build(&mut f, &join_path(LAYERS, &i.to_string()))).collect::<Result<Vec<_>>>()?;
         let norm = f.norm(NORM)?;
         let lm_head = if config.tie_embeddings { None } else { Some(f.projection(LM_HEAD, h, v, config.lm_head, INIT_STD)?) };
         let rope = RotaryEmbedding::new(config.head_dim, config.max_seq_len, config.rope_theta);
-        Ok(Self { embed_tokens: Embedding::from_weight(embed), layers: ModuleList(layers), norm, lm_head, rope, config })
+        Ok(Self { embed_tokens: Embedding::from_matrix(embed), layers: ModuleList(layers), norm, lm_head, rope, config })
     }
 
     pub fn config(&self) -> &TransformerConfig {

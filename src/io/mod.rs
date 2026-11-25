@@ -11,6 +11,7 @@ pub mod safetensors;
 pub mod trit_file;
 
 use std::path::Path;
+use std::sync::Arc;
 
 pub use checkpoint::Checkpoint;
 pub use hf::HfModel;
@@ -18,8 +19,8 @@ pub use trit_file::{export_trit, ExportOptions, ExportSummary, TritFile};
 
 use crate::models::{Transformer, TransformerConfig};
 use crate::nn::names::WEIGHT;
-use crate::nn::{join_path, Init, LoraConfig, ParamBuilder, Projection, ProjectionKind, ProjectionSpec};
-use crate::quant::{PackedTernary, TernaryLayout};
+use crate::nn::{join_path, Init, LoraConfig, Matrix, ParamBuilder, Projection, ProjectionKind, ProjectionSpec};
+use crate::quant::{HalfMatrix, PackedTernary, TernaryLayout};
 use crate::tensor::Tensor;
 use crate::tokenizer::AnyTokenizer;
 use crate::{bail, Result, TritError};
@@ -31,6 +32,11 @@ pub trait TensorSource {
 
     /// A floating-point tensor, if present.
     fn dense(&self, name: &str) -> Option<Result<Tensor>>;
+
+    /// A 2-D 16-bit tensor usable without conversion, if stored that way.
+    fn half(&self, _name: &str) -> Option<Result<HalfMatrix>> {
+        None
+    }
 
     /// Packed ternary weights, if present in that form.
     fn packed(&self, _name: &str) -> Option<Result<PackedTernary>> {
@@ -98,6 +104,20 @@ impl ParamBuilder for SourceBuilder<'_> {
         }
     }
 
+    fn matrix(&mut self, path: &str, shape: [usize; 2], init: Init) -> Result<Matrix> {
+        // Frozen 16-bit tensors stay in their storage (no f32 copy).
+        if !self.trainable {
+            if let Some(h) = self.source.half(path) {
+                let h = h?;
+                if h.shape() != (shape[0], shape[1]) {
+                    bail!(Shape, "'{path}': stored {:?} but model expects {shape:?}", h.shape());
+                }
+                return Ok(Matrix::Half(Arc::new(h)));
+            }
+        }
+        Ok(Matrix::Tensor(self.tensor(path, &shape, init)?))
+    }
+
     fn projection(&mut self, path: &str, spec: &ProjectionSpec) -> Result<Box<dyn Projection>> {
         let name = join_path(path, WEIGHT);
         let [rows, cols] = spec.weight_shape();
@@ -108,10 +128,13 @@ impl ParamBuilder for SourceBuilder<'_> {
             }
             return Ok(spec.packed(packed));
         }
+        if spec.kind == ProjectionKind::Dense {
+            return Ok(spec.dense(self.matrix(&name, [rows, cols], spec.init)?));
+        }
         let weight = self.tensor(&name, &[rows, cols], spec.init)?;
-        Ok(match (spec.kind, self.ternary_mode) {
-            (ProjectionKind::Ternary, TernaryMode::Pack) => spec.packed(PackedTernary::from_weight(&weight, TernaryLayout::COMPUTE)?),
-            _ => spec.latent(weight),
+        Ok(match self.ternary_mode {
+            TernaryMode::Pack => spec.packed(PackedTernary::from_weight(&weight, TernaryLayout::COMPUTE)?),
+            TernaryMode::Latent => spec.latent(weight),
         })
     }
 }

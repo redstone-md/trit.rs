@@ -5,9 +5,11 @@
 //! fake-quantisation) and inference (packed kernels) both call into it, which
 //! guarantees that a model behaves identically before and after packing.
 
+mod half;
 mod layout;
 mod packed;
 
+pub use half::HalfMatrix;
 pub use layout::{TernaryLayout, CODE_NEG, CODE_POS, CODE_ZERO, PLANAR_BLOCK, PLANAR_BLOCK_BYTES};
 pub use packed::PackedTernary;
 
