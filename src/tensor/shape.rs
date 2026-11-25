@@ -49,17 +49,17 @@ impl Shape {
         strides
     }
 
-    /// Resolve a possibly negative dimension index for a tensor of `rank` dimensions.
-    pub fn normalize_for_rank(dim: isize, rank: usize) -> usize {
+    /// Resolve a possibly negative dimension index for a tensor of `rank`
+    /// dimensions (`None` when out of range).
+    pub fn normalize_for_rank(dim: isize, rank: usize) -> Option<usize> {
         let n = rank as isize;
         let d = if dim < 0 { dim + n } else { dim };
-        assert!(d >= 0 && d < n.max(1), "dimension {dim} out of range for rank {rank}");
-        d as usize
+        (d >= 0 && d < n.max(1)).then_some(d as usize)
     }
 
     /// Resolve a possibly negative dimension index.
     pub fn normalize(&self, dim: isize) -> usize {
-        Self::normalize_for_rank(dim, self.ndim())
+        Self::normalize_for_rank(dim, self.ndim()).unwrap_or_else(|| panic!("dimension {dim} out of range for shape {self}"))
     }
 
     /// Split around `dim` into `(outer, size, inner)` for lane-wise kernels.

@@ -35,7 +35,7 @@ impl Checkpoint {
         tokenizer: Option<&AnyTokenizer>,
     ) -> Result<()> {
         if !model.named_buffers().is_empty() {
-            return Err(TritError::config("model has packed weights; save it with `export_trit` instead"));
+            bail!(Config, "model has packed weights; save it with `export_trit` instead");
         }
         let mut tensors = Vec::new();
         for (name, t) in model.named_parameters() {
@@ -62,7 +62,7 @@ impl Checkpoint {
         let file = SafeTensors::open(path)?;
         let meta = file.metadata();
         if meta.get("format").map(String::as_str) != Some(FORMAT) {
-            bail!(Format, "{} is not a trit checkpoint", path.display());
+            return Err(TritError::format_at(path, "not a trit checkpoint"));
         }
         let config = serde_json::from_str(meta.get("config").ok_or_else(|| TritError::format("checkpoint has no config"))?)?;
         let step = meta.get("step").and_then(|s| s.parse().ok()).unwrap_or(0);

@@ -111,7 +111,7 @@ impl Server<'_> {
     /// Returns `(text, prompt tokens, generated tokens, finish reason, timings)`.
     fn complete(&self, req: &CompletionRequest) -> Result<(String, usize, usize, &'static str, Value)> {
         let ids = self.tok.encode_prompt(&req.prompt)?;
-        let mut gen = Generator::new(self.model, req.cfg.context_for(ids.len(), self.model.config().max_seq_len))?;
+        let mut gen = Generator::new(self.model, req.cfg.context_for(ids.len(), self.model.config().max_seq_len)?)?;
         let out = gen.generate_text(self.tok, &ids, &req.cfg, &req.stop, |_| {})?;
         let g = &out.generation;
         let finish = match g.stop {

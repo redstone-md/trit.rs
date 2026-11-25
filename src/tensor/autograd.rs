@@ -127,8 +127,8 @@ pub(crate) fn accumulate_into(slot: &mut Option<Vec<f32>>, grad: Vec<f32>) {
 }
 
 /// Whether an operation on `inputs` is recorded in the autograd graph.
-pub fn will_record(inputs: &[&Tensor]) -> bool {
-    is_grad_enabled() && inputs.iter().any(|t| t.requires_grad())
+pub fn will_record<'a>(inputs: impl IntoIterator<Item = &'a Tensor>) -> bool {
+    is_grad_enabled() && inputs.into_iter().any(Tensor::requires_grad)
 }
 
 /// Gradient rule of operations whose output gradient passes through

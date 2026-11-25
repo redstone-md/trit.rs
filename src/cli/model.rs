@@ -10,7 +10,7 @@ use trit::io::{export_trit, load_model, Checkpoint, ExportOptions, HfModel, Load
 use trit::memory::format_bytes;
 use trit::nn::Module;
 use trit::tokenizer::{AnyTokenizer, Tokenizer};
-use trit::{Result, TritError};
+use trit::{bail, Result};
 
 #[derive(Args)]
 pub struct ConvertArgs {
@@ -47,7 +47,7 @@ pub fn convert(a: ConvertArgs) -> Result<()> {
         );
     } else {
         if loaded.format == ModelFormat::Trit {
-            return Err(TritError::config("a packed .trit model cannot be turned back into latent weights"));
+            bail!(Config, "a packed .trit model cannot be turned back into latent weights");
         }
         Checkpoint::save(&a.output, &loaded.model, None, loaded.step, tokenizer.as_ref())?;
         println!("wrote checkpoint {}", a.output.display());

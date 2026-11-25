@@ -108,7 +108,7 @@ impl ParamBuilder for SourceBuilder<'_> {
             }
             return Ok(spec.packed(packed));
         }
-        let weight = self.tensor(&name, &spec.weight_shape(), spec.init)?;
+        let weight = self.tensor(&name, &[rows, cols], spec.init)?;
         Ok(match (spec.kind, self.ternary_mode) {
             (ProjectionKind::Ternary, TernaryMode::Pack) => spec.packed(PackedTernary::from_weight(&weight)?),
             _ => spec.latent(weight),
@@ -134,7 +134,7 @@ impl ModelFormat {
             return if path.join(hf::CONFIG_FILE).exists() {
                 Ok(Self::HuggingFace)
             } else {
-                Err(TritError::format(format!("{}: directory without {}", path.display(), hf::CONFIG_FILE)))
+                Err(TritError::format_at(path, format!("directory without {}", hf::CONFIG_FILE)))
             };
         }
         let mut magic = [0u8; 4];

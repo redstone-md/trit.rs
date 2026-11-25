@@ -128,9 +128,6 @@ impl PackedTernary {
                 data.push(pack_pair(hi, lo));
             }
         }
-        if cols == 0 {
-            data.clear();
-        }
         Ok(Self { data: ByteStorage::owned(data), rows, cols, scale })
     }
 
@@ -195,6 +192,13 @@ impl PackedTernary {
         &self.data
     }
 
+    /// Packed bytes of one row.
+    #[inline]
+    fn row(&self, row: usize) -> &[u8] {
+        let rb = Self::row_bytes(self.cols);
+        &self.data[row * rb..(row + 1) * rb]
+    }
+
     #[inline]
     fn byte_index(&self, row: usize, col: usize) -> usize {
         row * Self::row_bytes(self.cols) + col / 2
@@ -218,8 +222,7 @@ impl PackedTernary {
     /// Decode one row into `out` (`out.len() >= cols`).
     #[inline]
     pub fn decode_row(&self, row: usize, out: &mut [i8]) {
-        let rb = Self::row_bytes(self.cols);
-        let bytes = &self.data[row * rb..(row + 1) * rb];
+        let bytes = self.row(row);
         let full = self.cols / 2;
         for (pair, &b) in out[..full * 2].chunks_exact_mut(2).zip(bytes) {
             pair.copy_from_slice(&DECODE_LUT[b as usize]);

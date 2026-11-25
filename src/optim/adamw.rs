@@ -14,8 +14,7 @@ pub struct AdamWConfig {
 }
 
 impl AdamWConfig {
-    /// Defaults tuned for small ternary transformers.
-    pub const DEFAULT: Self = Self { lr: 2e-3, beta1: 0.9, beta2: 0.95, eps: 1e-8, weight_decay: 0.1 };
+    pub const DEFAULT: Self = Self { lr: 1e-3, beta1: 0.9, beta2: 0.95, eps: 1e-8, weight_decay: 0.1 };
 }
 
 impl Default for AdamWConfig {

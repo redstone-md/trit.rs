@@ -28,7 +28,7 @@ use crate::quant::PackedTernary;
 use crate::storage::{write_atomic, ByteStorage, MappedFile};
 use crate::tensor::Tensor;
 use crate::tokenizer::AnyTokenizer;
-use crate::{bail, Result, TritError};
+use crate::{bail, Result};
 
 pub const MAGIC: &[u8; 4] = b"TRIT";
 pub const VERSION: u32 = 2;
@@ -211,7 +211,7 @@ pub fn export_trit(
     opts: &ExportOptions,
 ) -> Result<ExportSummary> {
     if opts.dense_dtype == DType::Ternary3 {
-        return Err(TritError::config("dense tensors cannot be stored as ternary"));
+        bail!(Config, "dense tensors cannot be stored as ternary");
     }
     let mut summary = ExportSummary::default();
     let mut payloads: Vec<Payload> = Vec::new();
@@ -221,7 +221,7 @@ pub fn export_trit(
             ParamKind::Ternary => {
                 summary.ternary_tensors += 1;
                 summary.ternary_params += t.numel();
-                Payload::packed(p.name, &PackedTernary::quantize(&t.data(), t.size(0), t.size(1))?)
+                Payload::packed(p.name, &PackedTernary::from_weight(t)?)
             }
             ParamKind::Dense => {
                 summary.dense_tensors += 1;

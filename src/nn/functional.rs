@@ -347,7 +347,7 @@ pub fn scaled_dot_product_attention(q: &Tensor, k: &Tensor, v: &Tensor, causal: 
     let shape = AttentionShape::contiguous(b, tq, tk, hq, hkv, d, causal);
     let mut out = vec![0.0; q.numel()];
     // Attention weights are only kept when the result is part of a graph.
-    let track = will_record(&[q, k, v]);
+    let track = will_record([q, k, v]);
     let mut probs = if track { vec![0.0; shape.probs_numel()] } else { Vec::new() };
     attention::forward(&shape, &q.data(), &k.data(), &v.data(), &mut out, track.then_some(probs.as_mut_slice()));
     Tensor::from_op(out, q.shape().clone(), AttentionBackward { shape, probs }, vec![q.clone(), k.clone(), v.clone()])
@@ -438,8 +438,7 @@ pub fn dropout(x: &Tensor, p: f32, training: bool) -> Tensor {
     }
     assert!(p < 1.0, "dropout probability must be < 1");
     let keep = 1.0 / (1.0 - p);
-    let mut mask = vec![0.0; x.numel()];
-    rng::fill_uniform(&mut mask, 0.0, 1.0);
+    let mut mask = rng::uniform_vec(x.numel(), 0.0, 1.0);
     mask.iter_mut().for_each(|m| *m = if *m >= p { keep } else { 0.0 });
     let out = x.data().iter().zip(&mask).map(|(v, m)| v * m).collect();
     Tensor::from_op(out, x.shape().clone(), MaskBackward { mask }, vec![x.clone()])

@@ -41,7 +41,7 @@ impl HfModel {
             .collect();
         paths.sort();
         if paths.is_empty() {
-            bail!(Format, "{}: no .safetensors files", dir.display());
+            return Err(TritError::format_at(&dir, "no .safetensors files"));
         }
         let shards = paths.iter().map(SafeTensors::open).collect::<Result<Vec<_>>>()?;
         let index = shards.iter().enumerate().flat_map(|(i, s)| s.names().map(move |n| (n.to_string(), i))).collect::<HashMap<_, _>>();
@@ -96,7 +96,7 @@ pub fn config_from_hf(v: &Value, has_lm_head: bool) -> Result<TransformerConfig>
         num_layers: req("num_hidden_layers")?,
         num_heads: heads,
         num_kv_heads: opt("num_key_value_heads").unwrap_or(heads),
-        head_dim: opt("head_dim").unwrap_or(hidden / heads.max(1)),
+        head_dim: opt("head_dim").unwrap_or_else(|| TransformerConfig::default_head_dim(hidden, heads)),
         max_seq_len: opt("max_position_embeddings").unwrap_or(2048).min(MAX_IMPORTED_CONTEXT),
         rope_theta: v["rope_theta"].as_f64().map_or(TransformerConfig::DEFAULTS.rope_theta, |x| x as f32),
         norm_eps: v["rms_norm_eps"].as_f64().map_or(TransformerConfig::DEFAULTS.norm_eps, |x| x as f32),

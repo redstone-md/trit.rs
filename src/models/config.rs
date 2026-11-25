@@ -120,10 +120,15 @@ impl TransformerConfig {
             num_layers,
             num_heads,
             num_kv_heads,
-            head_dim: hidden_size / num_heads.max(1),
+            head_dim: Self::default_head_dim(hidden_size, num_heads),
             max_seq_len,
             ..Self::DEFAULTS
         }
+    }
+
+    /// Head size when it is not given explicitly: `hidden / heads`.
+    pub fn default_head_dim(hidden_size: usize, num_heads: usize) -> usize {
+        hidden_size / num_heads.max(1)
     }
 
     /// One of the named [`PRESETS`].

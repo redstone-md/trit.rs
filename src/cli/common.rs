@@ -86,7 +86,7 @@ impl SamplingArgs {
     }
 }
 
-pub fn check_vocab(model: &Transformer, tok: &AnyTokenizer) -> Result<()> {
+fn check_vocab(model: &Transformer, tok: &AnyTokenizer) -> Result<()> {
     if tok.vocab_size() > model.config().vocab_size {
         bail!(Config, "tokenizer has {} tokens but the model vocabulary is {}", tok.vocab_size(), model.config().vocab_size);
     }

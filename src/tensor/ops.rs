@@ -8,7 +8,7 @@ use super::{BroadcastMap, Shape, Tensor};
 use crate::kernels::gemm;
 use crate::kernels::par::{par_map, par_sum_by, par_zip_map};
 use crate::kernels::softmax::{log_softmax_inplace, softmax_inplace};
-use crate::kernels::vector::{scatter_add, sum_rows_into};
+use crate::kernels::vector::{dot, scatter_add, sum_rows_into};
 
 // ── element-wise unary ─────────────────────────────────────────────────────
 
@@ -375,9 +375,9 @@ impl Backward for SoftmaxBackward {
                     dx[i] = g[i] - y[i].exp() * sum;
                 }
             } else {
-                let dot: f32 = g.iter().zip(y).map(|(a, b)| a * b).sum();
+                let gy = dot(g, y);
                 for i in 0..w {
-                    dx[i] = y[i] * (g[i] - dot);
+                    dx[i] = y[i] * (g[i] - gy);
                 }
             }
         });
@@ -428,6 +428,9 @@ impl<'a> Batched<'a> {
 
 /// Apply `f(a_i, b_i, c_i)` to every matrix of a batch.
 fn for_each_matrix(c: &mut [f32], c_len: usize, a: Batched<'_>, b: Batched<'_>, f: impl Fn(&[f32], &[f32], &mut [f32])) {
+    if c_len == 0 {
+        return; // empty output matrices: every product is a no-op
+    }
     for (i, ci) in c.chunks_mut(c_len).enumerate() {
         f(a.item(i), b.item(i), ci);
     }
@@ -677,7 +680,8 @@ impl Tensor {
 
     /// Insert a singleton dimension at `dim`.
     pub fn unsqueeze(&self, dim: isize) -> Tensor {
-        let d = Shape::normalize_for_rank(dim, self.ndim() + 1);
+        let d = Shape::normalize_for_rank(dim, self.ndim() + 1)
+            .unwrap_or_else(|| panic!("unsqueeze dimension {dim} out of range for shape {}", self.shape()));
         let mut dims = self.dims().to_vec();
         dims.insert(d, 1);
         self.reshape(dims)
@@ -874,6 +878,16 @@ mod tests {
         let c = param(&[2, 4, 5], 8);
         gradcheck(|x| x[0].matmul(&x[1]).square().sum(), &[a.clone(), b], 1e-2, 2e-2).unwrap();
         gradcheck(|x| x[0].matmul(&x[1]).square().sum(), &[a, c], 1e-2, 2e-2).unwrap();
+    }
+
+    #[test]
+    fn empty_batched_matmul() {
+        let a = Tensor::zeros([2, 0, 3]).requires_grad_();
+        let b = Tensor::zeros([2, 3, 4]).requires_grad_();
+        let c = a.matmul(&b);
+        assert_eq!(c.dims(), &[2, 0, 4]);
+        c.sum().backward();
+        assert_eq!(b.grad().unwrap().to_vec(), vec![0.0; 24]);
     }
 
     #[test]

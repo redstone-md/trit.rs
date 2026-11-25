@@ -30,9 +30,13 @@ pub struct GenerationConfig {
 }
 
 impl GenerationConfig {
-    /// Context needed to generate after a `prompt_len`-token prompt, capped at `limit`.
-    pub fn context_for(&self, prompt_len: usize, limit: usize) -> usize {
-        (prompt_len + self.max_new_tokens).min(limit)
+    /// Context needed to generate after a `prompt_len`-token prompt, capped at
+    /// `limit`; fails when the prompt leaves no room for new tokens.
+    pub fn context_for(&self, prompt_len: usize, limit: usize) -> Result<usize> {
+        if self.max_new_tokens > 0 && prompt_len >= limit {
+            bail!(Config, "prompt of {prompt_len} tokens exceeds the context of {limit}");
+        }
+        Ok((prompt_len + self.max_new_tokens).min(limit))
     }
 
     /// Configuration that stops at `tokenizer`'s end-of-text token unless `ignore_eos`.
@@ -267,6 +271,14 @@ mod tests {
         let again = b.generate(&replay, &cfg, |_| true).unwrap();
         assert_eq!(second.tokens, again.tokens);
         assert_eq!(a.history().len(), replay.len() + 3);
+    }
+
+    #[test]
+    fn context_sizing() {
+        let cfg = GenerationConfig { max_new_tokens: 10, ..Default::default() };
+        assert_eq!(cfg.context_for(5, 64).unwrap(), 15);
+        assert_eq!(cfg.context_for(60, 64).unwrap(), 64);
+        assert!(cfg.context_for(64, 64).is_err());
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! Key/value cache for autoregressive decoding.
 
 use super::config::TransformerConfig;
+use crate::dtype::F32_BYTES;
 
 /// Cached keys and values of one layer, `[batch, capacity, kv_heads, head_dim]`.
 pub struct LayerCache {
@@ -95,6 +96,6 @@ impl KvCache {
     }
 
     pub fn memory_bytes(&self) -> usize {
-        self.layers.iter().map(|l| (l.keys.len() + l.values.len()) * 4).sum()
+        self.layers.iter().map(|l| (l.keys.len() + l.values.len()) * F32_BYTES).sum()
     }
 }

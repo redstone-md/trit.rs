@@ -83,7 +83,7 @@ impl MappedFile {
 
     /// Format error prefixed with the file path.
     pub fn error(&self, msg: impl Display) -> TritError {
-        TritError::format(format!("{}: {msg}", self.path.display()))
+        TritError::format_at(&self.path, msg)
     }
 
     /// `[start, end)` of a block whose `u64` little-endian length is stored at `len_at`.
@@ -105,11 +105,19 @@ impl MappedFile {
 /// crash never leaves a truncated file behind.
 pub fn write_atomic(path: impl AsRef<Path>, write: impl FnOnce(&mut BufWriter<File>) -> Result<()>) -> Result<()> {
     let path = path.as_ref();
-    let tmp = path.with_extension("tmp");
-    let mut w = BufWriter::new(File::create(&tmp)?);
-    write(&mut w)?;
-    w.flush()?;
-    drop(w);
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+    let mut name = path.file_name().ok_or_else(|| TritError::config(format!("{} is not a file path", path.display())))?.to_os_string();
+    name.push(format!(".{}.tmp", std::process::id()));
+    let tmp = path.with_file_name(name);
+    let result = (|| -> Result<()> {
+        let mut w = BufWriter::new(File::create(&tmp)?);
+        write(&mut w)?;
+        w.flush()?;
+        drop(w);
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        std::fs::remove_file(&tmp).ok();
+    }
+    result
 }

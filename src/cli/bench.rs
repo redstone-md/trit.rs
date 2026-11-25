@@ -7,6 +7,7 @@ use clap::builder::PossibleValuesParser;
 use clap::Args;
 
 use super::common::describe;
+use trit::dtype::F32_BYTES;
 use trit::inference::{GenerationConfig, Generator, SamplingConfig};
 use trit::io::{export_trit, load_model, ExportOptions, LoadOptions};
 use trit::kernels::{gemm, ternary};
@@ -53,7 +54,7 @@ fn kernels(dim: usize) {
     let packed = PackedTernary::quantize(&w, dim, dim).expect("valid shape");
     println!(
         "  weight memory: f32 {} | packed ternary {}",
-        format_bytes((dim * dim * 4) as u64),
+        format_bytes((dim * dim * F32_BYTES) as u64),
         format_bytes(packed.bytes().len() as u64)
     );
     println!("  {:<10} {:>8} {:>12} {:>12}", "kernel", "tokens", "ms", "GOP/s");
@@ -93,14 +94,10 @@ pub fn bench(a: BenchArgs) -> Result<()> {
     println!("\nmodel: {}", describe(&model));
     let vocab = model.config().vocab_size as u32;
     let prompt: Vec<u32> = (0..a.prompt_tokens as u32).map(|i| (i * 7919) % vocab).collect();
-    let ctx = (a.prompt_tokens + a.gen_tokens).min(model.config().max_seq_len);
-    let mut gen = Generator::new(&model, ctx)?;
-    let cfg = GenerationConfig {
-        max_new_tokens: a.gen_tokens.min(ctx.saturating_sub(prompt.len())),
-        sampling: SamplingConfig::greedy(),
-        ..Default::default()
-    };
-    let out = gen.generate(&prompt[..prompt.len().min(ctx - 1)], &cfg, |_| true)?;
+    let prompt = &prompt[..prompt.len().min(model.config().max_seq_len.saturating_sub(a.gen_tokens).max(1))];
+    let cfg = GenerationConfig { max_new_tokens: a.gen_tokens, sampling: SamplingConfig::greedy(), ..Default::default() };
+    let mut gen = Generator::new(&model, cfg.context_for(prompt.len(), model.config().max_seq_len)?)?;
+    let out = gen.generate(prompt, &cfg, |_| true)?;
     let s = &out.stats;
     println!("  prefill: {:>5} tokens {:>9.2} tok/s", s.prompt_tokens, s.prefill_tokens_per_sec());
     println!("  decode:  {:>5} tokens {:>9.2} tok/s", s.generated_tokens, s.decode_tokens_per_sec());

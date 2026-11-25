@@ -28,6 +28,10 @@ static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
 
 type Storage = Arc<RwLock<Vec<f32>>>;
 
+fn new_storage(data: Vec<f32>) -> Storage {
+    Arc::new(RwLock::new(data))
+}
+
 struct Inner {
     id: usize,
     shape: Shape,
@@ -61,7 +65,7 @@ impl Tensor {
         if data.len() != shape.numel() {
             bail!(Shape, "{} values do not fit shape {shape}", data.len());
         }
-        Ok(Self::build(Arc::new(RwLock::new(data)), shape, None, false))
+        Ok(Self::build(new_storage(data), shape, None, false))
     }
 
     /// Tensor owning `data`; panics on size mismatch.
@@ -117,9 +121,7 @@ impl Tensor {
     /// Uniform samples in `[lo, hi)`.
     pub fn uniform(shape: impl Into<Shape>, lo: f32, hi: f32) -> Self {
         let shape = shape.into();
-        let mut data = vec![0.0; shape.numel()];
-        rng::fill_uniform(&mut data, lo, hi);
-        Self::from_vec(data, shape)
+        Self::from_vec(rng::uniform_vec(shape.numel(), lo, hi), shape)
     }
 
     /// Uniform samples in `[0, 1)` (`torch.rand`).
@@ -133,7 +135,7 @@ impl Tensor {
         let shape = shape.into();
         debug_assert_eq!(data.len(), shape.numel(), "{} produced wrong size", op.name());
         let node = Self::make_node(op, inputs);
-        Self::build(Arc::new(RwLock::new(data)), shape, node, false)
+        Self::build(new_storage(data), shape, node, false)
     }
 
     /// A differentiable view sharing this tensor's storage.
@@ -143,8 +145,7 @@ impl Tensor {
     }
 
     fn make_node(op: impl Backward + 'static, inputs: Vec<Tensor>) -> Option<Node> {
-        let refs: Vec<&Tensor> = inputs.iter().collect();
-        will_record(&refs).then(|| Node { op: Box::new(op), inputs })
+        will_record(&inputs).then(|| Node { op: Box::new(op), inputs })
     }
 
     fn grad_read(&self) -> RwLockReadGuard<'_, Option<Vec<f32>>> {
@@ -309,7 +310,7 @@ impl Tensor {
 
     /// Element-wise closeness test (`torch.allclose`).
     pub fn allclose(&self, other: &Tensor, rtol: f32, atol: f32) -> bool {
-        self.shape() == other.shape() && self.data().iter().zip(other.data().iter()).all(|(a, b)| (a - b).abs() <= atol + rtol * b.abs())
+        self.shape() == other.shape() && crate::stats::all_close(&self.data(), &other.data(), rtol, atol)
     }
 }
 
