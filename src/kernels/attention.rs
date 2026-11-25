@@ -7,9 +7,10 @@
 
 use rayon::prelude::*;
 
-use super::pool;
 use super::softmax::softmax_inplace;
 use super::vector::{axpy, dot};
+use super::{half, pool};
+use crate::dtype::{Half, HALF_BYTES};
 
 /// Geometry of one attention call.
 #[derive(Clone, Copy, Debug)]
@@ -58,10 +59,16 @@ impl AttentionShape {
         }
     }
 
+    /// Element offset of the key or value vector of batch `b`, position `j`, kv head `kvh`.
+    #[inline]
+    fn kv_at(&self, b: usize, j: usize, kvh: usize) -> usize {
+        b * self.kv_batch_stride + (j * self.kv_heads + kvh) * self.head_dim
+    }
+
     /// Key or value vector of batch `b`, position `j`, kv head `kvh`.
     #[inline]
     fn kv_row<'a>(&self, buf: &'a [f32], b: usize, j: usize, kvh: usize) -> &'a [f32] {
-        let o = b * self.kv_batch_stride + (j * self.kv_heads + kvh) * self.head_dim;
+        let o = self.kv_at(b, j, kvh);
         &buf[o..o + self.head_dim]
     }
 
@@ -74,9 +81,47 @@ impl AttentionShape {
     }
 }
 
+/// Keys or values the forward kernel can read: `f32` or 16-bit storage.
+pub trait KvBuffer: Sync {
+    /// `q · row`, where `row` holds `q.len()` elements starting at element `at`.
+    fn dot(&self, q: &[f32], at: usize) -> f32;
+    /// `out += a · row`, where `row` holds `out.len()` elements starting at `at`.
+    fn axpy(&self, a: f32, at: usize, out: &mut [f32]);
+}
+
+impl KvBuffer for [f32] {
+    #[inline]
+    fn dot(&self, q: &[f32], at: usize) -> f32 {
+        dot(q, &self[at..at + q.len()])
+    }
+
+    #[inline]
+    fn axpy(&self, a: f32, at: usize, out: &mut [f32]) {
+        axpy(a, &self[at..at + out.len()], out)
+    }
+}
+
+/// Little-endian 16-bit keys or values (see [`Half`]).
+pub struct HalfBuffer<'a> {
+    pub data: &'a [u8],
+    pub half: Half,
+}
+
+impl KvBuffer for HalfBuffer<'_> {
+    #[inline]
+    fn dot(&self, q: &[f32], at: usize) -> f32 {
+        half::dot(self.half, q, &self.data[at * HALF_BYTES..])
+    }
+
+    #[inline]
+    fn axpy(&self, a: f32, at: usize, out: &mut [f32]) {
+        half::axpy(self.half, a, &self.data[at * HALF_BYTES..], out)
+    }
+}
+
 /// Compute attention outputs `[B, Tq, Hq, D]`. When `probs` is given the
 /// attention weights `[B, Tq, Hq, Tk]` are stored for the backward pass.
-pub fn forward(s: &AttentionShape, q: &[f32], k: &[f32], v: &[f32], out: &mut [f32], probs: Option<&mut [f32]>) {
+pub fn forward<K: KvBuffer + ?Sized>(s: &AttentionShape, q: &[f32], k: &K, v: &K, out: &mut [f32], probs: Option<&mut [f32]>) {
     let (hq, d, tk) = (s.q_heads, s.head_dim, s.kv_len);
     assert_eq!(q.len(), s.q_numel());
     assert_eq!(out.len(), s.q_numel());
@@ -87,13 +132,13 @@ pub fn forward(s: &AttentionShape, q: &[f32], k: &[f32], v: &[f32], out: &mut [f
         let (vis, kvh) = (s.visible(t), h / s.group());
         let qv = &q[i * d..(i + 1) * d];
         for (j, pj) in p[..vis].iter_mut().enumerate() {
-            *pj = s.scale * dot(qv, s.kv_row(k, b, j, kvh));
+            *pj = s.scale * k.dot(qv, s.kv_at(b, j, kvh));
         }
         softmax_inplace(&mut p[..vis]);
         p[vis..].fill(0.0);
         o.fill(0.0);
         for (j, &pj) in p[..vis].iter().enumerate() {
-            axpy(pj, s.kv_row(v, b, j, kvh), o);
+            v.axpy(pj, s.kv_at(b, j, kvh), o);
         }
     };
     match probs {
@@ -183,10 +228,10 @@ mod tests {
     fn causal_first_token_copies_value() {
         let s = AttentionShape::contiguous(1, 2, 2, 2, 1, 2, true);
         let q = vec![1.0; 8];
-        let k = vec![0.5, 0.1, -0.3, 0.2];
-        let v = vec![1.0, 2.0, 3.0, 4.0];
+        let k = [0.5, 0.1, -0.3, 0.2];
+        let v = [1.0, 2.0, 3.0, 4.0];
         let mut out = vec![0.0; 8];
-        forward(&s, &q, &k, &v, &mut out, None);
+        forward(&s, &q, &k[..], &v[..], &mut out, None);
         assert_eq!(&out[..4], &[1.0, 2.0, 1.0, 2.0]);
         assert!(out[4] > 1.0 && out[4] < 3.0);
     }
@@ -197,11 +242,31 @@ mod tests {
         let (q, k, v) = (randn_vec(t * hq * d, 2), randn_vec(t * hkv * d, 3), randn_vec(t * hkv * d, 4));
         let full = AttentionShape::contiguous(1, t, t, hq, hkv, d, true);
         let mut out = vec![0.0; q.len()];
-        forward(&full, &q, &k, &v, &mut out, None);
+        forward(&full, &q, &k[..], &v[..], &mut out, None);
 
         let last = AttentionShape::contiguous(1, 1, t, hq, hkv, d, true);
         let mut out_last = vec![0.0; hq * d];
-        forward(&last, &q[(t - 1) * hq * d..], &k, &v, &mut out_last, None);
+        forward(&last, &q[(t - 1) * hq * d..], &k[..], &v[..], &mut out_last, None);
         assert_close(&out_last, &out[(t - 1) * hq * d..], 1e-5);
+    }
+
+    #[test]
+    fn half_keys_and_values_match_f32() {
+        let (t, hq, hkv, d) = (7, 4, 2, 24);
+        let (q, k, v) = (randn_vec(t * hq * d, 5), randn_vec(t * hkv * d, 6), randn_vec(t * hkv * d, 7));
+        let s = AttentionShape::contiguous(1, t, t, hq, hkv, d, true);
+        let mut want = vec![0.0; q.len()];
+        forward(&s, &q, &k[..], &v[..], &mut want, None);
+        for half in [Half::F16, Half::BF16] {
+            let encode = |x: &[f32]| {
+                let mut bytes = vec![0; x.len() * HALF_BYTES];
+                half.encode_into(x, &mut bytes);
+                bytes
+            };
+            let (kb, vb) = (encode(&k), encode(&v));
+            let mut got = vec![0.0; q.len()];
+            forward(&s, &q, &HalfBuffer { data: &kb, half }, &HalfBuffer { data: &vb, half }, &mut got, None);
+            assert_close(&got, &want, if half == Half::F16 { 5e-3 } else { 3e-2 });
+        }
     }
 }

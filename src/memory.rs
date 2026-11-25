@@ -1,6 +1,6 @@
 //! Memory budgeting and pre-flight checks.
 
-use crate::dtype::F32_BYTES;
+use crate::dtype::{DType, F32_BYTES};
 use crate::models::TransformerConfig;
 use crate::{bail, Result, TritError};
 
@@ -51,8 +51,8 @@ impl MemoryBudget {
     }
 
     /// Longest KV cache (tokens) that fits next to `reserved` bytes.
-    pub fn max_context(&self, cfg: &TransformerConfig, batch: usize, reserved: u64) -> usize {
-        let per_token = cfg.kv_cache_bytes(batch, 1).max(1);
+    pub fn max_context(&self, cfg: &TransformerConfig, batch: usize, reserved: u64, dtype: DType) -> usize {
+        let per_token = cfg.kv_cache_bytes(batch, 1, dtype).max(1);
         (self.available.saturating_sub(reserved) / per_token) as usize
     }
 
@@ -186,7 +186,7 @@ mod tests {
         assert!(b.check(GIB, "x").is_ok());
         assert!(matches!(b.check(9 * GIB, "x"), Err(TritError::OutOfMemory { .. })));
         let cfg = TransformerConfig::new(100, 64, 2, 4, 2, 32);
-        assert!(b.max_context(&cfg, 1, 0) > 1_000_000);
+        assert!(b.max_context(&cfg, 1, 0, DType::F16) > 1_000_000);
         assert!(MemoryBudget::detect().total > 0);
     }
 

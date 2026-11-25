@@ -6,9 +6,9 @@ use std::time::Instant;
 use clap::builder::PossibleValuesParser;
 use clap::Args;
 
-use super::common::describe;
+use super::common::{describe, CacheArgs};
 use trit::dtype::F32_BYTES;
-use trit::inference::{GenerationConfig, Generator, SamplingConfig};
+use trit::inference::{GenerationConfig, SamplingConfig};
 use trit::io::{export_trit, load_model, ExportOptions, LoadOptions};
 use trit::kernels::{gemm, ternary};
 use trit::memory::format_bytes;
@@ -33,6 +33,8 @@ pub struct BenchArgs {
     /// Skip kernel benchmarks.
     #[arg(long)]
     pub no_kernels: bool,
+    #[command(flatten)]
+    pub cache: CacheArgs,
 }
 
 /// Best-of-`reps` wall time of `f` in seconds.
@@ -107,11 +109,11 @@ pub fn bench(a: BenchArgs) -> Result<()> {
     let prompt: Vec<u32> = (0..a.prompt_tokens as u32).map(|i| (i * 7919) % vocab).collect();
     let prompt = &prompt[..prompt.len().min(model.config().max_seq_len.saturating_sub(a.gen_tokens).max(1))];
     let cfg = GenerationConfig { max_new_tokens: a.gen_tokens, sampling: SamplingConfig::greedy(), ..Default::default() };
-    let mut gen = Generator::new(&model, cfg.context_for(prompt.len(), model.config().max_seq_len)?)?;
+    let mut gen = a.cache.generator(&model, cfg.context_for(prompt.len(), model.config().max_seq_len)?)?;
     let out = gen.generate(prompt, &cfg, |_| true)?;
     let s = &out.stats;
     println!("  prefill: {:>5} tokens {:>9.2} tok/s", s.prompt_tokens, s.prefill_tokens_per_sec());
     println!("  decode:  {:>5} tokens {:>9.2} tok/s", s.generated_tokens, s.decode_tokens_per_sec());
-    println!("  KV cache: {}", format_bytes(gen.cache_bytes() as u64));
+    println!("  KV cache: {} ({})", format_bytes(gen.cache_bytes() as u64), a.cache.cache_type);
     Ok(())
 }

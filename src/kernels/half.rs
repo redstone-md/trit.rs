@@ -1,15 +1,15 @@
 //! Matrix kernels for frozen 16-bit (`f16` / `bf16`) weights with `f32`
 //! activations. Weights are widened in registers (F16C `vcvtph2ps`, or a
 //! 16-bit shift for bf16), so they are read from memory at half the size of
-//! `f32` and never materialised in full precision.
+//! `f32` and never materialised in full precision. The same routines serve
+//! frozen weights and the 16-bit KV cache.
 
 use std::sync::OnceLock;
 
 use rayon::prelude::*;
 
 use super::par::for_each_output;
-use super::vector::axpy;
-use crate::dtype::DType;
+use crate::dtype::{Half, HALF_BYTES};
 use crate::quant::HalfMatrix;
 
 /// AVX2 + FMA + F16C available (detected once).
@@ -29,56 +29,91 @@ fn simd() -> bool {
     })
 }
 
-/// `Σ x[i] · w[i]` where `w` is a raw 16-bit row of `w.dtype()`.
+/// `Σ x[i] · w[i]` over the first `x.len()` elements of `w`.
 #[inline]
-pub fn dot(x: &[f32], row: &[u8], w: &HalfMatrix) -> f32 {
+pub fn dot(half: Half, x: &[f32], w: &[u8]) -> f32 {
+    assert!(w.len() >= x.len() * HALF_BYTES, "16-bit operand too short");
     #[cfg(target_arch = "x86_64")]
     if simd() {
-        // SAFETY: AVX2, FMA and F16C were verified at runtime.
-        return unsafe { dot_avx2(x, row, w.dtype() == DType::BF16) };
+        // SAFETY: AVX2, FMA and F16C were verified at runtime; `w` holds `x.len()` elements.
+        return unsafe { dot_avx2(x, w, half == Half::BF16) };
     }
-    dot_scalar(x, row, w)
+    dot_scalar(half, x, w)
 }
 
-pub fn dot_scalar(x: &[f32], row: &[u8], w: &HalfMatrix) -> f32 {
-    x.iter().enumerate().map(|(i, &v)| v * w.element(row, i)).sum()
+pub fn dot_scalar(half: Half, x: &[f32], w: &[u8]) -> f32 {
+    x.iter().enumerate().map(|(i, &v)| v * half.get(w, i)).sum()
+}
+
+/// `y[i] += a · w[i]` over the first `y.len()` elements of `w`.
+#[inline]
+pub fn axpy(half: Half, a: f32, w: &[u8], y: &mut [f32]) {
+    assert!(w.len() >= y.len() * HALF_BYTES, "16-bit operand too short");
+    #[cfg(target_arch = "x86_64")]
+    if simd() {
+        // SAFETY: as in `dot`.
+        return unsafe { axpy_avx2(a, w, y, half == Half::BF16) };
+    }
+    axpy_scalar(half, a, w, y)
+}
+
+pub fn axpy_scalar(half: Half, a: f32, w: &[u8], y: &mut [f32]) {
+    y.iter_mut().enumerate().for_each(|(i, v)| *v += a * half.get(w, i));
+}
+
+/// Load 8 little-endian 16-bit floats starting at element `i` as `f32`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+#[inline]
+unsafe fn load8(w: &[u8], i: usize, bf16: bool) -> std::arch::x86_64::__m256 {
+    use std::arch::x86_64::*;
+    let h = _mm_loadu_si128(w.as_ptr().add(2 * i) as *const __m128i);
+    if bf16 {
+        _mm256_castsi256_ps(_mm256_slli_epi32::<16>(_mm256_cvtepu16_epi32(h)))
+    } else {
+        _mm256_cvtph_ps(h)
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,f16c")]
-unsafe fn dot_avx2(x: &[f32], row: &[u8], bf16: bool) -> f32 {
+unsafe fn dot_avx2(x: &[f32], w: &[u8], bf16: bool) -> f32 {
     use std::arch::x86_64::*;
-    let n = x.len().min(row.len() / 2);
-    let load = |i: usize| -> __m256 {
-        let h = _mm_loadu_si128(row.as_ptr().add(2 * i) as *const __m128i);
-        if bf16 {
-            _mm256_castsi256_ps(_mm256_slli_epi32::<16>(_mm256_cvtepu16_epi32(h)))
-        } else {
-            _mm256_cvtph_ps(h)
-        }
-    };
+    let n = x.len();
     let mut acc = [_mm256_setzero_ps(); 4];
     let mut i = 0;
     while i + 32 <= n {
         for (k, a) in acc.iter_mut().enumerate() {
-            *a = _mm256_fmadd_ps(_mm256_loadu_ps(x.as_ptr().add(i + 8 * k)), load(i + 8 * k), *a);
+            *a = _mm256_fmadd_ps(_mm256_loadu_ps(x.as_ptr().add(i + 8 * k)), load8(w, i + 8 * k, bf16), *a);
         }
         i += 32;
     }
     while i + 8 <= n {
-        acc[0] = _mm256_fmadd_ps(_mm256_loadu_ps(x.as_ptr().add(i)), load(i), acc[0]);
+        acc[0] = _mm256_fmadd_ps(_mm256_loadu_ps(x.as_ptr().add(i)), load8(w, i, bf16), acc[0]);
         i += 8;
     }
     let v = _mm256_add_ps(_mm256_add_ps(acc[0], acc[1]), _mm256_add_ps(acc[2], acc[3]));
     let s = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
     let s = _mm_add_ps(s, _mm_movehl_ps(s, s));
     let s = _mm_add_ss(s, _mm_shuffle_ps::<1>(s, s));
-    let mut total = _mm_cvtss_f32(s);
-    for j in i..n {
-        let bits = u16::from_le_bytes([row[2 * j], row[2 * j + 1]]);
-        total += x[j] * if bf16 { crate::dtype::bf16_to_f32(bits) } else { crate::dtype::f16_to_f32(bits) };
+    let half = if bf16 { Half::BF16 } else { Half::F16 };
+    _mm_cvtss_f32(s) + dot_scalar(half, &x[i..], &w[i * HALF_BYTES..])
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn axpy_avx2(a: f32, w: &[u8], y: &mut [f32], bf16: bool) {
+    use std::arch::x86_64::*;
+    let n = y.len();
+    let va = _mm256_set1_ps(a);
+    let mut i = 0;
+    while i + 8 <= n {
+        let p = y.as_mut_ptr().add(i);
+        _mm256_storeu_ps(p, _mm256_fmadd_ps(va, load8(w, i, bf16), _mm256_loadu_ps(p)));
+        i += 8;
     }
-    total
+    let half = if bf16 { Half::BF16 } else { Half::F16 };
+    axpy_scalar(half, a, &w[i * HALF_BYTES..], &mut y[i..]);
 }
 
 /// `y[t, j] = Σ_i x[t, i] · W[j, i]`.
@@ -94,7 +129,7 @@ pub fn matmul(x: &[f32], tokens: usize, w: &HalfMatrix, y: &mut [f32]) {
         |_, j, col| {
             let row = w.row(j);
             for (t, dst) in col.iter_mut().enumerate() {
-                *dst = dot(&x[t * inp..(t + 1) * inp], row, w);
+                *dst = dot(w.half(), &x[t * inp..(t + 1) * inp], row);
             }
         },
     );
@@ -108,13 +143,12 @@ pub fn matmul_transposed(dy: &[f32], tokens: usize, w: &HalfMatrix, dx: &mut [f3
     let per_task = tokens.div_ceil(rayon::current_num_threads()).max(1);
     dx.par_chunks_mut(per_task * inp).enumerate().for_each(|(c, chunk)| {
         let t0 = c * per_task;
-        let mut row = vec![0.0f32; inp];
         for j in 0..out {
-            w.row_f32(j, &mut row);
+            let row = w.row(j);
             for (tt, dst) in chunk.chunks_mut(inp).enumerate() {
                 let g = dy[(t0 + tt) * out + j];
                 if g != 0.0 {
-                    axpy(g, &row, dst);
+                    axpy(w.half(), g, row, dst);
                 }
             }
         }
@@ -124,6 +158,7 @@ pub fn matmul_transposed(dy: &[f32], tokens: usize, w: &HalfMatrix, dx: &mut [f3
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dtype::DType;
     use crate::kernels::gemm::transpose;
     use crate::testing::{assert_close, naive_matmul, randn_vec};
 
@@ -137,8 +172,12 @@ mod tests {
                 let mut y = vec![0.0; tokens * out];
                 matmul(&x, tokens, &w, &mut y);
                 assert_close(&y, &naive_matmul(&x, &transpose(&wf, out, inp), tokens, inp, out), 1e-4);
-                let row = w.row(0);
-                assert!((dot(&x[..inp], row, &w) - dot_scalar(&x[..inp], row, &w)).abs() < 1e-3);
+                let (row, half) = (w.row(0), w.half());
+                assert!((dot(half, &x[..inp], row) - dot_scalar(half, &x[..inp], row)).abs() < 1e-3);
+                let (mut simd, mut scalar) = (x[..inp].to_vec(), x[..inp].to_vec());
+                axpy(half, 0.7, row, &mut simd);
+                axpy_scalar(half, 0.7, row, &mut scalar);
+                assert_close(&simd, &scalar, 1e-5);
                 let dy = randn_vec(tokens * out, 3);
                 let mut dx = vec![0.0; tokens * inp];
                 matmul_transposed(&dy, tokens, &w, &mut dx);

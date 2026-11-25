@@ -426,7 +426,7 @@ pub fn scaled_dot_product_attention(q: &Tensor, k: &Tensor, v: &Tensor, causal: 
     // Attention weights are only kept when the result is part of a graph.
     let track = will_record([q, k, v]);
     let mut probs = if track { vec![0.0; shape.probs_numel()] } else { Vec::new() };
-    attention::forward(&shape, &q.data(), &k.data(), &v.data(), &mut out, track.then_some(probs.as_mut_slice()));
+    attention::forward(&shape, &q.data(), &k.data()[..], &v.data()[..], &mut out, track.then_some(probs.as_mut_slice()));
     Tensor::from_op(out, q.shape().clone(), AttentionBackward { shape, probs }, vec![q.clone(), k.clone(), v.clone()])
 }
 
