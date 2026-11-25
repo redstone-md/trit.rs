@@ -1,8 +1,8 @@
-//! `.trit` v3: a self-contained, memory-mapped inference file.
+//! `.trit` v4: a self-contained, memory-mapped inference file.
 //!
 //! ```text
 //! 0x00  4   magic "TRIT"
-//! 0x04  4   version (u32 LE) = 2
+//! 0x04  4   version (u32 LE) = 4 (2 and 3 are still read)
 //! 0x08  8   header length N (u64 LE)
 //! 0x10  N   JSON header: config, tokenizer, tensor index, metadata
 //! ...       zero padding to a 64-byte boundary
@@ -12,8 +12,11 @@
 //! Ternary tensors are stored either in the 2-bit compute layout (`ternary2`,
 //! used straight from the mapping, zero copy) or in the 3-bit popcount-validated
 //! archival layout (`ternary3`, repacked to 2 bits on load). Every payload
-//! carries a CRC-32 and every packed byte is validated on open. Dense tensors
-//! are stored as `f32`, `f16` or `bf16`.
+//! carries a CRC-32 and every packed byte is validated on open. Ternary
+//! tensors ternarised in 128-column groups carry a companion
+//! `<name>.block_scales` tensor (`f16`, `[rows, ceil(cols / 128)]`); packed
+//! embeddings and output heads use the same records. Dense tensors are stored
+//! as `f32`, `f16` or `bf16`.
 
 use std::collections::BTreeMap;
 use std::fs::File;
