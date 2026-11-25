@@ -4,7 +4,8 @@
 //! prefix), so converted weights map one-to-one.
 
 use super::config::{LayerAttention, TransformerConfig};
-use super::kv_cache::{KvCache, LayerCache};
+use super::deltanet::GatedDeltaNet;
+use super::kv_cache::{KvCache, LayerCache, LayerState};
 use super::moe::MoeMlp;
 use crate::data::{Batch, Tokens};
 use crate::dtype::DType;
@@ -35,6 +36,7 @@ pub mod names {
     pub const DOWN_PROJ: &str = "down_proj";
     pub const INPUT_LAYERNORM: &str = "input_layernorm";
     pub const SELF_ATTN: &str = "self_attn";
+    pub const LINEAR_ATTN: &str = "linear_attn";
     pub const POST_ATTENTION_LAYERNORM: &str = "post_attention_layernorm";
     pub const MLP: &str = "mlp";
     pub const DROPOUT: &str = "dropout";
@@ -69,7 +71,7 @@ impl LayerFactory<'_> {
         }
     }
 
-    fn block_projection(&mut self, path: &str, inp: usize, out: usize, residual: bool) -> Result<Box<dyn Projection>> {
+    pub(super) fn block_projection(&mut self, path: &str, inp: usize, out: usize, residual: bool) -> Result<Box<dyn Projection>> {
         let std = if residual { INIT_STD / (2.0 * self.cfg.num_layers as f32).sqrt() } else { INIT_STD };
         self.projection(path, inp, out, self.cfg.projection, std)
     }
@@ -78,7 +80,7 @@ impl LayerFactory<'_> {
         self.norm_of(path, self.cfg.hidden_size)
     }
 
-    fn norm_of(&mut self, path: &str, size: usize) -> Result<RMSNorm> {
+    pub(super) fn norm_of(&mut self, path: &str, size: usize) -> Result<RMSNorm> {
         let w = self.builder.tensor(&join_path(path, WEIGHT), &[size], Init::Ones)?;
         Ok(RMSNorm::from_weight(w, self.cfg.norm_eps))
     }
@@ -99,6 +101,8 @@ pub struct Attention {
     window: Option<usize>,
     /// Apply RoPE (off for NoPE layers).
     rotary: bool,
+    /// `q_proj` also produces a sigmoid gate on the attention output.
+    output_gate: bool,
 }
 
 impl Attention {
@@ -106,7 +110,7 @@ impl Attention {
         let c = f.cfg;
         let (h, q, kv) = (c.hidden_size, c.q_dim(), c.kv_dim());
         Ok(Self {
-            q_proj: f.block_projection(&join_path(path, Q_PROJ), h, q, false)?,
+            q_proj: f.block_projection(&join_path(path, Q_PROJ), h, if c.attn_output_gate { 2 * q } else { q }, false)?,
             k_proj: f.block_projection(&join_path(path, K_PROJ), h, kv, false)?,
             v_proj: f.block_projection(&join_path(path, V_PROJ), h, kv, false)?,
             o_proj: f.block_projection(&join_path(path, O_PROJ), q, h, true)?,
@@ -120,13 +124,22 @@ impl Attention {
             head_dim: c.head_dim,
             window: (c.layer_attention(layer) == LayerAttention::Sliding).then_some(c.sliding_window).flatten(),
             rotary: !(c.nope_full_attention && c.layer_attention(layer) == LayerAttention::Full),
+            output_gate: c.attn_output_gate,
         })
     }
 
     /// `x: [B, T, H]` → `[B, T, H]`; positions start at `start`.
     pub fn forward(&self, x: &Tensor, rope: &RotaryEmbedding, start: usize, cache: Option<&mut LayerCache>) -> Tensor {
         let [q, k, v] = project_all(x, [&*self.q_proj, &*self.k_proj, &*self.v_proj]);
-        let (mut q, mut k) = (F::split_heads(&q, self.num_heads), F::split_heads(&k, self.num_kv_heads));
+        // With an output gate every head's slot holds `[query, gate]`.
+        let (q, gate) = if self.output_gate {
+            let both = F::split_heads(&q, self.num_heads);
+            let d = self.head_dim;
+            (both.narrow(3, 0, d), Some(F::merge_heads(&both.narrow(3, d, d)).sigmoid()))
+        } else {
+            (F::split_heads(&q, self.num_heads), None)
+        };
+        let (mut q, mut k) = (q, F::split_heads(&k, self.num_kv_heads));
         if let Some((qn, kn)) = &self.qk_norm {
             (q, k) = (qn.forward(&q), kn.forward(&k));
         }
@@ -138,7 +151,11 @@ impl Attention {
             None => F::windowed_attention(&q, &k, &v, true, self.window),
             Some(cache) => self.attend_cached(&q, &k, &v, cache),
         };
-        self.o_proj.forward(&F::merge_heads(&out))
+        let out = F::merge_heads(&out);
+        self.o_proj.forward(&match gate {
+            Some(g) => out.mul(&g),
+            None => out,
+        })
     }
 
     /// Inference path: append to the KV cache and attend over it in place.
@@ -255,10 +272,16 @@ impl Forward for FeedForward {
     }
 }
 
+/// Token mixer of a block: softmax attention or Gated DeltaNet.
+pub enum Mixer {
+    Attention(Attention),
+    Linear(GatedDeltaNet),
+}
+
 /// Pre-norm transformer block.
 pub struct Block {
     input_layernorm: RMSNorm,
-    self_attn: Attention,
+    mixer: Mixer,
     post_attention_layernorm: RMSNorm,
     mlp: FeedForward,
     dropout: Dropout,
@@ -269,7 +292,10 @@ impl Block {
         let mlp_path = join_path(path, MLP);
         Ok(Self {
             input_layernorm: f.norm(&join_path(path, INPUT_LAYERNORM))?,
-            self_attn: Attention::build(f, &join_path(path, SELF_ATTN), layer)?,
+            mixer: match (f.cfg.layer_attention(layer), f.cfg.linear_attention) {
+                (LayerAttention::Linear, Some(cfg)) => Mixer::Linear(GatedDeltaNet::build(f, &join_path(path, LINEAR_ATTN), cfg)?),
+                _ => Mixer::Attention(Attention::build(f, &join_path(path, SELF_ATTN), layer)?),
+            },
             post_attention_layernorm: f.norm(&join_path(path, POST_ATTENTION_LAYERNORM))?,
             mlp: match f.cfg.moe {
                 Some(moe) => FeedForward::Experts(MoeMlp::build(f, &mlp_path, &moe)?),
@@ -279,8 +305,15 @@ impl Block {
         })
     }
 
-    pub fn forward(&self, x: &Tensor, rope: &RotaryEmbedding, start: usize, cache: Option<&mut LayerCache>) -> Tensor {
-        let attn = self.self_attn.forward(&self.input_layernorm.forward(x), rope, start, cache);
+    pub fn forward(&self, x: &Tensor, rope: &RotaryEmbedding, start: usize, cache: Option<&mut LayerState>) -> Tensor {
+        let normed = self.input_layernorm.forward(x);
+        let attn = match (&self.mixer, cache) {
+            (Mixer::Attention(a), Some(LayerState::Attention(c))) => a.forward(&normed, rope, start, Some(c)),
+            (Mixer::Attention(a), None) => a.forward(&normed, rope, start, None),
+            (Mixer::Linear(l), Some(LayerState::Linear(s))) => l.forward(&normed, Some(s)),
+            (Mixer::Linear(l), None) => l.forward(&normed, None),
+            _ => panic!("cache layout does not match the model"),
+        };
         let x = x.add(&self.dropout.forward(&attn));
         let mlp = self.mlp.forward(&self.post_attention_layernorm.forward(&x));
         x.add(&self.dropout.forward(&mlp))
@@ -291,7 +324,10 @@ impl Module for Block {
     fn children(&self) -> Vec<(String, &dyn Module)> {
         vec![
             (INPUT_LAYERNORM.into(), &self.input_layernorm as &dyn Module),
-            (SELF_ATTN.into(), &self.self_attn),
+            match &self.mixer {
+                Mixer::Attention(a) => (SELF_ATTN.into(), a as &dyn Module),
+                Mixer::Linear(l) => (LINEAR_ATTN.into(), l as &dyn Module),
+            },
             (POST_ATTENTION_LAYERNORM.into(), &self.post_attention_layernorm),
             (MLP.into(), &self.mlp),
             (DROPOUT.into(), &self.dropout),
@@ -353,6 +389,9 @@ impl Transformer {
         for (i, layer) in self.layers.iter().enumerate() {
             x = layer.forward(&x, &self.rope, start, cache.as_deref_mut().map(|c| c.layer_mut(i)));
         }
+        if let Some(c) = cache {
+            c.advance(tokens.seq);
+        }
         self.norm.forward(&x)
     }
 
@@ -413,6 +452,42 @@ mod tests {
         (c.layer_types, c.sliding_window) = (vec![LayerAttention::Sliding, LayerAttention::Sliding, LayerAttention::Full], Some(3));
         (c.nope_full_attention, c.rotary_fraction, c.qk_norm, c.mlp_clamp) = (true, 0.5, true, Some(0.05));
         c
+    }
+
+    /// Qwen3.5-like hybrid: Gated DeltaNet layers, gated full attention.
+    fn tiny_hybrid() -> TransformerConfig {
+        let mut c = TransformerConfig::new(17, 32, 4, 4, 2, 32);
+        c.head_dim = 16;
+        c.layer_types = vec![LayerAttention::Linear, LayerAttention::Linear, LayerAttention::Full, LayerAttention::Linear];
+        c.linear_attention =
+            Some(super::super::LinearAttentionConfig { key_heads: 2, value_heads: 4, key_dim: 8, value_dim: 6, conv_kernel: 4 });
+        (c.attn_output_gate, c.qk_norm, c.rotary_fraction) = (true, true, 0.5);
+        c
+    }
+
+    #[test]
+    fn hybrid_cache_matches_full_forward_and_rewinds_to_checkpoints() {
+        crate::rng::manual_seed(17);
+        let m = Transformer::new(tiny_hybrid()).unwrap();
+        let ids = [1u32, 5, 9, 3, 7, 2, 11, 4, 6];
+        no_grad(|| {
+            let full = m.forward(&Tokens::single(&ids), None);
+            let mut cache = m.new_cache(1, 16, DType::F32).unwrap();
+            let first = m.forward(&Tokens::single(&ids[..5]), Some(&mut cache));
+            assert!(first.allclose(&full.narrow(1, 0, 5), 1e-4, 1e-4));
+            cache.checkpoint();
+            for (i, &t) in ids[5..].iter().enumerate() {
+                let step = m.forward(&Tokens::single(&[t]), Some(&mut cache));
+                assert!(step.allclose(&full.narrow(1, 5 + i, 1), 1e-4, 1e-4), "position {}", 5 + i);
+            }
+            // Recurrent state can only go back to the checkpoint (5), not to 7.
+            assert_eq!(cache.truncate(7), 5);
+            let again = m.forward(&Tokens::single(&ids[5..]), Some(&mut cache));
+            assert!(again.allclose(&full.narrow(1, 5, 4), 1e-4, 1e-4));
+            // Before the checkpoint everything restarts.
+            assert_eq!(cache.truncate(3), 0);
+            assert!(cache.is_empty());
+        });
     }
 
     #[test]

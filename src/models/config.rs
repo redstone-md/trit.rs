@@ -77,6 +77,41 @@ pub enum LayerAttention {
     Full,
     /// Only the last `sliding_window` positions.
     Sliding,
+    /// Gated DeltaNet linear attention (Qwen3.5 / Qwen3-Next hybrids): a
+    /// fixed-size recurrent state instead of a KV cache.
+    Linear,
+}
+
+/// Gated DeltaNet layers of hybrid models.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinearAttentionConfig {
+    pub key_heads: usize,
+    pub value_heads: usize,
+    pub key_dim: usize,
+    pub value_dim: usize,
+    /// Width of the causal depthwise convolution over `q`, `k` and `v`.
+    pub conv_kernel: usize,
+}
+
+impl LinearAttentionConfig {
+    pub fn key_size(&self) -> usize {
+        self.key_heads * self.key_dim
+    }
+
+    pub fn value_size(&self) -> usize {
+        self.value_heads * self.value_dim
+    }
+
+    /// Channels of the convolution: queries, keys and values.
+    pub fn conv_dim(&self) -> usize {
+        2 * self.key_size() + self.value_size()
+    }
+
+    /// `f32` values of one sequence's state: convolution history and the
+    /// `key_dim × value_dim` matrix of every value head.
+    pub fn state_len(&self) -> usize {
+        self.conv_dim() * (self.conv_kernel - 1) + self.value_heads * self.key_dim * self.value_dim
+    }
 }
 
 /// Hyper-parameters of a Llama-style model (GQA, RoPE, SwiGLU, RMSNorm) whose
@@ -119,6 +154,13 @@ pub struct TransformerConfig {
     /// Mixture-of-experts feed-forward layers instead of dense SwiGLU.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub moe: Option<MoeConfig>,
+    /// Shape of [`LayerAttention::Linear`] layers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linear_attention: Option<LinearAttentionConfig>,
+    /// Full-attention outputs are multiplied by `sigmoid` of a per-head gate
+    /// produced by `q_proj` alongside the queries (Qwen3.5 / Qwen3-Next).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub attn_output_gate: bool,
     /// Share the embedding matrix with the output projection.
     #[serde(default = "default_tie_embeddings")]
     pub tie_embeddings: bool,
@@ -168,6 +210,8 @@ impl TransformerConfig {
         nope_full_attention: false,
         mlp_clamp: None,
         moe: None,
+        linear_attention: None,
+        attn_output_gate: false,
         tie_embeddings: true,
         projection: ProjectionKind::Ternary,
         lm_head: ProjectionKind::Dense,
@@ -239,6 +283,17 @@ impl TransformerConfig {
         if self.layer_types.contains(&LayerAttention::Sliding) && self.sliding_window.is_none() {
             bail!(Config, "sliding-window layers need sliding_window");
         }
+        if self.layer_types.contains(&LayerAttention::Linear) {
+            match &self.linear_attention {
+                Some(l)
+                    if l.key_heads > 0
+                        && l.value_heads.is_multiple_of(l.key_heads)
+                        && l.key_dim > 0
+                        && l.value_dim > 0
+                        && l.conv_kernel > 0 => {}
+                _ => bail!(Config, "linear-attention layers need a valid linear_attention section"),
+            }
+        }
         if let Some(m) = &self.moe {
             if m.num_experts == 0 || m.experts_per_token == 0 || m.experts_per_token > m.num_experts || m.expert_intermediate_size == 0 {
                 bail!(
@@ -266,7 +321,8 @@ impl TransformerConfig {
     pub fn projection_shapes(&self) -> Vec<(usize, usize)> {
         let (h, q, kv) = (self.hidden_size, self.q_dim(), self.kv_dim());
         let (f, mlps) = self.moe.map_or((self.intermediate_size, 1), |m| (m.expert_intermediate_size, m.num_experts));
-        let mut shapes = vec![(q, h), (kv, h), (kv, h), (h, q)];
+        let q_out = if self.attn_output_gate { 2 * q } else { q };
+        let mut shapes = vec![(q_out, h), (kv, h), (kv, h), (h, q)];
         for _ in 0..mlps {
             shapes.extend([(f, h), (f, h), (h, f)]);
         }
@@ -322,7 +378,9 @@ impl TransformerConfig {
     /// If `dtype` is not a float type (see [`crate::models::KvCache::check_dtype`]).
     pub fn kv_cache_bytes(&self, batch: usize, seq: usize, dtype: DType) -> u64 {
         let element = dtype.float_size().expect("KV cache dtype is a float type");
-        (2 * self.num_layers * batch * seq * self.kv_dim() * element) as u64
+        let linear = (0..self.num_layers).filter(|&i| self.layer_attention(i) == LayerAttention::Linear).count();
+        let state = self.linear_attention.map_or(0, |l| l.state_len()) * crate::dtype::F32_BYTES;
+        (2 * (self.num_layers - linear) * batch * seq * self.kv_dim() * element + linear * batch * state) as u64
     }
 
     /// Bytes of packed inference weights: ternary projections in the compute

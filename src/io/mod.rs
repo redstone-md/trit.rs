@@ -114,7 +114,13 @@ impl ParamBuilder for SourceBuilder<'_> {
     fn tensor(&mut self, path: &str, shape: &[usize], init: Init) -> Result<Tensor> {
         match self.source.dense(path) {
             Some(t) => {
-                let t = t?;
+                let mut t = t?;
+                // Layouts that differ only in unit dimensions (e.g. a depthwise
+                // convolution stored as [c, 1, k] or [c, k, 1]) are reshaped.
+                let squeeze = |d: &[usize]| d.iter().copied().filter(|&x| x != 1).collect::<Vec<_>>();
+                if t.dims() != shape && squeeze(t.dims()) == squeeze(shape) {
+                    t = t.reshape(shape.to_vec());
+                }
                 if t.dims() != shape {
                     bail!(Shape, "'{path}': stored {} but model expects {shape:?}", t.shape());
                 }

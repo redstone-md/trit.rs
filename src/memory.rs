@@ -53,8 +53,10 @@ impl MemoryBudget {
     /// Longest KV cache (tokens) stored as `dtype` that fits next to `reserved`
     /// bytes. Panics like [`TransformerConfig::kv_cache_bytes`].
     pub fn max_context(&self, cfg: &TransformerConfig, batch: usize, reserved: u64, dtype: DType) -> usize {
-        let per_token = cfg.kv_cache_bytes(batch, 1, dtype).max(1);
-        (self.available.saturating_sub(reserved) / per_token) as usize
+        // Recurrent (linear-attention) state is a fixed cost, the rest grows per token.
+        let fixed = cfg.kv_cache_bytes(batch, 0, dtype);
+        let per_token = (cfg.kv_cache_bytes(batch, 1, dtype) - fixed).max(1);
+        (self.available.saturating_sub(reserved + fixed) / per_token) as usize
     }
 
     pub fn summary(&self) -> String {
