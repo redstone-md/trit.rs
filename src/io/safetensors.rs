@@ -7,6 +7,7 @@ use std::path::Path;
 use serde_json::{json, Map, Value};
 
 use crate::dtype::DType;
+use crate::quant::HalfMatrix;
 use crate::storage::{write_atomic, ByteStorage, MappedFile};
 use crate::tensor::Tensor;
 use crate::{Result, TritError};
@@ -103,6 +104,17 @@ impl SafeTensors {
     pub fn tensor(&self, name: &str) -> Result<Tensor> {
         let e = self.entry(name)?;
         Tensor::try_from_vec(e.dtype.decode_f32(&self.file.bytes()[self.range(e)])?, e.shape.clone())
+    }
+
+    /// A 2-D `f16`/`bf16` tensor as a zero-copy [`HalfMatrix`] (`None` for other types).
+    pub fn half(&self, name: &str) -> Option<Result<HalfMatrix>> {
+        let e = self.entries.get(name)?;
+        match (e.dtype, &e.shape[..]) {
+            (DType::F16 | DType::BF16, &[rows, cols]) => {
+                Some(HalfMatrix::from_storage(self.file.storage(self.range(e)), rows, cols, e.dtype))
+            }
+            _ => None,
+        }
     }
 
     /// Absolute byte range of an entry in the file.

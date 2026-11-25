@@ -18,12 +18,9 @@ use std::sync::OnceLock;
 
 use rayon::prelude::*;
 
-use super::gemm::transpose;
+use super::par::for_each_output;
 use super::vector::{axpy_with, dot_with};
 use crate::quant::{quantize_row_i8, PackedTernary, TernaryLayout, PLANAR_BLOCK, PLANAR_BLOCK_BYTES};
-
-/// Rows per rayon task.
-const MIN_ROWS_PER_TASK: usize = 8;
 
 /// Which implementation the integer dot product dispatches to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -143,33 +140,10 @@ unsafe fn dot_planar2_avx2(x: &[i8], row: &[u8]) -> i32 {
     hsum_epi32(acc)
 }
 
-/// Evaluate `f(state, j, out_column)` for every weight row `j` in parallel,
-/// writing a `[tokens, out]` result. `init` creates per-task scratch state.
-fn for_each_output<S>(
-    w: &PackedTernary,
-    tokens: usize,
-    y: &mut [f32],
-    init: impl Fn() -> S + Sync + Send,
-    f: impl Fn(&mut S, usize, &mut [f32]) + Sync + Send,
-) {
-    let out = w.rows();
-    assert_eq!(y.len(), tokens * out, "output buffer has wrong size");
-    let run = |yt: &mut [f32]| {
-        yt.par_chunks_mut(tokens).enumerate().with_min_len(MIN_ROWS_PER_TASK).for_each_init(&init, |state, (j, col)| f(state, j, col));
-    };
-    if tokens == 1 {
-        run(y);
-    } else {
-        let mut yt = vec![0.0; out * tokens];
-        run(&mut yt);
-        y.copy_from_slice(&transpose(&yt, out, tokens));
-    }
-}
-
 /// Like [`for_each_output`], handing `f` each weight row decoded to `i8`.
 fn for_each_row(w: &PackedTernary, tokens: usize, y: &mut [f32], f: impl Fn(&[i8], &mut [f32]) + Sync + Send) {
     for_each_output(
-        w,
+        w.rows(),
         tokens,
         y,
         || vec![0i8; w.cols()],
@@ -239,7 +213,7 @@ pub fn matmul_i8(x: &QuantizedRows, w: &PackedTernary, y: &mut [f32]) {
     let scale = w.scale();
     match w.layout() {
         TernaryLayout::Planar2 => for_each_output(
-            w,
+            w.rows(),
             x.tokens(),
             y,
             || (),
@@ -283,6 +257,7 @@ pub fn matmul_transposed_f32(dy: &[f32], tokens: usize, w: &PackedTernary, dx: &
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kernels::gemm::transpose;
     use crate::testing::{assert_close, naive_matmul, randn_vec};
 
     /// `x · Wᵀ` with the dequantised weights.
