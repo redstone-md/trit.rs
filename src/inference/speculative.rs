@@ -9,11 +9,13 @@
 //!   context's last n-gram (no model; code editing, quoting and structured
 //!   replies re-emit long spans of the prompt);
 //! * a draft model: a small model with the same tokenizer decoding ahead of
-//!   the target, greedily (or sampling, when the target samples freely).
+//!   the target, greedily (or sampling, when the target samples freely);
+//! * or instead the target's own multi-token prediction head
+//!   ([`MtpDrafter`]), which guesses from the target's hidden states.
 //!
-//! Lookup is tried first; the draft model guesses where it finds nothing
-//! (next to a draft model, lookup matches long n-grams only by default, see
-//! [`SpeculationConfig::DEFAULT_LOOKUP_NGRAM_WITH_DRAFT`]).
+//! Lookup is tried first; the draft model or head guesses where it finds
+//! nothing (next to a draft model, lookup matches long n-grams only by
+//! default, see [`SpeculationConfig::default_lookup_ngram`]).
 //!
 //! Verification ([`super::Generator`]) keeps the output distribution of
 //! plain decoding: at each guessed position the target's token is chosen as
@@ -29,9 +31,10 @@
 //! Rejected guesses are cut from the caches; recurrent (Gated DeltaNet)
 //! layers return exactly through [`crate::models::KvCache::speculate`].
 
+use super::mtp::MtpDrafter;
 use super::{Generator, Guide, PREFILL_CHUNK};
 use crate::inference::sampler::{Distribution, Sampler, SamplingConfig};
-use crate::models::Transformer;
+use crate::tensor::Tensor;
 use crate::tokenizer::Tokenizer;
 use crate::{bail, Result};
 
@@ -60,6 +63,17 @@ impl SpeculationConfig {
     /// draft model would in its place, a long one (a span of the prompt
     /// being rewritten) as well and for free.
     pub const DEFAULT_LOOKUP_NGRAM_WITH_DRAFT: usize = LOOKUP_MAX_NGRAM;
+
+    /// Default shortest n-gram of prompt lookup next to `drafter`. The
+    /// target's prediction head gains from short matches too (Bonsai-2.5-27B:
+    /// more guesses accepted with 2-grams than with 8-grams, on code edits
+    /// and on new code), so only a draft model raises it.
+    pub fn default_lookup_ngram(drafter: Option<&Drafter<'_>>) -> usize {
+        match drafter {
+            Some(Drafter::Model(_)) => Self::DEFAULT_LOOKUP_NGRAM_WITH_DRAFT,
+            _ => Self::DEFAULT_LOOKUP_NGRAM,
+        }
+    }
 }
 
 impl Default for SpeculationConfig {
@@ -87,7 +101,75 @@ pub fn check_same_vocabulary(target: &dyn Tokenizer, draft: &dyn Tokenizer) -> R
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Source {
     Lookup,
+    /// The [`Drafter`].
     Model,
+}
+
+/// Model guessing tokens for a [`Speculator`].
+pub enum Drafter<'m> {
+    /// A generator over a small model with the target's tokenizer (see
+    /// [`check_same_vocabulary`]) and room for the target's context, decoding ahead.
+    Model(Generator<'m>),
+    /// The target's multi-token prediction head.
+    Mtp(MtpDrafter<'m>),
+}
+
+impl Drafter<'_> {
+    fn cache_bytes(&self) -> usize {
+        match self {
+            Self::Model(d) => d.cache_bytes(),
+            Self::Mtp(m) => m.cache_bytes(),
+        }
+    }
+
+    fn reset(&mut self) {
+        match self {
+            Self::Model(d) => d.reset(),
+            Self::Mtp(m) => m.reset(),
+        }
+    }
+
+    /// Process the prompt `history` as far as it can ahead of guessing.
+    fn prefill(&mut self, history: &[u32], marker: Option<u32>) -> Result<()> {
+        match self {
+            // A draft model whose context is shorter than the target's
+            // guesses only while the context fits it.
+            Self::Model(d) if history.len() <= d.context_capacity() => {
+                let keep = d.resume_from(history);
+                d.feed_prompt(&history[keep..], marker).map(drop)
+            }
+            Self::Model(_) => Ok(()),
+            Self::Mtp(m) => m.prefill(history),
+        }
+    }
+
+    /// Logits for the token after `context` and how many of `n` guesses
+    /// fit, or `None` where this drafter cannot guess.
+    fn start(&mut self, context: &[u32], n: usize) -> Result<Option<(Vec<f32>, usize)>> {
+        match self {
+            Self::Model(d) => {
+                // The context and all guesses but the last go through the draft's cache.
+                let n = n.min((d.context_capacity() + 1).saturating_sub(context.len()));
+                if n == 0 {
+                    return Ok(None);
+                }
+                let keep = d.resume_from(context);
+                let logits = d.feed(&context[keep..])?;
+                // The guesses leave the draft's cache again where the target rejects them.
+                d.cache.speculate();
+                Ok(Some((logits, n)))
+            }
+            Self::Mtp(m) => Ok(m.start(context)?.map(|logits| (logits, n))),
+        }
+    }
+
+    /// Logits for the token after the guess `token`.
+    fn step(&mut self, token: u32) -> Result<Vec<f32>> {
+        match self {
+            Self::Model(d) => Ok(d.extend(&[token], 1)?.pop().expect("logits of the last position")),
+            Self::Mtp(m) => m.step(token),
+        }
+    }
 }
 
 /// Guessed tokens of one round.
@@ -121,9 +203,9 @@ impl DraftLength {
 /// Source of guesses of a [`Generator`] (see the module documentation).
 pub struct Speculator<'m> {
     cfg: SpeculationConfig,
-    /// Generator over the draft model, kept in step with the target's context.
-    draft: Option<Generator<'m>>,
-    /// Picks the draft model's guesses (see [`Speculator::prefill`]).
+    /// Kept in step with the target's context.
+    drafter: Option<Drafter<'m>>,
+    /// Picks the drafter's guesses (see [`Speculator::prefill`]).
     sampler: Sampler,
     lookup_len: DraftLength,
     model_len: DraftLength,
@@ -132,10 +214,8 @@ pub struct Speculator<'m> {
 }
 
 impl<'m> Speculator<'m> {
-    /// Guess with prompt lookup (if `cfg.lookup`) and with `draft`, a
-    /// generator over a draft model (whose tokenizer must be the target's,
-    /// see [`check_same_vocabulary`]) with room for the target's context.
-    pub fn new(cfg: SpeculationConfig, draft: Option<Generator<'m>>) -> Result<Self> {
+    /// Guess with prompt lookup (if `cfg.lookup`) and with `drafter`.
+    pub fn new(cfg: SpeculationConfig, drafter: Option<Drafter<'m>>) -> Result<Self> {
         if cfg.max_draft == 0 {
             bail!(Config, "speculative decoding needs at least one draft token per pass");
         }
@@ -146,59 +226,80 @@ impl<'m> Speculator<'m> {
         if cfg.lookup == Some(0) {
             bail!(Config, "prompt lookup needs n-grams of at least one token");
         }
-        if cfg.lookup.is_none() && draft.is_none() {
-            bail!(Config, "speculative decoding needs a draft model or prompt lookup");
+        if cfg.lookup.is_none() && drafter.is_none() {
+            bail!(Config, "speculative decoding needs a draft model, a prediction head or prompt lookup");
         }
         let len = DraftLength::new(cfg.max_draft);
-        Ok(Self { cfg, draft, sampler: Sampler::new(SamplingConfig::greedy()), lookup_len: len, model_len: len, pending: None })
+        Ok(Self { cfg, drafter, sampler: Sampler::new(SamplingConfig::greedy()), lookup_len: len, model_len: len, pending: None })
     }
 
     pub fn config(&self) -> &SpeculationConfig {
         &self.cfg
     }
 
-    pub fn draft_model(&self) -> Option<&Transformer> {
-        self.draft.as_ref().map(|d| d.model())
+    pub fn drafter(&self) -> Option<&Drafter<'m>> {
+        self.drafter.as_ref()
     }
 
     /// The generator over the draft model, if any.
     pub(super) fn draft(&self) -> Option<&Generator<'m>> {
-        self.draft.as_ref()
+        match &self.drafter {
+            Some(Drafter::Model(d)) => Some(d),
+            _ => None,
+        }
     }
 
     pub(super) fn draft_mut(&mut self) -> Option<&mut Generator<'m>> {
-        self.draft.as_mut()
+        match &mut self.drafter {
+            Some(Drafter::Model(d)) => Some(d),
+            _ => None,
+        }
     }
 
-    /// Bytes of the draft model's cache.
+    /// Bytes of the drafter's cache.
     pub fn cache_bytes(&self) -> usize {
-        self.draft.as_ref().map_or(0, |d| d.cache_bytes())
+        self.drafter.as_ref().map_or(0, Drafter::cache_bytes)
     }
 
     pub(super) fn reset(&mut self) {
-        if let Some(d) = &mut self.draft {
+        if let Some(d) = &mut self.drafter {
             d.reset();
         }
         self.pending = None;
     }
 
+    /// Take the target's final hidden states `hidden` (`[1, T, H]`) of the
+    /// last `T` tokens of `prefix` followed by `fed` (no-op unless guessing
+    /// with the target's prediction head).
+    pub(super) fn observe(&mut self, prefix: &[u32], fed: &[u32], hidden: &Tensor) -> Result<()> {
+        match &mut self.drafter {
+            Some(Drafter::Mtp(m)) => m.observe(prefix, fed, hidden),
+            _ => Ok(()),
+        }
+    }
+
+    /// The target's context is cut back to `len` tokens, after which its
+    /// hidden states may change although the tokens do not (no-op unless
+    /// guessing with the target's prediction head).
+    pub(super) fn forget_from(&mut self, len: usize) {
+        if let Some(Drafter::Mtp(m)) = &mut self.drafter {
+            m.forget_from(len);
+        }
+    }
+
     /// Start a generation over `history` (the prompt processed by the
-    /// target): the draft model processes what it has not seen, keeping a
-    /// checkpoint like the target's (`marker`, see
+    /// target): the drafter processes what it has not seen, a draft model
+    /// keeping a checkpoint like the target's (`marker`, see
     /// [`super::GenerationConfig::checkpoint_before`]). Unguided guesses are
     /// drawn with the target's `sampling` (greedy when it is greedy).
-    ///
-    /// A draft model whose context is shorter than the target's guesses
-    /// only while the context fits it.
     pub(super) fn prefill(&mut self, history: &[u32], marker: Option<u32>, sampling: &SamplingConfig) -> Result<()> {
         // A different stream than the target's, reproducible with its seed.
         self.sampler = Sampler::new(SamplingConfig { seed: sampling.seed.map(|s| s ^ 0x9e37_79b9_7f4a_7c15), ..sampling.clone() });
         self.pending = None;
-        if let Some(d) = self.draft.as_mut().filter(|d| history.len() <= d.context_capacity()) {
-            let keep = d.resume_from(history);
-            d.feed_prompt(&history[keep..], marker)?;
+        match &mut self.drafter {
+            Some(d) => d.prefill(history, marker),
+            None => Ok(()),
         }
-        Ok(())
     }
 
     /// Up to `n` guesses of the tokens after `context`. Under `guide`, only
@@ -226,14 +327,14 @@ impl<'m> Speculator<'m> {
             let take = admissible(found, guide, &is_stop);
             draft = Draft { tokens: found[..take].to_vec(), dists: None, source: Some(Source::Lookup) };
         }
-        if draft.tokens.is_empty() && self.draft.is_some() {
+        if draft.tokens.is_empty() {
             draft = self.decode_draft(context, n.min(self.model_len.current), guide, budget, &is_stop)?;
         }
         self.pending = draft.source.filter(|_| !draft.tokens.is_empty()).map(|s| (s, draft.tokens.len()));
         Ok(draft)
     }
 
-    /// Up to `n` guesses decoded by the draft model after `context`.
+    /// Up to `n` guesses of the drafter after `context`.
     fn decode_draft(
         &mut self,
         context: &[u32],
@@ -242,41 +343,36 @@ impl<'m> Speculator<'m> {
         budget: usize,
         is_stop: &impl Fn(u32) -> bool,
     ) -> Result<Draft> {
-        let d = self.draft.as_mut().expect("a draft model");
-        // The context and all guesses but the last go through the draft's cache.
-        let n = n.min((d.context_capacity() + 1).saturating_sub(context.len()));
-        if n == 0 {
-            return Ok(Draft::default());
-        }
-        let keep = d.resume_from(context);
-        let mut logits = d.feed(&context[keep..])?;
-        // The guesses leave the draft's cache again where the target rejects them.
-        d.cache.speculate();
+        let Some(d) = self.drafter.as_mut() else { return Ok(Draft::default()) };
+        let Some((mut logits, n)) = d.start(context, n)? else { return Ok(Draft::default()) };
         let mut fork = guide.and_then(|g| Some((g.constraint.fork()?, g.tokenizer)));
         let stochastic = fork.is_none() && self.sampler.config().temperature > 0.0;
         let mut greedy = Sampler::new(SamplingConfig { temperature: 0.0, ..self.sampler.config().clone() });
+        // The context at each guess, for the repetition penalty.
+        let mut seen = context.to_vec();
         let (mut tokens, mut dists) = (Vec::new(), Vec::new());
         for i in 0..n {
             let token = match &mut fork {
                 Some((constraint, tokenizer)) => {
                     let mut g = Guide { constraint: constraint.as_mut(), tokenizer: *tokenizer };
-                    match g.choose(&mut greedy, &logits, d.history(), budget.saturating_sub(i).max(1), is_stop) {
+                    match g.choose(&mut greedy, &logits, &seen, budget.saturating_sub(i).max(1), is_stop) {
                         Some(t) => t,
                         None => break,
                     }
                 }
                 None if stochastic => {
-                    let (t, q) = self.sampler.sample_draft(&logits, d.history());
+                    let (t, q) = self.sampler.sample_draft(&logits, &seen);
                     dists.push(q);
                     t
                 }
-                None => greedy.sample(&logits, d.history()),
+                None => greedy.sample(&logits, &seen),
             };
             tokens.push(token);
+            seen.push(token);
             if is_stop(token) || i + 1 == n {
                 break;
             }
-            logits = d.extend(&[token], 1)?.pop().expect("logits of the last position");
+            logits = d.step(token)?;
         }
         Ok(Draft { tokens, dists: stochastic.then_some(dists), source: Some(Source::Model) })
     }
@@ -325,13 +421,14 @@ mod tests {
     use crate::data::Tokens;
     use crate::dtype::DType;
     use crate::inference::{GenerationConfig, JsonMachine, Schema, StopReason};
-    use crate::models::{LayerAttention, LinearAttentionConfig, TransformerConfig};
+    use crate::models::{LayerAttention, LinearAttentionConfig, Transformer, TransformerConfig};
     use crate::tokenizer::CharTokenizer;
 
     const CONTEXT: usize = 96;
 
+    /// Every test model has a multi-token prediction head.
     fn attention_config(vocab: usize) -> TransformerConfig {
-        TransformerConfig::new(vocab, 16, 2, 2, 1, 128)
+        TransformerConfig { mtp_layers: 1, ..TransformerConfig::new(vocab, 16, 2, 2, 1, 128) }
     }
 
     /// Qwen3.5-like: Gated DeltaNet layers around a gated full-attention layer.
@@ -340,7 +437,7 @@ mod tests {
         c.head_dim = 8;
         c.layer_types = vec![LayerAttention::Linear, LayerAttention::Full, LayerAttention::Linear];
         c.linear_attention = Some(LinearAttentionConfig { key_heads: 2, value_heads: 4, key_dim: 8, value_dim: 6, conv_kernel: 4 });
-        (c.attn_output_gate, c.qk_norm) = (true, true);
+        (c.attn_output_gate, c.qk_norm, c.mtp_layers) = (true, true, 1);
         c
     }
 
@@ -353,12 +450,42 @@ mod tests {
         Generator::with_cache(m, CONTEXT, DType::F32).unwrap()
     }
 
-    /// Generator over `m` guessing with `draft` and/or prompt lookup.
-    fn speculative<'m>(m: &'m Transformer, draft: Option<&'m Transformer>, lookup: Option<usize>, adaptive: bool) -> Generator<'m> {
-        let mut g = plain(m);
-        let cfg = SpeculationConfig { max_draft: 4, lookup, adaptive };
-        g.set_speculator(Some(Speculator::new(cfg, draft.map(plain)).unwrap())).unwrap();
+    /// Model guessing for a test generator over `target`.
+    #[derive(Clone, Copy)]
+    enum Guesser<'m> {
+        Draft(&'m Transformer),
+        /// The target's prediction head.
+        Mtp,
+    }
+
+    impl<'m> Guesser<'m> {
+        fn drafter(self, target: &'m Transformer, context: usize) -> Drafter<'m> {
+            match self {
+                Self::Draft(m) => Drafter::Model(Generator::with_cache(m, context, DType::F32).unwrap()),
+                Self::Mtp => Drafter::Mtp(MtpDrafter::new(target, context, DType::F32).unwrap()),
+            }
+        }
+    }
+
+    /// Generator over `m` with a context of `context` guessing with `guesser` and/or prompt lookup.
+    fn speculative_with<'m>(m: &'m Transformer, context: usize, guesser: Option<Guesser<'m>>, spec: SpeculationConfig) -> Generator<'m> {
+        let mut g = Generator::with_cache(m, context, DType::F32).unwrap();
+        g.set_speculator(Some(Speculator::new(spec, guesser.map(|d| d.drafter(m, context))).unwrap())).unwrap();
         g
+    }
+
+    /// Generator over `m` guessing up to 4 tokens with `guesser` and/or prompt lookup.
+    fn speculative<'m>(m: &'m Transformer, guesser: Option<Guesser<'m>>, lookup: Option<usize>, adaptive: bool) -> Generator<'m> {
+        speculative_with(m, CONTEXT, guesser, SpeculationConfig { max_draft: 4, lookup, adaptive })
+    }
+
+    #[test]
+    fn only_a_draft_model_lengthens_lookup_ngrams() {
+        let (target, draft) = (model(attention_config(13), 1), model(attention_config(13), 2));
+        let ngram = |g: Option<Guesser>| SpeculationConfig::default_lookup_ngram(g.map(|g| g.drafter(&target, CONTEXT)).as_ref());
+        assert_eq!(ngram(Some(Guesser::Draft(&draft))), SpeculationConfig::DEFAULT_LOOKUP_NGRAM_WITH_DRAFT);
+        assert_eq!(ngram(Some(Guesser::Mtp)), SpeculationConfig::DEFAULT_LOOKUP_NGRAM);
+        assert_eq!(ngram(None), SpeculationConfig::DEFAULT_LOOKUP_NGRAM);
     }
 
     fn prompt(seed: u32, vocab: u32) -> Vec<u32> {
@@ -385,15 +512,17 @@ mod tests {
                     reference.generate(&first, &greedy(20), |_| true).unwrap(),
                     reference.generate(&second, &greedy(12), |_| true).unwrap(),
                 ];
-                for (name, draft, lookup) in [
-                    ("same draft", Some(&target), None),
-                    ("other draft", Some(&other), None),
+                for (name, guesser, lookup) in [
+                    ("same draft", Some(Guesser::Draft(&target)), None),
+                    ("other draft", Some(Guesser::Draft(&other)), None),
                     ("lookup", None, Some(1)),
-                    ("both", Some(&other), Some(2)),
+                    ("both", Some(Guesser::Draft(&other)), Some(2)),
+                    ("head", Some(Guesser::Mtp), None),
+                    ("head and lookup", Some(Guesser::Mtp), Some(2)),
                 ] {
                     for adaptive in [true, false] {
-                        let mut g = speculative(&target, draft, lookup, adaptive);
-                        // A second turn continues the context (and the draft's).
+                        let mut g = speculative(&target, guesser, lookup, adaptive);
+                        // A second turn continues the context (and the drafter's).
                         let got = [g.generate(&first, &greedy(20), |_| true).unwrap(), g.generate(&second, &greedy(12), |_| true).unwrap()];
                         for (got, want) in got.iter().zip(&expected) {
                             assert_eq!((&got.tokens, got.stop), (&want.tokens, want.stop), "{kind}, {name}, prompt {seed}");
@@ -417,27 +546,35 @@ mod tests {
         let target = model(hybrid_config(13), 3);
         let draft = model(hybrid_config(13), 4);
         let cfg = GenerationConfig { checkpoint_before: Some(12), ..greedy(8) };
-        let mut reference = plain(&target);
-        let mut g = speculative(&target, Some(&draft), Some(2), true);
-        // Server pattern: each request resends the conversation, partly cached.
-        let mut conversation = prompt(1, 12);
-        conversation.push(12);
-        for turn in 0..4 {
-            let n = reference.resume_from(&conversation);
-            let want = reference.generate(&conversation[n..], &cfg, |_| true).unwrap();
-            let m = g.resume_from(&conversation);
-            assert_eq!(m, n, "turn {turn}");
-            let got = g.generate(&conversation[m..], &cfg, |_| true).unwrap();
-            assert_eq!(got.tokens, want.tokens, "turn {turn}");
-            conversation.extend(&want.tokens);
-            conversation.extend([12, turn % 12, 12]);
+        for guesser in [Guesser::Draft(&draft), Guesser::Mtp] {
+            let mut reference = plain(&target);
+            let mut g = speculative(&target, Some(guesser), Some(2), true);
+            // Server pattern: each request resends the conversation, partly
+            // cached; the last one repeats the one before.
+            let mut conversation = prompt(1, 12);
+            conversation.push(12);
+            for turn in 0..5 {
+                let n = reference.resume_from(&conversation);
+                let want = reference.generate(&conversation[n..], &cfg, |_| true).unwrap();
+                let m = g.resume_from(&conversation);
+                assert_eq!(m, n, "turn {turn}");
+                let got = g.generate(&conversation[m..], &cfg, |_| true).unwrap();
+                assert_eq!(got.tokens, want.tokens, "turn {turn}");
+                if turn < 3 {
+                    conversation.extend(&want.tokens);
+                    conversation.extend([12, turn % 12, 12]);
+                }
+            }
         }
     }
 
     #[test]
     fn stops_inside_accepted_runs_cut_like_plain_decoding() {
-        for cfg in [attention_config as fn(usize) -> TransformerConfig, hybrid_config] {
+        let configs = [attention_config as fn(usize) -> TransformerConfig, hybrid_config];
+        for (cfg, head) in configs.into_iter().flat_map(|c| [(c, false), (c, true)]) {
             let target = model(cfg(11), 5);
+            // The target as its own draft model always guesses right.
+            let guesser = if head { Guesser::Mtp } else { Guesser::Draft(&target) };
             let p = prompt(2, 11);
             let free = plain(&target).generate(&p, &greedy(16), |_| true).unwrap().tokens;
             let check = |cfg: &GenerationConfig, context: usize, stop_after: Option<usize>| {
@@ -457,9 +594,8 @@ mod tests {
                 };
                 let mut reference = Generator::with_cache(&target, context, DType::F32).unwrap();
                 let want = run(&mut reference);
-                let mut g = Generator::with_cache(&target, context, DType::F32).unwrap();
                 let spec = SpeculationConfig { max_draft: 6, lookup: Some(1), adaptive: false };
-                g.set_speculator(Some(Speculator::new(spec, Some(plain(&target))).unwrap())).unwrap();
+                let mut g = speculative_with(&target, context, Some(guesser), spec);
                 assert_eq!(run(&mut g), want, "{cfg:?}, context {context}, stop after {stop_after:?}");
                 want.1
             };
@@ -492,8 +628,13 @@ mod tests {
                     (out.text, out.generation.tokens)
                 };
                 let want = run(&mut plain(&target));
-                for (draft, lookup) in [(Some(&draft), None), (None, Some(1)), (Some(&target), Some(3))] {
-                    let mut g = speculative(&target, draft, lookup, true);
+                for (guesser, lookup) in [
+                    (Some(Guesser::Draft(&draft)), None),
+                    (None, Some(1)),
+                    (Some(Guesser::Draft(&target)), Some(3)),
+                    (Some(Guesser::Mtp), None),
+                ] {
+                    let mut g = speculative(&target, guesser, lookup, true);
                     assert_eq!(run(&mut g), want, "prompt {seed}");
                 }
             }
@@ -540,13 +681,10 @@ mod tests {
             .map(|t2| (0..6u32).map(|t1| first.prob(t1) as f64 * next(&[&prompt[..], &[t1]].concat()).prob(t2) as f64).sum())
             .collect();
         let runs = 3000;
-        for (name, lookup, with_draft) in [("draft model", None, true), ("lookup", Some(1), false)] {
-            let make = || {
-                let mut g = Generator::with_cache(target, 16, DType::F32).unwrap();
-                let spec = SpeculationConfig { max_draft: 1, lookup, adaptive: false };
-                g.set_speculator(Some(Speculator::new(spec, with_draft.then(|| plain(draft))).unwrap())).unwrap();
-                g
-            };
+        for (name, lookup, guesser) in
+            [("draft model", None, Some(Guesser::Draft(draft))), ("lookup", Some(1), None), ("head", None, Some(Guesser::Mtp))]
+        {
+            let make = || speculative_with(target, 16, guesser, SpeculationConfig { max_draft: 1, lookup, adaptive: false });
             let (freq, acceptance) = second_token_frequencies(make, &prompt, &sampling, runs);
             let distance: f64 = freq.iter().zip(&exact).map(|(f, e)| (f - e).abs()).sum::<f64>() / 2.0;
             assert!(distance < 0.04, "{name}: total variation {distance}: {freq:?} vs {exact:?}");
@@ -561,7 +699,7 @@ mod tests {
         let target = model(cfg, 11);
         let make = |max_draft| {
             let spec = SpeculationConfig { max_draft, lookup: None, adaptive: true };
-            Speculator::new(spec, Some(Generator::with_cache(&target, 1024, DType::F32).unwrap()))
+            Speculator::new(spec, Some(Guesser::Draft(&target).drafter(&target, 1024)))
         };
         assert!(make(PREFILL_CHUNK).is_err());
         let p = prompt(1, 13);
@@ -584,9 +722,8 @@ mod tests {
             let p = prompt(2, 13);
             let want = plain(&target).generate(&p, &greedy(60), |_| true).unwrap();
             for lookup in [None, Some(2)] {
-                let mut g = plain(&target);
                 let spec = SpeculationConfig { max_draft: 4, lookup, adaptive: true };
-                g.set_speculator(Some(Speculator::new(spec, Some(plain(&draft))).unwrap())).unwrap();
+                let mut g = speculative_with(&target, CONTEXT, Some(Guesser::Draft(&draft)), spec);
                 let got = g.generate(&p, &greedy(60), |_| true).unwrap();
                 assert_eq!(got.tokens, want.tokens, "{lookup:?}");
                 assert!(got.stats.draft_tokens > 0);

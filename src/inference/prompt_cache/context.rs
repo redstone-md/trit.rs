@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use crate::inference::multimodal::reusable_prefix;
+use crate::inference::multimodal::{reusable_prefix, shared_prefix};
 use crate::inference::{Generator, ImageSpan};
 use crate::models::CacheState;
 use crate::Result;
@@ -82,8 +82,13 @@ impl Generator<'_> {
     /// another shape or is too long for this one.
     pub fn load_context(&mut self, saved: &SavedContext, ids: &[u32], images: &[ImageSpan]) -> Result<usize> {
         let keep = self.cache.restore(&saved.cache, saved.reusable(ids, images))?;
+        // The prediction head is not saved: it keeps the pairs of the part
+        // shared with the context replaced and lacks those of the rest (the
+        // model does not run them again), which costs guesses, not output.
+        let images_kept: Vec<ImageSpan> = saved.images.iter().filter(|s| s.end() <= keep).cloned().collect();
+        self.forget_from(shared_prefix(&self.history, self.vision.history(), &saved.tokens[..keep], &images_kept));
         self.history = saved.tokens[..keep].to_vec();
-        self.vision.set_history(saved.images.iter().filter(|s| s.end() <= keep).cloned().collect());
+        self.vision.set_history(images_kept);
         self.last_logits = None;
         if let (Some(d), Some(saved)) = (self.speculator.as_mut().and_then(|s| s.draft_mut()), &saved.draft) {
             // The draft model reads no images. Should its part not fit, it

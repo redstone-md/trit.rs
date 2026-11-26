@@ -7,6 +7,8 @@
 
 pub mod checkpoint;
 pub mod hf;
+mod mlx;
+pub mod mtp;
 pub mod safetensors;
 pub mod trit_file;
 
@@ -15,6 +17,7 @@ use std::sync::Arc;
 
 pub use checkpoint::Checkpoint;
 pub use hf::HfModel;
+pub use mtp::MtpSidecar;
 pub use trit_file::{export_trit, ExportOptions, ExportSummary, TritFile, BLOCK_SCALES_SUFFIX, MIN_VERSION, VERSION};
 
 use crate::models::{Transformer, TransformerConfig};
@@ -237,7 +240,7 @@ pub struct LoadOptions {
     /// For HuggingFace sources: keep latent weights instead of packing.
     pub latent: bool,
     /// Leave out the vision tower of a vision-language model (it is never
-    /// loaded for training).
+    /// loaded for training, nor is a multi-token prediction head).
     pub no_vision: bool,
 }
 
@@ -260,6 +263,9 @@ pub fn load_model(path: impl AsRef<Path>, opts: &LoadOptions) -> Result<LoadedMo
         }
         if opts.no_vision || opts.trainable {
             cfg.vision = None;
+        }
+        if opts.trainable {
+            cfg.mtp_layers = 0;
         }
         cfg
     };

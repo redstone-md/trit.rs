@@ -33,6 +33,10 @@ fn is_one(x: &f32) -> bool {
     *x == 1.0
 }
 
+fn is_zero(x: &usize) -> bool {
+    *x == 0
+}
+
 fn default_quantize_activations() -> bool {
     TransformerConfig::DEFAULTS.quantize_activations
 }
@@ -194,6 +198,10 @@ pub struct TransformerConfig {
     /// Vision tower turning images into input embeddings (vision-language models).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vision: Option<VisionConfig>,
+    /// Decoder layers of the multi-token prediction head (Qwen3.5 `mtp.*`;
+    /// 0: none), see [`crate::models::MtpHead`].
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub mtp_layers: usize,
 }
 
 /// SwiGLU hidden size rounded up to a multiple of 64 (≈ 8/3 · hidden).
@@ -234,6 +242,7 @@ impl TransformerConfig {
         lora: None,
         mrope: None,
         vision: None,
+        mtp_layers: 0,
     };
 
     /// Standard layout derived from width, depth and head counts.
@@ -386,12 +395,40 @@ impl TransformerConfig {
         }
     }
 
-    /// Total parameter count (excluding LoRA adapters), vision tower included.
+    /// Total parameter count (excluding LoRA adapters), vision tower and
+    /// multi-token prediction head included.
     pub fn num_params(&self) -> usize {
         let emb = self.vocab_size * self.hidden_size;
         let head = if self.tie_embeddings { 0 } else { emb };
         let vision = self.vision.as_ref().map_or(0, VisionConfig::num_params);
-        emb + head + self.num_layers * self.block_params() + self.hidden_size + vision
+        emb + head + self.num_layers * self.block_params() + self.hidden_size + vision + self.mtp_params()
+    }
+
+    /// The layers of the multi-token prediction head as a model of their
+    /// own: full attention everywhere and dense weights (see [`crate::models::MtpHead`]).
+    pub fn mtp_config(&self) -> Self {
+        Self {
+            num_layers: self.mtp_layers,
+            layer_types: Vec::new(),
+            linear_attention: None,
+            projection: ProjectionKind::Dense,
+            hadamard_block: None,
+            lora: None,
+            vision: None,
+            mtp_layers: 0,
+            ..self.clone()
+        }
+    }
+
+    /// Parameters of the multi-token prediction head: input projection,
+    /// three norms and its layers.
+    fn mtp_params(&self) -> usize {
+        let h = self.hidden_size;
+        if self.mtp_layers == 0 {
+            0
+        } else {
+            2 * h * h + 3 * h + self.mtp_layers * self.block_params()
+        }
     }
 
     /// Activation quantisation of ternary projections.

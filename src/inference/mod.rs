@@ -3,6 +3,7 @@
 mod chat;
 pub mod grammar;
 pub mod json;
+mod mtp;
 mod multimodal;
 pub mod prompt_cache;
 mod sampler;
@@ -15,10 +16,11 @@ use std::time::Instant;
 
 pub use chat::{ChatMessage, ChatTemplate, ReasoningSplitter, ReplyParts, Role, Thinking, ToolCall};
 pub use grammar::{Constraint, JsonMachine, Schema};
+pub use mtp::MtpDrafter;
 pub use multimodal::{no_vision, rope_positions, ImageSpan, MultimodalPrompt, IMAGE_PLACEHOLDER};
 pub use prompt_cache::{CacheHit, DiskConfig, PromptCache, PromptCacheConfig, SavedContext};
 pub use sampler::{argmax, Distribution, Sampler, SamplingConfig};
-pub use speculative::{check_same_vocabulary, SpeculationConfig, Speculator};
+pub use speculative::{check_same_vocabulary, Drafter, SpeculationConfig, Speculator};
 
 use speculative::Draft;
 
@@ -28,7 +30,7 @@ use crate::memory::MemoryBudget;
 use crate::models::{KvCache, Transformer};
 use crate::nn::Module;
 use crate::stats::per_second;
-use crate::tensor::NoGradGuard;
+use crate::tensor::{NoGradGuard, Tensor};
 use crate::tokenizer::{StopText, Tokenizer};
 use crate::{bail, Result, TritError};
 
@@ -103,6 +105,8 @@ pub struct GenerationStats {
     pub draft_tokens: usize,
     /// Guessed tokens the model agreed with.
     pub accepted_tokens: usize,
+    /// Part of `decode_secs` spent guessing.
+    pub draft_secs: f64,
 }
 
 impl GenerationStats {
@@ -188,18 +192,25 @@ impl<'m> Generator<'m> {
         Ok(Self { model, cache, history: Vec::new(), last_logits: None, vision: Default::default(), speculator: None })
     }
 
-    pub fn model(&self) -> &Transformer {
+    pub fn model(&self) -> &'m Transformer {
         self.model
     }
 
     /// Decode speculatively with `speculator` (`None`: plain decoding). Its
-    /// draft model must have the vocabulary size of this model.
+    /// draft model must have the vocabulary size of this model, a
+    /// prediction head must be this model's.
     pub fn set_speculator(&mut self, speculator: Option<Speculator<'m>>) -> Result<()> {
-        if let Some(draft) = speculator.as_ref().and_then(Speculator::draft_model) {
-            let (v, d) = (self.model.config().vocab_size, draft.config().vocab_size);
-            if v != d {
-                bail!(Config, "the draft model's vocabulary has {d} entries, the model's {v}");
+        match speculator.as_ref().and_then(Speculator::drafter) {
+            Some(Drafter::Model(draft)) => {
+                let (v, d) = (self.model.config().vocab_size, draft.model().config().vocab_size);
+                if v != d {
+                    bail!(Config, "the draft model's vocabulary has {d} entries, the model's {v}");
+                }
             }
+            Some(Drafter::Mtp(head)) if !std::ptr::eq(head.model(), self.model) => {
+                bail!(Config, "the prediction head guesses for another model")
+            }
+            _ => {}
         }
         self.speculator = speculator.map(Box::new);
         Ok(())
@@ -247,6 +258,14 @@ impl<'m> Generator<'m> {
         self.resume_with_images(prompt, &[])
     }
 
+    /// Tell the speculator the model's hidden states from position `len` on
+    /// may change (see [`Speculator::forget_from`]).
+    fn forget_from(&mut self, len: usize) {
+        if let Some(s) = &mut self.speculator {
+            s.forget_from(len);
+        }
+    }
+
     /// Truncate to `keep` tokens, a length the cache can return to.
     fn keep_prefix(&mut self, keep: usize) {
         let kept = self.cache.truncate(keep);
@@ -291,13 +310,23 @@ impl<'m> Generator<'m> {
             return self.feed_multimodal(tokens);
         }
         let _no_grad = NoGradGuard::new();
-        let mut chunks = tokens.chunks(PREFILL_CHUNK);
-        let last = chunks.next_back().expect("tokens to run");
-        for chunk in chunks {
-            self.model.forward_hidden(&Tokens::single(chunk), Some(&mut self.cache));
+        let mut hidden = None;
+        for (c, chunk) in tokens.chunks(PREFILL_CHUNK).enumerate() {
+            let h = self.model.forward_hidden(&Tokens::single(chunk), Some(&mut self.cache));
+            self.observe(&tokens[..c * PREFILL_CHUNK + chunk.len()], &h)?;
+            hidden = Some(h);
         }
-        let logits = self.model.forward_last(&Tokens::single(last), Some(&mut self.cache), positions).to_vec();
+        let logits = self.model.last_logits(&hidden.expect("tokens to run"), positions).to_vec();
         Ok(logits.chunks(self.model.config().vocab_size).map(<[f32]>::to_vec).collect())
+    }
+
+    /// Hand the final hidden states `hidden` of the last tokens of `fed`
+    /// (tokens being fed after the history) to the speculator.
+    fn observe(&mut self, fed: &[u32], hidden: &Tensor) -> Result<()> {
+        match &mut self.speculator {
+            Some(s) => s.observe(&self.history, fed, hidden),
+            None => Ok(()),
+        }
     }
 
     /// Feed `prompt` and checkpoint the cache at message boundaries (see
@@ -509,7 +538,9 @@ impl<'m> Generator<'m> {
             Some(s) if max_guesses > 0 => {
                 let mut context = self.history.clone();
                 context.push(token);
+                let t0 = Instant::now();
                 let mut draft = s.propose(&context, max_guesses, accepted, guide, max_guesses, &is_stop)?;
+                stats.draft_secs += t0.elapsed().as_secs_f64();
                 // Guesses must be tokens of this model.
                 let vocab = self.model.config().vocab_size as u32;
                 draft.tokens.truncate(draft.tokens.iter().position(|&t| t >= vocab).unwrap_or(draft.tokens.len()));

@@ -426,3 +426,107 @@ fn generator_streams_from_exported_model() {
     assert_eq!(seen, 10);
     assert!(out.stats.decode_tokens_per_sec() > 0.0);
 }
+
+/// Write a safetensors file of `(name, dtype, shape, bytes)` entries (any dtype, e.g. MLX's `U32` codes).
+fn write_safetensors(path: &std::path::Path, entries: &[(String, &str, Vec<usize>, Vec<u8>)], metadata: serde_json::Value) {
+    let mut header = serde_json::Map::from_iter([("__metadata__".to_string(), metadata)]);
+    let mut offset = 0;
+    for (name, dtype, shape, bytes) in entries {
+        header.insert(name.clone(), serde_json::json!({ "dtype": dtype, "shape": shape, "data_offsets": [offset, offset + bytes.len()] }));
+        offset += bytes.len();
+    }
+    let header = serde_json::to_vec(&header).unwrap();
+    let mut out = (header.len() as u64).to_le_bytes().to_vec();
+    out.extend(header);
+    entries.iter().for_each(|e| out.extend(&e.3));
+    std::fs::write(path, out).unwrap();
+}
+
+/// The matrix `w` (`[rows, cols]`) snapped to MLX's affine 4-bit grid of
+/// 32-column groups, as `(u32 codes, f16 scales, f16 biases)` safetensors bytes.
+fn mlx_4bit(w: &Tensor) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    use trit::dtype::Half;
+    let f16 = |x: f32| Half::F16.decode(Half::F16.encode(x));
+    let (mut codes, mut scales, mut biases) = (vec![0u32; w.numel() / 8], Vec::new(), Vec::new());
+    for (g, group) in w.data_mut().chunks_mut(32).enumerate() {
+        let (lo, hi) = group.iter().fold((f32::MAX, f32::MIN), |(lo, hi), &x| (lo.min(x), hi.max(x)));
+        let (scale, bias) = (f16((hi - lo) / 15.0), f16(lo));
+        for (j, x) in group.iter_mut().enumerate() {
+            let q = ((*x - bias) / scale).round().clamp(0.0, 15.0);
+            *x = q * scale + bias;
+            codes[(32 * g + j) / 8] |= (q as u32) << (4 * (j % 8));
+        }
+        scales.extend(Half::F16.encode(scale).to_le_bytes());
+        biases.extend(Half::F16.encode(bias).to_le_bytes());
+    }
+    (codes.iter().flat_map(|c| c.to_le_bytes()).collect(), scales, biases)
+}
+
+/// A multi-token prediction head distributed as an MLX sidecar (llama.cpp
+/// names, affine 4-bit matrices, as Ternary-Bonsai-2.5-27B's) is attached
+/// to a model, stored as q8 in `.trit` files and read back unchanged.
+#[test]
+fn mtp_sidecar_import_and_export() {
+    use trit::io::{MtpSidecar, SourceBuilder};
+    let dir = TempDir::new("mtp");
+    // MLX groups of 32 columns.
+    let cfg = TransformerConfig { intermediate_size: 64, ..tiny_config(40) };
+    manual_seed(51);
+    let source = Transformer::new(TransformerConfig { mtp_layers: 1, ..cfg.clone() }).unwrap();
+    // The same weights without the head (built last).
+    manual_seed(51);
+    let base = Transformer::new(cfg).unwrap();
+    let stems = [
+        ("fc", "nextn.eh_proj"),
+        ("pre_fc_norm_embedding", "nextn.enorm"),
+        ("pre_fc_norm_hidden", "nextn.hnorm"),
+        ("norm", "nextn.shared_head_norm"),
+        ("layers.0.input_layernorm", "attn_norm"),
+        ("layers.0.post_attention_layernorm", "post_attention_norm"),
+        ("layers.0.self_attn.q_proj", "attn_q"),
+        ("layers.0.self_attn.k_proj", "attn_k"),
+        ("layers.0.self_attn.v_proj", "attn_v"),
+        ("layers.0.self_attn.o_proj", "attn_output"),
+        ("layers.0.mlp.gate_proj", "ffn_gate"),
+        ("layers.0.mlp.up_proj", "ffn_up"),
+        ("layers.0.mlp.down_proj", "ffn_down"),
+    ];
+    let weights = source.state_dict();
+    let mut entries = Vec::new();
+    for (name, stem) in stems {
+        let w = &weights[&format!("mtp.{name}.weight")];
+        let shape = w.dims().to_vec();
+        if shape.len() == 2 {
+            let (codes, scales, biases) = mlx_4bit(w);
+            let groups = vec![shape[0], shape[1] / 32];
+            entries.push((format!("{stem}.weight"), "U32", vec![shape[0], shape[1] / 8], codes));
+            entries.push((format!("{stem}.scales"), "F16", groups.clone(), scales));
+            entries.push((format!("{stem}.biases"), "F16", groups, biases));
+        } else {
+            entries.push((format!("{stem}.weight"), "F32", shape, DType::F32.encode_f32(&w.data()).unwrap()));
+        }
+    }
+    let sidecar = dir.file("head.safetensors");
+    write_safetensors(&sidecar, &entries, serde_json::json!({ "format": "mlx", "bits": "4", "group_size": "32" }));
+
+    let head = MtpSidecar::open(&sidecar).unwrap();
+    let attached = base.with_mtp(MtpSidecar::LAYERS, &mut SourceBuilder::new(&head)).unwrap();
+    let probe = |m: &Transformer| {
+        no_grad(|| {
+            let hidden = m.forward_hidden(&Tokens::single(&PROBE), None);
+            m.forward_mtp(&PROBE[1..], &hidden.narrow(1, 0, PROBE.len() - 1), 0, &mut m.new_mtp_cache(16, DType::F32).unwrap())
+        })
+    };
+    // 4-bit weights are exact; their 8-bit copies nearly so.
+    assert!(probe(&attached).allclose(&probe(&source), 2e-2, 2e-2));
+
+    let path = dir.file("mtp.trit");
+    export_trit(&path, &attached, None, &lossless()).unwrap();
+    let file = TritFile::open(&path).unwrap();
+    assert_eq!(file.config().mtp_layers, 1);
+    assert_eq!(file.tensors()["mtp.fc.weight"].dtype, DType::Q8);
+    // (The latent ternary layers of the model itself are packed now.)
+    assert!(probe(&file.to_model().unwrap()).allclose(&probe(&attached), 1e-3, 1e-3));
+
+    assert!(MtpSidecar::open(&path).is_err(), "a .trit file is no sidecar");
+}

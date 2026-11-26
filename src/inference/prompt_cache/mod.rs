@@ -315,11 +315,11 @@ mod tests {
 
     #[test]
     fn draft_models_resume_their_own_context_too() {
-        use crate::inference::{SpeculationConfig, Speculator};
+        use crate::inference::{Drafter, SpeculationConfig, Speculator};
         let (m, d) = (model(7), model(8));
         let mut g = Generator::with_cache(&m, CONTEXT, DType::F32).unwrap();
         let draft = Generator::with_cache(&d, CONTEXT, DType::F32).unwrap();
-        g.set_speculator(Some(Speculator::new(SpeculationConfig::default(), Some(draft)).unwrap())).unwrap();
+        g.set_speculator(Some(Speculator::new(SpeculationConfig::default(), Some(Drafter::Model(draft))).unwrap())).unwrap();
         let mut cache = PromptCache::new(memory(2), &g).unwrap();
         let (a, b) = (conversation(1, &[&[5, 6, 7]]), conversation(2, &[&[8, 9]]));
         request(&mut cache, &mut g, &a);

@@ -7,6 +7,7 @@ use super::config::{LayerAttention, TransformerConfig};
 use super::deltanet::GatedDeltaNet;
 use super::kv_cache::{KvCache, LayerCache, LayerState};
 use super::moe::MoeMlp;
+use super::mtp::MtpHead;
 use super::vision::{names::VISUAL, VisionModel};
 use crate::data::{Batch, Tokens};
 use crate::dtype::DType;
@@ -21,7 +22,7 @@ use crate::nn::{
 use crate::tensor::Tensor;
 use crate::Result;
 
-const INIT_STD: f32 = 0.02;
+pub(super) const INIT_STD: f32 = 0.02;
 
 /// Attribute names of the architecture. They are used both to build parameter
 /// paths and to report children, and match HuggingFace Llama checkpoints.
@@ -45,6 +46,11 @@ pub mod names {
     pub const LAYERS: &str = "layers";
     pub const NORM: &str = "norm";
     pub const LM_HEAD: &str = "lm_head";
+    /// Multi-token prediction head and its parts.
+    pub const MTP: &str = "mtp";
+    pub const FC: &str = "fc";
+    pub const PRE_FC_NORM_EMBEDDING: &str = "pre_fc_norm_embedding";
+    pub const PRE_FC_NORM_HIDDEN: &str = "pre_fc_norm_hidden";
 }
 
 use names::*;
@@ -87,7 +93,7 @@ impl LayerFactory<'_> {
         self.projection(path, inp, out, self.cfg.projection, std)
     }
 
-    fn norm(&mut self, path: &str) -> Result<RMSNorm> {
+    pub(super) fn norm(&mut self, path: &str) -> Result<RMSNorm> {
         self.norm_of(path, self.cfg.hidden_size)
     }
 
@@ -299,7 +305,7 @@ pub struct Block {
 }
 
 impl Block {
-    fn build(f: &mut LayerFactory<'_>, path: &str, layer: usize) -> Result<Self> {
+    pub(super) fn build(f: &mut LayerFactory<'_>, path: &str, layer: usize) -> Result<Self> {
         let mlp_path = join_path(path, MLP);
         Ok(Self {
             input_layernorm: f.norm(&join_path(path, INPUT_LAYERNORM))?,
@@ -346,6 +352,24 @@ impl Module for Block {
     }
 }
 
+/// Run `x` through `layers` (and their caches), recording the new positions in `cache`.
+pub(super) fn forward_blocks(
+    layers: &ModuleList<Block>,
+    mut x: Tensor,
+    rope: &RotaryEmbedding,
+    positions: &Positions<'_>,
+    mut cache: Option<&mut KvCache>,
+) -> Tensor {
+    let seq = x.size(1);
+    for (i, layer) in layers.iter().enumerate() {
+        x = layer.forward(&x, rope, positions, cache.as_deref_mut().map(|c| c.layer_mut(i)));
+    }
+    if let Some(c) = cache {
+        c.advance(seq);
+    }
+    x
+}
+
 /// Complete language model.
 pub struct Transformer {
     config: TransformerConfig,
@@ -356,6 +380,8 @@ pub struct Transformer {
     rope: RotaryEmbedding,
     /// Vision tower of a vision-language model (`visual.*`).
     visual: Option<VisionModel>,
+    /// Multi-token prediction head (`mtp.*`).
+    mtp: Option<MtpHead>,
 }
 
 impl Transformer {
@@ -378,6 +404,7 @@ impl Transformer {
         let rope = RotaryEmbedding::with_scaling(config.rotary_dim(), config.max_seq_len, config.rope_theta, config.rope_scaling.as_ref())
             .with_mrope(config.mrope.as_ref());
         let visual = config.vision.clone().map(|v| VisionModel::build(v, &mut *f.builder, VISUAL)).transpose()?;
+        let mtp = (config.mtp_layers > 0).then(|| MtpHead::build(&config, &mut *f.builder, MTP)).transpose()?;
         Ok(Self {
             embed_tokens: Embedding::from_matrix(embed).with_act_quant(config.act_quant()).with_rotation(embed_rotation),
             layers: ModuleList(layers),
@@ -385,8 +412,18 @@ impl Transformer {
             lm_head,
             rope,
             visual,
+            mtp,
             config,
         })
+    }
+
+    /// Attach a multi-token prediction head of `layers` decoder layers taken
+    /// from `builder` (e.g. one distributed separately from the model).
+    pub fn with_mtp(mut self, layers: usize, builder: &mut dyn ParamBuilder) -> Result<Self> {
+        self.config.mtp_layers = layers;
+        self.config.validate()?;
+        self.mtp = Some(MtpHead::build(&self.config, builder, MTP)?);
+        Ok(self)
     }
 
     pub fn config(&self) -> &TransformerConfig {
@@ -418,15 +455,8 @@ impl Transformer {
     /// Final hidden states for input embeddings `x: [B, T, H]` (e.g. token
     /// embeddings with image features in place of image tokens) at rotary
     /// `positions`.
-    pub fn forward_embedded(&self, mut x: Tensor, positions: &Positions<'_>, mut cache: Option<&mut KvCache>) -> Tensor {
-        let seq = x.size(1);
-        for (i, layer) in self.layers.iter().enumerate() {
-            x = layer.forward(&x, &self.rope, positions, cache.as_deref_mut().map(|c| c.layer_mut(i)));
-        }
-        if let Some(c) = cache {
-            c.advance(seq);
-        }
-        self.norm.forward(&x)
+    pub fn forward_embedded(&self, x: Tensor, positions: &Positions<'_>, cache: Option<&mut KvCache>) -> Tensor {
+        self.norm.forward(&forward_blocks(&self.layers, x, &self.rope, positions, cache))
     }
 
     /// Project hidden states to vocabulary logits.
@@ -442,13 +472,37 @@ impl Transformer {
         self.logits(&self.forward_hidden(tokens, cache))
     }
 
-    /// Logits `[B, n, V]` of the last `n` positions only (the vocabulary
-    /// head, the largest single matrix, runs for no other position).
-    pub fn forward_last(&self, tokens: &Tokens, cache: Option<&mut KvCache>, n: usize) -> Tensor {
-        let hidden = self.forward_hidden(tokens, cache);
+    /// Logits `[B, n, V]` of the last `n` positions of final hidden states
+    /// `[B, T, H]` only (the vocabulary head, the largest single matrix,
+    /// runs for no other position).
+    pub fn last_logits(&self, hidden: &Tensor, n: usize) -> Tensor {
         let t = hidden.size(1);
         assert!(n <= t, "logits of {n} positions requested from {t}");
         self.logits(&hidden.narrow(1, t - n, n))
+    }
+
+    /// The multi-token prediction head, if the model has one.
+    pub fn mtp(&self) -> Option<&MtpHead> {
+        self.mtp.as_ref()
+    }
+
+    /// Output hidden states `[1, T, H]` of the multi-token prediction head
+    /// for final hidden states `hidden` (`[1, T, H]`, of consecutive
+    /// positions from `start`) paired with the `tokens` that follow them:
+    /// the [`Transformer::logits`] of a row predict the token after its
+    /// pair's. `cache` comes from [`Transformer::new_mtp_cache`].
+    ///
+    /// # Panics
+    /// Without a head.
+    pub fn forward_mtp(&self, tokens: &[u32], hidden: &Tensor, start: usize, cache: &mut KvCache) -> Tensor {
+        let head = self.mtp.as_ref().expect("a multi-token prediction head");
+        head.forward(&self.embed(&Tokens::single(tokens)), hidden, &self.rope, &Positions::From(start), Some(cache))
+    }
+
+    /// Empty cache of the multi-token prediction head's layers for up to
+    /// `capacity` pairs, stored as `dtype`.
+    pub fn new_mtp_cache(&self, capacity: usize, dtype: DType) -> Result<KvCache> {
+        KvCache::new(&self.config.mtp_config(), 1, capacity, dtype)
     }
 
     /// Mean next-token cross-entropy of a batch.
@@ -504,6 +558,9 @@ impl Module for Transformer {
         }
         if let Some(visual) = &self.visual {
             c.push((VISUAL.into(), visual));
+        }
+        if let Some(mtp) = &self.mtp {
+            c.push((MTP.into(), mtp));
         }
         c
     }

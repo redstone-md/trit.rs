@@ -9,7 +9,9 @@ use serde_json::{json, Value};
 
 use trit::dtype::DType;
 use trit::inference::server::{Server, ServerConfig};
-use trit::inference::{ChatTemplate, DiskConfig, Generator, PromptCacheConfig, SpeculationConfig, Speculator, Thinking};
+use trit::inference::{
+    ChatTemplate, DiskConfig, Drafter, Generator, MtpDrafter, PromptCacheConfig, SpeculationConfig, Speculator, Thinking,
+};
 use trit::prelude::*;
 
 const ALPHABET: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ .,:!?\n";
@@ -23,24 +25,38 @@ fn tokenizer() -> CharTokenizer {
     CharTokenizer::from_text(ALPHABET)
 }
 
+/// How a test server guesses tokens.
+#[derive(Clone, Copy, PartialEq)]
+enum Guesses {
+    None,
+    /// Prompt lookup and another random model.
+    Draft,
+    /// Prompt lookup and the model's prediction head.
+    Head,
+}
+
 /// Start a server for a tiny random model on an ephemeral port in a background
-/// thread; with `speculate`, decoding guesses with prompt lookup and another
-/// random model.
-fn serve(alphabet: String, template: ChatTemplate, context: usize, speculate: bool) -> SocketAddr {
+/// thread, decoding speculatively with `guesses`.
+fn serve(alphabet: String, template: ChatTemplate, context: usize, guesses: Guesses) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     std::thread::spawn(move || {
         let tok = CharTokenizer::from_text(&alphabet);
         let random_model = |seed| {
             manual_seed(seed);
-            Transformer::new(TransformerConfig::new(tok.vocab_size(), 32, 2, 4, 2, context.max(256))).unwrap()
+            let cfg = TransformerConfig { mtp_layers: 1, ..TransformerConfig::new(tok.vocab_size(), 32, 2, 4, 2, context.max(256)) };
+            Transformer::new(cfg).unwrap()
         };
         let (model, draft) = (random_model(11), random_model(12));
         let mut generator = Generator::with_cache(&model, context, DType::F32).unwrap();
-        if speculate {
-            let draft = Generator::with_cache(&draft, context, DType::F32).unwrap();
+        let drafter = match guesses {
+            Guesses::None => None,
+            Guesses::Draft => Some(Drafter::Model(Generator::with_cache(&draft, context, DType::F32).unwrap())),
+            Guesses::Head => Some(Drafter::Mtp(MtpDrafter::new(&model, context, DType::F32).unwrap())),
+        };
+        if drafter.is_some() {
             let cfg = SpeculationConfig { lookup: Some(2), ..SpeculationConfig::default() };
-            generator.set_speculator(Some(Speculator::new(cfg, Some(draft)).unwrap())).unwrap();
+            generator.set_speculator(Some(Speculator::new(cfg, drafter).unwrap())).unwrap();
         }
         let config = ServerConfig { api_key: Some(KEY.into()), max_tokens: 6, ..ServerConfig::new("tiny", template) };
         Server::new(generator, &tok, config).unwrap().run(&listener).unwrap();
@@ -49,16 +65,16 @@ fn serve(alphabet: String, template: ChatTemplate, context: usize, speculate: bo
 }
 
 fn start() -> SocketAddr {
-    serve(ALPHABET.into(), ChatTemplate::Plain { user: "User: ".into(), assistant: "Assistant:".into() }, CONTEXT, false)
+    serve(ALPHABET.into(), ChatTemplate::Plain { user: "User: ".into(), assistant: "Assistant:".into() }, CONTEXT, Guesses::None)
 }
 
 /// A ChatML server whose tokenizer can spell JSON and tool calls.
-fn start_tools_with(speculate: bool) -> SocketAddr {
-    serve(format!("{ALPHABET}{JSON_CHARS}"), ChatTemplate::ChatMl { think: Thinking::Unsupported }, TOOLS_CONTEXT, speculate)
+fn start_tools_with(guesses: Guesses) -> SocketAddr {
+    serve(format!("{ALPHABET}{JSON_CHARS}"), ChatTemplate::ChatMl { think: Thinking::Unsupported }, TOOLS_CONTEXT, guesses)
 }
 
 fn start_tools() -> SocketAddr {
-    start_tools_with(false)
+    start_tools_with(Guesses::None)
 }
 
 struct Reply {
@@ -551,7 +567,15 @@ fn without_ids(mut v: Value) -> Value {
 
 #[test]
 fn speculative_decoding_gives_the_same_replies() {
-    let (plain, speculative) = (start_tools_with(false), start_tools_with(true));
+    // A fresh plain server each time: its prompt cache would otherwise hold
+    // the requests of the round before, and report them as cached.
+    for guesses in [Guesses::Draft, Guesses::Head] {
+        same_replies(start_tools_with(Guesses::None), start_tools_with(guesses));
+    }
+}
+
+/// `speculative` replies to a few requests as `plain` does.
+fn same_replies(plain: SocketAddr, speculative: SocketAddr) {
     let requests = [
         chat_request(false),
         tool_request(json!({ "tool_choice": "required", "temperature": 0 })),

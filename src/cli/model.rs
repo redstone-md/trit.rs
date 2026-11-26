@@ -6,7 +6,9 @@ use clap::Args;
 
 use super::common::{describe, load_with_tokenizer};
 use trit::dtype::DType;
-use trit::io::{export_trit, load_model, Checkpoint, ExportOptions, HfModel, LoadOptions, ModelFormat, TritFile};
+use trit::io::{
+    export_trit, load_model, Checkpoint, ExportOptions, HfModel, LoadOptions, ModelFormat, MtpSidecar, SourceBuilder, TritFile,
+};
 use trit::memory::format_bytes;
 use trit::nn::Module;
 use trit::quant::TernaryLayout;
@@ -30,10 +32,10 @@ pub struct ConvertArgs {
     /// or ternary3 (3-bit one-hot archival layout with per-bit error detection).
     #[arg(long, default_value_t = TernaryLayout::COMPUTE.dtype())]
     pub ternary_dtype: DType,
-    /// Storage of a dense token embedding table and output head in `.trit`
-    /// output: q8 (8-bit codes, f16 scale per 32 values; half the memory
-    /// traffic of f16, recommended for Raspberry Pi) or the --dense-dtype
-    /// (default). Ternary heads stay ternary.
+    /// Storage of a dense token embedding table, output head and
+    /// multi-token prediction head in `.trit` output: q8 (8-bit codes, f16
+    /// scale per 32 values; half the memory traffic of f16, recommended for
+    /// Raspberry Pi) or the --dense-dtype (default). Ternary heads stay ternary.
     #[arg(long)]
     pub head_dtype: Option<DType>,
     /// Storage of the vision tower's matrices in `.trit` output: q8 halves
@@ -43,12 +45,25 @@ pub struct ConvertArgs {
     /// Leave out the vision tower of a vision-language model (text only).
     #[arg(long)]
     pub no_vision: bool,
+    /// Add a multi-token prediction head distributed separately, as the MLX
+    /// sidecar of Ternary-Bonsai-2.5-27B (`mtp-v2-head.safetensors`), for
+    /// speculative decoding with `--mtp`; its 4-bit matrices are stored as
+    /// q8.
+    #[arg(long)]
+    pub mtp: Option<PathBuf>,
 }
 
 pub fn convert(a: ConvertArgs) -> Result<()> {
     let to_trit = a.output.extension().is_some_and(|e| e == "trit");
     let opts = LoadOptions { trainable: !to_trit, latent: !to_trit, lora: None, no_vision: a.no_vision };
-    let (loaded, tokenizer) = load_with_tokenizer(&a.input, a.tokenizer.as_deref(), &opts)?;
+    let (mut loaded, tokenizer) = load_with_tokenizer(&a.input, a.tokenizer.as_deref(), &opts)?;
+    if let Some(path) = &a.mtp {
+        if !to_trit {
+            bail!(Config, "--mtp adds a head to `.trit` output only");
+        }
+        let head = MtpSidecar::open(path)?;
+        loaded.model = loaded.model.with_mtp(MtpSidecar::LAYERS, &mut SourceBuilder::new(&head))?;
+    }
     println!("loaded {:?} model: {}", loaded.format, describe(&loaded.model));
     if to_trit {
         let ternary_layout = TernaryLayout::from_dtype(a.ternary_dtype)
