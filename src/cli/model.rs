@@ -46,8 +46,8 @@ pub fn convert(a: ConvertArgs) -> Result<()> {
     if to_trit {
         let ternary_layout = TernaryLayout::from_dtype(a.ternary_dtype)
             .ok_or_else(|| TritError::config(format!("--ternary-dtype must be ternary2 or ternary3, got {}", a.ternary_dtype)))?;
-        if a.head_dtype.is_some_and(|d| d != DType::Q8 && d.float_size().is_none()) {
-            bail!(Config, "--head-dtype must be q8, f32, f16 or bf16");
+        if a.head_dtype.is_some_and(|d| d != DType::Q8) {
+            bail!(Config, "--head-dtype must be q8 (other heads are stored as the --dense-dtype)");
         }
         let mut opts = ExportOptions { dense_dtype: a.dense_dtype, ternary_layout, head_dtype: a.head_dtype, ..Default::default() };
         opts.metadata.insert("source".into(), a.input.display().to_string());

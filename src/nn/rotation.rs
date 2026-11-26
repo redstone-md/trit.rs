@@ -120,8 +120,12 @@ impl RotatedProjection {
 }
 
 impl Module for RotatedProjection {
+    /// The signs next to the wrapped projection's own weights (`<path>.signs`
+    /// beside `<path>.weight`).
     fn own_params(&self) -> Vec<Param> {
-        vec![Param::dense(SIGNS, &self.rotation.signs)]
+        let mut params = vec![Param::dense(SIGNS, &self.rotation.signs)];
+        params.extend(self.inner.own_params());
+        params
     }
 
     fn own_buffers(&self) -> Vec<(String, super::Buffer)> {
@@ -164,6 +168,15 @@ impl Projection for RotatedProjection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rotated_projection_exposes_the_wrapped_parameters() {
+        let rotation = Rotation::new(4, Tensor::from_vec(vec![1.0, -1.0, 1.0, 1.0, -1.0, 1.0, 1.0, -1.0], [8])).unwrap();
+        let p = RotatedProjection::new(rotation, Box::new(crate::nn::Linear::new(8, 4, true)));
+        let mut names = p.parameter_names();
+        names.sort();
+        assert_eq!(names, ["bias", "signs", "weight"]);
+    }
 
     #[test]
     fn rotation_is_orthonormal_and_inverts() {

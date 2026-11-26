@@ -413,6 +413,7 @@ fn generator_streams_from_exported_model() {
         sampling: SamplingConfig { seed: Some(1), ..Default::default() },
         eos_id: None,
         stop_tokens: vec![],
+        checkpoint_before: None,
     };
     let mut seen = 0;
     let out = gen
