@@ -90,9 +90,10 @@ pub(super) fn scan_head(
         let (decay, beta) = gates[t * c.value_heads + h];
         // The state before this step: `start` for the first one, else `s`.
         // The decay is applied on the fly in both sweeps below (recomputed,
-        // so bit for bit as a separate decay sweep), which saves a read and a
-        // write of the state per step: it does not fit the caches of small
-        // CPUs (2 MiB per layer of Bonsai 2 9B), so decoding streams it.
+        // so bit for bit as a separate decay sweep), one sweep fewer per
+        // step. The head's state (64 KiB at 128 × 128) stays in L2 between
+        // the sweeps of a step, so this saves cache bandwidth and multiplies,
+        // not memory traffic: decoding reads and writes it once either way.
         let from = start.take();
         kv.fill(0.0);
         for (i, &ki) in k.iter().enumerate() {

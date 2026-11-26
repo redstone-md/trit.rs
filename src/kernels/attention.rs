@@ -279,6 +279,19 @@ mod tests {
     }
 
     #[test]
+    fn grouped_inference_heads_match_training_heads_bit_for_bit() {
+        // Inference sweeps the keys once for all query heads of a kv head,
+        // training once per query head: the same sums in the same order.
+        let (t, hq, hkv, d) = (6, 8, 2, 16);
+        let (q, k, v) = (randn_vec(t * hq * d, 11), randn_vec(t * hkv * d, 12), randn_vec(t * hkv * d, 13));
+        let s = AttentionShape::contiguous(1, t, t, hq, hkv, d, true).with_window(Some(3));
+        let (mut grouped, mut single) = (vec![0.0; q.len()], vec![0.0; q.len()]);
+        forward(&s, &q, &k[..], &v[..], &mut grouped, None);
+        forward(&s, &q, &k[..], &v[..], &mut single, Some(&mut vec![0.0; s.probs_numel()]));
+        assert_eq!(grouped, single);
+    }
+
+    #[test]
     fn sliding_window_matches_explicit_truncation() {
         let (t, hq, hkv, d, w) = (9, 2, 1, 8, 3);
         let (q, k, v) = (randn_vec(t * hq * d, 8), randn_vec(t * hkv * d, 9), randn_vec(t * hkv * d, 10));
