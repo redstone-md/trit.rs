@@ -214,16 +214,25 @@ impl KvCache {
         self.len += tokens;
     }
 
-    /// Rotary position of the next token (its cache index unless images came before).
-    pub fn next_position(&self) -> usize {
-        self.rope_marks.last().map_or(self.len, |&(at, pos)| pos + (self.len - at))
+    /// Rotary position of the token at cache index `index` (the index itself
+    /// unless images came before), for text tokens after the latest mark.
+    fn position_at(&self, index: usize) -> usize {
+        self.rope_marks.iter().rev().find(|&&(at, _)| at <= index).map_or(index, |&(at, pos)| pos + (index - at))
     }
 
-    /// Continue rotary positions at `position` from the next token on.
-    pub fn set_next_position(&mut self, position: usize) {
-        if position != self.next_position() {
-            self.rope_marks.retain(|&(at, _)| at < self.len);
-            self.rope_marks.push((self.len, position));
+    /// Rotary position of the next token (its cache index unless images came before).
+    pub fn next_position(&self) -> usize {
+        self.position_at(self.len)
+    }
+
+    /// Continue rotary positions at `position` from cache index `index` on
+    /// (at most [`KvCache::len`]), dropping marks after it. Marking right
+    /// after each image keeps the offset for any cut at or after the image.
+    pub fn set_position(&mut self, index: usize, position: usize) {
+        assert!(index <= self.len, "rotary mark past the cached positions");
+        self.rope_marks.retain(|&(at, _)| at < index);
+        if position != self.position_at(index) {
+            self.rope_marks.push((index, position));
         }
     }
 
@@ -308,5 +317,34 @@ impl KvCache {
                 LayerState::Linear(s) => 2 * s.bytes(),
             })
             .sum()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rotary_marks_survive_cuts_after_each_image() {
+        let config = crate::testing::tiny_vision_config(false);
+        let mut cache = KvCache::new(&config, 1, 64, DType::F32).unwrap();
+        // One feed of 20 tokens: an 8-token image ending at 6 (4 positions),
+        // another ending at 14 (3 positions).
+        cache.advance(20);
+        cache.set_position(6, 2);
+        cache.set_position(14, 5);
+        assert_eq!(cache.next_position(), 11);
+        // A cut between the images keeps the first offset only.
+        assert_eq!(cache.truncate(10), 10);
+        assert_eq!(cache.next_position(), 6);
+        // Re-marking an index replaces later marks; a mark matching the
+        // running position adds nothing.
+        cache.advance(10);
+        cache.set_position(6, 3);
+        assert_eq!(cache.next_position(), 17);
+        cache.set_position(20, 17);
+        assert_eq!(cache.rope_marks, [(6, 3)]);
+        cache.clear();
+        assert_eq!(cache.next_position(), 0);
     }
 }

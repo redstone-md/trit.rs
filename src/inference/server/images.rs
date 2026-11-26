@@ -92,6 +92,33 @@ fn base64_decode(text: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+fn too_big(len: impl std::fmt::Display, max_bytes: usize) -> String {
+    format!("{len} bytes exceed the limit of {max_bytes}")
+}
+
+/// The bytes of a regular file of at most `max_bytes`, never reading more:
+/// devices (`/dev/zero`), FIFOs and directories are refused before opening.
+fn read_file(path: &str, max_bytes: usize) -> std::result::Result<Vec<u8>, String> {
+    use std::io::Read;
+    let cannot = |e: std::io::Error| format!("cannot read {path}: {e}");
+    let check = |meta: std::fs::Metadata| {
+        if !meta.is_file() {
+            return Err(format!("{path} is not a regular file"));
+        }
+        if meta.len() > max_bytes as u64 {
+            return Err(too_big(meta.len(), max_bytes));
+        }
+        Ok(())
+    };
+    check(std::fs::metadata(path).map_err(cannot)?)?;
+    let file = std::fs::File::open(path).map_err(cannot)?;
+    // Again on the open file, in case the path was swapped in between.
+    check(file.metadata().map_err(cannot)?)?;
+    let mut bytes = Vec::new();
+    file.take(max_bytes as u64 + 1).read_to_end(&mut bytes).map_err(cannot)?;
+    Ok(bytes)
+}
+
 /// Read, check and preprocess the images of a request for `vision`.
 pub fn load(refs: &[ImageRef], limits: &ImageLimits, vision: &VisionConfig) -> Result<Vec<Arc<ImagePatches>>> {
     if refs.len() > limits.max_images {
@@ -104,7 +131,7 @@ pub fn load(refs: &[ImageRef], limits: &ImageLimits, vision: &VisionConfig) -> R
             let fail = |e: String| TritError::config(format!("image {}: {e}", i + 1));
             let bytes = match r {
                 ImageRef::Data(bytes) => bytes.clone(),
-                ImageRef::File(path) if limits.allow_files => std::fs::read(path).map_err(|e| fail(format!("cannot read {path}: {e}")))?,
+                ImageRef::File(path) if limits.allow_files => read_file(path, limits.max_bytes).map_err(fail)?,
                 ImageRef::File(_) => return Err(fail("local image files are not enabled on this server (--allow-image-files)".into())),
                 ImageRef::Remote(url) => {
                     return Err(fail(format!(
@@ -113,7 +140,7 @@ pub fn load(refs: &[ImageRef], limits: &ImageLimits, vision: &VisionConfig) -> R
                 }
             };
             if bytes.len() > limits.max_bytes {
-                return Err(fail(format!("{} bytes exceed the limit of {}", bytes.len(), limits.max_bytes)));
+                return Err(fail(too_big(bytes.len(), limits.max_bytes)));
             }
             processor.load(&bytes).map(Arc::new).map_err(|e| fail(e.to_string()))
         })
@@ -169,5 +196,24 @@ mod tests {
         assert!(err(&[ImageRef::File("/etc/passwd".into())]).contains("not enabled"));
         assert!(err(&[ImageRef::Remote("http://x/y.png".into())]).contains("data URL"));
         assert!(err(&[ImageRef::Data(vec![1, 2, 3])]).contains("unsupported image format"));
+    }
+
+    #[test]
+    fn local_files_are_bounded_and_regular() {
+        let dir = std::env::temp_dir().join(format!("trit-image-files-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (small, big) = (dir.join("small.bin"), dir.join("big.bin"));
+        std::fs::write(&small, [1, 2, 3]).unwrap();
+        std::fs::write(&big, [0; 5]).unwrap();
+        let path = |p: &std::path::Path| p.to_str().unwrap().to_string();
+        assert_eq!(read_file(&path(&small), 4).unwrap(), [1, 2, 3]);
+        assert!(read_file(&path(&big), 4).unwrap_err().contains("exceed"));
+        assert!(read_file(&path(&dir), 4).unwrap_err().contains("not a regular file"));
+        assert!(read_file(&path(&dir.join("missing")), 4).unwrap_err().contains("cannot read"));
+        // Devices are refused without reading them (this would never end).
+        if std::path::Path::new("/dev/zero").exists() {
+            assert!(read_file("/dev/zero", 4).unwrap_err().contains("not a regular file"));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
