@@ -67,15 +67,17 @@ fn l2_normalize(x: &[f32], scale: f32) -> Vec<f32> {
 
 /// Run value head `h` over `seq` positions of convolved inputs `mixed`
 /// (`[seq, conv_dim]`) and `gates` (`[seq, value_heads]`), updating its
-/// `[dk, dv]` state `s` in place; with `out`, the outputs `[seq, dv]` are
-/// written there (a replay of known positions needs none).
+/// `[dk, dv]` state `s` in place, or, with `start`, writing `s` from the
+/// state in `start` (folded into the first step's decay: one sweep over the
+/// state instead of a copy and a sweep); with `out`, the outputs `[seq, dv]`
+/// are written there (a replay of known positions needs none).
 pub(super) fn scan_head(
     c: &LinearAttentionConfig,
     h: usize,
     mixed: &[f32],
     gates: &[(f32, f32)],
     seq: usize,
-    s: &mut [f32],
+    (s, mut start): (&mut [f32], Option<&[f32]>),
     mut out: Option<&mut [f32]>,
 ) {
     let (dk, dv, conv_dim) = (c.key_dim, c.value_dim, c.conv_dim());
@@ -86,7 +88,10 @@ pub(super) fn scan_head(
         let k = l2_normalize(&row[c.key_size() + kh * dk..c.key_size() + (kh + 1) * dk], 1.0);
         let v = &row[2 * c.key_size() + h * dv..2 * c.key_size() + (h + 1) * dv];
         let (decay, beta) = gates[t * c.value_heads + h];
-        s.iter_mut().for_each(|x| *x *= decay);
+        match start.take() {
+            Some(from) => s.iter_mut().zip(from).for_each(|(x, &y)| *x = y * decay),
+            None => s.iter_mut().for_each(|x| *x *= decay),
+        }
         kv.fill(0.0);
         for (i, &ki) in k.iter().enumerate() {
             axpy(ki, &s[i * dv..(i + 1) * dv], &mut kv);
@@ -105,6 +110,10 @@ pub(super) fn scan_head(
             }
             None => k.iter().enumerate().for_each(|(i, &ki)| axpy(ki, &delta, &mut s[i * dv..(i + 1) * dv])),
         }
+    }
+    // No positions: the state is the starting one.
+    if let Some(from) = start {
+        s.copy_from_slice(from);
     }
 }
 
