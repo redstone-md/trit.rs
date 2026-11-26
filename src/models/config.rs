@@ -2,8 +2,9 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::vision::VisionConfig;
 use crate::dtype::DType;
-use crate::nn::{LoraConfig, ProjectionKind, RopeScaling};
+use crate::nn::{LoraConfig, Mrope, ProjectionKind, RopeScaling};
 use crate::quant::{ActQuant, TernaryLayout};
 use crate::{bail, Result};
 
@@ -186,6 +187,13 @@ pub struct TransformerConfig {
     /// Low-rank adapters attached to projections.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lora: Option<LoraConfig>,
+    /// Multimodal rotary positions of image tokens (Qwen3-VL / Qwen3.5);
+    /// text alone rotates exactly as without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mrope: Option<Mrope>,
+    /// Vision tower turning images into input embeddings (vision-language models).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vision: Option<VisionConfig>,
 }
 
 /// SwiGLU hidden size rounded up to a multiple of 64 (≈ 8/3 · hidden).
@@ -224,6 +232,8 @@ impl TransformerConfig {
         activation_blocks: false,
         dropout: 0.0,
         lora: None,
+        mrope: None,
+        vision: None,
     };
 
     /// Standard layout derived from width, depth and head counts.
@@ -318,6 +328,17 @@ impl TransformerConfig {
                 bail!(Config, "LoRA rank must be positive");
             }
         }
+        if let Some(v) = &self.vision {
+            v.validate()?;
+            if v.out_hidden_size != self.hidden_size {
+                bail!(Config, "vision tower output {} does not match the hidden size {}", v.out_hidden_size, self.hidden_size);
+            }
+        }
+        if let Some(m) = &self.mrope {
+            if m.section.iter().sum::<usize>() > self.rotary_dim() / 2 {
+                bail!(Config, "M-RoPE sections {:?} exceed the {} rotary frequencies", m.section, self.rotary_dim() / 2);
+            }
+        }
         Ok(())
     }
 
@@ -365,11 +386,12 @@ impl TransformerConfig {
         }
     }
 
-    /// Total parameter count (excluding LoRA adapters).
+    /// Total parameter count (excluding LoRA adapters), vision tower included.
     pub fn num_params(&self) -> usize {
         let emb = self.vocab_size * self.hidden_size;
         let head = if self.tie_embeddings { 0 } else { emb };
-        emb + head + self.num_layers * self.block_params() + self.hidden_size
+        let vision = self.vision.as_ref().map_or(0, VisionConfig::num_params);
+        emb + head + self.num_layers * self.block_params() + self.hidden_size + vision
     }
 
     /// Activation quantisation of ternary projections.

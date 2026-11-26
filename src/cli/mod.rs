@@ -2,6 +2,7 @@
 
 mod bench;
 mod common;
+mod images;
 mod model;
 mod plan;
 mod run;
@@ -37,7 +38,8 @@ pub enum Command {
     Finetune(train::FinetuneArgs),
     /// Convert between formats: HuggingFace dir / checkpoint → .trit or checkpoint.
     Convert(model::ConvertArgs),
-    /// Generate text from a prompt.
+    /// Generate text from a prompt (and images: `--image`).
+    #[command(visible_alias = "run")]
     Generate(run::GenerateArgs),
     /// Interactive chat with a persistent context.
     Chat(run::ChatArgs),

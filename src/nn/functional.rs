@@ -416,6 +416,30 @@ impl RopeTables {
             }
         });
     }
+
+    /// [`Self::rotate`] with explicit `[t, h, w]` positions per token (rows
+    /// `r` of the `[B, T, H, D]` buffer use `positions[r % T]`): frequency
+    /// `i` turns by the position on axis `axes[i]` (temporal when `axes` is
+    /// empty or shorter).
+    pub fn rotate_grid(&self, data: &mut [f32], positions: &[[u32; 3]], heads: usize, d: usize, axes: &[u8]) {
+        let seq = positions.len();
+        assert!(2 * self.half <= d && seq > 0 && data.len().is_multiple_of(seq * heads * d), "rotary buffer does not match");
+        let max = positions.iter().flatten().copied().max().unwrap_or(0) as usize;
+        assert!(max < self.max_positions, "position {max} exceeds rotary table of {}", self.max_positions);
+        data.par_chunks_mut(heads * d).enumerate().for_each(|(r, row)| {
+            let pos = &positions[r % seq];
+            let at = |i: usize| (pos[axes.get(i).copied().unwrap_or(0) as usize] as usize) * self.half + i;
+            for head in row.chunks_mut(d) {
+                let (x1, x2) = head[..2 * self.half].split_at_mut(self.half);
+                for i in 0..self.half {
+                    let (c, s) = (self.cos[at(i)], self.sin[at(i)]);
+                    let (a, b) = (x1[i], x2[i]);
+                    x1[i] = a * c - b * s;
+                    x2[i] = b * c + a * s;
+                }
+            }
+        });
+    }
 }
 
 struct RopeBackward {

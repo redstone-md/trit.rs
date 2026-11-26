@@ -20,7 +20,8 @@
   GPT-2, Qwen2/Qwen3, Llama 3) с id, совпадающими с библиотекой `tokenizers` (post-processor
   не применяется: BOS, который добавляет Llama 3, нужно ставить в промпт самому).
 * **models** — Llama-подобный трансформер (GQA, RoPE, SwiGLU, RMSNorm) с тернарными
-  проекциями и KV-кэшем; имена параметров совпадают с HuggingFace.
+  проекциями и KV-кэшем; имена параметров совпадают с HuggingFace; vision-башня Qwen3.5
+  (Ternary-Bonsai 2/2.5) с M-RoPE для картинок в промпте.
 * **kernels** — f32 GEMM, fused 2-битные тернарные ядра (AVX2 `maddubs` по int8-активациям и
   FMA по f32-активациям), f16/bf16 ядро (F16C), attention с KV-кэшем в f16/bf16/f32;
   короткие циклы декодирования идут на собственном spin-пуле потоков, остальное — на rayon.
@@ -233,6 +234,112 @@ trit convert path/to/maple-preview maple.trit --head-dtype q8
 же, но имеет смысл только для тернарных чекпоинтов: тернаризация обычной bf16-модели без
 дообучения разрушает её качество. Общие (shared) эксперты и обучение MoE не поддерживаются.
 
+## Изображения (vision-language модели Qwen3.5)
+
+Модели семейства Qwen3.5 с vision-башней понимают картинки: Qwen3.5 (HF-чекпоинты
+`Qwen3_5ForConditionalGeneration`, веса `model.visual.*`), Ternary-Bonsai-2 2B/4B/9B и
+Ternary-Bonsai-2.5-27B (MLX-паки `*-mlx-2bit` с FP16 `vision_tower.*`). Башня реализована как в
+`transformers`: эмбеддинг патчей 16×16 (Conv3d по двум одинаковым кадрам — одно матричное
+умножение), обученные позиционные эмбеддинги с билинейной интерполяцией к сетке картинки,
+2D-RoPE во внимании, блоки LayerNorm → внимание по всем патчам картинки → GELU-MLP, и merger,
+который склеивает каждые 2×2 патча в один токен языковой модели. Выходы башни подставляются
+вместо токенов `<|image_pad|>`, а позиции считаются настоящим чередующимся 3D M-RoPE
+(`mrope_section`, `mrope_interleaved`): у текста `(p, p, p)`, у картинки — строка и столбец на
+её сетке, текст после картинки продолжает с `p + max(строк, столбцов)`.
+
+Конвертация — как обычно; башня попадает в `.trit`, если она есть в чекпоинте (по умолчанию в
+f16). `--vision-dtype q8` хранит её матрицы 8-битными (вдвое меньше памяти, точность ответа
+та же), `--no-vision` отбрасывает её. `trit info` показывает строку `vision: …`. Старые `.trit`
+и текстовые модели работают как раньше.
+
+```bash
+trit convert path/to/Ternary-Bonsai-2-2B-mlx-2bit bonsai2-2b.trit --vision-dtype q8
+```
+
+```bash
+trit run -m bonsai2-2b.trit --image photo.jpg -p "Что на картинке?" --no-think
+```
+
+`trit run` — то же, что `trit generate`: с `--image` (можно несколько раз) промпт оформляется
+как одна реплика чата, картинки перед текстом (или там, где в промпте стоит
+`<|vision_start|><|image_pad|><|vision_end|>`). В `trit chat` картинки из `--image`
+прикладываются к первому сообщению, команда `/image <путь>` — к следующему.
+
+Картинки — PNG и JPEG (оттенки серого, палитра, прозрачность накладывается на белый фон, как
+в `transformers`; ориентация из EXIF у JPEG учитывается). Предобработка повторяет
+`Qwen2VLImageProcessor`: `smart_resize` до кратных 32 сторон в пределах `min/max_pixels` из
+`preprocessor_config.json`, бикубический ресайз побайтно как у Pillow, нормализация. Каждые
+32×32 пикселя — один токен префилла, поэтому `--image-max-pixels` (по умолчанию 512×512, не
+больше 256 токенов на картинку) ограничивает размер дополнительно; меньше 256×256 (64 токена)
+модель не опускается.
+
+### Картинки через сервер
+
+`trit serve` принимает части сообщений OpenAI `{"type": "image_url", "image_url": {"url":
+"data:image/png;base64,…"}}` (и `input_image`) вперемешку с `{"type": "text"}`, несколько
+картинок в сообщении и в прошлых репликах. Сообщение раскладывается как в шаблоне Qwen3.5:
+части склеиваются, картинка — `<|vision_start|><|image_pad|><|vision_end|>`. URL `http(s)`
+сервер не скачивает (ошибка 400 с подсказкой прислать data URL); пути к локальным файлам
+(`file://…` или абсолютный путь) принимаются только с `--allow-image-files`. Ограничения:
+`--max-images` (8 на запрос), `--max-image-bytes` (10 МБ), `--image-max-pixels`; модель без
+башни отвечает 400. В `GET /v1/models` поле `meta.vision` говорит, есть ли башня.
+
+Кэш префикса различает картинки: у разных картинок одинаковые токены `<|image_pad|>`, поэтому
+генератор помнит хэш содержимого каждой картинки в контексте. Та же переписка с той же
+картинкой берётся из кэша целиком (башня не пересчитывается), другая картинка пересчитывается
+начиная с неё.
+
+```bash
+IMG=$(base64 -w0 photo.png)
+curl -s http://raspberrypi.local:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "messages": [{"role": "user", "content": [
+    {"type": "image_url", "image_url": {"url": "data:image/png;base64,'"$IMG"'"}},
+    {"type": "text", "text": "Что написано на картинке?"}]}]
+}'
+```
+
+```python
+import base64
+from openai import OpenAI
+
+client = OpenAI(base_url="http://raspberrypi.local:8080/v1", api_key="anything")
+image = base64.b64encode(open("photo.png", "rb").read()).decode()
+reply = client.chat.completions.create(model="bonsai", messages=[{"role": "user", "content": [
+    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{image}"}},
+    {"type": "text", "text": "Опиши картинку."}]}])
+print(reply.choices[0].message.content)
+```
+
+### Точность, память и скорость
+
+Сверка с `transformers` на Qwen3.5-0.8B (f32): выходы merger для пиксельных значений из
+HF-процессора — max |Δ| 4·10⁻⁴ при значениях до 6.1; логиты всего промпта с картинкой 640×480
+(300 токенов картинки) на всех текстовых позициях после неё — max |Δlogit| 2·10⁻⁴, совпадение
+top-1 100% (и через KV-кэш с поштучным декодированием). Предобработка trit на PNG (градиент,
+текст, «фото», узкая 700×90, RGBA) совпадает с PIL-вариантом процессора бит в бит (сетки
+одинаковые), с torchvision-вариантом — до 1–2 уровней яркости на 0.1–0.6% значений (у
+torchvision свой бикубический ресайз). JPEG декодируется своим декодером (`zune-jpeg`):
+98–99% значений совпадают с Pillow/libjpeg, остальные отличаются на 1–4 уровня.
+
+| Модель | Башня | Память башни (f16 / q8) | Картинка 640×480 → 576×416 (936 патчей → 234 токена), x86, 4 потока | Raspberry Pi 5 / Pi 4 (оценка) |
+|---|---|---|---|---|
+| Ternary-Bonsai-2-2B | 24 блока, 1024, 331 M | 640 / 343 МиБ | башня 6–8 с, весь промпт 262 токена 13–16 с, ответ ~10 tok/s | башня ~10 с / ~30 с, промпт ~25 с / ~60 с |
+| Ternary-Bonsai-2.5-27B | 27 блоков, 1152, 461 M | 888 / ~470 МиБ | 130 токенов картинки: башня 5–7 с, промпт 157 токенов ~100 с | башня ~8 с / ~25 с; промпт — минуты |
+
+Башня упирается в вычисления (~0.7 TFLOP на 936 патчей у 2B), а не в память: её матрицы
+читаются один раз на картинку блочным ядром (панели весов разворачиваются в f32 и
+умножаются регистровыми блоками 6×16, AVX2+FMA на x86, NEON на AArch64; ~110 GFLOPS на
+x86-хосте), внимание считается блоками запросов, так что память растёт линейно с числом
+патчей. q8 экономит память, но не время. Оценка для Pi — ~60 GFLOPS у Pi 5 и ~20 у Pi 4 в
+таком ядре; на Pi 4 стоит уменьшить картинки (`--image-max-pixels 147456` — 384×384, до 144
+токенов, или минимум 65536 — 64 токена, башня ~3 с на Pi 5). Ответы на синтетической картинке
+с надписью «HELLO 42», красным прямоугольником и синим кругом: 2B — «The text in the image
+reads "HELLO 42". The shapes visible are a red rectangle on the left and a blue circle on the
+right.»; 27B — «The image displays the text "HELLO 42" above a red square and a blue circle.»
+
+Не поддерживаются: видео, deepstack-мерджеры (Qwen3-VL), GIF/WebP, загрузка картинок по
+http(s).
+
 ## Сервер для coding-инструментов и агентов
 
 `trit serve` — OpenAI-совместимый сервер без внешних зависимостей, в том числе когда модель
@@ -247,7 +354,7 @@ trit serve -m bonsai-8b.trit --host 0.0.0.0 --port 8080 --ctx 8192 --no-think
 
 | Эндпоинт | Что делает |
 |---|---|
-| `POST /v1/chat/completions` | чат: `messages` (`system`/`developer`/`user`/`assistant`/`tool`, строка или массив `{type: "text", text}`; у `assistant` — `tool_calls` и `reasoning_content`), `tools`, `tool_choice`, `parallel_tool_calls`, `response_format`, устаревшие `functions`/`function_call`, `max_tokens`/`max_completion_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `stop`, `stream`, `stream_options.include_usage` |
+| `POST /v1/chat/completions` | чат: `messages` (`system`/`developer`/`user`/`assistant`/`tool`, строка или массив частей `{type: "text", text}` и `{type: "image_url", image_url: {url: "data:image/…;base64,…"}}` — см. [«Изображения»](#изображения-vision-language-модели-qwen35); у `assistant` — `tool_calls` и `reasoning_content`), `tools`, `tool_choice`, `parallel_tool_calls`, `response_format`, устаревшие `functions`/`function_call`, `max_tokens`/`max_completion_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `stop`, `stream`, `stream_options.include_usage` |
 | `POST /v1/completions` | продолжение текста (`prompt` — строка или id токенов), те же параметры сэмплинга |
 | `POST /completion` | llama.cpp-стиль (`prompt`, `n_predict`, `stream`) |
 | `GET /v1/models`, `GET /v1/models/{id}` | id модели — имя файла без расширения; поле `model` в запросах может быть любым |

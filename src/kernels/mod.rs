@@ -15,4 +15,5 @@ pub mod pool;
 pub mod q8;
 pub mod softmax;
 pub mod ternary;
+pub mod tiled;
 pub mod vector;

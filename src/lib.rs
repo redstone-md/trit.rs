@@ -14,7 +14,8 @@
 //!   archival packing, fused AVX2 ternary GEMM, f16/bf16 dense kernels.
 //! * [`io`] — safetensors, training checkpoints, packed `.trit` files and
 //!   HuggingFace import.
-//! * [`inference`] / [`train`] — text generation and the training loop.
+//! * [`image`] — PNG/JPEG decoding and the image preprocessing of vision-language models.
+//! * [`inference`] / [`train`] — text generation (also with images) and the training loop.
 //!
 //! ```
 //! use trit::prelude::*;
@@ -29,6 +30,7 @@
 pub mod data;
 pub mod dtype;
 pub mod error;
+pub mod image;
 pub mod inference;
 pub mod io;
 pub mod kernels;
