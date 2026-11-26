@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 use clap::Args;
 
 use trit::dtype::{DType, F32_BYTES};
-use trit::inference::{ChatTemplate, GenerationStats, Generator, SamplingConfig, Thinking};
+use trit::inference::{
+    check_same_vocabulary, ChatTemplate, GenerationStats, Generator, SamplingConfig, SpeculationConfig, Speculator, Thinking,
+};
 use trit::io::{load_model, ExportOptions, LoadOptions, LoadedModel};
 use trit::memory::format_bytes;
 use trit::models::{KvCache, Transformer};
@@ -72,6 +74,82 @@ impl CacheArgs {
     pub fn generator<'m>(&self, model: &'m Transformer, context: usize) -> Result<Generator<'m>> {
         Generator::with_cache(model, context, self.cache_type)
     }
+}
+
+/// Speculative decoding flags.
+#[derive(Args, Clone)]
+pub struct SpeculationArgs {
+    /// Draft model (`.trit`) with the same tokenizer: it guesses the next
+    /// tokens, which the model checks all in one pass (same output, faster
+    /// when the guesses are good).
+    #[arg(long)]
+    pub draft: Option<PathBuf>,
+    /// Most guessed tokens per pass.
+    #[arg(long, default_value_t = SpeculationConfig::DEFAULT_MAX_DRAFT)]
+    pub draft_max: usize,
+    /// Always guess `--draft-max` tokens (by default fewer after rejections,
+    /// more after full acceptance).
+    #[arg(long)]
+    pub draft_fixed: bool,
+    /// Guess by prompt lookup: continue the latest earlier occurrence of the
+    /// context's last n-gram (code edits, quotes; tried before `--draft`).
+    #[arg(long)]
+    pub lookup: bool,
+    /// Shortest n-gram prompt lookup matches.
+    #[arg(long, default_value_t = SpeculationConfig::DEFAULT_LOOKUP_NGRAM)]
+    pub lookup_ngram: usize,
+}
+
+impl SpeculationArgs {
+    /// Load the draft model, if any, refusing one whose tokenizer differs
+    /// from the model's `tokenizer`.
+    pub fn load_draft(&self, tokenizer: Option<&AnyTokenizer>) -> Result<Option<Transformer>> {
+        let Some(path) = &self.draft else { return Ok(None) };
+        let loaded = load_model(path, &LoadOptions::default())?;
+        match (tokenizer, &loaded.tokenizer) {
+            (Some(t), Some(d)) => check_same_vocabulary(t, d).map_err(|e| TritError::config(format!("{}: {e}", path.display())))?,
+            (Some(_), None) => bail!(Config, "{} embeds no tokenizer to compare with the model's", path.display()),
+            (None, _) => {}
+        }
+        Ok(Some(loaded.model))
+    }
+
+    /// Let `generator` decode speculatively with `draft` (from
+    /// [`SpeculationArgs::load_draft`]) and/or prompt lookup; no-op without either.
+    pub fn attach<'m>(&self, generator: &mut Generator<'m>, draft: Option<&'m Transformer>, cache: DType) -> Result<()> {
+        if draft.is_none() && !self.lookup {
+            return Ok(());
+        }
+        let cfg =
+            SpeculationConfig { max_draft: self.draft_max, lookup: self.lookup.then_some(self.lookup_ngram), adaptive: !self.draft_fixed };
+        let draft = draft.map(|m| Generator::with_cache(m, generator.context_capacity(), cache)).transpose()?;
+        generator.set_speculator(Some(Speculator::new(cfg, draft)?))
+    }
+}
+
+/// One line describing the speculative decoding of `generator`, if any.
+pub fn describe_speculation(generator: &Generator<'_>) -> Option<String> {
+    let s = generator.speculator()?;
+    let c = s.config();
+    let mut sources = Vec::new();
+    if let Some(n) = c.lookup {
+        sources.push(format!("prompt lookup (n-grams ≥ {n})"));
+    }
+    if let Some(d) = s.draft_model() {
+        let cfg = d.config();
+        sources.push(format!(
+            "draft model ({} layers, hidden {}; cache {})",
+            cfg.num_layers,
+            cfg.hidden_size,
+            format_bytes(s.cache_bytes() as u64)
+        ));
+    }
+    Some(format!(
+        "speculative decoding: {}, up to {} tokens per pass{}",
+        sources.join(" + "),
+        c.max_draft,
+        if c.adaptive { " (adaptive)" } else { "" }
+    ))
 }
 
 /// Context of `trit chat` and `trit serve` unless `--ctx` is given: imported
@@ -180,6 +258,21 @@ pub fn print_stats(s: &GenerationStats) {
     );
     if s.vision_secs > 0.0 {
         eprintln!("     vision: {:>8.1} ms of the prompt eval in the vision tower", s.vision_secs * 1e3);
+    }
+    print_draft_stats(s);
+}
+
+/// Print the acceptance of speculative decoding to stderr (if it guessed at all).
+pub fn print_draft_stats(s: &GenerationStats) {
+    if s.draft_tokens > 0 {
+        eprintln!(
+            "      draft: {:>5} tokens, {} accepted ({:.1}%); {} passes for {} tokens",
+            s.draft_tokens,
+            s.accepted_tokens,
+            100.0 * s.acceptance_rate(),
+            s.decode_passes,
+            s.generated_tokens
+        );
     }
 }
 

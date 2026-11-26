@@ -5,7 +5,9 @@ use std::path::PathBuf;
 
 use clap::Args;
 
-use super::common::{chat_context, describe, print_stats, CacheArgs, ModelArgs, SamplingArgs, TemplateArgs};
+use super::common::{
+    chat_context, describe, describe_speculation, print_stats, CacheArgs, ModelArgs, SamplingArgs, SpeculationArgs, TemplateArgs,
+};
 use super::images::{with_images, ImageArgs};
 use trit::data::{DataLoader, TokenDataset};
 use trit::inference::{ChatMessage, Generation, GenerationConfig, Generator, MultimodalPrompt, Role, StopReason, IMAGE_PLACEHOLDER};
@@ -21,6 +23,8 @@ pub struct GenerateArgs {
     pub sampling: SamplingArgs,
     #[command(flatten)]
     pub cache: CacheArgs,
+    #[command(flatten)]
+    pub speculation: SpeculationArgs,
     /// Prompt text.
     #[arg(short, long, default_value = "")]
     pub prompt: String,
@@ -67,7 +71,12 @@ pub fn generate(a: GenerateArgs) -> Result<()> {
     }
     let prompt_ids = MultimodalPrompt::from_text(&tok, &text, &images, model.vision().map(|v| v.config()))?;
     let ids = &prompt_ids.ids;
+    let draft = a.speculation.load_draft(Some(&tok))?;
     let mut gen = a.cache.generator(&model, cfg.context_for(ids.len(), a.ctx.unwrap_or(model.config().max_seq_len))?)?;
+    a.speculation.attach(&mut gen, draft.as_ref(), a.cache.cache_type)?;
+    if let Some(line) = describe_speculation(&gen).filter(|_| a.verbose) {
+        eprintln!("{line}");
+    }
     gen.resume_with_images(ids, &prompt_ids.images);
 
     if images.is_empty() {
@@ -98,6 +107,8 @@ pub struct ChatArgs {
     pub sampling: SamplingArgs,
     #[command(flatten)]
     pub cache: CacheArgs,
+    #[command(flatten)]
+    pub speculation: SpeculationArgs,
     /// Maximum tokens per reply.
     #[arg(short = 'n', long = "n-predict", default_value_t = 256)]
     pub n_predict: usize,
@@ -117,13 +128,18 @@ pub struct ChatArgs {
 
 pub fn chat(a: ChatArgs) -> Result<()> {
     let (model, tok) = a.model.load_for_inference()?;
+    let draft = a.speculation.load_draft(Some(&tok))?;
     let mut gen = a.cache.generator(&model, chat_context(a.ctx, &model))?;
+    a.speculation.attach(&mut gen, draft.as_ref(), a.cache.cache_type)?;
     let template = a.template.resolve(&tok);
     let mut cfg = GenerationConfig::for_tokenizer(a.n_predict, a.sampling.config(), &tok, false);
     cfg.stop_tokens = template.stop_tokens(&tok);
     let stops = template.stop_strings();
     let commands = if model.vision().is_some() { "/image <path>, /reset, /exit" } else { "/reset, /exit" };
     eprintln!("model: {}\ncontext: {} tokens. Commands: {commands}", describe(&model), gen.context_capacity());
+    if let Some(line) = describe_speculation(&gen) {
+        eprintln!("{line}");
+    }
     let (mut first, mut after_reply) = (true, false);
     let mut images = a.images.load_all(&model)?;
     let stdin = std::io::stdin();
