@@ -106,7 +106,9 @@ impl LayerCache {
 ///
 /// Every value head has two state slots. Normally the recurrence updates the
 /// live slot in place. After [`LinearState::speculate`] the first pass writes
-/// into the other slot instead, leaving the starting state untouched, and
+/// into the other slot instead (reading the starting state from the live
+/// slot at its first step, so the slot is not copied), leaving the starting
+/// state untouched, and
 /// every pass records its per-position inputs (raw and convolved `q`, `k`,
 /// `v`, and the gates): [`LinearState::rewind`] then returns exactly to any
 /// position since by replaying the kept positions' recurrence from the
@@ -199,20 +201,16 @@ impl LinearState {
     }
 
     /// The slot of one head (`slots`: both of its slots) that a pass from
-    /// slot `from` to slot `to` updates in place, holding the state of `from`.
-    pub(super) fn work_slot(slots: &mut [f32], from: usize, to: usize) -> &mut [f32] {
+    /// slot `from` to slot `to` updates, and the slot holding the state of
+    /// `from` when it is the other one: the scan reads it from there at its
+    /// first step (see [`super::deltanet::scan_head`]) instead of copying it.
+    pub(super) fn work_slot(slots: &mut [f32], from: usize, to: usize) -> (&mut [f32], Option<&[f32]>) {
         let (first, second) = slots.split_at_mut(slots.len() / 2);
         match (from, to) {
-            (0, 1) => {
-                second.copy_from_slice(first);
-                second
-            }
-            (1, 0) => {
-                first.copy_from_slice(second);
-                first
-            }
-            (_, 0) => first,
-            _ => second,
+            (0, 1) => (second, Some(first)),
+            (1, 0) => (first, Some(second)),
+            (_, 0) => (first, None),
+            _ => (second, None),
         }
     }
 

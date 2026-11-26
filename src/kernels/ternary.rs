@@ -227,15 +227,29 @@ unsafe fn dot_planar2_f32_avx2(x: &[f32], row: &[u8]) -> f32 {
 
 /// `y[t, j] = scale · Σ_i x[t, i] · W[j, i]` with `f32` activations.
 ///
-/// With AVX2 a single token reads each `Planar2` row straight from its 2-bit
-/// codes; otherwise each row is decoded once to `f32` and reused for every token.
+/// With AVX2 every token reads each `Planar2` row straight from its 2-bit
+/// codes; otherwise each row is decoded once to `f32` and reused for every
+/// token. Either way a token's outputs do not depend on the other tokens
+/// (speculative decoding relies on a pass over several tokens giving the
+/// logits of single-token passes, bit for bit).
 pub fn matmul_f32(x: &[f32], tokens: usize, w: &PackedTernary, y: &mut [f32]) {
     let inp = w.cols();
     assert_eq!(x.len(), tokens * inp, "input buffer has wrong size");
     let scale = w.scale();
     // Elsewhere decoding whole rows (block LUT + vectorised dot) is faster.
-    if tokens == 1 && w.layout() == TernaryLayout::Planar2 && w.block_scales().is_none() && has_fused_f32() {
-        return for_each_output(w.rows(), inp, 1, y, || (), |_, j, col| col[0] = scale * dot_planar2_f32(x, w.row(j)));
+    if w.layout() == TernaryLayout::Planar2 && w.block_scales().is_none() && has_fused_f32() {
+        return for_each_output(
+            w.rows(),
+            inp,
+            tokens,
+            y,
+            || (),
+            |_, j, col| {
+                for (t, dst) in col.iter_mut().enumerate() {
+                    *dst = scale * dot_planar2_f32(&x[t * inp..(t + 1) * inp], w.row(j));
+                }
+            },
+        );
     }
     for_each_output(
         w.rows(),
@@ -665,6 +679,29 @@ mod tests {
                 let mut y = vec![0.0; tokens * out];
                 matmul_f32(&x, tokens, &w, &mut y);
                 assert_close(&y, &reference(&x, tokens, &w), 1e-4);
+            }
+        }
+    }
+
+    #[test]
+    fn kernels_give_every_token_the_outputs_of_a_single_token_pass() {
+        let (out, inp, tokens) = (24, 300, 5);
+        let w: Vec<f32> = (0..out * inp).map(|i| [0.5, 0.0, -0.5][(i * 7 + i / 13) % 3] * (1 + (i % inp) / 128) as f32).collect();
+        let blocked = PackedTernary::from_ternary_groups(&w, out, inp, TernaryLayout::Planar2).unwrap().unwrap();
+        let x = randn_vec(tokens * inp, 71);
+        for w in [random_matrix(out, inp, 72), random_matrix(out, inp, 72).to_layout(TernaryLayout::OneHot3), blocked] {
+            let mut all = vec![0.0; tokens * out];
+            matmul_f32(&x, tokens, &w, &mut all);
+            let q = QuantizedRows::quantize_with(&x, inp, ActQuant::Block);
+            let mut all_i8 = vec![0.0; tokens * out];
+            matmul_i8(&q, &w, &mut all_i8);
+            for t in 0..tokens {
+                let row = &x[t * inp..(t + 1) * inp];
+                let mut one = vec![0.0; out];
+                matmul_f32(row, 1, &w, &mut one);
+                assert_eq!(&all[t * out..(t + 1) * out], &one[..], "{:?}, token {t}", w.layout());
+                matmul_i8(&QuantizedRows::quantize_with(row, inp, ActQuant::Block), &w, &mut one);
+                assert_eq!(&all_i8[t * out..(t + 1) * out], &one[..], "{:?}, token {t}", w.layout());
             }
         }
     }

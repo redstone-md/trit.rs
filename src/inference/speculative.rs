@@ -11,7 +11,9 @@
 //! * a draft model: a small model with the same tokenizer decoding ahead of
 //!   the target, greedily (or sampling, when the target samples freely).
 //!
-//! Lookup is tried first; the draft model guesses where it finds nothing.
+//! Lookup is tried first; the draft model guesses where it finds nothing
+//! (next to a draft model, lookup matches long n-grams only by default, see
+//! [`SpeculationConfig::DEFAULT_LOOKUP_NGRAM_WITH_DRAFT`]).
 //!
 //! Verification ([`super::Generator`]) keeps the output distribution of
 //! plain decoding: at each guessed position the target's token is chosen as
@@ -27,7 +29,7 @@
 //! Rejected guesses are cut from the caches; recurrent (Gated DeltaNet)
 //! layers return exactly through [`crate::models::KvCache::speculate`].
 
-use super::{Generator, Guide};
+use super::{Generator, Guide, PREFILL_CHUNK};
 use crate::inference::sampler::{Distribution, Sampler, SamplingConfig};
 use crate::models::Transformer;
 use crate::tokenizer::Tokenizer;
@@ -53,6 +55,11 @@ impl SpeculationConfig {
     pub const DEFAULT_MAX_DRAFT: usize = 5;
     /// Default shortest n-gram of prompt lookup.
     pub const DEFAULT_LOOKUP_NGRAM: usize = 2;
+    /// Default shortest n-gram of prompt lookup next to a draft model: a
+    /// short match (`of the`, code punctuation) guesses worse than the
+    /// draft model would in its place, a long one (a span of the prompt
+    /// being rewritten) as well and for free.
+    pub const DEFAULT_LOOKUP_NGRAM_WITH_DRAFT: usize = LOOKUP_MAX_NGRAM;
 }
 
 impl Default for SpeculationConfig {
@@ -62,12 +69,11 @@ impl Default for SpeculationConfig {
 }
 
 /// Fail unless `draft` spells every token like `target` (a draft model must
-/// share the target's tokenizer).
+/// share the target's tokenizer). Tokens added past the end of one of them
+/// (e.g. the audio tokens of Bonsai 2.5, absent from Bonsai 2) are allowed:
+/// a guess is only ever kept where it is the target's own token.
 pub fn check_same_vocabulary(target: &dyn Tokenizer, draft: &dyn Tokenizer) -> Result<()> {
-    let n = target.vocab_size();
-    if draft.vocab_size() != n {
-        bail!(Config, "the draft tokenizer has {} tokens, the model's {n}", draft.vocab_size());
-    }
+    let n = target.vocab_size().min(draft.vocab_size());
     if let Some(id) = (0..n as u32).find(|&id| target.decode_bytes(&[id]) != draft.decode_bytes(&[id])) {
         bail!(Config, "the draft tokenizer spells token {id} differently");
     }
@@ -133,6 +139,10 @@ impl<'m> Speculator<'m> {
         if cfg.max_draft == 0 {
             bail!(Config, "speculative decoding needs at least one draft token per pass");
         }
+        // A pass returns the logits of its last chunk only.
+        if cfg.max_draft >= PREFILL_CHUNK {
+            bail!(Config, "at most {} draft tokens per pass, not {}", PREFILL_CHUNK - 1, cfg.max_draft);
+        }
         if cfg.lookup == Some(0) {
             bail!(Config, "prompt lookup needs n-grams of at least one token");
         }
@@ -168,11 +178,14 @@ impl<'m> Speculator<'m> {
     /// checkpoint like the target's (`marker`, see
     /// [`super::GenerationConfig::checkpoint_before`]). Unguided guesses are
     /// drawn with the target's `sampling` (greedy when it is greedy).
+    ///
+    /// A draft model whose context is shorter than the target's guesses
+    /// only while the context fits it.
     pub(super) fn prefill(&mut self, history: &[u32], marker: Option<u32>, sampling: &SamplingConfig) -> Result<()> {
         // A different stream than the target's, reproducible with its seed.
         self.sampler = Sampler::new(SamplingConfig { seed: sampling.seed.map(|s| s ^ 0x9e37_79b9_7f4a_7c15), ..sampling.clone() });
         self.pending = None;
-        if let Some(d) = &mut self.draft {
+        if let Some(d) = self.draft.as_mut().filter(|d| history.len() <= d.context_capacity()) {
             let keep = d.resume_from(history);
             d.feed_prompt(&history[keep..], marker)?;
         }
@@ -221,6 +234,11 @@ impl<'m> Speculator<'m> {
         is_stop: &impl Fn(u32) -> bool,
     ) -> Result<Draft> {
         let d = self.draft.as_mut().expect("a draft model");
+        // The context and all guesses but the last go through the draft's cache.
+        let n = n.min((d.context_capacity() + 1).saturating_sub(context.len()));
+        if n == 0 {
+            return Ok(Draft::default());
+        }
         let keep = d.resume_from(context);
         let mut logits = d.feed(&context[keep..])?;
         // The guesses leave the draft's cache again where the target rejects them.
@@ -257,10 +275,10 @@ impl<'m> Speculator<'m> {
 
 /// The continuation (at most `n` tokens) of the latest earlier occurrence of
 /// the longest suffix of `context` that has one, trying suffixes of
-/// [`LOOKUP_MAX_NGRAM`] down to `min` tokens.
+/// [`LOOKUP_MAX_NGRAM`] (or `min`, if longer) down to `min` tokens.
 fn lookup(context: &[u32], min: usize, n: usize) -> &[u32] {
     let len = context.len();
-    for size in (min..=LOOKUP_MAX_NGRAM.min(len.saturating_sub(1))).rev() {
+    for size in (min..=LOOKUP_MAX_NGRAM.max(min).min(len.saturating_sub(1))).rev() {
         let suffix = &context[len - size..];
         // Every earlier occurrence is followed by at least one token.
         if let Some(start) = (0..len - size).rev().find(|&i| &context[i..i + size] == suffix) {
@@ -528,6 +546,49 @@ mod tests {
     }
 
     #[test]
+    fn passes_of_up_to_a_chunk_of_guesses() {
+        let mut cfg = attention_config(13);
+        cfg.max_seq_len = 1024;
+        let target = model(cfg, 11);
+        let make = |max_draft| {
+            let spec = SpeculationConfig { max_draft, lookup: None, adaptive: true };
+            Speculator::new(spec, Some(Generator::with_cache(&target, 1024, DType::F32).unwrap()))
+        };
+        assert!(make(PREFILL_CHUNK).is_err());
+        let p = prompt(1, 13);
+        let want = Generator::with_cache(&target, 1024, DType::F32).unwrap().generate(&p, &greedy(300), |_| true).unwrap();
+        let mut g = Generator::with_cache(&target, 1024, DType::F32).unwrap();
+        g.set_speculator(Some(make(PREFILL_CHUNK - 1).unwrap())).unwrap();
+        let got = g.generate(&p, &greedy(300), |_| true).unwrap();
+        assert_eq!(got.tokens, want.tokens);
+        // The first round guesses a whole chunk's worth.
+        assert!(got.stats.decode_passes <= 3, "{:?}", got.stats);
+    }
+
+    #[test]
+    fn a_draft_with_a_shorter_context_guesses_while_the_context_fits() {
+        for cfg in [attention_config as fn(usize) -> TransformerConfig, hybrid_config] {
+            let target = model(cfg(13), 12);
+            let mut short = cfg(13);
+            short.max_seq_len = 32;
+            let draft = model(short, 12);
+            let p = prompt(2, 13);
+            let want = plain(&target).generate(&p, &greedy(60), |_| true).unwrap();
+            for lookup in [None, Some(2)] {
+                let mut g = plain(&target);
+                let spec = SpeculationConfig { max_draft: 4, lookup, adaptive: true };
+                g.set_speculator(Some(Speculator::new(spec, Some(plain(&draft))).unwrap())).unwrap();
+                let got = g.generate(&p, &greedy(60), |_| true).unwrap();
+                assert_eq!(got.tokens, want.tokens, "{lookup:?}");
+                assert!(got.stats.draft_tokens > 0);
+                // A later turn starts past the draft's context.
+                let next = g.generate(&[3, 4], &greedy(4), |_| true).unwrap();
+                assert_eq!(next.tokens.len(), 4);
+            }
+        }
+    }
+
+    #[test]
     fn lookup_continues_the_latest_longest_match() {
         let ctx = [1, 2, 3, 9, 1, 2, 3, 7, 5, 4, 2, 3];
         // `2 3` occurs twice before the end; the latest is followed by `7 5 4`.
@@ -539,6 +600,12 @@ mod tests {
         assert_eq!(lookup(&[5], 1, 4), &[] as &[u32]);
         // The longer n-gram wins over a later shorter match.
         assert_eq!(lookup(&[1, 2, 8, 3, 2, 9, 1, 2], 1, 1), &[8]);
+        // N-grams longer than LOOKUP_MAX_NGRAM can be asked for.
+        let piece: Vec<u32> = (10..30).collect();
+        let ctx: Vec<u32> = [&piece[..], &[1], &piece[..12]].concat();
+        assert_eq!(lookup(&ctx, LOOKUP_MAX_NGRAM, 4), &[22, 23, 24, 25]);
+        assert_eq!(lookup(&ctx, 12, 4), &[22, 23, 24, 25]);
+        assert_eq!(lookup(&ctx, 13, 4), &[] as &[u32]);
     }
 
     #[test]
@@ -556,10 +623,13 @@ mod tests {
 
     #[test]
     fn vocabularies_must_match() {
-        let a = crate::tokenizer::CharTokenizer::from_text("abc");
-        let b = crate::tokenizer::CharTokenizer::from_text("abd");
+        let a = CharTokenizer::from_text("abc");
+        let b = CharTokenizer::from_text("abd");
         assert!(check_same_vocabulary(&a, &a).is_ok());
         assert!(check_same_vocabulary(&a, &b).is_err());
-        assert!(check_same_vocabulary(&a, &crate::tokenizer::CharTokenizer::from_text("ab")).is_err());
+        // Tokens past the end of either tokenizer are not compared.
+        let short = CharTokenizer::from_text("ab");
+        assert!(check_same_vocabulary(&a, &short).is_ok());
+        assert!(check_same_vocabulary(&short, &a).is_ok());
     }
 }
