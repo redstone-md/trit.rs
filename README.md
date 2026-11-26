@@ -918,16 +918,17 @@ hf download prism-ml/Ternary-Bonsai-2-4B-mlx-2bit --local-dir bonsai2-4b-mlx
 trit convert bonsai2-4b-mlx bonsai-2-4b.trit --no-vision
 ```
 
-Сервер:
+Сервер (`--cache-dir` сохраняет посчитанный системный промпт агента на диск: после
+перезапуска он читается за секунды вместо 15 минут, см. [«Кэш промптов»](#кэш-промптов-как-в-openai-и-anthropic)):
 
 ```bash
-trit serve -m bonsai-2-4b.trit --lookup --no-think --ctx 16384 --host 0.0.0.0 --port 8080
+trit serve -m bonsai-2-4b.trit --lookup --no-think --ctx 16384 --cache-dir ~/.cache/trit --host 0.0.0.0 --port 8080
 ```
 
 9B с черновой 2B (`prism-ml/Ternary-Bonsai-2-9B-mlx-2bit`, `prism-ml/Ternary-Bonsai-2-2B-mlx-2bit`):
 
 ```bash
-trit serve -m bonsai-2-9b.trit --draft bonsai-2-2b.trit --lookup --no-think --ctx 16384 --host 0.0.0.0 --port 8080
+trit serve -m bonsai-2-9b.trit --draft bonsai-2-2b.trit --lookup --no-think --ctx 16384 --cache-dir ~/.cache/trit --host 0.0.0.0 --port 8080
 ```
 
 opencode (`opencode.json`; лимит контекста — тот же, что `--ctx`, `timeout: false` — первый
