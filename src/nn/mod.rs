@@ -78,10 +78,16 @@ impl Buffer {
 
     /// Bytes of storage (packed codes plus block scales, or 16-bit values).
     pub fn bytes(&self) -> usize {
+        self.data().iter().map(|d| d.len()).sum()
+    }
+
+    /// The stored bytes: packed codes and block scales, 16-bit values, or
+    /// 8-bit codes and their scales.
+    pub fn data(&self) -> Vec<&[u8]> {
         match self {
-            Self::Packed(p) => p.bytes().len() + p.block_scales().map_or(0, |s| s.len()),
-            Self::Half(h) => h.storage().len(),
-            Self::Q8(q) => q.codes().len() + q.scales().len(),
+            Self::Packed(p) => [Some(p.bytes()), p.block_scales().map(|s| &s[..])].into_iter().flatten().collect(),
+            Self::Half(h) => vec![h.storage()],
+            Self::Q8(q) => vec![q.codes(), q.scales()],
         }
     }
 }

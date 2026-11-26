@@ -462,6 +462,37 @@ impl Transformer {
     pub fn new_cache(&self, batch: usize, capacity: usize, dtype: DType) -> Result<KvCache> {
         KvCache::new(&self.config, batch, capacity.min(self.config.max_seq_len), dtype)
     }
+
+    /// A hash of the configuration and of samples of every weight (its
+    /// size and a few bytes at its start, middle and end): two models with
+    /// the same fingerprint compute the same cache. Cheap even for a model
+    /// mapped from disk, it tells apart different checkpoints and
+    /// quantizations of one architecture (caches saved to disk are only
+    /// loaded into the model that wrote them).
+    pub fn fingerprint(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        /// Elements hashed at each end and in the middle of a weight.
+        const SAMPLE: usize = 64;
+        let windows = |len: usize| [0, len / 2, len.saturating_sub(SAMPLE)].map(|at| at..(at + SAMPLE).min(len));
+        let mut h = crate::storage::Fnv64::default();
+        serde_json::to_string(&self.config).expect("configs serialize").hash(&mut h);
+        for (name, buffer) in self.named_buffers() {
+            for data in buffer.data() {
+                (&name, data.len()).hash(&mut h);
+                for w in windows(data.len()) {
+                    data[w].hash(&mut h);
+                }
+            }
+        }
+        for (name, tensor) in self.named_parameters() {
+            let data = tensor.data();
+            (&name, data.len()).hash(&mut h);
+            for w in windows(data.len()) {
+                data[w].iter().for_each(|v| v.to_bits().hash(&mut h));
+            }
+        }
+        h.finish()
+    }
 }
 
 impl Module for Transformer {
