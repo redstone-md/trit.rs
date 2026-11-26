@@ -3,6 +3,7 @@
 mod chat;
 pub mod grammar;
 pub mod json;
+mod multimodal;
 mod sampler;
 pub mod server;
 pub mod tools;
@@ -11,6 +12,7 @@ use std::time::Instant;
 
 pub use chat::{ChatMessage, ChatTemplate, ReasoningSplitter, ReplyParts, Role, Thinking, ToolCall};
 pub use grammar::{Constraint, JsonMachine, Schema};
+pub use multimodal::{no_vision, rope_positions, ImageSpan, MultimodalPrompt, IMAGE_PLACEHOLDER};
 pub use sampler::{argmax, Sampler, SamplingConfig};
 
 use crate::data::Tokens;
@@ -86,6 +88,8 @@ pub struct GenerationStats {
     pub generated_tokens: usize,
     pub prefill_secs: f64,
     pub decode_secs: f64,
+    /// Part of `prefill_secs` spent in the vision tower.
+    pub vision_secs: f64,
 }
 
 impl GenerationStats {
@@ -121,6 +125,8 @@ pub struct Generator<'m> {
     cache: KvCache,
     history: Vec<u32>,
     last_logits: Option<Vec<f32>>,
+    /// Images in the history and of the tokens fed next.
+    vision: multimodal::VisionState,
 }
 
 impl<'m> Generator<'m> {
@@ -136,7 +142,7 @@ impl<'m> Generator<'m> {
         let context = context.min(model.config().max_seq_len).max(1);
         MemoryBudget::detect().check(model.config().kv_cache_bytes(1, context, dtype), "KV cache")?;
         model.eval();
-        Ok(Self { model, cache: model.new_cache(1, context, dtype)?, history: Vec::new(), last_logits: None })
+        Ok(Self { model, cache: model.new_cache(1, context, dtype)?, history: Vec::new(), last_logits: None, vision: Default::default() })
     }
 
     pub fn model(&self) -> &Transformer {
@@ -161,6 +167,7 @@ impl<'m> Generator<'m> {
         self.cache.clear();
         self.history.clear();
         self.last_logits = None;
+        self.vision.clear();
     }
 
     /// Prepare to process `prompt` from scratch while keeping as much of the
@@ -173,9 +180,24 @@ impl<'m> Generator<'m> {
     /// the next token exist.
     pub fn resume_from(&mut self, prompt: &[u32]) -> usize {
         let common = self.history.iter().zip(prompt).take_while(|(a, b)| a == b).count();
-        // Recurrent layers may only return to a checkpoint, possibly an earlier one.
-        let keep = self.cache.truncate(common.min(prompt.len().saturating_sub(1)));
+        // Image tokens of the history are not part of a prompt without images.
+        self.keep_prefix(self.vision.matching_prefix(common, &[]), prompt.len())
+    }
+
+    /// Truncate to at most `common` tokens, leaving one of a `prompt_len`-token prompt to feed.
+    fn keep_prefix(&mut self, common: usize, prompt_len: usize) -> usize {
+        let mut keep = common.min(prompt_len.saturating_sub(1));
+        // Recurrent layers may only return to a checkpoint, possibly an earlier
+        // one; an image is either kept whole or not at all.
+        loop {
+            let at = self.vision.boundary_at_or_before(self.cache.truncate(keep));
+            if at == keep {
+                break;
+            }
+            keep = at;
+        }
         self.history.truncate(keep);
+        self.vision.truncate(keep);
         self.last_logits = None;
         keep
     }
@@ -187,6 +209,9 @@ impl<'m> Generator<'m> {
         }
         if tokens.len() > self.cache.remaining() {
             bail!(Config, "context overflow: {} cached + {} new > {} capacity", self.cache.len(), tokens.len(), self.cache.capacity());
+        }
+        if self.vision.has_pending() {
+            return self.feed_multimodal(tokens);
         }
         let _no_grad = NoGradGuard::new();
         let mut hidden = None;
@@ -298,6 +323,7 @@ impl<'m> Generator<'m> {
         let t0 = Instant::now();
         let mut logits = self.feed_prompt(prompt, cfg.checkpoint_before)?;
         let mut stats = GenerationStats { prompt_tokens: prompt.len(), prefill_secs: t0.elapsed().as_secs_f64(), ..Default::default() };
+        stats.vision_secs = self.vision.take_encode_secs();
 
         let t1 = Instant::now();
         let mut out = Vec::new();

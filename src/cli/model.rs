@@ -36,11 +36,18 @@ pub struct ConvertArgs {
     /// (default). Ternary heads stay ternary.
     #[arg(long)]
     pub head_dtype: Option<DType>,
+    /// Storage of the vision tower's matrices in `.trit` output: q8 halves
+    /// its memory and bandwidth (default: the --dense-dtype).
+    #[arg(long)]
+    pub vision_dtype: Option<DType>,
+    /// Leave out the vision tower of a vision-language model (text only).
+    #[arg(long)]
+    pub no_vision: bool,
 }
 
 pub fn convert(a: ConvertArgs) -> Result<()> {
     let to_trit = a.output.extension().is_some_and(|e| e == "trit");
-    let opts = LoadOptions { trainable: !to_trit, latent: !to_trit, lora: None };
+    let opts = LoadOptions { trainable: !to_trit, latent: !to_trit, lora: None, no_vision: a.no_vision };
     let (loaded, tokenizer) = load_with_tokenizer(&a.input, a.tokenizer.as_deref(), &opts)?;
     println!("loaded {:?} model: {}", loaded.format, describe(&loaded.model));
     if to_trit {
@@ -49,7 +56,16 @@ pub fn convert(a: ConvertArgs) -> Result<()> {
         if a.head_dtype.is_some_and(|d| d != DType::Q8) {
             bail!(Config, "--head-dtype must be q8 (other heads are stored as the --dense-dtype)");
         }
-        let mut opts = ExportOptions { dense_dtype: a.dense_dtype, ternary_layout, head_dtype: a.head_dtype, ..Default::default() };
+        if a.vision_dtype.is_some_and(|d| d != DType::Q8) {
+            bail!(Config, "--vision-dtype must be q8 (otherwise the vision tower is stored as the --dense-dtype)");
+        }
+        let mut opts = ExportOptions {
+            dense_dtype: a.dense_dtype,
+            ternary_layout,
+            head_dtype: a.head_dtype,
+            vision_dtype: a.vision_dtype,
+            ..Default::default()
+        };
         opts.metadata.insert("source".into(), a.input.display().to_string());
         let s = export_trit(&a.output, &loaded.model, tokenizer.as_ref(), &opts)?;
         println!(

@@ -19,7 +19,7 @@ pub use builder::{Init, InitBuilder, Matrix, ParamBuilder, ProjectionKind, Proje
 pub use layers::{Activation, Dropout, Embedding, ModuleList, RMSNorm, Sequential};
 pub use linear::{BitLinear, DenseWeight, FrozenLinear, HalfLinear, Linear, PackedBitLinear, Q8Linear};
 pub use lora::{LoRA, LoraConfig};
-pub use rope::{RopeScaling, RotaryEmbedding};
+pub use rope::{Mrope, Positions, RopeScaling, RotaryEmbedding};
 pub use rotation::{RotatedProjection, Rotation, SIGNS};
 
 use crate::quant::{ActQuant, HalfMatrix, PackedTernary, Q8Matrix};

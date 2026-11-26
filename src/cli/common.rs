@@ -178,6 +178,9 @@ pub fn print_stats(s: &GenerationStats) {
         s.decode_secs * 1e3,
         s.decode_tokens_per_sec()
     );
+    if s.vision_secs > 0.0 {
+        eprintln!("     vision: {:>8.1} ms of the prompt eval in the vision tower", s.vision_secs * 1e3);
+    }
 }
 
 /// Read all text files given directly or found (recursively) in directories.
@@ -240,6 +243,28 @@ pub fn describe(model: &Transformer) -> String {
         model.num_parameters() as f64 / 1e6,
         model.num_trainable_parameters() as f64 / 1e6,
         weight_memory(model),
+    ) + &describe_vision(model)
+}
+
+/// A line about the vision tower, if the model has one.
+fn describe_vision(model: &Transformer) -> String {
+    let Some(v) = model.vision() else { return String::new() };
+    let c = v.config();
+    let bytes: usize = v.named_buffers().iter().map(|(_, b)| b.bytes()).sum::<usize>()
+        + v.named_parameters().iter().map(|(_, t)| t.numel() * F32_BYTES).sum::<usize>();
+    format!(
+        "\nvision: {} blocks, hidden {}, {} heads, patch {}×{} (merge {}×{}), {:.1} M parameters in {}; images resized to {}–{} pixels",
+        c.depth,
+        c.hidden_size,
+        c.num_heads,
+        c.patch_size,
+        c.patch_size,
+        c.spatial_merge_size,
+        c.spatial_merge_size,
+        c.num_params() as f64 / 1e6,
+        format_bytes(bytes as u64),
+        c.preprocessing.min_pixels,
+        c.preprocessing.max_pixels,
     )
 }
 

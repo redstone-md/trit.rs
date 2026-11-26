@@ -5,9 +5,11 @@ mod deltanet;
 mod kv_cache;
 mod moe;
 mod transformer;
+mod vision;
 
 pub use config::{preset_names, swiglu_hidden, LayerAttention, LinearAttentionConfig, MoeConfig, TransformerConfig, PRESETS};
 pub use deltanet::GatedDeltaNet;
 pub use kv_cache::{KvCache, LayerCache, LayerState, LinearState};
 pub use moe::MoeMlp;
 pub use transformer::{names, Attention, Block, FeedForward, Mlp, Transformer};
+pub use vision::{names as vision_names, VisionActivation, VisionConfig, VisionModel};

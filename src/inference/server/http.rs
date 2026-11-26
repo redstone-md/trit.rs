@@ -6,7 +6,7 @@ use std::fmt;
 use std::io::{self, BufRead, Read, Write};
 
 /// Largest accepted request body.
-pub const MAX_BODY: usize = 8 << 20;
+pub const MAX_BODY: usize = 32 << 20;
 /// Largest accepted request line plus headers.
 const MAX_HEAD: usize = 64 << 10;
 
@@ -303,7 +303,7 @@ mod tests {
 
     #[test]
     fn huge_chunk_sizes_are_rejected_without_overflow() {
-        for size in ["ffffffffffffffff", "7fffffff", "800001"] {
+        for size in ["ffffffffffffffff", "7fffffff", "2000001"] {
             let (r, _) = parse(&format!("POST / HTTP/1.1\nTransfer-Encoding: chunked\n\n1\r\na\r\n{size}\r\nb\r\n0\r\n\r\n"));
             assert_eq!(r.err().map(|e| e.status), Some(413), "{size}");
         }

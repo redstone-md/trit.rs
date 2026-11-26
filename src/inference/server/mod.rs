@@ -18,6 +18,7 @@
 
 pub mod api;
 pub mod http;
+pub mod images;
 
 use std::io::BufReader;
 use std::net::{TcpListener, TcpStream};
@@ -28,8 +29,9 @@ use serde_json::{json, Value};
 
 use self::api::{ChatDialect, ChatRequest, Dialect, Finished, LlamaDialect, Meta, Params, Prompt, TextDialect};
 use self::http::{EventStream, HttpError, Request};
+use self::images::ImageLimits;
 use crate::inference::tools::{ReplyConstraint, ReplySpec};
-use crate::inference::{ChatTemplate, Constraint, GenerationConfig, Generator, SamplingConfig};
+use crate::inference::{no_vision, ChatTemplate, Constraint, GenerationConfig, Generator, ImageSpan, MultimodalPrompt, SamplingConfig};
 use crate::tokenizer::Tokenizer;
 use crate::{Result, TritError};
 
@@ -51,6 +53,8 @@ pub struct ServerConfig {
     pub io_timeout: Duration,
     /// Log one line per request to stderr.
     pub log: bool,
+    /// Limits of images in chat requests (vision-language models).
+    pub images: ImageLimits,
 }
 
 impl ServerConfig {
@@ -63,6 +67,7 @@ impl ServerConfig {
             api_key: None,
             io_timeout: Duration::from_secs(60),
             log: false,
+            images: ImageLimits::default(),
         }
     }
 }
@@ -123,6 +128,8 @@ struct Job {
     prefill: String,
     /// What the generated tokens must satisfy (after the prefill).
     constraint: Option<ReplyConstraint>,
+    /// Images filling pad tokens of `ids`.
+    images: Vec<ImageSpan>,
 }
 
 fn unix_time() -> u64 {
@@ -258,7 +265,11 @@ impl<'m> Server<'m> {
     fn model_card(&self) -> Value {
         json!({
             "id": self.config.model_id, "object": "model", "created": self.started, "owned_by": "trit",
-            "meta": { "n_ctx": self.generator.context_capacity(), "n_vocab": self.generator.model().config().vocab_size },
+            "meta": {
+                "n_ctx": self.generator.context_capacity(),
+                "n_vocab": self.generator.model().config().vocab_size,
+                "vision": self.generator.vision_config().is_some(),
+            },
         })
     }
 
@@ -281,8 +292,15 @@ impl<'m> Server<'m> {
             ReplySpec::new(&chat.tools, &chat.tool_choice, chat.parallel_tool_calls, &chat.response_format, template.reasoning(), stops)?;
         let prefill = spec.as_ref().map(ReplySpec::prefill).unwrap_or_default();
         let prompt = template.render_with_tools(&chat.messages, &chat.rendered_tools()) + &prefill;
-        let ids = self.tokenizer.encode_prompt(&prompt)?;
-        let mut job = self.job(ids, &params, self.generator.context_capacity())?;
+        let vision = self.generator.vision_config();
+        let images = match vision {
+            Some(v) => images::load(&chat.images, &self.config.images, v)?,
+            None if chat.images.is_empty() => Vec::new(),
+            None => return Err(no_vision().into()),
+        };
+        let prompt = MultimodalPrompt::from_text(self.tokenizer, &prompt, &images, vision)?;
+        let mut job = self.job(prompt.ids, &params, self.generator.context_capacity())?;
+        job.images = prompt.images;
         job.cfg.stop_tokens = template.stop_tokens(self.tokenizer);
         job.cfg.checkpoint_before = template.turn_start(self.tokenizer);
         job.stops.extend(template.stop_strings());
@@ -329,12 +347,20 @@ impl<'m> Server<'m> {
         }
         let max = params.max_tokens.unwrap_or(default_max);
         let cfg = GenerationConfig::for_tokenizer(max, params.sampling.clone(), self.tokenizer, false);
-        Ok(Job { ids, cfg, stops: params.stop.clone(), stream: params.stream, prefill: String::new(), constraint: None })
+        Ok(Job {
+            ids,
+            cfg,
+            stops: params.stop.clone(),
+            stream: params.stream,
+            prefill: String::new(),
+            constraint: None,
+            images: Vec::new(),
+        })
     }
 
     /// Generate from the longest cached prefix of `job.ids`, calling `on_text` with new text.
     fn generate(&mut self, job: &Job, on_text: impl FnMut(&str) -> bool) -> Result<Finished> {
-        let cached = self.generator.resume_from(&job.ids);
+        let cached = self.generator.resume_with_images(&job.ids, &job.images);
         let mut constraint = job.constraint.clone();
         let constraint = constraint.as_mut().map(|c| c as &mut dyn Constraint);
         let out = self.generator.generate_text_guided(self.tokenizer, &job.ids[cached..], &job.cfg, &job.stops, constraint, on_text)?;

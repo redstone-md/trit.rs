@@ -236,6 +236,9 @@ pub struct LoadOptions {
     pub lora: Option<LoraConfig>,
     /// For HuggingFace sources: keep latent weights instead of packing.
     pub latent: bool,
+    /// Leave out the vision tower of a vision-language model (it is never
+    /// loaded for training).
+    pub no_vision: bool,
 }
 
 /// A model together with what was stored alongside it.
@@ -254,6 +257,9 @@ pub fn load_model(path: impl AsRef<Path>, opts: &LoadOptions) -> Result<LoadedMo
     let with_lora = |mut cfg: TransformerConfig| {
         if opts.lora.is_some() {
             cfg.lora = opts.lora.clone();
+        }
+        if opts.no_vision || opts.trainable {
+            cfg.vision = None;
         }
         cfg
     };
