@@ -21,7 +21,8 @@
 //! Every request resumes from whichever of the live context, the saved
 //! ones and the files holds the longest reusable prefix of its prompt
 //! (taking checkpoints and images into account); the live context is
-//! saved first when the request would discard much of it.
+//! saved first when the request would discard much of it and it fits the
+//! memory budget on its own.
 
 mod context;
 mod disk;
@@ -170,9 +171,10 @@ impl PromptCache {
         let slot = self.slots.iter().enumerate().map(|(i, s)| (s.context.reusable(ids, images), i)).filter(|&(n, _)| n > live).max();
         let best = slot.map_or(live, |(n, _)| n);
         let file = self.disk.as_mut().and_then(|d| d.find(ids, images)).filter(|&(n, _)| n >= best + MIN_DISK_GAIN);
-        // What the live context would lose is saved first.
+        // What the live context would lose is saved first, if it fits the budget.
         let kept = if file.is_some() || slot.is_some() { 0 } else { live };
-        let outgoing = (g.saved_len() >= kept + MIN_SAVED_TOKENS && self.config.slots > 0).then(|| g.save_context());
+        let fits = self.config.slots > 0 && g.saved_bytes() <= self.config.ram_bytes;
+        let outgoing = (g.saved_len() >= kept + MIN_SAVED_TOKENS && fits).then(|| g.save_context());
         let mut hit = if live > 0 { CacheHit::Live } else { CacheHit::Miss };
         if let Some((_, i)) = file {
             let loaded = self.disk.as_mut().expect("a disk cache").load(i, ids, images).and_then(|ctx| g.load_context(&ctx, ids, images));
@@ -212,14 +214,14 @@ impl PromptCache {
         }
     }
 
-    /// Keep `context` in memory, unless one saved holds all of it; saved
-    /// ones it holds all of are dropped.
+    /// Keep `context` in memory, unless one saved restores all of it;
+    /// saved ones it restores all of are dropped.
     fn insert(&mut self, context: SavedContext) {
-        if let Some(s) = self.slots.iter_mut().find(|s| s.context.extends(&context)) {
+        if let Some(s) = self.slots.iter_mut().find(|s| s.context.restores(&context)) {
             s.used = self.clock;
             return;
         }
-        self.slots.retain(|s| !context.extends(&s.context));
+        self.slots.retain(|s| !context.restores(&s.context));
         self.slots.push(Slot { context, used: self.clock });
         while self.slots.len() > self.config.slots || self.ram_bytes() > self.config.ram_bytes {
             let oldest = self.slots.iter().enumerate().min_by_key(|(_, s)| s.used).map(|(i, _)| i).expect("a saved context");
@@ -352,6 +354,101 @@ mod tests {
             assert_eq!(request(&mut cache, &mut g, ids).hit, CacheHit::Miss);
         }
         assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn a_rewound_conversation_is_kept_beside_the_longer_one() {
+        let m = model(9);
+        let mut g = Generator::with_cache(&m, CONTEXT, DType::F32).unwrap();
+        let mut cache = PromptCache::new(memory(4), &g).unwrap();
+        let turns: Vec<Vec<u32>> = (0..8).map(|t| vec![t % 9 + 3, 2 * t % 7 + 3]).collect();
+        let turns: Vec<&[u32]> = turns.iter().map(Vec::as_slice).collect();
+        let (long, side) = (conversation(1, &turns), conversation(2, &[&[8, 9]]));
+        request(&mut cache, &mut g, &long);
+        request(&mut cache, &mut g, &side);
+        // Rewound to its third turn: the long conversation's checkpoints
+        // only reach back to the end of the system prompt.
+        let rewound = conversation(1, &turns[..3]);
+        assert_eq!(request(&mut cache, &mut g, &rewound), hit(41, CacheHit::Memory));
+        request(&mut cache, &mut g, &side);
+        // The rewound conversation was saved although the long one starts with it.
+        let next = conversation(1, &[&turns[..3], &[&[5, 5], &[6]]].concat());
+        assert_eq!(request(&mut cache, &mut g, &next), hit(rewound.len() - 2, CacheHit::Memory));
+    }
+
+    #[test]
+    fn a_context_beyond_the_memory_budget_evicts_nothing() {
+        let m = model(10);
+        let (small, big) = (conversation(1, &[&[5]]), conversation(2, &[&[6; 60], &[7; 60]]));
+        let bytes = |ids: &[u32]| {
+            let mut g = Generator::with_cache(&m, CONTEXT, DType::F32).unwrap();
+            g.generate(ids, &cfg(), |_| true).unwrap();
+            g.save_context().bytes(&mut HashSet::new()) as u64
+        };
+        let (s, b) = (bytes(&small), bytes(&big));
+        assert!(s < b);
+        let mut g = Generator::with_cache(&m, CONTEXT, DType::F32).unwrap();
+        let mut cache = PromptCache::new(PromptCacheConfig { ram_bytes: (s + b) / 2, ..memory(4) }, &g).unwrap();
+        for ids in [&small, &big, &conversation(3, &[&[8]])] {
+            request(&mut cache, &mut g, ids);
+        }
+        // The big context was not kept, and did not push the small one out.
+        assert_eq!(cache.len(), 1);
+        let resend = [&small[..small.len() - 2], &[4, MARKER, 2]].concat();
+        assert_eq!(request(&mut cache, &mut g, &resend), hit(small.len() - 2, CacheHit::Memory));
+    }
+
+    #[test]
+    fn files_are_kept_unless_a_new_one_restores_all_of_them() {
+        let dir = TempDir::new("prompt-cache-prefixes");
+        let m = model(11);
+        let (system, a) = (conversation(1, &[]), conversation(1, &[&[5; 20]]));
+        let b = conversation(1, &[&[8, 8]]);
+        // With one checkpoint the file of `a` cannot restore the system prompt.
+        let mut g = Generator::with_checkpoints(&m, CONTEXT, DType::F32, 1).unwrap();
+        let mut cache = PromptCache::new(on_disk(&dir), &g).unwrap();
+        for ids in [&system, &a] {
+            request(&mut cache, &mut g, ids);
+            cache.flush();
+        }
+        assert_eq!(saved_files(&dir).len(), 2);
+        let mut g = Generator::with_cache(&m, CONTEXT, DType::F32).unwrap();
+        let mut cache = PromptCache::new(on_disk(&dir), &g).unwrap();
+        assert_eq!(request(&mut cache, &mut g, &b), hit(41, CacheHit::Disk));
+        // With a checkpoint there, the file of a longer conversation replaces it.
+        let dir = TempDir::new("prompt-cache-prefixes-replaced");
+        let mut g = Generator::with_cache(&m, CONTEXT, DType::F32).unwrap();
+        let mut cache = PromptCache::new(on_disk(&dir), &g).unwrap();
+        for ids in [&system, &a] {
+            request(&mut cache, &mut g, ids);
+            cache.flush();
+        }
+        assert_eq!(saved_files(&dir).len(), 1);
+    }
+
+    #[test]
+    fn contexts_beyond_the_disk_budget_are_not_written() {
+        let dir = TempDir::new("prompt-cache-disk-budget");
+        let m = model(12);
+        let (small, big) = (conversation(1, &[&[5]]), conversation(2, &[&[6; 60], &[7; 60]]));
+        let config = |max_bytes| PromptCacheConfig {
+            disk: Some(DiskConfig { dir: dir.path().to_path_buf(), max_bytes, min_tokens: 16 }),
+            ..memory(2)
+        };
+        let mut g = Generator::with_cache(&m, CONTEXT, DType::F32).unwrap();
+        let mut cache = PromptCache::new(config(1 << 30), &g).unwrap();
+        request(&mut cache, &mut g, &small);
+        cache.flush();
+        let file = saved_files(&dir).remove(0);
+        let budget = std::fs::metadata(&file).unwrap().len() * 2;
+        let mut g = Generator::with_cache(&m, CONTEXT, DType::F32).unwrap();
+        let mut cache = PromptCache::new(config(budget), &g).unwrap();
+        for _ in 0..2 {
+            request(&mut cache, &mut g, &big);
+            cache.flush();
+        }
+        // The big context was not written, and the small one's file is still there.
+        assert_eq!(saved_files(&dir), [file]);
     }
 
     #[test]

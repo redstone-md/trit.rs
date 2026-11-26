@@ -218,11 +218,6 @@ fn matching_prefix(history: &[ImageSpan], common: usize, images: &[ImageSpan]) -
     [mismatch(history, images), mismatch(images, history), Some(common)].into_iter().flatten().min().unwrap_or(common)
 }
 
-/// Whether `tokens` with `images` start with all of `prefix` with `prefix_images`.
-pub(super) fn starts_with(tokens: &[u32], images: &[ImageSpan], prefix: &[u32], prefix_images: &[ImageSpan]) -> bool {
-    tokens.starts_with(prefix) && matching_prefix(prefix_images, prefix.len(), images) == prefix.len()
-}
-
 /// The largest length `≤ len` that does not end inside an image of `history`.
 fn boundary_at_or_before(history: &[ImageSpan], len: usize) -> usize {
     history.iter().find(|s| s.start < len && len < s.end()).map_or(len, |s| s.start)

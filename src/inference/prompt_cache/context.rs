@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use crate::inference::multimodal::{reusable_prefix, starts_with};
+use crate::inference::multimodal::reusable_prefix;
 use crate::inference::{Generator, ImageSpan};
 use crate::models::CacheState;
 use crate::Result;
@@ -44,10 +44,19 @@ impl SavedContext {
         std::mem::size_of_val(self.tokens.as_slice()) + self.cache.bytes(seen) + self.draft.as_ref().map_or(0, |d| d.bytes(seen))
     }
 
-    /// Whether this context starts with all of `other` (tokens and images).
-    pub fn extends(&self, other: &SavedContext) -> bool {
-        starts_with(&self.tokens, &self.images, &other.tokens, &other.images)
+    /// Whether a generator restoring this context would resume all of
+    /// `other` for a request continuing it: this context starts with it and
+    /// can return to its end (for recurrent layers, a checkpoint there).
+    pub fn restores(&self, other: &SavedContext) -> bool {
+        restores_all(|ids, images| self.reusable(ids, images), &other.tokens, &other.images)
     }
+}
+
+/// Whether a context whose [`SavedContext::reusable`] is `reusable` resumes
+/// all of `tokens` with `images` for a request continuing them.
+pub(super) fn restores_all(reusable: impl Fn(&[u32], &[ImageSpan]) -> usize, tokens: &[u32], images: &[ImageSpan]) -> bool {
+    // A token more, since a prompt's last token is always fed.
+    reusable(&[tokens, &[0]].concat(), images) == tokens.len()
 }
 
 impl Generator<'_> {
@@ -86,6 +95,14 @@ impl Generator<'_> {
 
     /// Length of the context [`Generator::save_context`] would save.
     pub(super) fn saved_len(&self) -> usize {
-        self.cache.checkpoints().next_back().unwrap_or(0)
+        self.cache.saved_len()
+    }
+
+    /// Bytes of the context [`Generator::save_context`] would save, its
+    /// checkpoints counted as not shared ([`SavedContext::bytes`]), without
+    /// copying it.
+    pub(super) fn saved_bytes(&self) -> u64 {
+        let draft = self.speculator.as_ref().and_then(|s| s.draft()).map_or(0, |d| d.saved_bytes());
+        (self.saved_len() * std::mem::size_of::<u32>() + self.cache.saved_bytes()) as u64 + draft
     }
 }

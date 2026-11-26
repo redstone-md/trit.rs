@@ -47,6 +47,11 @@ impl CacheShape {
     pub fn checkpoint_bytes(&self) -> usize {
         self.linear_layers * (self.conv_floats + self.state_floats) * F32_BYTES
     }
+
+    /// Bytes of a saved state of `len` positions with `checkpoints` checkpoints.
+    fn state_bytes(&self, len: usize, checkpoints: usize) -> usize {
+        len * self.row_bytes() + checkpoints * self.checkpoint_bytes()
+    }
 }
 
 /// The positions of a saved state, without its data.
@@ -117,7 +122,7 @@ impl CacheState {
     /// (checkpoints are shared between states; `seen` collects them).
     pub fn bytes(&self, seen: &mut HashSet<usize>) -> usize {
         let checkpoints = self.checkpoints.iter().filter(|c| seen.insert(Arc::as_ptr(&c.states) as usize)).count();
-        self.len * self.shape.row_bytes() + checkpoints * self.shape.checkpoint_bytes()
+        self.shape.state_bytes(self.len, checkpoints)
     }
 
     /// Keys and values of the positions `range`: for every attention layer
@@ -207,11 +212,22 @@ impl KvCache {
         shape
     }
 
+    /// Positions [`KvCache::save`] copies: those up to the latest checkpoint.
+    pub fn saved_len(&self) -> usize {
+        self.checkpoints.last().map_or(0, |c| c.at)
+    }
+
+    /// Bytes of the state [`KvCache::save`] returns, its checkpoints included
+    /// (as [`CacheState::bytes`] counts them unshared), without copying it.
+    pub fn saved_bytes(&self) -> usize {
+        self.shape().state_bytes(self.saved_len(), self.checkpoints.len())
+    }
+
     /// Copy of the prefix up to the latest checkpoint (empty without one):
     /// the positions a later request can return to whatever came after.
     /// The checkpoints' recurrent states are shared, not copied.
     pub fn save(&self) -> CacheState {
-        let len = self.checkpoints.last().map_or(0, |c| c.at);
+        let len = self.saved_len();
         let mut state = CacheState::empty(self.shape());
         for (i, c) in self.attention().enumerate() {
             state.keys[i] = c.keys.raw(0..len * c.kv_dim);

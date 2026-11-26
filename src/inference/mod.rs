@@ -172,18 +172,20 @@ impl<'m> Generator<'m> {
 
     /// [`Generator::new`] with keys and values stored as `dtype` (`f32`, `f16` or `bf16`).
     pub fn with_cache(model: &'m Transformer, context: usize, dtype: DType) -> Result<Self> {
+        Self::with_checkpoints(model, context, dtype, KvCache::DEFAULT_CHECKPOINTS)
+    }
+
+    /// [`Generator::with_cache`] keeping at most `checkpoints` (at least 1)
+    /// checkpoints of recurrent layers, whose copies the memory check counts
+    /// (see [`KvCache::checkpoint`]).
+    pub fn with_checkpoints(model: &'m Transformer, context: usize, dtype: DType, checkpoints: usize) -> Result<Self> {
         KvCache::check_dtype(dtype)?;
-        let context = context.min(model.config().max_seq_len).max(1);
-        MemoryBudget::detect().check(model.config().kv_cache_bytes(1, context, dtype), "KV cache")?;
+        let (context, checkpoints) = (context.min(model.config().max_seq_len).max(1), checkpoints.max(1));
+        MemoryBudget::detect().check(model.config().kv_cache_bytes(1, context, dtype, checkpoints), "KV cache")?;
         model.eval();
-        Ok(Self {
-            model,
-            cache: model.new_cache(1, context, dtype)?,
-            history: Vec::new(),
-            last_logits: None,
-            vision: Default::default(),
-            speculator: None,
-        })
+        let mut cache = model.new_cache(1, context, dtype)?;
+        cache.set_max_checkpoints(checkpoints);
+        Ok(Self { model, cache, history: Vec::new(), last_logits: None, vision: Default::default(), speculator: None })
     }
 
     pub fn model(&self) -> &Transformer {
@@ -254,13 +256,9 @@ impl<'m> Generator<'m> {
         self.last_logits = None;
     }
 
-    /// Keep at most `n` checkpoints of recurrent layers (also in the draft
-    /// model's cache); see [`KvCache::checkpoint`].
-    pub fn set_max_checkpoints(&mut self, n: usize) {
-        self.cache.set_max_checkpoints(n);
-        if let Some(d) = self.speculator.as_mut().and_then(|s| s.draft_mut()) {
-            d.set_max_checkpoints(n);
-        }
+    /// Most checkpoints of recurrent layers kept ([`Generator::with_checkpoints`]).
+    pub fn max_checkpoints(&self) -> usize {
+        self.cache.max_checkpoints()
     }
 
     /// Run `tokens` through the model, returning the logits after the last one.
@@ -724,10 +722,18 @@ mod tests {
             assert_eq!(g.generate(&edited[reused..], &cfg, |_| true).unwrap().tokens, fresh(&edited), "edit at {edit}");
         }
         // A cap of one keeps the latest boundary only.
-        let mut g = Generator::with_cache(&m, 128, DType::F32).unwrap();
-        g.set_max_checkpoints(1);
+        let mut g = Generator::with_checkpoints(&m, 128, DType::F32, 1).unwrap();
         g.generate(&prompt, &cfg, |_| true).unwrap();
         assert_eq!(g.cache.checkpoints().collect::<Vec<_>>(), [boundary(6)]);
+    }
+
+    #[test]
+    fn the_memory_check_counts_the_checkpoints_kept() {
+        let m = Transformer::new(crate::testing::tiny_hybrid_config(20, 64)).unwrap();
+        for n in [1, 4, 16] {
+            let g = Generator::with_checkpoints(&m, 64, DType::F32, n).unwrap();
+            assert_eq!((g.max_checkpoints(), g.cache_bytes() as u64), (n, m.config().kv_cache_bytes(1, 64, DType::F32, n)));
+        }
     }
 
     #[test]
@@ -754,7 +760,13 @@ mod tests {
             let mut b = Generator::with_cache(&m, 64, DType::F32).unwrap();
             assert_eq!(b.load_context(&saved, &next, &[]).unwrap(), 8);
             assert_eq!((a.resume_from(&next), b.resume_from(&next)), (8, 8));
-            assert_eq!(a.feed(&next[8..]).unwrap(), b.feed(&next[8..]).unwrap(), "hybrid {hybrid}");
+            let logits = a.feed(&next[8..]).unwrap();
+            assert_eq!(logits, b.feed(&next[8..]).unwrap(), "hybrid {hybrid}");
+            // As into a cache keeping a single checkpoint, the one resumed from.
+            let mut c = Generator::with_checkpoints(&m, 64, DType::F32, 1).unwrap();
+            assert_eq!(c.load_context(&saved, &next, &[]).unwrap(), 8);
+            assert_eq!(c.cache.checkpoints().collect::<Vec<_>>(), [8]);
+            assert_eq!(c.feed(&next[8..]).unwrap(), logits, "hybrid {hybrid}");
             // A cache of another shape refuses the context and keeps its own.
             let mut other = Generator::with_cache(&m, 64, DType::F16).unwrap();
             other.feed(&[1, 2, 3]).unwrap();
