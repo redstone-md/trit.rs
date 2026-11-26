@@ -8,7 +8,8 @@
 //! the write strength `β = sigmoid(b)` predicted per token and head. The
 //! output of each head is RMS-normalised and gated by `silu(z)` before the
 //! output projection. The recurrent form is used for prompts too: it is exact
-//! and cheap next to the projections on a CPU.
+//! and cheap next to the projections on a CPU. Speculative decoding rewinds
+//! the state by replaying recorded inputs (see [`LinearState`]).
 
 use super::config::LinearAttentionConfig;
 use super::kv_cache::LinearState;
