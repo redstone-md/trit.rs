@@ -96,6 +96,16 @@ pub fn qwen_like_tokenizer_json() -> String {
     .to_string()
 }
 
+/// A tiny Qwen3.5-like hybrid: Gated DeltaNet layers around a full-attention layer.
+pub fn tiny_hybrid_config(vocab: usize, max_seq_len: usize) -> crate::models::TransformerConfig {
+    use crate::models::{LayerAttention, LinearAttentionConfig, TransformerConfig};
+    let mut c = TransformerConfig::new(vocab, 32, 4, 4, 2, max_seq_len);
+    c.head_dim = 16;
+    c.layer_types = vec![LayerAttention::Linear, LayerAttention::Full, LayerAttention::Linear, LayerAttention::Linear];
+    c.linear_attention = Some(LinearAttentionConfig { key_heads: 2, value_heads: 4, key_dim: 8, value_dim: 6, conv_kernel: 4 });
+    c
+}
+
 /// A tiny Qwen3.5-like vision-language configuration for the vocabulary of
 /// [`qwen_like_tokenizer_json`]: gated attention with partial, interleaved
 /// M-RoPE (Gated DeltaNet layers too when `hybrid`) and a one-block vision

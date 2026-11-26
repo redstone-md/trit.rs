@@ -287,18 +287,6 @@ impl HfBpeTokenizer {
         self
     }
 
-    /// Id of an added token (e.g. `<|im_start|>`) or of a vocabulary entry
-    /// spelling exactly `token`.
-    pub fn token_id(&self, token: &str) -> Option<u32> {
-        self.core
-            .spec
-            .added_tokens
-            .iter()
-            .find(|t| t.content == token)
-            .map(|t| t.id)
-            .or_else(|| self.core.ids.get(&byte_level::encode(token.as_bytes())).copied())
-    }
-
     fn encode_text(&self, text: &str) -> Vec<u32> {
         let pieces: Vec<&str> = self.core.spec.pre_tokenizer.split(text).collect();
         encode_words(&pieces, |w| self.cache.get_or_encode(w, |w| self.core.encode_piece(w)))
@@ -327,6 +315,18 @@ impl Tokenizer for HfBpeTokenizer {
 
     fn eos_id(&self) -> Option<u32> {
         self.core.spec.eos
+    }
+
+    /// Id of an added token (e.g. `<|im_start|>`) or of a vocabulary entry
+    /// spelling exactly `token`.
+    fn token_id(&self, token: &str) -> Option<u32> {
+        self.core
+            .spec
+            .added_tokens
+            .iter()
+            .find(|t| t.content == token)
+            .map(|t| t.id)
+            .or_else(|| self.core.ids.get(&byte_level::encode(token.as_bytes())).copied())
     }
 }
 

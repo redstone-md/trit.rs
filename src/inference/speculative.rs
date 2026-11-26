@@ -161,6 +161,15 @@ impl<'m> Speculator<'m> {
         self.draft.as_ref().map(|d| d.model())
     }
 
+    /// The generator over the draft model, if any.
+    pub(super) fn draft(&self) -> Option<&Generator<'m>> {
+        self.draft.as_ref()
+    }
+
+    pub(super) fn draft_mut(&mut self) -> Option<&mut Generator<'m>> {
+        self.draft.as_mut()
+    }
+
     /// Bytes of the draft model's cache.
     pub fn cache_bytes(&self) -> usize {
         self.draft.as_ref().map_or(0, |d| d.cache_bytes())

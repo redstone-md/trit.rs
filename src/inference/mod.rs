@@ -4,6 +4,7 @@ mod chat;
 pub mod grammar;
 pub mod json;
 mod multimodal;
+pub mod prompt_cache;
 mod sampler;
 pub mod server;
 pub mod speculative;
@@ -15,6 +16,7 @@ use std::time::Instant;
 pub use chat::{ChatMessage, ChatTemplate, ReasoningSplitter, ReplyParts, Role, Thinking, ToolCall};
 pub use grammar::{Constraint, JsonMachine, Schema};
 pub use multimodal::{no_vision, rope_positions, ImageSpan, MultimodalPrompt, IMAGE_PLACEHOLDER};
+pub use prompt_cache::{CacheHit, DiskConfig, PromptCache, PromptCacheConfig, SavedContext};
 pub use sampler::{argmax, Distribution, Sampler, SamplingConfig};
 pub use speculative::{check_same_vocabulary, SpeculationConfig, Speculator};
 
@@ -231,34 +233,34 @@ impl<'m> Generator<'m> {
 
     /// Prepare to process `prompt` from scratch while keeping as much of the
     /// cached context as possible: the cache and history are truncated to
-    /// their longest common prefix with `prompt`, and the length of that
-    /// prefix is returned. Feeding `prompt[n..]` next then gives the same
-    /// result as feeding all of `prompt` to a fresh generator.
+    /// their longest common prefix with `prompt` (with recurrent layers, to
+    /// the latest checkpoint within it), and the length of that prefix is
+    /// returned. Feeding `prompt[n..]` next then gives the same result as
+    /// feeding all of `prompt` to a fresh generator.
     ///
     /// At least one prompt token is always left to feed, so that logits for
     /// the next token exist.
     pub fn resume_from(&mut self, prompt: &[u32]) -> usize {
-        let common = self.history.iter().zip(prompt).take_while(|(a, b)| a == b).count();
         // Image tokens of the history are not part of a prompt without images.
-        self.keep_prefix(self.vision.matching_prefix(common, &[]), prompt.len())
+        self.resume_with_images(prompt, &[])
     }
 
-    /// Truncate to at most `common` tokens, leaving one of a `prompt_len`-token prompt to feed.
-    fn keep_prefix(&mut self, common: usize, prompt_len: usize) -> usize {
-        let mut keep = common.min(prompt_len.saturating_sub(1));
-        // Recurrent layers may only return to a checkpoint, possibly an earlier
-        // one; an image is either kept whole or not at all.
-        loop {
-            let at = self.vision.boundary_at_or_before(self.cache.truncate(keep));
-            if at == keep {
-                break;
-            }
-            keep = at;
-        }
+    /// Truncate to `keep` tokens, a length the cache can return to.
+    fn keep_prefix(&mut self, keep: usize) {
+        let kept = self.cache.truncate(keep);
+        debug_assert_eq!(kept, keep.min(self.history.len()), "truncating to a length the cache cannot return to");
         self.history.truncate(keep);
         self.vision.truncate(keep);
         self.last_logits = None;
-        keep
+    }
+
+    /// Keep at most `n` checkpoints of recurrent layers (also in the draft
+    /// model's cache); see [`KvCache::checkpoint`].
+    pub fn set_max_checkpoints(&mut self, n: usize) {
+        self.cache.set_max_checkpoints(n);
+        if let Some(d) = self.speculator.as_mut().and_then(|s| s.draft_mut()) {
+            d.set_max_checkpoints(n);
+        }
     }
 
     /// Run `tokens` through the model, returning the logits after the last one.
@@ -300,20 +302,49 @@ impl<'m> Generator<'m> {
         Ok(logits.chunks(self.model.config().vocab_size).map(<[f32]>::to_vec).collect())
     }
 
-    /// Feed `prompt` and checkpoint recurrent (linear-attention) layers, so a
-    /// later request resending it can resume through them: before the last
-    /// `marker` token when the prompt has one, else before its last token
-    /// (resuming always leaves one prompt token to feed).
+    /// Feed `prompt` and checkpoint the cache at message boundaries (see
+    /// [`Generator::checkpoint_cuts`]), so that a later request resending a
+    /// part of it can resume through recurrent layers, and so that the
+    /// prefix up to the last boundary can be saved ([`KvCache::save`]).
     fn feed_prompt(&mut self, prompt: &[u32], marker: Option<u32>) -> Result<Vec<f32>> {
-        if !self.cache.has_linear() || prompt.is_empty() {
+        if prompt.is_empty() {
             return self.feed(prompt);
         }
-        let at = marker.and_then(|m| prompt.iter().rposition(|&t| t == m)).unwrap_or(prompt.len() - 1);
-        if at > 0 {
-            self.feed(&prompt[..at])?;
+        let mut start = 0;
+        for at in self.checkpoint_cuts(prompt, marker) {
+            if at > start {
+                self.feed(&prompt[start..at])?;
+            }
+            self.cache.checkpoint();
+            start = at;
         }
-        self.cache.checkpoint();
-        self.feed(&prompt[at..])
+        self.feed(&prompt[start..])
+    }
+
+    /// Indices of `prompt` (fed after the history) to checkpoint before:
+    /// with `marker` (the token opening a turn), before the first turn after
+    /// the first one of the context (the end of the system prompt and tools,
+    /// shared by every conversation that has them) and before the last
+    /// [`KvCache::max_checkpoints`]` - 1` turns (the last one is the reply
+    /// header, rendered differently once the reply is part of the history);
+    /// without one in the prompt, before its last token (resuming always
+    /// leaves one prompt token to feed).
+    fn checkpoint_cuts(&self, prompt: &[u32], marker: Option<u32>) -> Vec<usize> {
+        let base = self.history.len();
+        let marks: Vec<usize> = match marker {
+            Some(m) => (0..prompt.len()).filter(|&i| prompt[i] == m && base + i > 0).collect(),
+            None => Vec::new(),
+        };
+        if marks.is_empty() {
+            return vec![prompt.len() - 1];
+        }
+        let max = self.cache.max_checkpoints();
+        let mut cuts = marks[marks.len().saturating_sub((max - 1).max(1))..].to_vec();
+        let first_turn_seen = marker.is_some_and(|m| self.history.iter().skip(1).any(|&t| t == m));
+        if max > 1 && !first_turn_seen && marks[0] < cuts[0] {
+            cuts.insert(0, marks[0]);
+        }
+        cuts
     }
 
     /// Text-level generation: stream decoded text to `on_text` and stop at
@@ -641,13 +672,8 @@ mod tests {
 
     #[test]
     fn hybrid_models_resume_before_the_last_turn_marker() {
-        use crate::models::{LayerAttention, LinearAttentionConfig};
         crate::rng::manual_seed(9);
-        let mut c = TransformerConfig::new(20, 32, 4, 4, 2, 64);
-        c.head_dim = 16;
-        c.layer_types = vec![LayerAttention::Linear, LayerAttention::Full, LayerAttention::Linear, LayerAttention::Linear];
-        c.linear_attention = Some(LinearAttentionConfig { key_heads: 2, value_heads: 4, key_dim: 8, value_dim: 6, conv_kernel: 4 });
-        let m = Transformer::new(c).unwrap();
+        let m = Transformer::new(crate::testing::tiny_hybrid_config(20, 64)).unwrap();
         let marker = 19;
         let greedy = GenerationConfig { max_new_tokens: 3, sampling: SamplingConfig::greedy(), ..Default::default() };
         let marked = GenerationConfig { checkpoint_before: Some(marker), ..greedy.clone() };
@@ -665,6 +691,75 @@ mod tests {
             g.generate(&first, cfg, |_| true).unwrap();
             assert_eq!(g.resume_from(&resent), reused);
             assert_eq!(g.generate(&resent[reused..], cfg, |_| true).unwrap().tokens, fresh(&resent));
+        }
+    }
+
+    #[test]
+    fn hybrid_models_resume_from_every_kept_turn_boundary() {
+        crate::rng::manual_seed(10);
+        let m = Transformer::new(crate::testing::tiny_hybrid_config(20, 128)).unwrap();
+        let marker = 19;
+        let cfg = GenerationConfig {
+            max_new_tokens: 3,
+            sampling: SamplingConfig::greedy(),
+            checkpoint_before: Some(marker),
+            ..Default::default()
+        };
+        let fresh = |prompt: &[u32]| Generator::with_cache(&m, 128, DType::F32).unwrap().generate(prompt, &cfg, |_| true).unwrap().tokens;
+        // A system turn and six more, the last the reply header.
+        let turn = |t: u32| [marker, t, t + 1, t + 2, t + 3];
+        let prompt: Vec<u32> = (0..7).flat_map(|t| turn(1 + 2 * t)).collect();
+        let boundary = |t: usize| 5 * t;
+        let mut g = Generator::with_cache(&m, 128, DType::F32).unwrap();
+        g.generate(&prompt, &cfg, |_| true).unwrap();
+        // The first turn boundary (the end of the system turn) and the last three.
+        assert_eq!(g.cache.checkpoints().collect::<Vec<_>>(), [boundary(1), boundary(4), boundary(5), boundary(6)]);
+        // An edit inside a turn resumes from the latest kept boundary before it.
+        for (edit, reused) in [(boundary(5) + 2, boundary(5)), (boundary(4) + 1, boundary(4)), (boundary(3) + 3, boundary(1)), (2, 0)] {
+            let mut edited = prompt.clone();
+            edited[edit] = 0;
+            let mut g = Generator::with_cache(&m, 128, DType::F32).unwrap();
+            g.generate(&prompt, &cfg, |_| true).unwrap();
+            assert_eq!(g.resume_from(&edited), reused, "edit at {edit}");
+            assert_eq!(g.generate(&edited[reused..], &cfg, |_| true).unwrap().tokens, fresh(&edited), "edit at {edit}");
+        }
+        // A cap of one keeps the latest boundary only.
+        let mut g = Generator::with_cache(&m, 128, DType::F32).unwrap();
+        g.set_max_checkpoints(1);
+        g.generate(&prompt, &cfg, |_| true).unwrap();
+        assert_eq!(g.cache.checkpoints().collect::<Vec<_>>(), [boundary(6)]);
+    }
+
+    #[test]
+    fn saved_contexts_restore_the_same_state() {
+        for hybrid in [false, true] {
+            crate::rng::manual_seed(11);
+            let config = if hybrid { crate::testing::tiny_hybrid_config(20, 64) } else { TransformerConfig::new(20, 16, 2, 2, 1, 64) };
+            let m = Transformer::new(config).unwrap();
+            let cfg = GenerationConfig {
+                max_new_tokens: 4,
+                sampling: SamplingConfig::greedy(),
+                checkpoint_before: Some(19),
+                ..Default::default()
+            };
+            let first = [19, 3, 1, 4, 19, 1, 5, 9, 19, 2];
+            let mut a = Generator::with_cache(&m, 64, DType::F32).unwrap();
+            a.generate(&first, &cfg, |_| true).unwrap();
+            let saved = a.save_context();
+            // Up to the reply header, where the checkpoints end.
+            assert_eq!(saved.tokens(), &first[..8]);
+            // The resent conversation renders the reply turn differently.
+            let mut next = first[..8].to_vec();
+            next.extend([7, 19, 6, 19, 2]);
+            let mut b = Generator::with_cache(&m, 64, DType::F32).unwrap();
+            assert_eq!(b.load_context(&saved, &next, &[]).unwrap(), 8);
+            assert_eq!((a.resume_from(&next), b.resume_from(&next)), (8, 8));
+            assert_eq!(a.feed(&next[8..]).unwrap(), b.feed(&next[8..]).unwrap(), "hybrid {hybrid}");
+            // A cache of another shape refuses the context and keeps its own.
+            let mut other = Generator::with_cache(&m, 64, DType::F16).unwrap();
+            other.feed(&[1, 2, 3]).unwrap();
+            assert!(other.load_context(&saved, &next, &[]).is_err());
+            assert_eq!(other.history(), [1, 2, 3]);
         }
     }
 

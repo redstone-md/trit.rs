@@ -151,6 +151,28 @@ const fn crc_tables() -> [[u32; 256]; 8] {
 
 static CRC_TABLES: [[u32; 256]; 8] = crc_tables();
 
+/// 64-bit FNV-1a: a hash that, unlike [`std::hash::DefaultHasher`], stays
+/// the same across Rust releases, for keys of files written to disk.
+pub struct Fnv64(u64);
+
+impl Default for Fnv64 {
+    fn default() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+}
+
+impl std::hash::Hasher for Fnv64 {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0 ^ b as u64).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+}
+
 /// CRC-32 (IEEE 802.3), slicing-by-8.
 pub fn crc32(data: &[u8]) -> u32 {
     let t = &CRC_TABLES;

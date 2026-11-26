@@ -5,6 +5,12 @@
 //! weights, so 16-bit storage (the default on CPUs with F16C, as in
 //! llama.cpp) halves both its memory and the attention's memory traffic.
 
+mod state;
+
+use std::sync::Arc;
+
+pub use state::{CacheShape, CacheState, StateLayout};
+
 use super::config::{LayerAttention, LinearAttentionConfig, TransformerConfig};
 use super::deltanet::scan_head;
 use crate::dtype::{DType, Half};
@@ -41,6 +47,31 @@ impl Store {
         match self {
             Self::F32(data) => std::mem::size_of_val(data.as_slice()),
             Self::Half(data, _) => data.len(),
+        }
+    }
+
+    /// Little-endian bytes of elements `range` (as stored).
+    fn raw(&self, range: std::ops::Range<usize>) -> Vec<u8> {
+        match self {
+            Self::F32(data) => DType::F32.encode_f32(&data[range]).expect("a float type"),
+            Self::Half(data, half) => {
+                let size = half.dtype().float_size().expect("16-bit");
+                data[range.start * size..range.end * size].to_vec()
+            }
+        }
+    }
+
+    /// Overwrite elements from `at` on with little-endian `bytes` of the stored type.
+    fn write_raw(&mut self, at: usize, bytes: &[u8]) {
+        match self {
+            Self::F32(data) => {
+                let values = DType::F32.decode_f32(bytes).expect("a float type");
+                data[at..at + values.len()].copy_from_slice(&values);
+            }
+            Self::Half(data, half) => {
+                let size = half.dtype().float_size().expect("16-bit");
+                data[at * size..at * size + bytes.len()].copy_from_slice(bytes);
+            }
         }
     }
 }
@@ -308,7 +339,32 @@ impl LinearState {
 
     /// Bytes of one copy of the state.
     fn bytes(&self) -> usize {
-        std::mem::size_of_val(self.conv.as_slice()) + std::mem::size_of_val(self.slots.as_slice()) / 2
+        self.floats() * crate::dtype::F32_BYTES
+    }
+
+    /// Floats of one copy of the state.
+    fn floats(&self) -> usize {
+        self.conv.len() + self.slots.len() / 2
+    }
+}
+
+/// A position recorded by [`KvCache::checkpoint`] with the states of the
+/// recurrent layers there (none without them). The states never change once
+/// taken, so saved copies of the cache ([`CacheState`]) share them.
+#[derive(Clone)]
+struct Checkpoint {
+    at: usize,
+    states: Arc<Vec<Snapshot>>,
+}
+
+/// Prefix length a cache of `cached` positions keeps when cut to `len`:
+/// `len` itself unless recurrent layers (`linear`) restrict it to the latest
+/// of the ascending `checkpoints` at or before it (0 without one).
+fn reachable(cached: usize, linear: bool, mut checkpoints: impl DoubleEndedIterator<Item = usize>, len: usize) -> usize {
+    match () {
+        _ if len >= cached => cached,
+        _ if !linear => len,
+        _ => checkpoints.rfind(|&at| at <= len).unwrap_or(0),
     }
 }
 
@@ -321,17 +377,21 @@ pub enum LayerState {
 /// Per-layer caches of a whole model.
 ///
 /// Attention layers can be cut back to any earlier position; recurrent
-/// (linear-attention) layers cannot, so [`KvCache::checkpoint`] keeps a copy
-/// of their state to which [`KvCache::truncate`] can return, and
-/// [`KvCache::speculate`] makes the following passes revertible to any
-/// position (speculative decoding).
+/// (linear-attention) layers cannot, so [`KvCache::checkpoint`] keeps copies
+/// of their state (at message boundaries) to which [`KvCache::truncate`] can
+/// return, and [`KvCache::speculate`] makes the following passes revertible
+/// to any position (speculative decoding). [`KvCache::save`] copies the
+/// prefix up to the latest checkpoint out of the cache, to be restored later
+/// ([`KvCache::restore`]), possibly from a file.
 pub struct KvCache {
     layers: Vec<LayerState>,
     capacity: usize,
     dtype: DType,
     len: usize,
-    /// Position and linear-layer states saved by [`KvCache::checkpoint`].
-    saved: Option<(usize, Vec<Snapshot>)>,
+    /// Positions (ascending) recorded by [`KvCache::checkpoint`].
+    checkpoints: Vec<Checkpoint>,
+    /// Most checkpoints kept (see [`KvCache::checkpoint`]).
+    max_checkpoints: usize,
     /// Position of the running [`KvCache::speculate`].
     speculation: Option<usize>,
     /// `(index, position)`: from cache index `index` on, rotary positions run
@@ -341,6 +401,9 @@ pub struct KvCache {
 }
 
 impl KvCache {
+    /// Checkpoints kept unless set otherwise ([`KvCache::set_max_checkpoints`]).
+    pub const DEFAULT_CHECKPOINTS: usize = 4;
+
     /// Storage type used unless asked otherwise: `f16` where the 16-bit
     /// kernels are vectorised, else `f32` (widening without SIMD costs more
     /// than the halved memory traffic saves).
@@ -360,7 +423,16 @@ impl KvCache {
                 _ => LayerState::Attention(LayerCache::new(batch, capacity, config.kv_dim(), dtype)),
             })
             .collect();
-        Ok(Self { layers, capacity, dtype, len: 0, saved: None, speculation: None, rope_marks: Vec::new() })
+        Ok(Self {
+            layers,
+            capacity,
+            dtype,
+            len: 0,
+            checkpoints: Vec::new(),
+            max_checkpoints: Self::DEFAULT_CHECKPOINTS,
+            speculation: None,
+            rope_marks: Vec::new(),
+        })
     }
 
     /// Fails unless `dtype` can hold cached keys and values.
@@ -431,17 +503,57 @@ impl KvCache {
         self.layers.iter_mut().filter_map(|l| if let LayerState::Linear(s) = l { Some(s) } else { None })
     }
 
+    fn attention(&self) -> impl Iterator<Item = &LayerCache> {
+        self.layers.iter().filter_map(|l| if let LayerState::Attention(c) = l { Some(c) } else { None })
+    }
+
+    fn attention_mut(&mut self) -> impl Iterator<Item = &mut LayerCache> {
+        self.layers.iter_mut().filter_map(|l| if let LayerState::Attention(c) = l { Some(c) } else { None })
+    }
+
     /// Whether some layers keep a recurrent state (see [`KvCache::checkpoint`]).
     pub fn has_linear(&self) -> bool {
         self.linear().next().is_some()
     }
 
-    /// Remember the current position, so a later [`KvCache::truncate`] can
-    /// return here even through recurrent layers (no-op without them).
-    pub fn checkpoint(&mut self) {
-        if self.has_linear() {
-            self.saved = Some((self.len, self.linear().map(LinearState::snapshot).collect()));
+    /// Keep at most `n` (at least 1) checkpoints, dropping the oldest but
+    /// the first beyond it (see [`KvCache::checkpoint`]).
+    pub fn set_max_checkpoints(&mut self, n: usize) {
+        self.max_checkpoints = n.max(1);
+        while self.checkpoints.len() > self.max_checkpoints {
+            self.drop_checkpoint();
         }
+    }
+
+    pub fn max_checkpoints(&self) -> usize {
+        self.max_checkpoints
+    }
+
+    /// Positions of the checkpoints, ascending.
+    pub fn checkpoints(&self) -> impl DoubleEndedIterator<Item = usize> + '_ {
+        self.checkpoints.iter().map(|c| c.at)
+    }
+
+    /// Remember the current position (a message boundary), so that a later
+    /// [`KvCache::truncate`] can return here even through recurrent layers,
+    /// whose state is copied. Beyond [`KvCache::max_checkpoints`] the
+    /// oldest but the first is forgotten: the first marks the end of a
+    /// shared prefix (system prompt and tools), the latest the turns most
+    /// likely to be resent. No-op at a position already recorded.
+    pub fn checkpoint(&mut self) {
+        if self.checkpoints.last().is_some_and(|c| c.at == self.len) {
+            return;
+        }
+        if self.checkpoints.len() >= self.max_checkpoints {
+            self.drop_checkpoint();
+        }
+        let states = Arc::new(self.linear().map(LinearState::snapshot).collect());
+        self.checkpoints.push(Checkpoint { at: self.len, states });
+    }
+
+    /// Forget the second checkpoint (the first if it is the only one).
+    fn drop_checkpoint(&mut self) {
+        self.checkpoints.remove(1.min(self.checkpoints.len() - 1));
     }
 
     /// Make the coming forward passes revertible: until [`KvCache::commit`]
@@ -466,23 +578,30 @@ impl KvCache {
         }
     }
 
+    /// The number of positions [`KvCache::truncate`] to `len` would keep.
+    pub fn reachable(&self, len: usize) -> usize {
+        match self.speculation {
+            Some(start) if start <= len => len.min(self.len),
+            _ => reachable(self.len, self.has_linear(), self.checkpoints(), len),
+        }
+    }
+
     /// Forget positions after `len` (e.g. to reuse a shared prompt prefix) and
     /// return the number of positions kept: `len` for pure attention models
     /// and for positions since [`KvCache::speculate`]; otherwise, with
     /// recurrent layers, the latest checkpoint at or before `len`, else 0.
-    /// Ends a running speculation.
+    /// Checkpoints after the kept positions are forgotten. Ends a running
+    /// speculation.
     pub fn truncate(&mut self, len: usize) -> usize {
         if len >= self.len {
             return self.len;
         }
-        let keep = match self.speculation.take() {
-            Some(start) if start <= len => {
-                self.linear_mut().for_each(|s| s.rewind(len - start));
-                len
-            }
-            _ if !self.has_linear() => len,
-            _ => self.rewind_to_checkpoint(len),
-        };
+        let keep = self.reachable(len);
+        match self.speculation.take() {
+            Some(start) if start <= keep => self.linear_mut().for_each(|s| s.rewind(keep - start)),
+            _ => self.restore_linear(keep),
+        }
+        self.checkpoints.retain(|c| c.at <= keep);
         for layer in &mut self.layers {
             if let LayerState::Attention(c) = layer {
                 c.len = c.len.min(keep);
@@ -493,21 +612,12 @@ impl KvCache {
         keep
     }
 
-    /// Restore the recurrent layers to the latest checkpoint at or before
-    /// `len`, else reset them; returns the position they are at.
-    fn rewind_to_checkpoint(&mut self, len: usize) -> usize {
-        match self.saved.take() {
-            Some((at, states)) if at <= len => {
-                for (s, saved) in self.linear_mut().zip(&states) {
-                    s.restore(saved);
-                }
-                self.saved = Some((at, states));
-                at
-            }
-            _ => {
-                self.linear_mut().for_each(LinearState::reset);
-                0
-            }
+    /// Return the recurrent layers to the checkpoint at `at`, or to their
+    /// empty state without one (no-op without recurrent layers).
+    fn restore_linear(&mut self, at: usize) {
+        match self.checkpoints.iter().find(|c| c.at == at).map(|c| c.states.clone()) {
+            Some(states) => self.linear_mut().zip(states.iter()).for_each(|(s, saved)| s.restore(saved)),
+            None => self.linear_mut().for_each(LinearState::reset),
         }
     }
 
@@ -521,19 +631,20 @@ impl KvCache {
             }
         }
         self.len = 0;
-        self.saved = None;
+        self.checkpoints.clear();
         self.speculation = None;
         self.rope_marks.clear();
     }
 
     /// Bytes of cached keys and values and of recurrent states: the live
-    /// state, its checkpoint copy and the spare slots used while speculating.
+    /// state, the spare slots used while speculating and
+    /// [`KvCache::max_checkpoints`] copies.
     pub fn memory_bytes(&self) -> usize {
         self.layers
             .iter()
             .map(|l| match l {
                 LayerState::Attention(c) => c.keys.bytes() + c.values.bytes(),
-                LayerState::Linear(s) => 3 * s.bytes(),
+                LayerState::Linear(s) => (2 + self.max_checkpoints) * s.bytes(),
             })
             .sum()
     }
@@ -542,6 +653,32 @@ impl KvCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checkpoints_keep_the_first_and_the_latest() {
+        let config = crate::testing::tiny_hybrid_config(20, 64);
+        let mut cache = KvCache::new(&config, 1, 64, DType::F32).unwrap();
+        cache.set_max_checkpoints(3);
+        for _ in 0..5 {
+            cache.advance(4);
+            cache.checkpoint();
+            // Checkpointing twice at one position records it once.
+            cache.checkpoint();
+        }
+        assert_eq!(cache.checkpoints().collect::<Vec<_>>(), [4, 16, 20]);
+        assert_eq!([3, 4, 15, 19, 20, 30].map(|n| cache.reachable(n)), [0, 4, 4, 16, 20, 20]);
+        assert_eq!(cache.truncate(18), 16);
+        assert_eq!(cache.checkpoints().collect::<Vec<_>>(), [4, 16]);
+        // Saved states restore the same positions, up to their last checkpoint.
+        let saved = cache.save();
+        assert_eq!((saved.len(), saved.reachable(10), saved.reachable(40)), (16, 4, 16));
+        let mut other = KvCache::new(&config, 1, 64, DType::F32).unwrap();
+        assert_eq!(other.restore(&saved, 12).unwrap(), 4);
+        assert_eq!((other.len(), other.checkpoints().collect::<Vec<_>>()), (4, vec![4]));
+        assert!(KvCache::new(&config, 1, 64, DType::F16).unwrap().restore(&saved, 12).is_err());
+        cache.clear();
+        assert_eq!(cache.checkpoints().count(), 0);
+    }
 
     #[test]
     fn rotary_marks_survive_cuts_after_each_image() {
