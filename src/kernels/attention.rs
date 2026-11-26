@@ -142,39 +142,49 @@ pub fn forward<K: KvBuffer + ?Sized>(s: &AttentionShape, q: &[f32], k: &K, v: &K
     let (hq, d, tk) = (s.q_heads, s.head_dim, s.kv_len);
     assert_eq!(q.len(), s.q_numel());
     assert_eq!(out.len(), s.q_numel());
-    // Query head `i = r · Hq + h`: probabilities into `p` (`Tk` long), output into `o`.
-    let head = |i: usize, o: &mut [f32], p: &mut [f32]| {
-        let (r, h) = (i / hq, i % hq);
+    // Query heads `i = r · Hq + h` from `first` on, one per `D` elements of
+    // `o`, all of one query row and kv head: probabilities into `p` (`Tk` per
+    // head), outputs into `o`. Every key and value row is read once for all
+    // of them while it is in L1: at long contexts the keys and values of a kv
+    // head outgrow the L2 cache (4 MiB at 8K positions of Bonsai 2), and a
+    // sweep per query head would stream them from memory once per head.
+    let heads = |first: usize, o: &mut [f32], p: &mut [f32]| {
+        let (r, h) = (first / hq, first % hq);
         let (b, t) = (r / s.q_len, r % s.q_len);
         let (keys, kvh) = (s.visible_range(t), h / s.group());
-        let qv = &q[i * d..(i + 1) * d];
-        for (j, pj) in keys.clone().zip(&mut p[keys.clone()]) {
-            *pj = s.scale * k.dot(qv, s.kv_at(b, j, kvh));
+        let qs = &q[first * d..first * d + o.len()];
+        for j in keys.clone() {
+            let at = s.kv_at(b, j, kvh);
+            for (qv, p) in qs.chunks(d).zip(p.chunks_mut(tk)) {
+                p[j] = s.scale * k.dot(qv, at);
+            }
         }
-        softmax_inplace(&mut p[keys.clone()]);
-        p[..keys.start].fill(0.0);
-        p[keys.end..].fill(0.0);
+        for p in p.chunks_mut(tk) {
+            softmax_inplace(&mut p[keys.clone()]);
+            p[..keys.start].fill(0.0);
+            p[keys.end..].fill(0.0);
+        }
         o.fill(0.0);
-        for (j, &pj) in keys.clone().zip(&p[keys]) {
-            v.axpy(pj, s.kv_at(b, j, kvh), o);
+        for j in keys {
+            let at = s.kv_at(b, j, kvh);
+            for (oh, p) in o.chunks_mut(d).zip(p.chunks(tk)) {
+                v.axpy(p[j], at, oh);
+            }
         }
     };
     match probs {
         Some(p) => {
             assert_eq!(p.len(), s.probs_numel());
-            out.par_chunks_mut(d).zip(p.par_chunks_mut(tk)).enumerate().for_each(|(i, (o, p))| head(i, o, p));
+            out.par_chunks_mut(d).zip(p.par_chunks_mut(tk)).enumerate().for_each(|(i, (o, p))| heads(i, o, p));
         }
         // Inference: one task per query row and kv head, so a single decoded
-        // token still spreads over all threads while the query heads sharing
-        // a kv head read its keys and values from the same core's cache.
+        // token still spreads over all threads.
         None => {
             let g = s.group();
             pool::for_each_chunk(out, g * d, |c, o| {
                 SCRATCH.with_borrow_mut(|p| {
-                    p.resize(tk, 0.0);
-                    for (k, oh) in o.chunks_mut(d).enumerate() {
-                        head(c * g + k, oh, &mut p[..tk]);
-                    }
+                    p.resize(g * tk, 0.0);
+                    heads(c * g, o, p);
                 })
             })
         }

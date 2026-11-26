@@ -88,27 +88,34 @@ pub(super) fn scan_head(
         let k = l2_normalize(&row[c.key_size() + kh * dk..c.key_size() + (kh + 1) * dk], 1.0);
         let v = &row[2 * c.key_size() + h * dv..2 * c.key_size() + (h + 1) * dv];
         let (decay, beta) = gates[t * c.value_heads + h];
-        match start.take() {
-            Some(from) => s.iter_mut().zip(from).for_each(|(x, &y)| *x = y * decay),
-            None => s.iter_mut().for_each(|x| *x *= decay),
-        }
+        // The state before this step: `start` for the first one, else `s`.
+        // The decay is applied on the fly in both sweeps below (recomputed,
+        // so bit for bit as a separate decay sweep), which saves a read and a
+        // write of the state per step: it does not fit the caches of small
+        // CPUs (2 MiB per layer of Bonsai 2 9B), so decoding streams it.
+        let from = start.take();
         kv.fill(0.0);
         for (i, &ki) in k.iter().enumerate() {
-            axpy(ki, &s[i * dv..(i + 1) * dv], &mut kv);
+            let prev = from.map_or(&s[i * dv..(i + 1) * dv], |f| &f[i * dv..(i + 1) * dv]);
+            kv.iter_mut().zip(prev).for_each(|(m, &x)| *m += ki * (x * decay));
         }
         let delta: Vec<f32> = v.iter().zip(&kv).map(|(v, m)| (v - m) * beta).collect();
-        match out.as_deref_mut() {
-            Some(out) => {
-                let q = l2_normalize(&row[kh * dk..(kh + 1) * dk], 1.0 / (dk as f32).sqrt());
-                let o = &mut out[t * dv..(t + 1) * dv];
-                o.fill(0.0);
-                for (i, (&ki, &qi)) in k.iter().zip(&q).enumerate() {
-                    let si = &mut s[i * dv..(i + 1) * dv];
-                    axpy(ki, &delta, si);
-                    axpy(qi, si, o);
-                }
+        let q = out.is_some().then(|| l2_normalize(&row[kh * dk..(kh + 1) * dk], 1.0 / (dk as f32).sqrt()));
+        let mut o = out.as_deref_mut().map(|out| {
+            let o = &mut out[t * dv..(t + 1) * dv];
+            o.fill(0.0);
+            o
+        });
+        // `S ← decay·S + k δᵀ`, and the output `Sᵀq` from each updated row.
+        for (i, &ki) in k.iter().enumerate() {
+            let si = &mut s[i * dv..(i + 1) * dv];
+            match from {
+                Some(f) => si.iter_mut().zip(&f[i * dv..(i + 1) * dv]).zip(&delta).for_each(|((y, &x), &d)| *y = x * decay + ki * d),
+                None => si.iter_mut().zip(&delta).for_each(|(y, &d)| *y = *y * decay + ki * d),
             }
-            None => k.iter().enumerate().for_each(|(i, &ki)| axpy(ki, &delta, &mut s[i * dv..(i + 1) * dv])),
+            if let (Some(o), Some(q)) = (o.as_deref_mut(), &q) {
+                axpy(q[i], si, o);
+            }
         }
     }
     // No positions: the state is the starting one.

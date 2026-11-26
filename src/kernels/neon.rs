@@ -86,8 +86,23 @@ macro_rules! block_dot {
     };
 }
 
+/// `i16` accumulator of a token that the low (`hi = 0`) or high half of the
+/// `smlal` products of block half `half` go to in [`block_mull`]. A single
+/// token spreads them over four chains. With several tokens every token keeps
+/// one: the multiply-accumulate forwarding of the Cortex-A72 still issues one
+/// `smlal` per cycle, and tiles of three or four no longer spill accumulators
+/// (llvm-mca, built for the Cortex-A72: 16.5–17.5 instead of 18.8–21 cycles
+/// per block and token in [`mull::scaled`] tiles of two to four tokens).
+const fn chain<const T: usize>(half: usize, hi: usize) -> usize {
+    if T == 1 {
+        2 * half + hi
+    } else {
+        0
+    }
+}
+
 /// [`block_dot`] for baseline NEON: `smlal` into `i16` lanes (codes ≤ 2 and
-/// |x| ≤ 128, so the eight products per lane stay below 2¹²), widened once
+/// |x| ≤ 128, so the sixteen products per lane stay below 2¹³), widened once
 /// per block with `sadalp`.
 macro_rules! block_mull {
     ($bytes:expr, $x:expr, $acc:expr) => {
@@ -95,20 +110,22 @@ macro_rules! block_mull {
         block_mull!(@half 0, $bytes, $x, wide);
         block_mull!(@half 1, $bytes, $x, wide);
         for (a, w) in $acc.iter_mut().zip(&wide) {
-            a[0] = vpadalq_s16(vpadalq_s16(a[0], w[0]), w[1]);
-            if T < 4 {
+            if T == 1 {
+                a[0] = vpadalq_s16(vpadalq_s16(a[0], w[0]), w[1]);
                 a[1] = vpadalq_s16(vpadalq_s16(a[1], w[2]), w[3]);
+            } else {
+                a[0] = vpadalq_s16(a[0], w[0]);
             }
         }
     };
     (@half $half:literal, $bytes:expr, $x:expr, $wide:expr) => {
         let codes = unpack(vld1q_u8($bytes.add(16 * $half)));
-        let lane = 2 * part::<T>($half);
+        let (lo, hi) = (chain::<T>($half, 0), chain::<T>($half, 1));
         for (k, &c) in codes.iter().enumerate() {
             for (w, &x) in $wide.iter_mut().zip($x) {
                 let xv = vld1q_s8(x.add(k * PLANAR_BLOCK_BYTES + 16 * $half));
-                w[lane] = vmlal_s8(w[lane], vget_low_s8(c), vget_low_s8(xv));
-                w[lane + 1] = vmlal_high_s8(w[lane + 1], c, xv);
+                w[lo] = vmlal_s8(w[lo], vget_low_s8(c), vget_low_s8(xv));
+                w[hi] = vmlal_high_s8(w[hi], c, xv);
             }
         }
     };
