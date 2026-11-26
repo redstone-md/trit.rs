@@ -8,11 +8,12 @@
 //! With the 2-bit [`TernaryLayout::Planar2`] layout the int8 kernel works on
 //! the packed bytes directly: a 32-byte load holds 128 weights, four
 //! shift-and-mask steps turn it into four vectors of 32 consecutive codes
-//! `w + 1 ∈ {0, 1, 2}`, and `vpmaddubsw` multiplies them with the activations.
-//! `Σ (w + 1)·x − Σ x` then gives the ternary dot product without any decode
-//! buffer, so the kernel streams weights at memory bandwidth (as in bitnet.cpp's
-//! I2_S). Other paths decode a row once (256-entry tables) and reuse it for
-//! every token in the batch.
+//! `w + 1 ∈ {0, 1, 2}`, and `vpmaddubsw` (or `sdot` on ARM) multiplies them
+//! with the activations. `Σ (w + 1)·x − Σ x` then gives the ternary dot
+//! product without any decode buffer, so the kernel streams weights at memory
+//! bandwidth (as in bitnet.cpp's I2_S). Several tokens share every unpacked
+//! block (see [`super::planar2`]). Other paths decode a row once (256-entry
+//! tables) and reuse it for every token in the batch.
 
 use std::sync::{Mutex, OnceLock};
 
@@ -22,9 +23,13 @@ use super::gemm::transpose;
 #[cfg(target_arch = "aarch64")]
 use super::neon;
 use super::par::{for_each_output, rows_per_task, PAR_ELEMS};
+use super::planar2::{self, ScaledToken, SCALE_PAD};
 use super::pool;
 use super::vector::{axpy, dot};
-use crate::quant::{quantize_row_i8, ActQuant, PackedTernary, TernaryLayout, PLANAR_BLOCK, PLANAR_BLOCK_BYTES};
+use crate::dtype::Half;
+#[cfg(target_arch = "x86_64")]
+use crate::quant::PLANAR_BLOCK_BYTES;
+use crate::quant::{quantize_row_i8, ActQuant, PackedTernary, TernaryLayout, PLANAR_BLOCK};
 
 /// Which implementation the ternary dot products dispatch to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,6 +38,10 @@ pub enum Isa {
     /// AVX2 with FMA (every AVX2 CPU since Haswell / Zen).
     #[cfg(target_arch = "x86_64")]
     Avx2,
+    /// AVX2 with the AVX-VNNI `vpdpbusd` dot product (Alder Lake, Sapphire
+    /// Rapids, Zen 5 and later).
+    #[cfg(target_arch = "x86_64")]
+    AvxVnni,
     /// Baseline AArch64 NEON (e.g. Cortex-A72 in the Raspberry Pi 4).
     #[cfg(target_arch = "aarch64")]
     Neon,
@@ -44,16 +53,35 @@ pub enum Isa {
 /// Best instruction set available on this CPU (detected once).
 pub fn isa() -> Isa {
     static ISA: OnceLock<Isa> = OnceLock::new();
-    *ISA.get_or_init(|| {
+    *ISA.get_or_init(|| *Isa::available().last().expect("scalar is always available"))
+}
+
+impl Isa {
+    /// Every implementation this CPU can run, from the most portable to the best.
+    pub fn available() -> Vec<Isa> {
+        let mut isas = vec![Isa::Scalar];
         #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
-            return Isa::Avx2;
+            isas.push(Isa::Avx2);
+            if std::arch::is_x86_feature_detected!("avxvnni") {
+                isas.push(Isa::AvxVnni);
+            }
         }
         #[cfg(target_arch = "aarch64")]
-        return if std::arch::is_aarch64_feature_detected!("dotprod") { Isa::NeonDot } else { Isa::Neon };
-        #[allow(unreachable_code)]
-        Isa::Scalar
-    })
+        {
+            isas.push(Isa::Neon);
+            if std::arch::is_aarch64_feature_detected!("dotprod") {
+                isas.push(Isa::NeonDot);
+            }
+        }
+        isas
+    }
+
+    /// Whether this is one of the AVX2 implementations.
+    #[cfg(target_arch = "x86_64")]
+    fn avx2(self) -> bool {
+        matches!(self, Isa::Avx2 | Isa::AvxVnni)
+    }
 }
 
 /// `Σ x[i] · w[i]` for int8 activations and ternary weights.
@@ -62,7 +90,7 @@ pub fn dot_i8(x: &[i8], w: &[i8]) -> i32 {
     match isa() {
         #[cfg(target_arch = "x86_64")]
         // SAFETY: AVX2 support was verified at runtime by `isa()`.
-        Isa::Avx2 => unsafe { dot_i8_avx2(x, w) },
+        Isa::Avx2 | Isa::AvxVnni => unsafe { dot_i8_avx2(x, w) },
         #[cfg(target_arch = "aarch64")]
         // SAFETY: NEON is part of every AArch64 CPU.
         Isa::Neon | Isa::NeonDot => unsafe { neon::dot_i8(x, w) },
@@ -109,111 +137,15 @@ unsafe fn hsum_epi32(v: std::arch::x86_64::__m256i) -> i32 {
 /// 128-element blocks (zero padded).
 #[inline]
 pub fn dot_planar2(x: &[i8], row: &[u8]) -> i32 {
-    match isa() {
-        #[cfg(target_arch = "x86_64")]
-        // SAFETY: AVX2 support was verified at runtime by `isa()`.
-        Isa::Avx2 => unsafe { dot_planar2_avx2(x, row) },
-        #[cfg(target_arch = "aarch64")]
-        // SAFETY: NEON is baseline on AArch64.
-        Isa::Neon => unsafe { neon::dot_planar2(x, row) },
-        #[cfg(target_arch = "aarch64")]
-        // SAFETY: `dotprod` was detected at runtime by `isa()`.
-        Isa::NeonDot => unsafe { neon::dot_planar2_dotprod(x, row) },
-        Isa::Scalar => dot_planar2_scalar(x, row),
-    }
+    let mut out = [0];
+    planar2::sums(isa(), row, &[x], &mut out);
+    out[0]
 }
 
 pub fn dot_planar2_scalar(x: &[i8], row: &[u8]) -> i32 {
-    let mut acc = 0i32;
-    for (blk, bytes) in row.chunks_exact(PLANAR_BLOCK_BYTES).enumerate() {
-        let xb = &x[blk * PLANAR_BLOCK..(blk + 1) * PLANAR_BLOCK];
-        for (j, &b) in bytes.iter().enumerate() {
-            for g in 0..4 {
-                acc += ((b >> (2 * g)) & 0b11) as i32 * xb[g * PLANAR_BLOCK_BYTES + j] as i32;
-            }
-        }
-    }
-    acc
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn dot_planar2_avx2(x: &[i8], row: &[u8]) -> i32 {
-    use std::arch::x86_64::*;
-    assert!(x.len() >= row.len() * 4, "activation row must be padded to whole blocks");
-    let mask = _mm256_set1_epi8(0b11);
-    let ones16 = _mm256_set1_epi16(1);
-    let mut acc = _mm256_setzero_si256();
-    for (blk, bytes) in row.chunks_exact(PLANAR_BLOCK_BYTES).enumerate() {
-        let packed = _mm256_loadu_si256(bytes.as_ptr() as *const __m256i);
-        let xb = x.as_ptr().add(blk * PLANAR_BLOCK) as *const __m256i;
-        // Codes ≤ 2 and |x| ≤ 127: four pair-sums stay far below i16 saturation.
-        let w0 = _mm256_and_si256(packed, mask);
-        let w1 = _mm256_and_si256(_mm256_srli_epi16::<2>(packed), mask);
-        let w2 = _mm256_and_si256(_mm256_srli_epi16::<4>(packed), mask);
-        let w3 = _mm256_and_si256(_mm256_srli_epi16::<6>(packed), mask);
-        let s01 =
-            _mm256_add_epi16(_mm256_maddubs_epi16(w0, _mm256_loadu_si256(xb)), _mm256_maddubs_epi16(w1, _mm256_loadu_si256(xb.add(1))));
-        let s23 = _mm256_add_epi16(
-            _mm256_maddubs_epi16(w2, _mm256_loadu_si256(xb.add(2))),
-            _mm256_maddubs_epi16(w3, _mm256_loadu_si256(xb.add(3))),
-        );
-        acc = _mm256_add_epi32(acc, _mm256_madd_epi16(_mm256_add_epi16(s01, s23), ones16));
-    }
-    hsum_epi32(acc)
-}
-
-/// `Σ_b scales[b] · Σ_{i ∈ b} (w[i] + 1) · x[i]` over the 128-element blocks
-/// of a `Planar2` row: the block-scaled form of [`dot_planar2`].
-#[inline]
-pub fn dot_planar2_scaled(x: &[i8], row: &[u8], scales: &[f32]) -> f32 {
-    assert!(scales.len() * PLANAR_BLOCK_BYTES >= row.len(), "one scale per block");
-    match isa() {
-        #[cfg(target_arch = "x86_64")]
-        // SAFETY: AVX2 and FMA support was verified at runtime by `isa()`.
-        Isa::Avx2 => unsafe { dot_planar2_scaled_avx2(x, row, scales) },
-        #[cfg(target_arch = "aarch64")]
-        // SAFETY: NEON is baseline on AArch64.
-        Isa::Neon => unsafe { neon::dot_planar2_scaled(x, row, scales) },
-        #[cfg(target_arch = "aarch64")]
-        // SAFETY: `dotprod` was detected at runtime by `isa()`.
-        Isa::NeonDot => unsafe { neon::dot_planar2_scaled_dotprod(x, row, scales) },
-        Isa::Scalar => dot_planar2_scaled_scalar(x, row, scales),
-    }
-}
-
-pub fn dot_planar2_scaled_scalar(x: &[i8], row: &[u8], scales: &[f32]) -> f32 {
-    row.chunks_exact(PLANAR_BLOCK_BYTES)
-        .enumerate()
-        .map(|(b, bytes)| dot_planar2_scalar(&x[b * PLANAR_BLOCK..(b + 1) * PLANAR_BLOCK], bytes) as f32 * scales[b])
-        .sum()
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-unsafe fn dot_planar2_scaled_avx2(x: &[i8], row: &[u8], scales: &[f32]) -> f32 {
-    use std::arch::x86_64::*;
-    assert!(x.len() >= row.len() * 4, "activation row must be padded to whole blocks");
-    let mask = _mm256_set1_epi8(0b11);
-    let ones16 = _mm256_set1_epi16(1);
-    let mut acc = _mm256_setzero_ps();
-    for (blk, bytes) in row.chunks_exact(PLANAR_BLOCK_BYTES).enumerate() {
-        let packed = _mm256_loadu_si256(bytes.as_ptr() as *const __m256i);
-        let xb = x.as_ptr().add(blk * PLANAR_BLOCK) as *const __m256i;
-        let w0 = _mm256_and_si256(packed, mask);
-        let w1 = _mm256_and_si256(_mm256_srli_epi16::<2>(packed), mask);
-        let w2 = _mm256_and_si256(_mm256_srli_epi16::<4>(packed), mask);
-        let w3 = _mm256_and_si256(_mm256_srli_epi16::<6>(packed), mask);
-        let s01 =
-            _mm256_add_epi16(_mm256_maddubs_epi16(w0, _mm256_loadu_si256(xb)), _mm256_maddubs_epi16(w1, _mm256_loadu_si256(xb.add(1))));
-        let s23 = _mm256_add_epi16(
-            _mm256_maddubs_epi16(w2, _mm256_loadu_si256(xb.add(2))),
-            _mm256_maddubs_epi16(w3, _mm256_loadu_si256(xb.add(3))),
-        );
-        let block = _mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_add_epi16(s01, s23), ones16));
-        acc = _mm256_fmadd_ps(block, _mm256_set1_ps(*scales.get_unchecked(blk)), acc);
-    }
-    hsum_ps(acc)
+    let mut out = [0];
+    planar2::sums(Isa::Scalar, row, &[x], &mut out);
+    out[0]
 }
 
 /// Horizontal sum of eight `f32` lanes.
@@ -233,7 +165,7 @@ pub fn dot_planar2_f32(x: &[f32], row: &[u8]) -> f32 {
     match isa() {
         #[cfg(target_arch = "x86_64")]
         // SAFETY: AVX2 and FMA support was verified at runtime by `isa()`.
-        Isa::Avx2 => unsafe { dot_planar2_f32_avx2(x, row) },
+        Isa::Avx2 | Isa::AvxVnni => unsafe { dot_planar2_f32_avx2(x, row) },
         #[cfg(target_arch = "aarch64")]
         Isa::Neon | Isa::NeonDot => dot_planar2_f32_scalar(x, row),
         Isa::Scalar => dot_planar2_f32_scalar(x, row),
@@ -247,7 +179,7 @@ pub fn dot_planar2_f32_scalar(x: &[f32], row: &[u8]) -> f32 {
 /// Whether [`dot_planar2_f32`] has a SIMD implementation on this CPU.
 fn has_fused_f32() -> bool {
     #[cfg(target_arch = "x86_64")]
-    return isa() == Isa::Avx2;
+    return isa().avx2();
     #[cfg(not(target_arch = "x86_64"))]
     false
 }
@@ -317,18 +249,21 @@ pub fn matmul_f32(x: &[f32], tokens: usize, w: &PackedTernary, y: &mut [f32]) {
 
 /// Activations quantised to int8, padded to whole `Planar2` blocks, with one
 /// scale per token ([`ActQuant::Token`]) or per 128-element block
-/// ([`ActQuant::Block`]) and the level sum of every block (for the `w + 1`
-/// code offset of `Planar2`).
+/// ([`ActQuant::Block`]) and the level sums (for the `w + 1` code offset of
+/// `Planar2`), laid out for the [`planar2`] tile kernels.
 pub struct QuantizedRows {
     values: Vec<i8>,
-    /// One scale per scale group (`groups` per token).
+    /// Scale of every block (the token scale repeated in `Token` mode),
+    /// `scale_stride` per token, zero padded.
     scales: Vec<f32>,
-    /// `Σ q` of every 128-element block.
-    block_sums: Vec<i32>,
+    /// `scale · Σ q` of every block, laid out like `scales`.
+    offsets: Vec<f32>,
     /// `Σ q` of every token.
     sums: Vec<i32>,
     pub width: usize,
     stride: usize,
+    /// Blocks per token rounded up to [`SCALE_PAD`].
+    scale_stride: usize,
     mode: ActQuant,
 }
 
@@ -344,29 +279,33 @@ impl QuantizedRows {
         let mode = if mode == ActQuant::Block { ActQuant::Block } else { ActQuant::Token };
         let tokens = x.len() / width.max(1);
         let stride = TernaryLayout::Planar2.padded_cols(width);
-        let blocks = stride / PLANAR_BLOCK;
+        let scale_stride = (stride / PLANAR_BLOCK).next_multiple_of(SCALE_PAD);
         let group = mode.group(width);
-        let groups = width.div_ceil(group);
         let mut values = vec![0i8; tokens * stride];
-        let mut scales = vec![0.0f32; tokens * groups];
-        let mut block_sums = vec![0i32; tokens * blocks];
-        // One token: levels and group scales, then the level sum of every block.
-        let token = |(t, q): (usize, &mut [i8])| -> (Vec<f32>, Vec<i32>) {
+        let mut scales = vec![0.0f32; tokens * scale_stride];
+        let mut offsets = vec![0.0f32; tokens * scale_stride];
+        // One token: levels, then the scale and offset of every block; returns `Σ q`.
+        let token = |((t, q), (s, o)): ((usize, &mut [i8]), BlockScales)| -> i32 {
             let row = &x[t * width..(t + 1) * width];
-            let s = row.chunks(group).zip(q[..width].chunks_mut(group)).map(|(part, out)| quantize_row_i8(part, out)).collect();
-            (s, q.chunks(PLANAR_BLOCK).map(|b| b.iter().map(|&v| v as i32).sum()).collect())
+            let group_scales: Vec<f32> =
+                row.chunks(group).zip(q[..width].chunks_mut(group)).map(|(part, out)| quantize_row_i8(part, out)).collect();
+            let mut sum = 0;
+            for (b, ((s, o), block)) in s.iter_mut().zip(o).zip(q.chunks(PLANAR_BLOCK)).enumerate() {
+                let block_sum: i32 = block.iter().map(|&v| v as i32).sum();
+                *s = group_scales[b * PLANAR_BLOCK / group];
+                *o = *s * block_sum as f32;
+                sum += block_sum;
+            }
+            sum
         };
-        let per_token: Vec<(Vec<f32>, Vec<i32>)> = if x.len() >= PAR_ELEMS {
-            values.par_chunks_mut(stride).enumerate().map(token).collect()
+        let sums = if x.len() >= PAR_ELEMS {
+            let blocks = scales.par_chunks_mut(scale_stride).zip(offsets.par_chunks_mut(scale_stride));
+            values.par_chunks_mut(stride).enumerate().zip(blocks).map(token).collect()
         } else {
-            values.chunks_mut(stride).enumerate().map(token).collect()
+            let blocks = scales.chunks_mut(scale_stride).zip(offsets.chunks_mut(scale_stride));
+            values.chunks_mut(stride).enumerate().zip(blocks).map(token).collect()
         };
-        for (t, (s, bs)) in per_token.into_iter().enumerate() {
-            scales[t * groups..(t + 1) * groups].copy_from_slice(&s);
-            block_sums[t * blocks..(t + 1) * blocks].copy_from_slice(&bs);
-        }
-        let sums = block_sums.chunks(blocks.max(1)).map(|b| b.iter().sum()).collect();
-        Self { values, scales, block_sums, sums, width, stride, mode }
+        Self { values, scales, offsets, sums, width, stride, scale_stride, mode }
     }
 
     pub fn tokens(&self) -> usize {
@@ -377,18 +316,10 @@ impl QuantizedRows {
         self.mode
     }
 
-    /// Scale groups per token.
-    fn groups(&self) -> usize {
-        self.width.div_ceil(self.mode.group(self.width))
-    }
-
     /// Dequantisation scale of token `t`, block `b`.
     #[inline]
     pub fn scale(&self, t: usize, b: usize) -> f32 {
-        match self.mode {
-            ActQuant::Block => self.scales[t * self.groups() + b],
-            _ => self.scales[t],
-        }
+        self.scales[t * self.scale_stride + b]
     }
 
     /// Levels of row `t` (exactly `width` values).
@@ -401,52 +332,48 @@ impl QuantizedRows {
         &self.values[t * self.stride..(t + 1) * self.stride]
     }
 
-    fn blocks(&self) -> usize {
-        self.stride / PLANAR_BLOCK
-    }
-
-    /// Level sums of the blocks of row `t`.
-    fn row_block_sums(&self, t: usize) -> &[i32] {
-        let n = self.blocks();
-        &self.block_sums[t * n..(t + 1) * n]
+    /// Block-scaled operands of token `t` for the [`planar2`] tile kernels.
+    fn scaled_token(&self, t: usize) -> ScaledToken<'_> {
+        let scales = t * self.scale_stride..(t + 1) * self.scale_stride;
+        ScaledToken { x: self.padded_row(t), scales: &self.scales[scales.clone()], offsets: &self.offsets[scales] }
     }
 }
+
+/// Scales and offsets of the blocks of one token (see [`QuantizedRows`]).
+type BlockScales<'a> = (&'a mut [f32], &'a mut [f32]);
 
 /// Whether `x · Wᵀ` needs per-block scales (else one scale per token and matrix).
 fn blockwise(x: &QuantizedRows, w: &PackedTernary) -> bool {
     x.mode == ActQuant::Block || w.block_scales().is_some()
 }
 
-/// Per-task scratch of the block-scaled kernels.
-#[derive(Default)]
-struct BlockScratch {
-    /// Effective weight scale of every block of the current row.
-    weight: Vec<f32>,
-    /// Weight × activation scale of every block for the current token.
-    combined: Vec<f32>,
-}
-
-/// Output `j` of a `Planar2` matrix for every token:
+/// Output `j` of a `Planar2` matrix for every token, in tiles of tokens that
+/// share each unpacked block of the row:
 /// `col[t] = Σ_b s_x(t, b) · s_w(j, b) · Σ_{i ∈ b} q[t, i] · W[j, i]`.
-fn planar2_output(x: &QuantizedRows, w: &PackedTernary, j: usize, col: &mut [f32], scratch: &mut BlockScratch) {
-    let row = w.row(j);
+/// `w_scales` is scratch for the row's block scales.
+fn planar2_output(isa: Isa, x: &QuantizedRows, w: &PackedTernary, j: usize, col: &mut [f32], w_scales: &mut Vec<f32>) {
+    let (row, last) = (w.row(j), col.len().saturating_sub(1));
     if !blockwise(x, w) {
-        for (t, dst) in col.iter_mut().enumerate() {
-            *dst = (dot_planar2(x.padded_row(t), row) - x.sums[t]) as f32 * x.scale(t, 0) * w.scale();
+        let mut sums = [0i32; planar2::MAX_TILE];
+        for (first, n) in planar2::tiles(col.len()) {
+            let xs: [&[i8]; planar2::MAX_TILE] = std::array::from_fn(|i| x.padded_row((first + i).min(last)));
+            planar2::sums(isa, row, &xs[..n], &mut sums[..n]);
+            for (t, (dst, &sum)) in (first..).zip(col[first..first + n].iter_mut().zip(&sums)) {
+                *dst = (sum - x.sums[t]) as f32 * x.scale(t, 0) * w.scale();
+            }
         }
         return;
     }
-    let blocks = x.blocks();
-    scratch.weight.clear();
-    scratch.weight.extend((0..blocks).map(|b| w.scale_of(j, b)));
-    scratch.combined.resize(blocks, 0.0);
-    for (t, dst) in col.iter_mut().enumerate() {
-        let mut offset = 0.0;
-        for (b, ((s, &sw), &sum)) in scratch.combined.iter_mut().zip(&scratch.weight).zip(x.row_block_sums(t)).enumerate() {
-            *s = x.scale(t, b) * sw;
-            offset += *s * sum as f32;
-        }
-        *dst = dot_planar2_scaled(x.padded_row(t), row, &scratch.combined) - offset;
+    let blocks = w.blocks();
+    w_scales.clear();
+    w_scales.resize(x.scale_stride, 0.0);
+    match w.row_block_scales(j) {
+        Some(raw) => super::half::axpy(Half::F16, w.scale(), raw, &mut w_scales[..blocks]),
+        None => w_scales[..blocks].fill(w.scale()),
+    }
+    for (first, n) in planar2::tiles(col.len()) {
+        let xs: [ScaledToken; planar2::MAX_TILE] = std::array::from_fn(|i| x.scaled_token((first + i).min(last)));
+        planar2::scaled(isa, row, w_scales, &xs[..n], &mut col[first..first + n]);
     }
 }
 
@@ -468,11 +395,16 @@ fn decoded_output(x: &QuantizedRows, w: &PackedTernary, j: usize, row: &[i8], co
 
 /// `y[t, j] = Σ_i (s_x · q[t, i]) · W[j, i]` with int8 activations.
 pub fn matmul_i8(x: &QuantizedRows, w: &PackedTernary, y: &mut [f32]) {
+    matmul_i8_with(isa(), x, w, y)
+}
+
+/// [`matmul_i8`] with the `Planar2` tiles of a given instruction set.
+fn matmul_i8_with(isa: Isa, x: &QuantizedRows, w: &PackedTernary, y: &mut [f32]) {
     assert_eq!(x.width, w.cols(), "activation width mismatch");
     match w.layout() {
-        TernaryLayout::Planar2 => for_each_output(w.rows(), w.cols(), x.tokens(), y, BlockScratch::default, |scratch, j, col| {
-            planar2_output(x, w, j, col, scratch)
-        }),
+        TernaryLayout::Planar2 => {
+            for_each_output(w.rows(), w.cols(), x.tokens(), y, Vec::new, |scales, j, col| planar2_output(isa, x, w, j, col, scales))
+        }
         TernaryLayout::OneHot3 => for_each_output(
             w.rows(),
             w.cols(),
@@ -500,9 +432,14 @@ pub fn matmul_i8_many(x: &QuantizedRows, ws: &[&PackedTernary]) -> Vec<Vec<f32>>
 /// parallel pass, which saves a thread-pool round trip per matrix in batch-1
 /// decoding.
 pub fn matmul_i8_grouped(pairs: &[(&QuantizedRows, &PackedTernary)]) -> Vec<Vec<f32>> {
+    matmul_i8_grouped_with(isa(), pairs)
+}
+
+/// [`matmul_i8_grouped`] with the `Planar2` tiles of a given instruction set.
+fn matmul_i8_grouped_with(isa: Isa, pairs: &[(&QuantizedRows, &PackedTernary)]) -> Vec<Vec<f32>> {
     let separate = |&(x, w): &(&QuantizedRows, &PackedTernary)| {
         let mut y = vec![0.0; x.tokens() * w.rows()];
-        matmul_i8(x, w, &mut y);
+        matmul_i8_with(isa, x, w, &mut y);
         y
     };
     if pairs.iter().any(|(_, w)| w.layout() != TernaryLayout::Planar2) {
@@ -526,9 +463,9 @@ pub fn matmul_i8_grouped(pairs: &[(&QuantizedRows, &PackedTernary)]) -> Vec<Vec<
         let (p, first, chunk) = &tasks[i];
         let (x, w) = pairs[*p];
         let mut chunk = chunk.lock().unwrap_or_else(|e| e.into_inner());
-        let mut scratch = BlockScratch::default();
+        let mut scales = Vec::new();
         for (r, col) in chunk.chunks_mut(x.tokens()).enumerate() {
-            planar2_output(x, w, first + r, col, &mut scratch);
+            planar2_output(isa, x, w, first + r, col, &mut scales);
         }
     });
     drop(tasks);
@@ -672,10 +609,78 @@ mod tests {
                 assert_close(&y, &naive_matmul(&x, &transpose(&w, out, inp), tokens, inp, out), 1e-3);
             }
         }
-        let row_scales = [0.5f32, 2.0, 1.5];
-        let x = QuantizedRows::quantize(&randn_vec(inp, 52), inp);
-        let simd = dot_planar2_scaled(x.padded_row(0), packed.row(3), &row_scales);
-        assert!((simd - dot_planar2_scaled_scalar(x.padded_row(0), packed.row(3), &row_scales)).abs() < 1e-3);
+    }
+
+    /// A `Planar2` matrix with random ternary weights and, optionally, random
+    /// `f16` block scales.
+    fn random_ternary(rows: usize, cols: usize, block_scales: bool, seed: u64) -> PackedTernary {
+        let levels: Vec<i8> = randn_vec(rows * cols, seed).iter().map(|&v| (v * 1.5).round().clamp(-1.0, 1.0) as i8).collect();
+        let w = PackedTernary::from_ternary(&levels, rows, cols, 0.75, TernaryLayout::Planar2).unwrap();
+        if !block_scales {
+            return w;
+        }
+        let scales: Vec<f32> = randn_vec(rows * w.blocks(), seed + 1).iter().map(|v| 0.25 + v.abs()).collect();
+        let mut bytes = vec![0u8; scales.len() * crate::dtype::HALF_BYTES];
+        Half::F16.encode_into(&scales, &mut bytes);
+        w.with_block_scales(crate::storage::ByteStorage::owned(bytes)).unwrap()
+    }
+
+    /// `x · Wᵀ` straight from the definition: exact integer dot products of
+    /// every block, then the scales (`f64` in block-scaled mode).
+    fn int8_reference(x: &QuantizedRows, w: &PackedTernary) -> Vec<f32> {
+        let mut y = vec![0.0; x.tokens() * w.rows()];
+        let mut row = vec![0i8; w.cols()];
+        for j in 0..w.rows() {
+            w.decode_row(j, &mut row);
+            for t in 0..x.tokens() {
+                let dots = x.row(t).chunks(PLANAR_BLOCK).zip(row.chunks(PLANAR_BLOCK)).map(|(q, r)| dot_i8_scalar(q, r));
+                y[t * w.rows() + j] = if blockwise(x, w) {
+                    dots.enumerate().map(|(b, d)| d as f64 * x.scale(t, b) as f64 * w.scale_of(j, b) as f64).sum::<f64>() as f32
+                } else {
+                    dots.sum::<i32>() as f32 * x.scale(t, 0) * w.scale()
+                };
+            }
+        }
+        y
+    }
+
+    #[test]
+    fn every_isa_matches_int8_reference() {
+        let mut seed = 100;
+        for isa in Isa::available() {
+            for &(tokens, rows, cols) in &[
+                (1, 9, 128),
+                (2, 5, 300),
+                (3, 7, 640),
+                (5, 3, 1000),
+                (8, 4, 256),
+                (11, 6, 383),
+                (16, 2, 512),
+                (17, 5, 129),
+                (17, 3, 2200),
+                (9, 3, 4096),
+            ] {
+                for (mode, block_scales) in
+                    [(ActQuant::Token, false), (ActQuant::Token, true), (ActQuant::Block, false), (ActQuant::Block, true)]
+                {
+                    seed += 2;
+                    let w = random_ternary(rows, cols, block_scales, seed);
+                    let x = QuantizedRows::quantize_with(&randn_vec(tokens * cols, seed + 7), cols, mode);
+                    let want = int8_reference(&x, &w);
+                    let mut got = vec![0.0; tokens * rows];
+                    matmul_i8_with(isa, &x, &w, &mut got);
+                    let what = format!("{isa:?}, {tokens}×{cols} → {rows}, {mode:?}, block scales {block_scales}");
+                    if blockwise(&x, &w) {
+                        assert_close(&got, &want, 1e-5);
+                    } else {
+                        // One integer sum per output, scaled the same way: bit-exact.
+                        assert_eq!(got, want, "{what}");
+                    }
+                    let grouped = matmul_i8_grouped_with(isa, &[(&x, &w), (&x, &w)]);
+                    assert!(grouped.iter().all(|y| y == &got), "{what}: grouped");
+                }
+            }
+        }
     }
 
     #[test]

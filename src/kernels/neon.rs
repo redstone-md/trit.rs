@@ -5,7 +5,8 @@
 //! `sdot` instruction (ARMv8.2 dot product, e.g. Cortex-A76 in the Pi 5) is
 //! detected at runtime and roughly halves the instruction count of the
 //! ternary kernel. Instructions whose intrinsics are not yet stable in Rust
-//! (`sdot`, `fcvtl`) are emitted with inline assembly.
+//! (`sdot`, `fcvtl`) are emitted with inline assembly. The `Planar2` tile
+//! kernels of [`super::planar2`] come in an `sdot` and a baseline variant.
 //!
 //! Safety contract of every function here: the CPU must have the features
 //! named in its `target_feature` (only `dotprod` needs checking), and the
@@ -18,6 +19,7 @@
 use std::arch::aarch64::*;
 use std::arch::asm;
 
+use super::planar2::ScaledToken;
 use crate::quant::{PLANAR_BLOCK, PLANAR_BLOCK_BYTES};
 
 /// `acc += Σ a[4i..4i+4] · b[4i..4i+4]` per `i32` lane (`sdot`).
@@ -38,65 +40,165 @@ unsafe fn mull_acc(acc: int32x4_t, a: int8x16_t, b: int8x16_t) -> int32x4_t {
     vpadalq_s16(vpadalq_s16(acc, lo), hi)
 }
 
-/// `Σ code · x` over whole `Planar2` blocks: byte `j` of a block holds the
-/// codes (`w + 1`, 0..=2) of weights `j`, `j + 32`, `j + 64` and `j + 96`.
-macro_rules! planar2_dot {
-    ($name:ident, $features:literal, $acc:ident) => {
-        #[target_feature(enable = $features)]
-        pub unsafe fn $name(x: &[i8], row: &[u8]) -> i32 {
-            assert!(x.len() >= row.len() * 4, "activation row must be padded to whole blocks");
-            let mask = vdupq_n_u8(0b11);
-            let mut acc = [vdupq_n_s32(0); 2];
-            for (blk, bytes) in row.chunks_exact(PLANAR_BLOCK_BYTES).enumerate() {
-                let packed = [vld1q_u8(bytes.as_ptr()), vld1q_u8(bytes.as_ptr().add(16))];
-                let xb = x.as_ptr().add(blk * PLANAR_BLOCK);
-                for (half, &p) in packed.iter().enumerate() {
-                    let codes =
-                        [vandq_u8(p, mask), vandq_u8(vshrq_n_u8::<2>(p), mask), vandq_u8(vshrq_n_u8::<4>(p), mask), vshrq_n_u8::<6>(p)];
-                    for (k, &c) in codes.iter().enumerate() {
-                        let xv = vld1q_s8(xb.add(k * PLANAR_BLOCK_BYTES + 16 * half));
-                        acc[half] = $acc(acc[half], vreinterpretq_s8_u8(c), xv);
-                    }
-                }
+/// Codes (`w + 1`, 0..=2) of 16 bytes of a `Planar2` block: byte `j` of a
+/// block holds weights `j`, `j + 32`, `j + 64` and `j + 96`, so vector `k`
+/// holds 16 consecutive weights of group `k`.
+#[inline]
+#[target_feature(enable = "neon")]
+unsafe fn unpack(p: uint8x16_t) -> [int8x16_t; 4] {
+    let mask = vdupq_n_u8(0b11);
+    [
+        vreinterpretq_s8_u8(vandq_u8(p, mask)),
+        vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8::<2>(p), mask)),
+        vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8::<4>(p), mask)),
+        vreinterpretq_s8_u8(vshrq_n_u8::<6>(p)),
+    ]
+}
+
+/// Which of the two accumulators of a tile token half `half` of a block goes
+/// to: tiles of fewer than four tokens spread every sum over two, so that
+/// enough independent chains are in flight.
+const fn part<const T: usize>(half: usize) -> usize {
+    if T < 4 {
+        half
+    } else {
+        0
+    }
+}
+
+/// Add `Σ code · x` of the block at `$bytes` to the lanes of `$acc`
+/// (`[[int32x4_t; 2]; T]`) for every token (`$x[t]` points at the token's block), with
+/// `sdot`. A macro rather than a function: it must be inlined into the
+/// `target_feature` tile kernels, which `#[inline]` alone does not guarantee.
+macro_rules! block_dot {
+    ($bytes:expr, $x:expr, $acc:expr) => {
+        block_dot!(@half 0, $bytes, $x, $acc);
+        block_dot!(@half 1, $bytes, $x, $acc);
+    };
+    (@half $half:literal, $bytes:expr, $x:expr, $acc:expr) => {
+        let codes = unpack(vld1q_u8($bytes.add(16 * $half)));
+        for (k, &c) in codes.iter().enumerate() {
+            for (a, &x) in $acc.iter_mut().zip($x) {
+                let p = &mut a[part::<T>($half)];
+                *p = sdot(*p, c, vld1q_s8(x.add(k * PLANAR_BLOCK_BYTES + 16 * $half)));
             }
-            vaddvq_s32(vaddq_s32(acc[0], acc[1]))
         }
     };
 }
 
-planar2_dot!(dot_planar2_dotprod, "neon,dotprod", sdot);
-planar2_dot!(dot_planar2, "neon", mull_acc);
-
-/// `Σ_b scales[b] · Σ_{i ∈ b} code · x` over whole `Planar2` blocks.
-macro_rules! planar2_dot_scaled {
-    ($name:ident, $features:literal, $acc:ident) => {
-        #[target_feature(enable = $features)]
-        pub unsafe fn $name(x: &[i8], row: &[u8], scales: &[f32]) -> f32 {
-            assert!(x.len() >= row.len() * 4, "activation row must be padded to whole blocks");
-            let mask = vdupq_n_u8(0b11);
-            let mut total = vdupq_n_f32(0.0);
-            for (blk, bytes) in row.chunks_exact(PLANAR_BLOCK_BYTES).enumerate() {
-                let packed = [vld1q_u8(bytes.as_ptr()), vld1q_u8(bytes.as_ptr().add(16))];
-                let xb = x.as_ptr().add(blk * PLANAR_BLOCK);
-                let mut acc = [vdupq_n_s32(0); 2];
-                for (half, &p) in packed.iter().enumerate() {
-                    let codes =
-                        [vandq_u8(p, mask), vandq_u8(vshrq_n_u8::<2>(p), mask), vandq_u8(vshrq_n_u8::<4>(p), mask), vshrq_n_u8::<6>(p)];
-                    for (k, &c) in codes.iter().enumerate() {
-                        let xv = vld1q_s8(xb.add(k * PLANAR_BLOCK_BYTES + 16 * half));
-                        acc[half] = $acc(acc[half], vreinterpretq_s8_u8(c), xv);
-                    }
-                }
-                let block = vcvtq_f32_s32(vaddq_s32(acc[0], acc[1]));
-                total = vfmaq_n_f32(total, block, *scales.get_unchecked(blk));
+/// [`block_dot`] for baseline NEON: `smlal` into `i16` lanes (codes ≤ 2 and
+/// |x| ≤ 128, so the eight products per lane stay below 2¹²), widened once
+/// per block with `sadalp`.
+macro_rules! block_mull {
+    ($bytes:expr, $x:expr, $acc:expr) => {
+        let mut wide = [[vdupq_n_s16(0); 4]; T];
+        block_mull!(@half 0, $bytes, $x, wide);
+        block_mull!(@half 1, $bytes, $x, wide);
+        for (a, w) in $acc.iter_mut().zip(&wide) {
+            a[0] = vpadalq_s16(vpadalq_s16(a[0], w[0]), w[1]);
+            if T < 4 {
+                a[1] = vpadalq_s16(vpadalq_s16(a[1], w[2]), w[3]);
             }
-            vaddvq_f32(total)
+        }
+    };
+    (@half $half:literal, $bytes:expr, $x:expr, $wide:expr) => {
+        let codes = unpack(vld1q_u8($bytes.add(16 * $half)));
+        let lane = 2 * part::<T>($half);
+        for (k, &c) in codes.iter().enumerate() {
+            for (w, &x) in $wide.iter_mut().zip($x) {
+                let xv = vld1q_s8(x.add(k * PLANAR_BLOCK_BYTES + 16 * $half));
+                w[lane] = vmlal_s8(w[lane], vget_low_s8(c), vget_low_s8(xv));
+                w[lane + 1] = vmlal_high_s8(w[lane + 1], c, xv);
+            }
         }
     };
 }
 
-planar2_dot_scaled!(dot_planar2_scaled_dotprod, "neon,dotprod", sdot);
-planar2_dot_scaled!(dot_planar2_scaled, "neon", mull_acc);
+/// Tile kernels of [`crate::kernels::planar2`] for one way (`$block`) of
+/// accumulating a block.
+macro_rules! planar2_tiles {
+    ($module:ident, $features:literal, $block:ident) => {
+        pub mod $module {
+            use super::*;
+
+            /// Blocks sharing one vector of scales.
+            const GROUP: usize = 4;
+
+            /// `Σ code · x` over the row for every token.
+            #[target_feature(enable = $features)]
+            pub unsafe fn sums<const T: usize>(row: &[u8], x: &[&[i8]; T]) -> [i32; T] {
+                let mut ptrs = x.map(|x| x.as_ptr());
+                let mut acc = [[vdupq_n_s32(0); 2]; T];
+                for bytes in row.chunks_exact(PLANAR_BLOCK_BYTES) {
+                    $block!(bytes.as_ptr(), &ptrs, acc);
+                    for p in &mut ptrs {
+                        *p = p.add(PLANAR_BLOCK);
+                    }
+                }
+                let mut out = [0; T];
+                for (o, a) in out.iter_mut().zip(&acc) {
+                    *o = vaddvq_s32(vaddq_s32(a[0], a[1]));
+                }
+                out
+            }
+
+            /// `Σ_b s_w(b) · (s_x(t, b) · Σ_{i ∈ b} code · x − o(t, b))` for every
+            /// token. Pairwise adds gather the sums of four blocks into one vector,
+            /// so a group costs one convert and one multiply-add per token.
+            #[target_feature(enable = $features)]
+            pub unsafe fn scaled<const T: usize>(row: &[u8], w_scales: &[f32], x: &[ScaledToken; T]) -> [f32; T] {
+                let blocks = row.len() / PLANAR_BLOCK_BYTES;
+                let mut ptrs = x.map(|t| t.x.as_ptr());
+                let mut total = [vdupq_n_f32(0.0); T];
+                // Lanes of `Σ code · x` of block `first + $i` for every token
+                // (zero past `first + $n`).
+                macro_rules! block {
+                    ($first:expr, $i:expr, $n:expr) => {{
+                        let mut acc = [[vdupq_n_s32(0); 2]; T];
+                        if $i < $n {
+                            $block!(row.as_ptr().add(($first + $i) * PLANAR_BLOCK_BYTES), &ptrs, acc);
+                            for p in &mut ptrs {
+                                *p = p.add(PLANAR_BLOCK);
+                            }
+                        }
+                        acc
+                    }};
+                }
+                // Blocks `first..first + $n` (`$n` ≤ GROUP), each pair folded with
+                // `addp` as soon as it is done.
+                macro_rules! group {
+                    ($first:expr, $n:expr) => {
+                        let (a, b) = (block!($first, 0, $n), block!($first, 1, $n));
+                        let low: [int32x4_t; T] = std::array::from_fn(|t| vpaddq_s32(vaddq_s32(a[t][0], a[t][1]), vaddq_s32(b[t][0], b[t][1])));
+                        let (a, b) = (block!($first, 2, $n), block!($first, 3, $n));
+                        let sw = vld1q_f32(w_scales.as_ptr().add($first));
+                        for (t, (y, s)) in total.iter_mut().zip(x).enumerate() {
+                            let high = vpaddq_s32(vaddq_s32(a[t][0], a[t][1]), vaddq_s32(b[t][0], b[t][1]));
+                            let block_sums = vcvtq_f32_s32(vpaddq_s32(low[t], high));
+                            let combined = vmulq_f32(sw, vld1q_f32(s.scales.as_ptr().add($first)));
+                            *y = vfmsq_f32(vfmaq_f32(*y, block_sums, combined), sw, vld1q_f32(s.offsets.as_ptr().add($first)));
+                        }
+                    };
+                }
+                let full = blocks / GROUP * GROUP;
+                for first in (0..full).step_by(GROUP) {
+                    group!(first, GROUP);
+                }
+                if full < blocks {
+                    group!(full, blocks - full);
+                }
+                let mut out = [0.0; T];
+                for (o, y) in out.iter_mut().zip(&total) {
+                    *o = vaddvq_f32(*y);
+                }
+                out
+            }
+        }
+    };
+}
+
+planar2_tiles!(dotprod, "neon,dotprod", block_dot);
+planar2_tiles!(mull, "neon", block_mull);
 
 /// `Σ x[i] · w[i]` for int8 activations and decoded ternary weights.
 #[target_feature(enable = "neon")]

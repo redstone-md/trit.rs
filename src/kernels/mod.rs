@@ -11,6 +11,7 @@ pub mod half;
 #[cfg(target_arch = "aarch64")]
 mod neon;
 pub mod par;
+pub mod planar2;
 pub mod pool;
 pub mod q8;
 pub mod softmax;
