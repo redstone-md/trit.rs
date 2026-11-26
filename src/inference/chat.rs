@@ -279,6 +279,14 @@ impl ChatTemplate {
         }
     }
 
+    /// Token opening a turn (see [`super::GenerationConfig::checkpoint_before`]).
+    pub fn turn_start(&self, tokenizer: &dyn Tokenizer) -> Option<u32> {
+        match self {
+            Self::Plain { .. } => None,
+            Self::ChatMl { .. } => tokenizer.token_id(IM_START),
+        }
+    }
+
     /// Token ids that end a reply.
     pub fn stop_tokens(&self, tokenizer: &dyn Tokenizer) -> Vec<u32> {
         match self {

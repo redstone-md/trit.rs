@@ -214,7 +214,8 @@ impl KvCache {
         self.layers.iter().filter_map(|l| if let LayerState::Linear(s) = l { Some(s.clone()) } else { None }).collect()
     }
 
-    fn has_linear(&self) -> bool {
+    /// Whether some layers keep a recurrent state (see [`KvCache::checkpoint`]).
+    pub fn has_linear(&self) -> bool {
         self.layers.iter().any(|l| matches!(l, LayerState::Linear(_)))
     }
 
@@ -266,8 +267,16 @@ impl KvCache {
         keep
     }
 
+    /// Forget everything, including layers a failed forward pass left ahead
+    /// of [`KvCache::len`].
     pub fn clear(&mut self) {
-        self.truncate(0);
+        for layer in &mut self.layers {
+            match layer {
+                LayerState::Attention(c) => c.len = 0,
+                LayerState::Linear(s) => s.reset(),
+            }
+        }
+        self.len = 0;
         self.saved = None;
     }
 
@@ -276,7 +285,8 @@ impl KvCache {
             .iter()
             .map(|l| match l {
                 LayerState::Attention(c) => c.keys.bytes() + c.values.bytes(),
-                LayerState::Linear(s) => s.bytes(),
+                // The live state and its checkpoint copy.
+                LayerState::Linear(s) => 2 * s.bytes(),
             })
             .sum()
     }

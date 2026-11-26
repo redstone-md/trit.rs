@@ -284,6 +284,7 @@ impl<'m> Server<'m> {
         let ids = self.tokenizer.encode_prompt(&prompt)?;
         let mut job = self.job(ids, &params, self.generator.context_capacity())?;
         job.cfg.stop_tokens = template.stop_tokens(self.tokenizer);
+        job.cfg.checkpoint_before = template.turn_start(self.tokenizer);
         job.stops.extend(template.stop_strings());
         job.constraint = spec.map(|spec| {
             let mut c = ReplyConstraint::new(spec);
