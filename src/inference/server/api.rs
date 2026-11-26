@@ -2,9 +2,12 @@
 
 use serde_json::{json, Value};
 
+use super::images::{self, ImageRef};
 use crate::inference::json::Json;
 use crate::inference::tools::{ParsedReply, ReplyEvent, ReplyParser, ResponseFormat, Tool, ToolChoice};
-use crate::inference::{ChatMessage, GenerationStats, ReasoningSplitter, Role, SamplingConfig, Schema, StopReason, ToolCall};
+use crate::inference::{
+    ChatMessage, GenerationStats, ReasoningSplitter, Role, SamplingConfig, Schema, StopReason, ToolCall, IMAGE_PLACEHOLDER,
+};
 use crate::{bail, Result, TritError};
 
 /// Keys that may hold the generation limit, most specific first.
@@ -61,6 +64,8 @@ pub struct ChatRequest {
     /// `parallel_tool_calls` (default true): more than one call per reply.
     pub parallel_tool_calls: bool,
     pub response_format: ResponseFormat,
+    /// Images of all messages in order; each is an [`IMAGE_PLACEHOLDER`] in its message's content.
+    pub images: Vec<ImageRef>,
 }
 
 impl ChatRequest {
@@ -73,7 +78,7 @@ impl ChatRequest {
             true => Some(Json::parse(std::str::from_utf8(raw).map_err(|_| TritError::config("the request body is not UTF-8"))?)?),
             false => None,
         };
-        let messages = parse_messages(body, ordered.as_ref())?;
+        let (messages, images) = parse_conversation(body, ordered.as_ref())?;
         let tools = parse_tools(body, ordered.as_ref())?;
         let tool_choice = parse_tool_choice(body, &tools)?;
         let response_format = parse_response_format(&body["response_format"])?;
@@ -83,6 +88,7 @@ impl ChatRequest {
             tool_choice,
             parallel_tool_calls: body["parallel_tool_calls"].as_bool().unwrap_or(true),
             response_format,
+            images,
         })
     }
 
@@ -113,18 +119,29 @@ impl ChatRequest {
 /// The `messages` of a chat completion request. `ordered` is the whole
 /// body with its key order, for tool call arguments given as objects.
 pub fn parse_messages(body: &Value, ordered: Option<&Json>) -> Result<Vec<ChatMessage>> {
+    parse_conversation(body, ordered).map(|(messages, _)| messages)
+}
+
+/// The `messages` of a chat completion request and the images of their
+/// `image_url` parts (see [`message_content`]).
+pub fn parse_conversation(body: &Value, ordered: Option<&Json>) -> Result<(Vec<ChatMessage>, Vec<ImageRef>)> {
+    let mut images = Vec::new();
     let items = body["messages"].as_array().ok_or_else(|| TritError::config("'messages' must be an array"))?;
     if items.is_empty() {
         bail!(Config, "'messages' must not be empty");
     }
     let ordered_items = ordered.and_then(|o| o.get("messages")).and_then(Json::as_array);
-    items
+    let messages = items
         .iter()
         .enumerate()
         .map(|(i, m)| {
             let name = m["role"].as_str().ok_or_else(|| TritError::config(format!("messages[{i}] has no 'role'")))?;
             let role = Role::parse(name).ok_or_else(|| TritError::config(format!("messages[{i}] has an unknown role '{name}'")))?;
-            let content = message_text(&m["content"]).map_err(|e| TritError::config(format!("messages[{i}]: {e}")))?;
+            let before = images.len();
+            let content = message_content(&m["content"], &mut images).map_err(|e| TritError::config(format!("messages[{i}]: {e}")))?;
+            if role == Role::System && images.len() > before {
+                bail!(Config, "messages[{i}]: system messages cannot contain images");
+            }
             let mut message = ChatMessage::new(role, content);
             if role == Role::Assistant {
                 message.reasoning = ["reasoning_content", "reasoning"].iter().find_map(|k| m[*k].as_str()).map(String::from);
@@ -133,7 +150,8 @@ pub fn parse_messages(body: &Value, ordered: Option<&Json>) -> Result<Vec<ChatMe
             }
             Ok(message)
         })
-        .collect()
+        .collect::<Result<_>>()?;
+    Ok((messages, images))
 }
 
 /// The `tool_calls` (or legacy `function_call`) of an assistant message.
@@ -258,26 +276,52 @@ fn parse_response_format(v: &Value) -> Result<ResponseFormat> {
 }
 
 /// Text of a message `content`: a string, `null` (assistant tool calls) or
-/// an array of text parts (joined by newlines).
-fn message_text(content: &Value) -> std::result::Result<String, String> {
+/// an array of parts. Text parts alone are joined by newlines; with images
+/// (appended to `images`) the parts are concatenated, every image as an
+/// [`IMAGE_PLACEHOLDER`], and the result trimmed, as the chat template of
+/// Qwen3.5 lays them out.
+fn message_content(content: &Value, images: &mut Vec<ImageRef>) -> std::result::Result<String, String> {
     match content {
         Value::Null => Ok(String::new()),
         Value::String(s) => Ok(s.clone()),
         Value::Array(parts) => {
-            let texts = parts.iter().map(part_text).collect::<std::result::Result<Vec<_>, _>>()?;
-            Ok(texts.join("\n"))
+            let parts = parts.iter().map(part_content).collect::<std::result::Result<Vec<_>, _>>()?;
+            let texts: Option<Vec<&str>> = parts.iter().map(|p| if let Part::Text(t) = p { Some(*t) } else { None }).collect();
+            if let Some(texts) = texts {
+                return Ok(texts.join("\n"));
+            }
+            let mut out = String::new();
+            for part in parts {
+                match part {
+                    Part::Text(t) => out.push_str(t),
+                    Part::Image(image) => {
+                        out.push_str(IMAGE_PLACEHOLDER);
+                        images.push(image);
+                    }
+                }
+            }
+            Ok(out.trim().to_string())
         }
         _ => Err("'content' must be a string or an array of parts".into()),
     }
 }
 
-fn part_text(part: &Value) -> std::result::Result<&str, String> {
+/// One content part.
+enum Part<'a> {
+    Text(&'a str),
+    Image(ImageRef),
+}
+
+fn part_content(part: &Value) -> std::result::Result<Part<'_>, String> {
     if let Some(s) = part.as_str() {
-        return Ok(s);
+        return Ok(Part::Text(s));
     }
     match part["type"].as_str().unwrap_or("text") {
-        "text" | "input_text" | "output_text" => part["text"].as_str().ok_or_else(|| "a text part has no 'text' string".into()),
-        other => Err(format!("content parts of type '{other}' are not supported (text only)")),
+        "text" | "input_text" | "output_text" => {
+            part["text"].as_str().map(Part::Text).ok_or_else(|| "a text part has no 'text' string".into())
+        }
+        "image_url" | "input_image" => images::parse_part(part).map(Part::Image),
+        other => Err(format!("content parts of type '{other}' are not supported (text and image_url only)")),
     }
 }
 
@@ -622,6 +666,27 @@ mod tests {
                 ChatMessage::new(Role::Tool, "42")
             ]
         );
+    }
+
+    #[test]
+    fn image_parts_become_placeholders_in_order() {
+        let png = json!({ "type": "image_url", "image_url": { "url": "data:image/png;base64,iVBO" } });
+        let jpeg = json!({ "type": "input_image", "image_url": "data:image/jpeg;base64,/9j/" });
+        let body = json!({ "messages": [
+            { "role": "user", "content": [{ "type": "text", "text": " Look: " }, png, { "type": "text", "text": "and " }, jpeg] },
+            { "role": "assistant", "content": "Two." },
+            { "role": "user", "content": [png, "again?"] },
+        ]});
+        let (m, images) = parse_conversation(&body, None).unwrap();
+        // As Qwen3.5's template: parts concatenated, the content trimmed.
+        assert_eq!(m[0].content, format!("Look: {IMAGE_PLACEHOLDER}and {IMAGE_PLACEHOLDER}"));
+        assert_eq!(m[2].content, format!("{IMAGE_PLACEHOLDER}again?"));
+        assert_eq!(
+            images,
+            [ImageRef::Data(vec![0x89, 0x50, 0x4E]), ImageRef::Data(vec![0xFF, 0xD8, 0xFF]), ImageRef::Data(vec![0x89, 0x50, 0x4E])]
+        );
+        let system = json!({ "messages": [{ "role": "system", "content": [png] }] });
+        assert!(parse_conversation(&system, None).unwrap_err().to_string().contains("system"));
     }
 
     #[test]

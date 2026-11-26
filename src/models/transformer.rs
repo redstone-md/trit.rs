@@ -7,6 +7,7 @@ use super::config::{LayerAttention, TransformerConfig};
 use super::deltanet::GatedDeltaNet;
 use super::kv_cache::{KvCache, LayerCache, LayerState};
 use super::moe::MoeMlp;
+use super::vision::{names::VISUAL, VisionModel};
 use crate::data::{Batch, Tokens};
 use crate::dtype::DType;
 use crate::kernels::attention::AttentionShape;
@@ -14,8 +15,8 @@ use crate::nn::functional as F;
 use crate::nn::join_path;
 use crate::nn::names::WEIGHT;
 use crate::nn::{
-    project_all, Dropout, Embedding, Forward, Init, InitBuilder, LoRA, Module, ModuleList, ParamBuilder, Projection, ProjectionKind,
-    ProjectionSpec, RMSNorm, RotaryEmbedding, RotatedProjection, Rotation, SIGNS,
+    project_all, Dropout, Embedding, Forward, Init, InitBuilder, LoRA, Module, ModuleList, ParamBuilder, Positions, Projection,
+    ProjectionKind, ProjectionSpec, RMSNorm, RotaryEmbedding, RotatedProjection, Rotation, SIGNS,
 };
 use crate::tensor::Tensor;
 use crate::Result;
@@ -138,8 +139,8 @@ impl Attention {
         })
     }
 
-    /// `x: [B, T, H]` → `[B, T, H]`; positions start at `start`.
-    pub fn forward(&self, x: &Tensor, rope: &RotaryEmbedding, start: usize, cache: Option<&mut LayerCache>) -> Tensor {
+    /// `x: [B, T, H]` → `[B, T, H]` at rotary `positions`.
+    pub fn forward(&self, x: &Tensor, rope: &RotaryEmbedding, positions: &Positions<'_>, cache: Option<&mut LayerCache>) -> Tensor {
         let [q, k, v] = project_all(x, [&*self.q_proj, &*self.k_proj, &*self.v_proj]);
         // With an output gate every head's slot holds `[query, gate]`.
         let (q, gate) = if self.output_gate {
@@ -154,7 +155,7 @@ impl Attention {
             (q, k) = (qn.forward(&q), kn.forward(&k));
         }
         if self.rotary {
-            (q, k) = (rope.apply(&q, start), rope.apply(&k, start));
+            (q, k) = (rope.apply_at(&q, positions), rope.apply_at(&k, positions));
         }
         let v = F::split_heads(&v, self.num_kv_heads);
         let out = match cache {
@@ -315,11 +316,11 @@ impl Block {
         })
     }
 
-    pub fn forward(&self, x: &Tensor, rope: &RotaryEmbedding, start: usize, cache: Option<&mut LayerState>) -> Tensor {
+    pub fn forward(&self, x: &Tensor, rope: &RotaryEmbedding, positions: &Positions<'_>, cache: Option<&mut LayerState>) -> Tensor {
         let normed = self.input_layernorm.forward(x);
         let attn = match (&self.mixer, cache) {
-            (Mixer::Attention(a), Some(LayerState::Attention(c))) => a.forward(&normed, rope, start, Some(c)),
-            (Mixer::Attention(a), None) => a.forward(&normed, rope, start, None),
+            (Mixer::Attention(a), Some(LayerState::Attention(c))) => a.forward(&normed, rope, positions, Some(c)),
+            (Mixer::Attention(a), None) => a.forward(&normed, rope, positions, None),
             (Mixer::Linear(l), Some(LayerState::Linear(s))) => l.forward(&normed, Some(s)),
             (Mixer::Linear(l), None) => l.forward(&normed, None),
             _ => panic!("cache layout does not match the model"),
@@ -353,6 +354,8 @@ pub struct Transformer {
     norm: RMSNorm,
     lm_head: Option<Box<dyn Projection>>,
     rope: RotaryEmbedding,
+    /// Vision tower of a vision-language model (`visual.*`).
+    visual: Option<VisionModel>,
 }
 
 impl Transformer {
@@ -372,13 +375,16 @@ impl Transformer {
         let norm = f.norm(NORM)?;
         let embed_rotation = f.rotation(EMBED_TOKENS, h)?;
         let lm_head = if config.tie_embeddings { None } else { Some(f.projection(LM_HEAD, h, v, config.lm_head, INIT_STD)?) };
-        let rope = RotaryEmbedding::with_scaling(config.rotary_dim(), config.max_seq_len, config.rope_theta, config.rope_scaling.as_ref());
+        let rope = RotaryEmbedding::with_scaling(config.rotary_dim(), config.max_seq_len, config.rope_theta, config.rope_scaling.as_ref())
+            .with_mrope(config.mrope.as_ref());
+        let visual = config.vision.clone().map(|v| VisionModel::build(v, &mut *f.builder, VISUAL)).transpose()?;
         Ok(Self {
             embed_tokens: Embedding::from_matrix(embed).with_act_quant(config.act_quant()).with_rotation(embed_rotation),
             layers: ModuleList(layers),
             norm,
             lm_head,
             rope,
+            visual,
             config,
         })
     }
@@ -387,21 +393,38 @@ impl Transformer {
         &self.config
     }
 
+    /// The vision tower, if the model has one.
+    pub fn vision(&self) -> Option<&VisionModel> {
+        self.visual.as_ref()
+    }
+
     /// Final hidden states `[B, T, H]` (after the last norm).
-    pub fn forward_hidden(&self, tokens: &Tokens, mut cache: Option<&mut KvCache>) -> Tensor {
-        let start = cache.as_ref().map_or(0, |c| c.len());
+    pub fn forward_hidden(&self, tokens: &Tokens, cache: Option<&mut KvCache>) -> Tensor {
+        let start = cache.as_ref().map_or(0, |c| c.next_position());
         assert!(
             start + tokens.seq <= self.config.max_seq_len,
             "sequence of {} tokens exceeds max_seq_len {}",
             start + tokens.seq,
             self.config.max_seq_len
         );
-        let mut x = self.embed_tokens.forward_ids(&tokens.ids, &tokens.dims());
+        self.forward_embedded(self.embed(tokens), &Positions::From(start), cache)
+    }
+
+    /// Input embeddings `[B, T, H]` of `tokens`.
+    pub fn embed(&self, tokens: &Tokens) -> Tensor {
+        self.embed_tokens.forward_ids(&tokens.ids, &tokens.dims())
+    }
+
+    /// Final hidden states for input embeddings `x: [B, T, H]` (e.g. token
+    /// embeddings with image features in place of image tokens) at rotary
+    /// `positions`.
+    pub fn forward_embedded(&self, mut x: Tensor, positions: &Positions<'_>, mut cache: Option<&mut KvCache>) -> Tensor {
+        let seq = x.size(1);
         for (i, layer) in self.layers.iter().enumerate() {
-            x = layer.forward(&x, &self.rope, start, cache.as_deref_mut().map(|c| c.layer_mut(i)));
+            x = layer.forward(&x, &self.rope, positions, cache.as_deref_mut().map(|c| c.layer_mut(i)));
         }
         if let Some(c) = cache {
-            c.advance(tokens.seq);
+            c.advance(seq);
         }
         self.norm.forward(&x)
     }
@@ -438,6 +461,9 @@ impl Module for Transformer {
             vec![(EMBED_TOKENS.into(), &self.embed_tokens), (LAYERS.into(), &self.layers), (NORM.into(), &self.norm)];
         if let Some(head) = &self.lm_head {
             c.push((LM_HEAD.into(), head.as_ref() as &dyn Module));
+        }
+        if let Some(visual) = &self.visual {
+            c.push((VISUAL.into(), visual));
         }
         c
     }

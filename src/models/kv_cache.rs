@@ -147,6 +147,10 @@ pub struct KvCache {
     len: usize,
     /// Position and linear-layer states saved by [`KvCache::checkpoint`].
     saved: Option<(usize, Vec<LinearState>)>,
+    /// `(index, position)`: from cache index `index` on, rotary positions run
+    /// consecutively from `position` (after images, whose tokens advance
+    /// the position by less than their count). Empty: position = index.
+    rope_marks: Vec<(usize, usize)>,
 }
 
 impl KvCache {
@@ -169,7 +173,7 @@ impl KvCache {
                 _ => LayerState::Attention(LayerCache::new(batch, capacity, config.kv_dim(), dtype)),
             })
             .collect();
-        Ok(Self { layers, capacity, dtype, len: 0, saved: None })
+        Ok(Self { layers, capacity, dtype, len: 0, saved: None, rope_marks: Vec::new() })
     }
 
     /// Fails unless `dtype` can hold cached keys and values.
@@ -208,6 +212,19 @@ impl KvCache {
     /// Record that `tokens` more positions were processed by every layer.
     pub fn advance(&mut self, tokens: usize) {
         self.len += tokens;
+    }
+
+    /// Rotary position of the next token (its cache index unless images came before).
+    pub fn next_position(&self) -> usize {
+        self.rope_marks.last().map_or(self.len, |&(at, pos)| pos + (self.len - at))
+    }
+
+    /// Continue rotary positions at `position` from the next token on.
+    pub fn set_next_position(&mut self, position: usize) {
+        if position != self.next_position() {
+            self.rope_marks.retain(|&(at, _)| at < self.len);
+            self.rope_marks.push((self.len, position));
+        }
     }
 
     fn linear_states(&self) -> Vec<LinearState> {
@@ -264,6 +281,7 @@ impl KvCache {
             }
         }
         self.len = keep;
+        self.rope_marks.retain(|&(at, _)| at <= keep);
         keep
     }
 
@@ -278,6 +296,7 @@ impl KvCache {
         }
         self.len = 0;
         self.saved = None;
+        self.rope_marks.clear();
     }
 
     pub fn memory_bytes(&self) -> usize {

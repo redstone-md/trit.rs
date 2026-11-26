@@ -8,11 +8,12 @@ use serde_json::Value;
 
 use super::safetensors::SafeTensors;
 use super::TensorSource;
+use crate::image::ImageProcessorConfig;
 use crate::models::names::{EMBED_TOKENS, LM_HEAD, NORM};
-use crate::models::{LayerAttention, LinearAttentionConfig, MoeConfig, TransformerConfig};
+use crate::models::{LayerAttention, LinearAttentionConfig, MoeConfig, TransformerConfig, VisionActivation, VisionConfig};
 use crate::nn::join_path;
 use crate::nn::names::WEIGHT;
-use crate::nn::RopeScaling;
+use crate::nn::{Mrope, RopeScaling};
 use crate::quant::{HalfMatrix, PackedTernary, TernaryLayout};
 use crate::tensor::Tensor;
 use crate::tokenizer::{AnyTokenizer, HfBpeTokenizer};
@@ -22,6 +23,8 @@ use crate::{bail, Result, TritError};
 pub const CONFIG_FILE: &str = "config.json";
 pub const GENERATION_CONFIG_FILE: &str = "generation_config.json";
 pub const TOKENIZER_FILE: &str = "tokenizer.json";
+/// Image preprocessing settings of vision-language models.
+pub const PREPROCESSOR_CONFIG_FILE: &str = "preprocessor_config.json";
 /// Prefix of decoder tensors in HuggingFace checkpoints.
 const MODEL_PREFIX: &str = "model.";
 
@@ -97,6 +100,11 @@ impl MlxMatrix {
     }
 }
 
+/// Prefixes of the vision tower in checkpoints: `transformers` (Qwen3.5, Qwen3-VL), older exports and mlx-vlm packs.
+const VISION_PREFIXES: [&str; 3] = ["model.visual.", "visual.", "vision_tower."];
+/// trit name of the vision tower's patch embedding (a `Conv3d` kernel in checkpoints).
+const PATCH_EMBED: &str = "visual.patch_embed.proj.weight";
+
 /// Decoder prefixes tried in order, with the matching output-head prefix.
 const PREFIXES: [(&str, &str); 3] = [("model.", ""), ("model.language_model.", ""), ("language_model.model.", "language_model.")];
 
@@ -135,6 +143,14 @@ impl HfModel {
         // Multimodal checkpoints nest the language model's settings.
         let text = if raw["text_config"].is_object() { &raw["text_config"] } else { &raw };
         let mut config = config_from_hf(text, has_lm_head)?;
+        // Vision-language checkpoints: the tower is imported when its weights are there.
+        if let Some(prefix) = VISION_PREFIXES.iter().find(|p| has(&format!("{p}patch_embed"))) {
+            config.vision = vision_from_hf(&raw, &dir)?;
+            if config.vision.is_none() {
+                eprintln!("warning: ignoring the vision tower ({prefix}*): config.json has no vision_config");
+            }
+            config.validate()?;
+        }
         // Folded PrismML packs rotate the inputs of listed weights (signs stored
         // next to them); the block size comes from the pack's Hadamard manifest.
         if let Some(file) = raw["hadamard_config"].as_str() {
@@ -194,9 +210,25 @@ impl HfModel {
 
     /// Shard and HuggingFace name holding the trit parameter `name`.
     fn locate(&self, name: &str) -> Option<(&SafeTensors, String)> {
+        let find = |hf: String| self.index.get(&hf).map(|&shard| (&self.shards[shard], hf));
+        if let Some(rest) = name.strip_prefix("visual.") {
+            return VISION_PREFIXES.iter().find_map(|p| find(format!("{p}{rest}")));
+        }
         // Some architectures (Maple) call the token embedding `word_embeddings`.
         let aliases = [self.full_name(name), self.full_name(&name.replacen(EMBED_TOKENS, "word_embeddings", 1))];
-        aliases.into_iter().find_map(|hf| self.index.get(&hf).map(|&shard| (&self.shards[shard], hf)))
+        aliases.into_iter().find_map(find)
+    }
+
+    /// The patch embedding's `Conv3d` kernel as an `[out, channels · temporal · patch · patch]`
+    /// matrix: PyTorch stores `[out, c, t, h, w]`, mlx-vlm `[out, t, h, w, c]`.
+    fn patch_embedding(&self, t: Tensor) -> Result<Tensor> {
+        let d = t.dims().to_vec();
+        match d[..] {
+            [_, _] => Ok(t),
+            [o, 3, kt, kh, kw] => Ok(t.reshape([o, 3 * kt * kh * kw])),
+            [o, kt, kh, kw, 3] => Ok(t.permute(&[0, 4, 1, 2, 3]).reshape([o, 3 * kt * kh * kw])),
+            _ => bail!(Shape, "'{PATCH_EMBED}': unexpected Conv3d kernel shape {d:?}"),
+        }
     }
 
     /// The MLX-quantised matrix stored for `name` (`<base>.weight` with
@@ -270,6 +302,9 @@ impl TensorSource for HfModel {
         }
         let (shard, hf) = self.locate(name)?;
         let t = shard.tensor(&hf);
+        if name == PATCH_EMBED {
+            return Some(t.and_then(|t| self.patch_embedding(t)));
+        }
         Some(if self.norm_offset && is_zero_centred_norm(name) { t.map(|t| t.add_scalar(1.0)) } else { t })
     }
 
@@ -382,6 +417,15 @@ pub fn config_from_hf(v: &Value, has_lm_head: bool) -> Result<TransformerConfig>
             None
         },
         layer_types: if sliding || linear { layer_types } else { Vec::new() },
+        mrope: rope["mrope_section"]
+            .as_array()
+            .map(|s| -> Result<Mrope> {
+                let section: Vec<usize> = s.iter().filter_map(Value::as_u64).map(|x| x as usize).collect();
+                let section =
+                    section.try_into().map_err(|_| TritError::config(format!("config.json: mrope_section {s:?} must hold 3 sizes")))?;
+                Ok(Mrope { section, interleaved: rope["mrope_interleaved"].as_bool().unwrap_or(false) })
+            })
+            .transpose()?,
         linear_attention: if linear { Some(linear_attention_from_hf(v)?) } else { None },
         attn_output_gate: v["attn_output_gate"].as_bool() == Some(true),
         nope_full_attention: v["nope_on_global_attention"].as_bool() == Some(true),
@@ -395,6 +439,50 @@ pub fn config_from_hf(v: &Value, has_lm_head: bool) -> Result<TransformerConfig>
     };
     cfg.validate()?;
     Ok(cfg)
+}
+
+/// The vision tower of a vision-language `config.json` (`vision_config` and
+/// the image token ids at the top level) with the image preprocessing of
+/// the directory's `preprocessor_config.json` (Qwen3.5's when missing, as in
+/// the MLX packs of Ternary-Bonsai 2.5).
+fn vision_from_hf(raw: &Value, dir: &Path) -> Result<Option<VisionConfig>> {
+    let v = &raw["vision_config"];
+    if !v.is_object() {
+        return Ok(None);
+    }
+    let field = |k: &str| v[k].as_u64().map(|x| x as usize).ok_or_else(|| TritError::format(format!("vision_config: missing '{k}'")));
+    let token = |k: &str| raw[k].as_u64().map(|x| x as u32).ok_or_else(|| TritError::format(format!("config.json: missing '{k}'")));
+    if v["deepstack_visual_indexes"].as_array().is_some_and(|d| !d.is_empty()) {
+        bail!(Config, "vision towers with deepstack mergers are not supported");
+    }
+    let act = v["hidden_act"].as_str().unwrap_or("gelu_pytorch_tanh");
+    let hidden_act =
+        VisionActivation::from_hf(act).ok_or_else(|| TritError::config(format!("vision activation '{act}' is not supported")))?;
+    let preprocessing = match std::fs::read_to_string(dir.join(PREPROCESSOR_CONFIG_FILE)) {
+        Ok(text) => ImageProcessorConfig::from_hf(&serde_json::from_str(&text)?),
+        Err(_) => ImageProcessorConfig::default(),
+    };
+    let rope = &v["rope_parameters"];
+    let config = VisionConfig {
+        depth: field("depth")?,
+        hidden_size: field("hidden_size")?,
+        intermediate_size: field("intermediate_size")?,
+        num_heads: field("num_heads")?,
+        in_channels: v["in_channels"].as_u64().map_or(3, |x| x as usize),
+        patch_size: field("patch_size")?,
+        temporal_patch_size: v["temporal_patch_size"].as_u64().map_or(2, |x| x as usize),
+        spatial_merge_size: v["spatial_merge_size"].as_u64().map_or(2, |x| x as usize),
+        out_hidden_size: field("out_hidden_size")?,
+        num_position_embeddings: field("num_position_embeddings")?,
+        hidden_act,
+        rope_theta: rope["rope_theta"].as_f64().map_or(10_000.0, |t| t as f32),
+        image_token_id: token("image_token_id")?,
+        vision_start_token_id: token("vision_start_token_id")?,
+        vision_end_token_id: token("vision_end_token_id")?,
+        preprocessing,
+    };
+    config.validate()?;
+    Ok(Some(config))
 }
 
 /// Gated DeltaNet shape (Qwen3.5 / Qwen3-Next naming).
@@ -437,7 +525,8 @@ fn moe_from_hf(v: &Value) -> Result<Option<MoeConfig>> {
 fn rope_scaling_from_hf(rope: &Value, max_positions: Option<u64>) -> Result<Option<RopeScaling>> {
     let kind = rope["rope_type"].as_str().or(rope["type"].as_str()).unwrap_or("default");
     match kind {
-        "default" => Ok(None),
+        // M-RoPE (`mrope_section`) is read separately; its frequencies are the default ones.
+        "default" | "mrope" => Ok(None),
         "yarn" => {
             let original = rope["original_max_position_embeddings"]
                 .as_u64()

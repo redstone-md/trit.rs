@@ -6,8 +6,9 @@ use std::path::PathBuf;
 use clap::Args;
 
 use super::common::{chat_context, describe, print_stats, CacheArgs, ModelArgs, SamplingArgs, TemplateArgs};
+use super::images::{with_images, ImageArgs};
 use trit::data::{DataLoader, TokenDataset};
-use trit::inference::{Generation, GenerationConfig, Generator, StopReason};
+use trit::inference::{ChatMessage, Generation, GenerationConfig, Generator, MultimodalPrompt, Role, StopReason, IMAGE_PLACEHOLDER};
 use trit::models::Transformer;
 use trit::tokenizer::{AnyTokenizer, Tokenizer};
 use trit::{bail, Result, TritError};
@@ -38,6 +39,13 @@ pub struct GenerateArgs {
     /// Print model information before generating.
     #[arg(short, long)]
     pub verbose: bool,
+    /// With `--image`, the prompt becomes one chat turn laid out by this
+    /// template, the images before the text (unless the prompt places them
+    /// itself with `<|vision_start|><|image_pad|><|vision_end|>`).
+    #[command(flatten)]
+    pub template: TemplateArgs,
+    #[command(flatten)]
+    pub images: ImageArgs,
 }
 
 pub fn generate(a: GenerateArgs) -> Result<()> {
@@ -49,12 +57,23 @@ pub fn generate(a: GenerateArgs) -> Result<()> {
         Some(f) => std::fs::read_to_string(f)?,
         None => a.prompt.clone(),
     };
-    let ids = tok.encode_prompt(&prompt)?;
-    let cfg = GenerationConfig::for_tokenizer(a.n_predict, a.sampling.config(), &tok, a.ignore_eos);
+    let images = a.images.load_all(&model)?;
+    let mut cfg = GenerationConfig::for_tokenizer(a.n_predict, a.sampling.config(), &tok, a.ignore_eos);
+    let (mut text, mut stops) = (prompt.clone(), Vec::new());
+    if !images.is_empty() && !prompt.contains(IMAGE_PLACEHOLDER) {
+        let template = a.template.resolve(&tok);
+        text = template.render(&[ChatMessage::new(Role::User, with_images(images.len(), &prompt))]);
+        (cfg.stop_tokens, stops) = (template.stop_tokens(&tok), template.stop_strings());
+    }
+    let prompt_ids = MultimodalPrompt::from_text(&tok, &text, &images, model.vision().map(|v| v.config()))?;
+    let ids = &prompt_ids.ids;
     let mut gen = a.cache.generator(&model, cfg.context_for(ids.len(), a.ctx.unwrap_or(model.config().max_seq_len))?)?;
+    gen.resume_with_images(ids, &prompt_ids.images);
 
-    print!("{prompt}");
-    let out = stream(&mut gen, &tok, &ids, &cfg, &[])?;
+    if images.is_empty() {
+        print!("{prompt}");
+    }
+    let out = stream(&mut gen, &tok, ids, &cfg, &stops)?;
     println!();
     print_stats(&out.stats);
     Ok(())
@@ -90,6 +109,10 @@ pub struct ChatArgs {
     pub system: String,
     #[command(flatten)]
     pub template: TemplateArgs,
+    /// `--image` files are shown with the first message; `/image <path>`
+    /// attaches one to the next message.
+    #[command(flatten)]
+    pub images: ImageArgs,
 }
 
 pub fn chat(a: ChatArgs) -> Result<()> {
@@ -99,8 +122,10 @@ pub fn chat(a: ChatArgs) -> Result<()> {
     let mut cfg = GenerationConfig::for_tokenizer(a.n_predict, a.sampling.config(), &tok, false);
     cfg.stop_tokens = template.stop_tokens(&tok);
     let stops = template.stop_strings();
-    eprintln!("model: {}\ncontext: {} tokens. Commands: /reset, /exit", describe(&model), gen.context_capacity());
+    let commands = if model.vision().is_some() { "/image <path>, /reset, /exit" } else { "/reset, /exit" };
+    eprintln!("model: {}\ncontext: {} tokens. Commands: {commands}", describe(&model), gen.context_capacity());
     let (mut first, mut after_reply) = (true, false);
+    let mut images = a.images.load_all(&model)?;
     let stdin = std::io::stdin();
     loop {
         print!("\n> ");
@@ -121,14 +146,24 @@ pub fn chat(a: ChatArgs) -> Result<()> {
             "" => continue,
             _ => {}
         }
-        let mut ids = tok.encode(&template.turn(&a.system, first, after_reply, line));
-        if ids.len() + 1 > gen.context_capacity() - gen.history().len() {
+        if let Some(path) = line.strip_prefix("/image ") {
+            match a.images.load(&model, path.trim().as_ref()) {
+                Ok(img) => images.push(img),
+                Err(e) => eprintln!("({e})"),
+            }
+            continue;
+        }
+        let vision = model.vision().map(|v| v.config());
+        let turn = |first: bool, after_reply: bool| template.turn(&a.system, first, after_reply, &with_images(images.len(), line));
+        let mut prompt = MultimodalPrompt::from_text(&tok, &turn(first, after_reply), &images, vision)?;
+        if prompt.ids.len() + 1 > gen.context_capacity() - gen.history().len() {
             eprintln!("(context full — resetting)");
             gen.reset();
-            ids = tok.encode(&template.turn(&a.system, true, false, line));
+            prompt = MultimodalPrompt::from_text(&tok, &turn(true, false), &images, vision)?;
         }
-        first = false;
-        let out = stream(&mut gen, &tok, &ids, &cfg, &stops)?;
+        (first, images) = (false, Vec::new());
+        gen.attach_images(&prompt.images);
+        let out = stream(&mut gen, &tok, &prompt.ids, &cfg, &stops)?;
         // Every reply that was not cut by a full context still needs its end-of-turn marker.
         after_reply = out.stop != StopReason::ContextFull;
         print_stats(&out.stats);

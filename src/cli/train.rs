@@ -166,7 +166,7 @@ pub fn train(a: TrainArgs) -> Result<()> {
 pub fn finetune(a: FinetuneArgs) -> Result<()> {
     trit::manual_seed(a.data.seed);
     let lora = LoraConfig { rank: a.rank, alpha: a.alpha, targets: a.targets.clone().unwrap_or_else(|| LoraConfig::default().targets) };
-    let (loaded, tokenizer) = a.model.load(&LoadOptions { trainable: false, lora: Some(lora), latent: false })?;
+    let (loaded, tokenizer) = a.model.load(&LoadOptions { lora: Some(lora), no_vision: true, ..Default::default() })?;
     let model = loaded.model;
     model.freeze_except(&LoraConfig::is_adapter_param);
     run_training(&model, tokenizer.as_ref(), &a.data, &a.optim, &a.out, None)

@@ -29,6 +29,7 @@ use serde::{Deserialize, Serialize};
 use super::TensorSource;
 use crate::dtype::DType;
 use crate::models::names::{EMBED_TOKENS, LM_HEAD};
+use crate::models::vision_names::{POS_EMBED, VISUAL};
 use crate::models::{Transformer, TransformerConfig};
 use crate::nn::names::WEIGHT;
 use crate::nn::{join_path, Buffer, Module, ParamKind};
@@ -212,6 +213,10 @@ pub struct ExportOptions {
     /// dense: `None` keeps them like other dense tensors, `Some(DType::Q8)`
     /// stores 8-bit codes (half the memory traffic of `f16`).
     pub head_dtype: Option<DType>,
+    /// Storage of the vision tower's weight matrices: `None` keeps them like
+    /// other dense tensors, `Some(DType::Q8)` stores 8-bit codes (half the
+    /// memory and bandwidth of `f16`).
+    pub vision_dtype: Option<DType>,
     pub metadata: BTreeMap<String, String>,
 }
 
@@ -222,7 +227,13 @@ impl ExportOptions {
 
 impl Default for ExportOptions {
     fn default() -> Self {
-        Self { dense_dtype: Self::DEFAULT_DENSE_DTYPE, ternary_layout: TernaryLayout::COMPUTE, head_dtype: None, metadata: BTreeMap::new() }
+        Self {
+            dense_dtype: Self::DEFAULT_DENSE_DTYPE,
+            ternary_layout: TernaryLayout::COMPUTE,
+            head_dtype: None,
+            vision_dtype: None,
+            metadata: BTreeMap::new(),
+        }
     }
 }
 
@@ -261,11 +272,14 @@ impl Payload {
         vec![Self::new(name, DType::Q8, vec![q.rows(), q.cols()], None, q.codes().clone()), scales]
     }
 
-    /// A dense 2-D matrix given by `row(r, out)`, as `head_dtype` when it is
-    /// an embedding table or output head and that is requested, else `None`.
+    /// A dense 2-D matrix given by `row(r, out)` as 8-bit codes when it is an
+    /// embedding table or output head and `head_dtype` asks for that, or a
+    /// weight matrix of the vision tower and `vision_dtype` does; else `None`.
     fn head(name: &str, rows: usize, cols: usize, opts: &ExportOptions, row: impl Fn(usize, &mut [f32]) + Sync) -> Option<Vec<Self>> {
         let is_head = [EMBED_TOKENS, LM_HEAD].iter().any(|h| name == join_path(h, WEIGHT));
-        (is_head && opts.head_dtype == Some(DType::Q8)).then(|| Self::q8(name.to_string(), &Q8Matrix::quantize_rows(rows, cols, row)))
+        let is_vision = name.starts_with(&format!("{VISUAL}.")) && name.ends_with(&format!(".{WEIGHT}")) && !name.contains(POS_EMBED);
+        let q8 = (is_head && opts.head_dtype == Some(DType::Q8)) || (is_vision && opts.vision_dtype == Some(DType::Q8));
+        q8.then(|| Self::q8(name.to_string(), &Q8Matrix::quantize_rows(rows, cols, row)))
     }
 
     /// The packed weights and, if any, their block scales.
@@ -304,12 +318,12 @@ pub fn export_trit(
                 summary.dense_tensors += 1;
                 summary.dense_params += t.numel();
                 let data = t.data();
-                if let (2, Some(q8)) = (
-                    t.ndim(),
+                let q8 = (t.ndim() == 2).then(|| {
                     Payload::head(&p.name, t.size(0), t.size(-1), opts, |r, out| {
                         out.copy_from_slice(&data[r * out.len()..(r + 1) * out.len()])
-                    }),
-                ) {
+                    })
+                });
+                if let Some(Some(q8)) = q8 {
                     payloads.extend(q8);
                     continue;
                 }

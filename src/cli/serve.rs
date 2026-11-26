@@ -5,6 +5,7 @@ use std::net::TcpListener;
 use clap::Args;
 
 use super::common::{chat_context, describe, CacheArgs, ModelArgs, SamplingArgs, TemplateArgs};
+use super::images::ServerImageArgs;
 use trit::inference::server::{Server, ServerConfig};
 use trit::memory::format_bytes;
 use trit::Result;
@@ -35,6 +36,8 @@ pub struct ServeArgs {
     /// (default: any key, or none, is accepted).
     #[arg(long)]
     pub api_key: Option<String>,
+    #[command(flatten)]
+    pub images: ServerImageArgs,
 }
 
 pub fn serve(a: ServeArgs) -> Result<()> {
@@ -47,6 +50,7 @@ pub fn serve(a: ServeArgs) -> Result<()> {
         max_tokens: a.n_predict,
         api_key: a.api_key.clone(),
         log: true,
+        images: a.images.limits(),
         ..ServerConfig::new(name, template)
     };
     let listener = TcpListener::bind((a.host.as_str(), a.port))?;
