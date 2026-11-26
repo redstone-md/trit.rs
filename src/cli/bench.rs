@@ -6,7 +6,7 @@ use std::time::Instant;
 use clap::builder::PossibleValuesParser;
 use clap::Args;
 
-use super::common::{describe, CacheArgs};
+use super::common::{describe, describe_speculation, print_draft_stats, CacheArgs, SpeculationArgs};
 use trit::dtype::F32_BYTES;
 use trit::inference::{GenerationConfig, SamplingConfig};
 use trit::io::{export_trit, load_model, ExportOptions, LoadOptions};
@@ -35,6 +35,8 @@ pub struct BenchArgs {
     pub no_kernels: bool,
     #[command(flatten)]
     pub cache: CacheArgs,
+    #[command(flatten)]
+    pub speculation: SpeculationArgs,
 }
 
 /// Best-of-`reps` wall time of `f` in seconds.
@@ -121,20 +123,29 @@ pub fn bench(a: BenchArgs) -> Result<()> {
     if !a.no_kernels {
         kernels(a.dim);
     }
-    let model = match &a.model {
-        Some(p) => load_model(p, &LoadOptions::default())?.model,
-        None => random_packed_model(&a.preset)?,
+    let (model, tokenizer) = match &a.model {
+        Some(p) => {
+            let loaded = load_model(p, &LoadOptions::default())?;
+            (loaded.model, loaded.tokenizer)
+        }
+        None => (random_packed_model(&a.preset)?, None),
     };
+    let draft = a.speculation.load_draft(tokenizer.as_ref())?;
     println!("\nmodel: {}", describe(&model));
     let vocab = model.config().vocab_size as u32;
     let prompt: Vec<u32> = (0..a.prompt_tokens as u32).map(|i| (i * 7919) % vocab).collect();
     let prompt = &prompt[..prompt.len().min(model.config().max_seq_len.saturating_sub(a.gen_tokens).max(1))];
     let cfg = GenerationConfig { max_new_tokens: a.gen_tokens, sampling: SamplingConfig::greedy(), ..Default::default() };
     let mut gen = a.cache.generator(&model, cfg.context_for(prompt.len(), model.config().max_seq_len)?)?;
+    a.speculation.attach(&mut gen, draft.as_ref(), a.cache.cache_type)?;
+    if let Some(line) = describe_speculation(&gen) {
+        println!("  {line}");
+    }
     let out = gen.generate(prompt, &cfg, |_| true)?;
     let s = &out.stats;
     println!("  prefill: {:>5} tokens {:>9.2} tok/s", s.prompt_tokens, s.prefill_tokens_per_sec());
     println!("  decode:  {:>5} tokens {:>9.2} tok/s", s.generated_tokens, s.decode_tokens_per_sec());
+    print_draft_stats(s);
     println!("  KV cache: {} ({})", format_bytes(gen.cache_bytes() as u64), a.cache.cache_type);
     Ok(())
 }

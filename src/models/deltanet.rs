@@ -64,6 +64,49 @@ fn l2_normalize(x: &[f32], scale: f32) -> Vec<f32> {
     x.iter().map(|v| v * inv).collect()
 }
 
+/// Run value head `h` over `seq` positions of convolved inputs `mixed`
+/// (`[seq, conv_dim]`) and `gates` (`[seq, value_heads]`), updating its
+/// `[dk, dv]` state `s` in place; with `out`, the outputs `[seq, dv]` are
+/// written there (a replay of known positions needs none).
+pub(super) fn scan_head(
+    c: &LinearAttentionConfig,
+    h: usize,
+    mixed: &[f32],
+    gates: &[(f32, f32)],
+    seq: usize,
+    s: &mut [f32],
+    mut out: Option<&mut [f32]>,
+) {
+    let (dk, dv, conv_dim) = (c.key_dim, c.value_dim, c.conv_dim());
+    let kh = h / (c.value_heads / c.key_heads);
+    let mut kv = vec![0.0f32; dv];
+    for t in 0..seq {
+        let row = &mixed[t * conv_dim..(t + 1) * conv_dim];
+        let k = l2_normalize(&row[c.key_size() + kh * dk..c.key_size() + (kh + 1) * dk], 1.0);
+        let v = &row[2 * c.key_size() + h * dv..2 * c.key_size() + (h + 1) * dv];
+        let (decay, beta) = gates[t * c.value_heads + h];
+        s.iter_mut().for_each(|x| *x *= decay);
+        kv.fill(0.0);
+        for (i, &ki) in k.iter().enumerate() {
+            axpy(ki, &s[i * dv..(i + 1) * dv], &mut kv);
+        }
+        let delta: Vec<f32> = v.iter().zip(&kv).map(|(v, m)| (v - m) * beta).collect();
+        match out.as_deref_mut() {
+            Some(out) => {
+                let q = l2_normalize(&row[kh * dk..(kh + 1) * dk], 1.0 / (dk as f32).sqrt());
+                let o = &mut out[t * dv..(t + 1) * dv];
+                o.fill(0.0);
+                for (i, (&ki, &qi)) in k.iter().zip(&q).enumerate() {
+                    let si = &mut s[i * dv..(i + 1) * dv];
+                    axpy(ki, &delta, si);
+                    axpy(qi, si, o);
+                }
+            }
+            None => k.iter().enumerate().for_each(|(i, &ki)| axpy(ki, &delta, &mut s[i * dv..(i + 1) * dv])),
+        }
+    }
+}
+
 impl GatedDeltaNet {
     pub(super) fn build(f: &mut LayerFactory<'_>, path: &str, cfg: LinearAttentionConfig) -> Result<Self> {
         let h = f.cfg.hidden_size;
@@ -106,13 +149,10 @@ impl GatedDeltaNet {
         let c = self.cfg;
         let (conv_dim, heads, dk, dv) = (c.conv_dim(), c.value_heads, c.key_dim, c.value_dim);
         let mut out = vec![0.0f32; batch * seq * c.value_size()];
+        let (from, to) = state.begin_pass();
         for bi in 0..batch {
             let rows = bi * seq..(bi + 1) * seq;
-            let mixed = self.convolve(
-                &qkv[rows.start * conv_dim..rows.end * conv_dim],
-                seq,
-                &mut state.conv[bi * conv_dim * (c.conv_kernel - 1)..(bi + 1) * conv_dim * (c.conv_kernel - 1)],
-            );
+            let mixed = self.convolve(&qkv[rows.start * conv_dim..rows.end * conv_dim], seq, state.conv_mut(bi));
             let gates: Vec<(f32, f32)> = (rows.start * heads..rows.end * heads)
                 .map(|i| {
                     let h = i % heads;
@@ -122,8 +162,10 @@ impl GatedDeltaNet {
                 .collect();
             // Head-major output `[heads, seq, dv]`, one task per value head.
             let mut head_out = vec![0.0f32; heads * seq * dv];
-            let s = &mut state.recurrent[bi * heads * dk * dv..(bi + 1) * heads * dk * dv];
-            pool::for_each_chunk_pair(&mut head_out, seq * dv, s, dk * dv, |h, o, s| self.scan(h, &mixed, &gates, seq, o, s));
+            pool::for_each_chunk_pair(&mut head_out, seq * dv, state.slots_mut(bi), 2 * dk * dv, |h, o, slots| {
+                scan_head(&c, h, &mixed, &gates, seq, LinearState::work_slot(slots, from, to), Some(o))
+            });
+            state.record(bi, &qkv[rows.start * conv_dim..rows.end * conv_dim], &mixed, &gates);
             for t in 0..seq {
                 for h in 0..heads {
                     let row = (rows.start + t) * c.value_size() + h * dv;
@@ -155,35 +197,6 @@ impl GatedDeltaNet {
             hist.copy_from_slice(&window[seq..seq + k - 1]);
         }
         out
-    }
-
-    /// Run value head `h` over the sequence: outputs `[seq, dv]` into `out`,
-    /// state `[dk, dv]` in `s`.
-    fn scan(&self, h: usize, mixed: &[f32], gates: &[(f32, f32)], seq: usize, out: &mut [f32], s: &mut [f32]) {
-        let c = self.cfg;
-        let (dk, dv, conv_dim) = (c.key_dim, c.value_dim, c.conv_dim());
-        let kh = h / (c.value_heads / c.key_heads);
-        let mut kv = vec![0.0f32; dv];
-        for t in 0..seq {
-            let row = &mixed[t * conv_dim..(t + 1) * conv_dim];
-            let q = l2_normalize(&row[kh * dk..(kh + 1) * dk], 1.0 / (dk as f32).sqrt());
-            let k = l2_normalize(&row[c.key_size() + kh * dk..c.key_size() + (kh + 1) * dk], 1.0);
-            let v = &row[2 * c.key_size() + h * dv..2 * c.key_size() + (h + 1) * dv];
-            let (decay, beta) = gates[t * c.value_heads + h];
-            s.iter_mut().for_each(|x| *x *= decay);
-            kv.fill(0.0);
-            for (i, &ki) in k.iter().enumerate() {
-                axpy(ki, &s[i * dv..(i + 1) * dv], &mut kv);
-            }
-            let delta: Vec<f32> = v.iter().zip(&kv).map(|(v, m)| (v - m) * beta).collect();
-            let o = &mut out[t * dv..(t + 1) * dv];
-            o.fill(0.0);
-            for (i, (&ki, &qi)) in k.iter().zip(&q).enumerate() {
-                let si = &mut s[i * dv..(i + 1) * dv];
-                axpy(ki, &delta, si);
-                axpy(qi, si, o);
-            }
-        }
     }
 
     /// `rmsnorm(o) · w · silu(z)` for one head.

@@ -6,9 +6,10 @@
 //! llama.cpp) halves both its memory and the attention's memory traffic.
 
 use super::config::{LayerAttention, LinearAttentionConfig, TransformerConfig};
+use super::deltanet::scan_head;
 use crate::dtype::{DType, Half};
 use crate::kernels::attention::{self, AttentionShape, HalfBuffer};
-use crate::kernels::half;
+use crate::kernels::{half, pool};
 use crate::{bail, Result};
 
 /// Element storage of one cached tensor.
@@ -102,12 +103,49 @@ impl LayerCache {
 }
 
 /// Recurrent state of one Gated DeltaNet layer, `[batch, ...]`.
-#[derive(Clone)]
+///
+/// Every value head has two state slots. Normally the recurrence updates the
+/// live slot in place. After [`LinearState::speculate`] the first pass writes
+/// into the other slot instead, leaving the starting state untouched, and
+/// every pass records its per-position inputs (raw and convolved `q`, `k`,
+/// `v`, and the gates): [`LinearState::rewind`] then returns exactly to any
+/// position since by replaying the kept positions' recurrence from the
+/// starting state, without running any projection again. Keeping a whole
+/// speculation costs nothing but the recording; the spare slots are only
+/// touched (and only take memory) while speculating.
 pub struct LinearState {
     /// The last `conv_kernel - 1` convolution inputs, `[batch, conv_dim, kernel - 1]`.
     pub conv: Vec<f32>,
+    /// `[batch, value_heads, 2, key_dim, value_dim]`: two state slots per head.
+    slots: Vec<f32>,
+    /// Slot holding the current state.
+    live: usize,
+    trail: Trail,
+    cfg: LinearAttentionConfig,
+    batch: usize,
+}
+
+/// Inputs of the positions processed since [`LinearState::speculate`]
+/// (the buffers are reused by later speculations).
+#[derive(Default)]
+struct Trail {
+    /// Slot holding the state where the trail starts; `None` when not recording.
+    base: Option<usize>,
+    /// Convolution history where the trail starts.
+    conv: Vec<f32>,
+    /// Per batch entry: raw convolution inputs `[n, conv_dim]`.
+    inputs: Vec<Vec<f32>>,
+    /// Per batch entry: convolved inputs `[n, conv_dim]`.
+    mixed: Vec<Vec<f32>>,
+    /// Per batch entry: `(decay, beta)` gates `[n, value_heads]`.
+    gates: Vec<Vec<(f32, f32)>>,
+}
+
+/// Copy of the current state of a [`LinearState`] (see [`KvCache::checkpoint`]).
+struct Snapshot {
+    conv: Vec<f32>,
     /// `[batch, value_heads, key_dim, value_dim]`.
-    pub recurrent: Vec<f32>,
+    recurrent: Vec<f32>,
 }
 
 impl LinearState {
@@ -115,17 +153,164 @@ impl LinearState {
     pub fn for_config(batch: usize, cfg: &LinearAttentionConfig) -> Self {
         Self {
             conv: vec![0.0; batch * cfg.conv_dim() * (cfg.conv_kernel - 1)],
-            recurrent: vec![0.0; batch * cfg.value_heads * cfg.key_dim * cfg.value_dim],
+            // Zeroed allocations stay virtual until written.
+            slots: vec![0.0; 2 * batch * cfg.value_heads * Self::head_len(cfg)],
+            live: 0,
+            trail: Trail::default(),
+            cfg: *cfg,
+            batch,
         }
+    }
+
+    fn head_len(cfg: &LinearAttentionConfig) -> usize {
+        cfg.key_dim * cfg.value_dim
+    }
+
+    /// Range of slot `slot` of head `head` (counting the heads of all batch entries).
+    fn slot_range(&self, head: usize, slot: usize) -> std::ops::Range<usize> {
+        let n = Self::head_len(&self.cfg);
+        (2 * head + slot) * n..(2 * head + slot + 1) * n
+    }
+
+    /// Both slots of every head of batch entry `b`, `[value_heads, 2, key_dim, value_dim]`.
+    pub(super) fn slots_mut(&mut self, b: usize) -> &mut [f32] {
+        let n = 2 * self.cfg.value_heads * Self::head_len(&self.cfg);
+        &mut self.slots[b * n..(b + 1) * n]
+    }
+
+    /// Convolution history of batch entry `b`, `[conv_dim, kernel - 1]`.
+    pub(super) fn conv_mut(&mut self, b: usize) -> &mut [f32] {
+        let n = self.cfg.conv_dim() * (self.cfg.conv_kernel - 1);
+        &mut self.conv[b * n..(b + 1) * n]
+    }
+
+    /// The current `[key_dim, value_dim]` state of value head `head` of batch entry `b`.
+    pub fn recurrent(&self, b: usize, head: usize) -> &[f32] {
+        &self.slots[self.slot_range(b * self.cfg.value_heads + head, self.live)]
+    }
+
+    /// Start a pass: the slots it reads from and writes to (see
+    /// [`LinearState::work_slot`]); the latter holds the state afterwards.
+    pub(super) fn begin_pass(&mut self) -> (usize, usize) {
+        let from = self.live;
+        // The first pass of a speculation keeps the state it started from.
+        self.live = if self.trail.base == Some(from) { 1 - from } else { from };
+        (from, self.live)
+    }
+
+    /// The slot of one head (`slots`: both of its slots) that a pass from
+    /// slot `from` to slot `to` updates in place, holding the state of `from`.
+    pub(super) fn work_slot(slots: &mut [f32], from: usize, to: usize) -> &mut [f32] {
+        let (first, second) = slots.split_at_mut(slots.len() / 2);
+        match (from, to) {
+            (0, 1) => {
+                second.copy_from_slice(first);
+                second
+            }
+            (1, 0) => {
+                first.copy_from_slice(second);
+                first
+            }
+            (_, 0) => first,
+            _ => second,
+        }
+    }
+
+    /// Record the inputs of the positions a pass processed for batch entry `b`
+    /// (no-op unless speculating).
+    pub(super) fn record(&mut self, b: usize, inputs: &[f32], mixed: &[f32], gates: &[(f32, f32)]) {
+        if self.trail.base.is_some() {
+            self.trail.inputs[b].extend_from_slice(inputs);
+            self.trail.mixed[b].extend_from_slice(mixed);
+            self.trail.gates[b].extend_from_slice(gates);
+        }
+    }
+
+    /// Make the coming passes revertible with [`LinearState::rewind`],
+    /// keeping everything processed so far.
+    pub fn speculate(&mut self) {
+        let t = &mut self.trail;
+        t.base = Some(self.live);
+        t.conv.clone_from(&self.conv);
+        t.inputs.resize_with(self.batch, Vec::new);
+        t.mixed.resize_with(self.batch, Vec::new);
+        t.gates.resize_with(self.batch, Vec::new);
+        t.inputs.iter_mut().chain(&mut t.mixed).for_each(Vec::clear);
+        t.gates.iter_mut().for_each(Vec::clear);
+    }
+
+    /// Positions processed since [`LinearState::speculate`], if speculating.
+    pub fn speculated(&self) -> Option<usize> {
+        self.trail.base.map(|_| self.trail.gates.first().map_or(0, |g| g.len() / self.cfg.value_heads))
+    }
+
+    /// Keep everything processed and stop recording.
+    pub fn commit(&mut self) {
+        self.trail.base = None;
+    }
+
+    /// Keep the first `keep` positions processed since
+    /// [`LinearState::speculate`] and stop recording: the state where the
+    /// speculation started is advanced by their recorded inputs.
+    ///
+    /// # Panics
+    /// When not speculating, or if `keep` exceeds the positions processed since.
+    pub fn rewind(&mut self, keep: usize) {
+        let recorded = self.speculated().expect("rewinding without a speculation");
+        assert!(keep <= recorded, "rewinding to {keep} of {recorded} speculated positions");
+        let base = self.trail.base.take().expect("speculating");
+        if keep == recorded {
+            return;
+        }
+        let c = self.cfg;
+        let (dim, hist) = (c.conv_dim(), c.conv_kernel - 1);
+        for b in 0..self.batch {
+            let (mixed, gates) = (&self.trail.mixed[b][..keep * dim], &self.trail.gates[b][..keep * c.value_heads]);
+            let n = 2 * c.value_heads * Self::head_len(&c);
+            pool::for_each_chunk(&mut self.slots[b * n..(b + 1) * n], 2 * Self::head_len(&c), |h, s| {
+                scan_head(&c, h, mixed, gates, keep, Self::work_slot(s, base, base), None)
+            });
+            // The convolution history: the last `kernel - 1` inputs of the
+            // starting history followed by the kept inputs.
+            let (inputs, start) = (&self.trail.inputs[b], &self.trail.conv[b * dim * hist..(b + 1) * dim * hist]);
+            let history = &mut self.conv[b * dim * hist..(b + 1) * dim * hist];
+            for ch in 0..dim {
+                for j in 0..hist {
+                    let p = keep + j;
+                    history[ch * hist + j] = if p < hist { start[ch * hist + p] } else { inputs[(p - hist) * dim + ch] };
+                }
+            }
+        }
+        self.live = base;
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        let heads = self.batch * self.cfg.value_heads;
+        let recurrent = (0..heads).flat_map(|h| &self.slots[self.slot_range(h, self.live)]).copied().collect();
+        Snapshot { conv: self.conv.clone(), recurrent }
+    }
+
+    fn restore(&mut self, saved: &Snapshot) {
+        for (h, s) in saved.recurrent.chunks(Self::head_len(&self.cfg)).enumerate() {
+            let range = self.slot_range(h, self.live);
+            self.slots[range].copy_from_slice(s);
+        }
+        self.conv.copy_from_slice(&saved.conv);
+        self.commit();
     }
 
     fn reset(&mut self) {
         self.conv.fill(0.0);
-        self.recurrent.fill(0.0);
+        for h in 0..self.batch * self.cfg.value_heads {
+            let range = self.slot_range(h, self.live);
+            self.slots[range].fill(0.0);
+        }
+        self.commit();
     }
 
+    /// Bytes of one copy of the state.
     fn bytes(&self) -> usize {
-        std::mem::size_of_val(self.conv.as_slice()) + std::mem::size_of_val(self.recurrent.as_slice())
+        std::mem::size_of_val(self.conv.as_slice()) + std::mem::size_of_val(self.slots.as_slice()) / 2
     }
 }
 
@@ -139,14 +324,18 @@ pub enum LayerState {
 ///
 /// Attention layers can be cut back to any earlier position; recurrent
 /// (linear-attention) layers cannot, so [`KvCache::checkpoint`] keeps a copy
-/// of their state to which [`KvCache::truncate`] can return.
+/// of their state to which [`KvCache::truncate`] can return, and
+/// [`KvCache::speculate`] makes the following passes revertible to any
+/// position (speculative decoding).
 pub struct KvCache {
     layers: Vec<LayerState>,
     capacity: usize,
     dtype: DType,
     len: usize,
     /// Position and linear-layer states saved by [`KvCache::checkpoint`].
-    saved: Option<(usize, Vec<LinearState>)>,
+    saved: Option<(usize, Vec<Snapshot>)>,
+    /// Position of the running [`KvCache::speculate`].
+    speculation: Option<usize>,
     /// `(index, position)`: from cache index `index` on, rotary positions run
     /// consecutively from `position` (after images, whose tokens advance
     /// the position by less than their count). Empty: position = index.
@@ -173,7 +362,7 @@ impl KvCache {
                 _ => LayerState::Attention(LayerCache::new(batch, capacity, config.kv_dim(), dtype)),
             })
             .collect();
-        Ok(Self { layers, capacity, dtype, len: 0, saved: None, rope_marks: Vec::new() })
+        Ok(Self { layers, capacity, dtype, len: 0, saved: None, speculation: None, rope_marks: Vec::new() })
     }
 
     /// Fails unless `dtype` can hold cached keys and values.
@@ -236,53 +425,65 @@ impl KvCache {
         }
     }
 
-    fn linear_states(&self) -> Vec<LinearState> {
-        self.layers.iter().filter_map(|l| if let LayerState::Linear(s) = l { Some(s.clone()) } else { None }).collect()
+    fn linear(&self) -> impl Iterator<Item = &LinearState> {
+        self.layers.iter().filter_map(|l| if let LayerState::Linear(s) = l { Some(s) } else { None })
+    }
+
+    fn linear_mut(&mut self) -> impl Iterator<Item = &mut LinearState> {
+        self.layers.iter_mut().filter_map(|l| if let LayerState::Linear(s) = l { Some(s) } else { None })
     }
 
     /// Whether some layers keep a recurrent state (see [`KvCache::checkpoint`]).
     pub fn has_linear(&self) -> bool {
-        self.layers.iter().any(|l| matches!(l, LayerState::Linear(_)))
+        self.linear().next().is_some()
     }
 
     /// Remember the current position, so a later [`KvCache::truncate`] can
     /// return here even through recurrent layers (no-op without them).
     pub fn checkpoint(&mut self) {
         if self.has_linear() {
-            self.saved = Some((self.len, self.linear_states()));
+            self.saved = Some((self.len, self.linear().map(LinearState::snapshot).collect()));
+        }
+    }
+
+    /// Make the coming forward passes revertible: until [`KvCache::commit`]
+    /// or [`KvCache::truncate`], recurrent layers record their inputs, so that
+    /// truncating to any position since this one is exact (attention layers
+    /// always are; without recurrent layers this is a no-op).
+    ///
+    /// Recording copies each pass's convolution inputs; the first pass also
+    /// writes the recurrent state to a spare slot instead of in place (see
+    /// [`LinearState`]).
+    pub fn speculate(&mut self) {
+        if self.has_linear() {
+            self.linear_mut().for_each(LinearState::speculate);
+            self.speculation = Some(self.len);
+        }
+    }
+
+    /// Keep every position and end a [`KvCache::speculate`].
+    pub fn commit(&mut self) {
+        if self.speculation.take().is_some() {
+            self.linear_mut().for_each(LinearState::commit);
         }
     }
 
     /// Forget positions after `len` (e.g. to reuse a shared prompt prefix) and
-    /// return the number of positions kept: `len` for pure attention models;
-    /// with recurrent layers the latest checkpoint at or before `len`, else 0.
+    /// return the number of positions kept: `len` for pure attention models
+    /// and for positions since [`KvCache::speculate`]; otherwise, with
+    /// recurrent layers, the latest checkpoint at or before `len`, else 0.
+    /// Ends a running speculation.
     pub fn truncate(&mut self, len: usize) -> usize {
         if len >= self.len {
             return self.len;
         }
-        let keep = if !self.has_linear() {
-            len
-        } else {
-            match &self.saved {
-                Some((at, states)) if *at <= len => {
-                    let mut states = states.iter();
-                    for layer in &mut self.layers {
-                        if let LayerState::Linear(s) = layer {
-                            *s = states.next().expect("one saved state per linear layer").clone();
-                        }
-                    }
-                    *at
-                }
-                _ => {
-                    self.layers.iter_mut().for_each(|l| {
-                        if let LayerState::Linear(s) = l {
-                            s.reset()
-                        }
-                    });
-                    self.saved = None;
-                    0
-                }
+        let keep = match self.speculation.take() {
+            Some(start) if start <= len => {
+                self.linear_mut().for_each(|s| s.rewind(len - start));
+                len
             }
+            _ if !self.has_linear() => len,
+            _ => self.rewind_to_checkpoint(len),
         };
         for layer in &mut self.layers {
             if let LayerState::Attention(c) = layer {
@@ -292,6 +493,24 @@ impl KvCache {
         self.len = keep;
         self.rope_marks.retain(|&(at, _)| at <= keep);
         keep
+    }
+
+    /// Restore the recurrent layers to the latest checkpoint at or before
+    /// `len`, else reset them; returns the position they are at.
+    fn rewind_to_checkpoint(&mut self, len: usize) -> usize {
+        match self.saved.take() {
+            Some((at, states)) if at <= len => {
+                for (s, saved) in self.linear_mut().zip(&states) {
+                    s.restore(saved);
+                }
+                self.saved = Some((at, states));
+                at
+            }
+            _ => {
+                self.linear_mut().for_each(LinearState::reset);
+                0
+            }
+        }
     }
 
     /// Forget everything, including layers a failed forward pass left ahead
@@ -305,16 +524,18 @@ impl KvCache {
         }
         self.len = 0;
         self.saved = None;
+        self.speculation = None;
         self.rope_marks.clear();
     }
 
+    /// Bytes of cached keys and values and of recurrent states: the live
+    /// state, its checkpoint copy and the spare slots used while speculating.
     pub fn memory_bytes(&self) -> usize {
         self.layers
             .iter()
             .map(|l| match l {
                 LayerState::Attention(c) => c.keys.bytes() + c.values.bytes(),
-                // The live state and its checkpoint copy.
-                LayerState::Linear(s) => 2 * s.bytes(),
+                LayerState::Linear(s) => 3 * s.bytes(),
             })
             .sum()
     }

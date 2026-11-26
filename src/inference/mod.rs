@@ -6,14 +6,19 @@ pub mod json;
 mod multimodal;
 mod sampler;
 pub mod server;
+pub mod speculative;
 pub mod tools;
 
+use std::collections::VecDeque;
 use std::time::Instant;
 
 pub use chat::{ChatMessage, ChatTemplate, ReasoningSplitter, ReplyParts, Role, Thinking, ToolCall};
 pub use grammar::{Constraint, JsonMachine, Schema};
 pub use multimodal::{no_vision, rope_positions, ImageSpan, MultimodalPrompt, IMAGE_PLACEHOLDER};
-pub use sampler::{argmax, Sampler, SamplingConfig};
+pub use sampler::{argmax, Distribution, Sampler, SamplingConfig};
+pub use speculative::{check_same_vocabulary, SpeculationConfig, Speculator};
+
+use speculative::Draft;
 
 use crate::data::Tokens;
 use crate::dtype::DType;
@@ -90,6 +95,12 @@ pub struct GenerationStats {
     pub decode_secs: f64,
     /// Part of `prefill_secs` spent in the vision tower.
     pub vision_secs: f64,
+    /// Forward passes of the model while decoding.
+    pub decode_passes: usize,
+    /// Tokens guessed by speculative decoding.
+    pub draft_tokens: usize,
+    /// Guessed tokens the model agreed with.
+    pub accepted_tokens: usize,
 }
 
 impl GenerationStats {
@@ -99,6 +110,15 @@ impl GenerationStats {
 
     pub fn decode_tokens_per_sec(&self) -> f64 {
         per_second(self.generated_tokens, self.decode_secs)
+    }
+
+    /// Share of guessed tokens that were accepted (0 without guesses).
+    pub fn acceptance_rate(&self) -> f64 {
+        if self.draft_tokens == 0 {
+            0.0
+        } else {
+            self.accepted_tokens as f64 / self.draft_tokens as f64
+        }
     }
 }
 
@@ -120,13 +140,25 @@ pub struct TextGeneration {
 
 /// Stateful generator: the KV cache survives between calls, so a chat can
 /// keep appending turns without re-processing the conversation.
+///
+/// With a [`Speculator`] every forward pass while decoding also checks a few
+/// guessed tokens (see [`speculative`]); the output is that of plain decoding.
 pub struct Generator<'m> {
     model: &'m Transformer,
+    /// May run ahead of `history` by guessed tokens while decoding.
     cache: KvCache,
     history: Vec<u32>,
     last_logits: Option<Vec<f32>>,
     /// Images in the history and of the tokens fed next.
     vision: multimodal::VisionState,
+    speculator: Option<Box<Speculator<'m>>>,
+}
+
+/// Logits of a position after the history, and the guessed token fed after
+/// it with the distribution it was drawn from (`None`: chosen deterministically).
+struct Position {
+    logits: Vec<f32>,
+    guess: Option<(u32, Option<Distribution>)>,
 }
 
 impl<'m> Generator<'m> {
@@ -142,11 +174,35 @@ impl<'m> Generator<'m> {
         let context = context.min(model.config().max_seq_len).max(1);
         MemoryBudget::detect().check(model.config().kv_cache_bytes(1, context, dtype), "KV cache")?;
         model.eval();
-        Ok(Self { model, cache: model.new_cache(1, context, dtype)?, history: Vec::new(), last_logits: None, vision: Default::default() })
+        Ok(Self {
+            model,
+            cache: model.new_cache(1, context, dtype)?,
+            history: Vec::new(),
+            last_logits: None,
+            vision: Default::default(),
+            speculator: None,
+        })
     }
 
     pub fn model(&self) -> &Transformer {
         self.model
+    }
+
+    /// Decode speculatively with `speculator` (`None`: plain decoding). Its
+    /// draft model must have the vocabulary size of this model.
+    pub fn set_speculator(&mut self, speculator: Option<Speculator<'m>>) -> Result<()> {
+        if let Some(draft) = speculator.as_ref().and_then(Speculator::draft_model) {
+            let (v, d) = (self.model.config().vocab_size, draft.config().vocab_size);
+            if v != d {
+                bail!(Config, "the draft model's vocabulary has {d} entries, the model's {v}");
+            }
+        }
+        self.speculator = speculator.map(Box::new);
+        Ok(())
+    }
+
+    pub fn speculator(&self) -> Option<&Speculator<'m>> {
+        self.speculator.as_deref()
     }
 
     /// Tokens currently in the context.
@@ -168,6 +224,9 @@ impl<'m> Generator<'m> {
         self.history.clear();
         self.last_logits = None;
         self.vision.clear();
+        if let Some(s) = &mut self.speculator {
+            s.reset();
+        }
     }
 
     /// Prepare to process `prompt` from scratch while keeping as much of the
@@ -207,23 +266,38 @@ impl<'m> Generator<'m> {
         if tokens.is_empty() {
             return self.last_logits.clone().ok_or_else(|| TritError::config("nothing to condition on: empty prompt"));
         }
+        self.cache.commit();
+        Ok(self.extend(tokens, 1)?.pop().expect("logits of the last position"))
+    }
+
+    /// Append `tokens` (not empty) to the context, returning the logits after
+    /// each of the last `positions`.
+    fn extend(&mut self, tokens: &[u32], positions: usize) -> Result<Vec<Vec<f32>>> {
+        let rows = self.run(tokens, positions)?;
+        self.history.extend_from_slice(tokens);
+        self.last_logits = rows.last().cloned();
+        Ok(rows)
+    }
+
+    /// Run `tokens` (not empty) through the model and the cache, returning the
+    /// logits after each of the last `positions` (all within the last
+    /// [`PREFILL_CHUNK`]-token chunk); the history is left alone.
+    fn run(&mut self, tokens: &[u32], positions: usize) -> Result<Vec<Vec<f32>>> {
         if tokens.len() > self.cache.remaining() {
             bail!(Config, "context overflow: {} cached + {} new > {} capacity", self.cache.len(), tokens.len(), self.cache.capacity());
         }
         if self.vision.has_pending() {
+            debug_assert_eq!(positions, 1, "images are only fed with the prompt");
             return self.feed_multimodal(tokens);
         }
         let _no_grad = NoGradGuard::new();
-        let mut hidden = None;
-        for chunk in tokens.chunks(PREFILL_CHUNK) {
-            hidden = Some(self.model.forward_hidden(&Tokens::single(chunk), Some(&mut self.cache)));
+        let mut chunks = tokens.chunks(PREFILL_CHUNK);
+        let last = chunks.next_back().expect("tokens to run");
+        for chunk in chunks {
+            self.model.forward_hidden(&Tokens::single(chunk), Some(&mut self.cache));
         }
-        let hidden = hidden.expect("at least one chunk");
-        let last = hidden.narrow(1, hidden.size(1) - 1, 1);
-        let logits = self.model.logits(&last).to_vec();
-        self.history.extend_from_slice(tokens);
-        self.last_logits = Some(logits.clone());
-        Ok(logits)
+        let logits = self.model.forward_last(&Tokens::single(last), Some(&mut self.cache), positions).to_vec();
+        Ok(logits.chunks(self.model.config().vocab_size).map(<[f32]>::to_vec).collect())
     }
 
     /// Feed `prompt` and checkpoint recurrent (linear-attention) layers, so a
@@ -312,6 +386,10 @@ impl<'m> Generator<'m> {
 
     /// [`Generator::generate`] with the tokens chosen by `guide`, if any.
     /// Generation also ends when the guide finds no acceptable token.
+    ///
+    /// With a [`Speculator`], each emitted token is fed together with guesses
+    /// of the next ones; a guess is kept where the token chosen at its
+    /// position (exactly as without guesses) is the guess itself.
     pub fn generate_guided(
         &mut self,
         prompt: &[u32],
@@ -321,44 +399,106 @@ impl<'m> Generator<'m> {
     ) -> Result<Generation> {
         let mut sampler = Sampler::new(cfg.sampling.clone());
         let t0 = Instant::now();
-        let mut logits = self.feed_prompt(prompt, cfg.checkpoint_before)?;
+        let logits = self.feed_prompt(prompt, cfg.checkpoint_before)?;
+        if let Some(s) = &mut self.speculator {
+            s.prefill(&self.history, cfg.checkpoint_before, &cfg.sampling)?;
+        }
         let mut stats = GenerationStats { prompt_tokens: prompt.len(), prefill_secs: t0.elapsed().as_secs_f64(), ..Default::default() };
         stats.vision_secs = self.vision.take_encode_secs();
 
         let t1 = Instant::now();
+        let is_stop = |t: u32| Some(t) == cfg.eos_id || cfg.stop_tokens.contains(&t);
         let mut out = Vec::new();
+        // Positions after the history whose logits are known; the cache holds
+        // their guesses too (all but the last position have one).
+        let mut ahead = VecDeque::from([Position { logits, guess: None }]);
+        let mut accepted = 0;
         let stop = loop {
             if out.len() >= cfg.max_new_tokens {
                 break StopReason::MaxTokens;
             }
-            if self.cache.remaining() == 0 {
+            let room = self.cache.capacity() - self.history.len();
+            if room == 0 {
                 break StopReason::ContextFull;
             }
-            let is_stop = |t: u32| Some(t) == cfg.eos_id || cfg.stop_tokens.contains(&t);
-            let token = match guide.as_deref_mut() {
-                None => sampler.sample(&logits, &self.history),
-                Some(g) => {
-                    let budget = (cfg.max_new_tokens - out.len()).min(self.cache.remaining());
-                    match g.choose(&mut sampler, &logits, &self.history, budget, is_stop) {
-                        Some(t) => t,
-                        None => break StopReason::StopToken,
-                    }
-                }
+            let budget = (cfg.max_new_tokens - out.len()).min(room);
+            let next = ahead.front().expect("logits of the next position");
+            let token = match (guide.as_deref_mut(), &next.guess) {
+                (None, Some((guess, Some(q)))) => sampler.verify(&next.logits, &self.history, *guess, q),
+                (None, _) => sampler.sample(&next.logits, &self.history),
+                (Some(g), _) => match g.choose(&mut sampler, &next.logits, &self.history, budget, is_stop) {
+                    Some(t) => t,
+                    None => break StopReason::StopToken,
+                },
             };
+            let kept = next.guess.as_ref().is_some_and(|(guess, _)| *guess == token);
             out.push(token);
+            stats.accepted_tokens += kept as usize;
             if is_stop(token) {
                 break StopReason::StopToken;
             }
             let keep_going = on_token(token);
-            // Every emitted token is fed back, so the next call continues from it.
-            logits = self.feed(&[token])?;
+            if kept {
+                // Already in the cache, and so are the logits after it.
+                self.history.push(token);
+                ahead.pop_front();
+                accepted += 1;
+            } else {
+                // Every emitted token is fed back, so the next call continues from it.
+                let guesses = if keep_going { budget - 1 } else { 0 };
+                ahead = self.advance(token, guesses, accepted, guide.as_deref(), is_stop, &mut stats)?;
+                accepted = 0;
+            }
             if !keep_going {
                 break StopReason::Callback;
             }
         };
+        // Guesses past the end leave the cache.
+        self.cache.truncate(self.history.len());
+        self.cache.commit();
+        self.last_logits = ahead.pop_front().map(|p| p.logits);
         stats.generated_tokens = out.len();
         stats.decode_secs = t1.elapsed().as_secs_f64();
         Ok(Generation { tokens: out, stop, stats })
+    }
+
+    /// Feed `token` with up to `max_guesses` guesses of the following tokens
+    /// in one pass (after dropping the rejected guesses of the previous one,
+    /// of which `accepted` were kept), returning the positions after it.
+    fn advance(
+        &mut self,
+        token: u32,
+        max_guesses: usize,
+        accepted: usize,
+        guide: Option<&Guide<'_>>,
+        is_stop: impl Fn(u32) -> bool,
+        stats: &mut GenerationStats,
+    ) -> Result<VecDeque<Position>> {
+        self.cache.truncate(self.history.len());
+        stats.decode_passes += 1;
+        let draft = match &mut self.speculator {
+            Some(s) if max_guesses > 0 => {
+                let mut context = self.history.clone();
+                context.push(token);
+                let mut draft = s.propose(&context, max_guesses, accepted, guide, max_guesses, &is_stop)?;
+                // Guesses must be tokens of this model.
+                let vocab = self.model.config().vocab_size as u32;
+                draft.tokens.truncate(draft.tokens.iter().position(|&t| t >= vocab).unwrap_or(draft.tokens.len()));
+                draft
+            }
+            _ => Draft::default(),
+        };
+        if draft.tokens.is_empty() {
+            return Ok(VecDeque::from([Position { logits: self.feed(&[token])?, guess: None }]));
+        }
+        stats.draft_tokens += draft.tokens.len();
+        let tokens: Vec<u32> = std::iter::once(token).chain(draft.tokens.iter().copied()).collect();
+        self.cache.speculate();
+        let rows = self.run(&tokens, tokens.len())?;
+        self.history.push(token);
+        let mut dists = draft.dists.map(Vec::into_iter);
+        let guesses = draft.tokens.into_iter().map(|t| Some((t, dists.as_mut().and_then(Iterator::next))));
+        Ok(rows.into_iter().zip(guesses.chain([None])).map(|(logits, guess)| Position { logits, guess }).collect())
     }
 }
 

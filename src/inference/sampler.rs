@@ -1,5 +1,7 @@
 //! Next-token sampling: temperature, top-k, top-p, min-p, repetition penalty.
 
+use std::collections::HashMap;
+
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use serde::{Deserialize, Serialize};
@@ -151,6 +153,37 @@ impl Sampler {
         found.last().copied()
     }
 
+    /// The distribution [`Sampler::sample`] draws from (one-hot when greedy).
+    pub fn distribution(&self, logits: &[f32], history: &[u32]) -> Distribution {
+        let logits = self.penalized(logits, history);
+        if self.cfg.temperature <= 0.0 {
+            return Distribution::one_hot(argmax(&logits));
+        }
+        self.filtered(&logits)
+    }
+
+    /// Draw the next token as [`Sampler::sample`] does, with the distribution
+    /// it was drawn from (a draft for [`Sampler::verify`]).
+    pub fn sample_draft(&mut self, logits: &[f32], history: &[u32]) -> (u32, Distribution) {
+        let d = self.distribution(logits, history);
+        (d.draw(self.rng.gen()), d)
+    }
+
+    /// Speculative sampling: given `draft` drawn from `q`, keep it with
+    /// probability `min(1, p(draft) / q(draft))`, else draw from
+    /// `normalize(max(0, p − q))`, where `p` is what [`Sampler::sample`]
+    /// draws from. The result is distributed exactly as `p`; when greedy it
+    /// is the greedy token.
+    pub fn verify(&mut self, logits: &[f32], history: &[u32], draft: u32, q: &Distribution) -> u32 {
+        let p = self.distribution(logits, history);
+        let (pd, qd) = (p.prob(draft), q.prob(draft));
+        if pd >= qd || self.rng.gen::<f32>() * qd < pd {
+            return draft;
+        }
+        let residual = p.residual(q).unwrap_or(p);
+        residual.draw(self.rng.gen())
+    }
+
     /// `logits` with the repetition penalty applied.
     fn penalized(&self, logits: &[f32], history: &[u32]) -> Vec<f32> {
         let c = &self.cfg;
@@ -168,11 +201,17 @@ impl Sampler {
 
     /// Sample from (penalised) `logits` with temperature, top-k, min-p and top-p.
     fn pick(&mut self, logits: &[f32]) -> u32 {
-        let c = &self.cfg;
-        if c.temperature <= 0.0 {
+        if self.cfg.temperature <= 0.0 {
             return argmax(logits);
         }
+        let candidates = self.filtered(logits);
+        candidates.draw(self.rng.gen())
+    }
 
+    /// The tokens of (penalised) `logits` that survive temperature, top-k,
+    /// min-p and top-p, with their weights.
+    fn filtered(&self, logits: &[f32]) -> Distribution {
+        let c = &self.cfg;
         let mut cand: Vec<(u32, f32)> = logits.iter().enumerate().map(|(i, &l)| (i as u32, l / c.temperature)).collect();
         if c.top_k > 0 && c.top_k < cand.len() {
             cand.select_nth_unstable_by(c.top_k - 1, |a, b| b.1.total_cmp(&a.1));
@@ -199,15 +238,60 @@ impl Sampler {
             }
         }
 
-        let total: f32 = probs[..keep].iter().sum();
-        let mut r = self.rng.gen::<f32>() * total;
-        for (i, p) in probs[..keep].iter().enumerate() {
-            r -= p;
+        probs.truncate(keep);
+        Distribution::new(cand[..keep].iter().map(|c| c.0).collect(), probs)
+    }
+}
+
+/// What a [`Sampler`] draws the next token from: candidate tokens (most
+/// likely first) with unnormalised weights.
+#[derive(Debug, Clone)]
+pub struct Distribution {
+    tokens: Vec<u32>,
+    weights: Vec<f32>,
+    total: f32,
+}
+
+impl Distribution {
+    fn new(tokens: Vec<u32>, weights: Vec<f32>) -> Self {
+        let total = weights.iter().sum();
+        Self { tokens, weights, total }
+    }
+
+    /// All probability on `token`.
+    pub fn one_hot(token: u32) -> Self {
+        Self::new(vec![token], vec![1.0])
+    }
+
+    /// Probability of `token`.
+    pub fn prob(&self, token: u32) -> f32 {
+        self.tokens.iter().position(|&t| t == token).map_or(0.0, |i| self.weights[i] / self.total)
+    }
+
+    /// The token at quantile `u ∈ [0, 1)` of the candidates in order.
+    fn draw(&self, u: f32) -> u32 {
+        let mut r = u * self.total;
+        for (&t, w) in self.tokens.iter().zip(&self.weights) {
+            r -= w;
             if r <= 0.0 {
-                return cand[i].0;
+                return t;
             }
         }
-        cand[keep - 1].0
+        *self.tokens.last().expect("a distribution has candidates")
+    }
+
+    /// `normalize(max(0, self − q))`, or `None` where `q` covers all of `self`.
+    fn residual(&self, q: &Distribution) -> Option<Distribution> {
+        let index: HashMap<u32, usize> = self.tokens.iter().enumerate().map(|(i, &t)| (t, i)).collect();
+        let mut weights: Vec<f32> = self.weights.iter().map(|w| w / self.total).collect();
+        for (t, w) in q.tokens.iter().zip(&q.weights) {
+            if let Some(&i) = index.get(t) {
+                weights[i] -= w / q.total;
+            }
+        }
+        weights.iter_mut().for_each(|w| *w = w.max(0.0));
+        let rest = Self::new(self.tokens.clone(), weights);
+        (rest.total > 0.0).then_some(rest)
     }
 }
 
@@ -249,6 +333,28 @@ mod tests {
         let logits = [0.0, (3.0f32).ln()];
         let ones = (0..4000).filter(|_| s.sample(&logits, &[]) == 1).count();
         assert!((ones as f32 / 4000.0 - 0.75).abs() < 0.03);
+    }
+
+    #[test]
+    fn speculative_verification_keeps_the_distribution() {
+        let (target, draft) = ([1.0, 0.2, -0.5, 2.0, 0.0, 0.7], [0.0, 1.5, 0.3, -1.0, 0.8, 0.7]);
+        let mut s = Sampler::new(SamplingConfig { temperature: 0.8, top_k: 4, seed: Some(5), ..SamplingConfig::UNFILTERED });
+        let mut drafter = Sampler::new(SamplingConfig { seed: Some(6), ..SamplingConfig::UNFILTERED });
+        let p = s.distribution(&target, &[]);
+        let runs = 40_000;
+        let mut counts = [0usize; 6];
+        for _ in 0..runs {
+            let (x, q) = drafter.sample_draft(&draft, &[]);
+            counts[s.verify(&target, &[], x, &q) as usize] += 1;
+        }
+        for (t, &c) in counts.iter().enumerate() {
+            assert!((c as f32 / runs as f32 - p.prob(t as u32)).abs() < 0.01, "token {t}: {counts:?}");
+        }
+        // Greedy verification gives the greedy token, whatever the guess.
+        let mut greedy = Sampler::new(SamplingConfig::greedy());
+        for x in 0..6 {
+            assert_eq!(greedy.verify(&target, &[], x, &Distribution::one_hot(x)), 3);
+        }
     }
 
     #[test]

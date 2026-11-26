@@ -442,6 +442,15 @@ impl Transformer {
         self.logits(&self.forward_hidden(tokens, cache))
     }
 
+    /// Logits `[B, n, V]` of the last `n` positions only (the vocabulary
+    /// head, the largest single matrix, runs for no other position).
+    pub fn forward_last(&self, tokens: &Tokens, cache: Option<&mut KvCache>, n: usize) -> Tensor {
+        let hidden = self.forward_hidden(tokens, cache);
+        let t = hidden.size(1);
+        assert!(n <= t, "logits of {n} positions requested from {t}");
+        self.logits(&hidden.narrow(1, t - n, n))
+    }
+
     /// Mean next-token cross-entropy of a batch.
     pub fn loss(&self, batch: &Batch) -> Tensor {
         let logits = self.forward(&batch.inputs, None);
@@ -524,6 +533,63 @@ mod tests {
             // Before the checkpoint everything restarts.
             assert_eq!(cache.truncate(3), 0);
             assert!(cache.is_empty());
+        });
+    }
+
+    /// Recurrent states (convolution history and every head's matrix) of a cache.
+    fn linear_states(cache: &mut KvCache, cfg: &TransformerConfig) -> Vec<Vec<f32>> {
+        let heads = cfg.linear_attention.unwrap().value_heads;
+        (0..cfg.num_layers)
+            .filter_map(|i| match cache.layer_mut(i) {
+                LayerState::Linear(s) => Some(s.conv.iter().chain((0..heads).flat_map(|h| s.recurrent(0, h))).copied().collect()),
+                LayerState::Attention(_) => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn hybrid_speculation_rewinds_exactly() {
+        crate::rng::manual_seed(19);
+        let cfg = tiny_hybrid();
+        let m = Transformer::new(cfg.clone()).unwrap();
+        let (prefix, guesses, next) = ([1u32, 5, 9, 3, 7], [2u32, 11, 4, 6, 8, 13], 10u32);
+        no_grad(|| {
+            for keep in 0..=guesses.len() {
+                let mut fresh = m.new_cache(1, 32, DType::F32).unwrap();
+                m.forward(&Tokens::single(&prefix), Some(&mut fresh));
+                if keep > 0 {
+                    m.forward(&Tokens::single(&guesses[..keep]), Some(&mut fresh));
+                }
+                let want = linear_states(&mut fresh, &cfg);
+                let want_next = m.forward(&Tokens::single(&[next]), Some(&mut fresh));
+                // One pass over all guesses (verification) or one pass per guess (drafting).
+                for per_token in [false, true] {
+                    let mut cache = m.new_cache(1, 32, DType::F32).unwrap();
+                    m.forward(&Tokens::single(&prefix), Some(&mut cache));
+                    cache.checkpoint();
+                    // A rewound speculation leaves the state of a fresh run, every time.
+                    for _ in 0..2 {
+                        cache.speculate();
+                        if per_token {
+                            for &t in &guesses {
+                                m.forward(&Tokens::single(&[t]), Some(&mut cache));
+                            }
+                        } else {
+                            m.forward(&Tokens::single(&guesses), Some(&mut cache));
+                        }
+                        assert_eq!(cache.truncate(prefix.len() + keep), prefix.len() + keep);
+                        assert_eq!(linear_states(&mut cache, &cfg), want, "keep {keep}, per token {per_token}");
+                        if keep < guesses.len() {
+                            assert_eq!(cache.truncate(prefix.len()), prefix.len(), "back to the checkpoint");
+                        }
+                        if keep > 0 && keep < guesses.len() {
+                            m.forward(&Tokens::single(&guesses[..keep]), Some(&mut cache));
+                        }
+                    }
+                    let got = m.forward(&Tokens::single(&[next]), Some(&mut cache));
+                    assert_eq!(got.to_vec(), want_next.to_vec(), "keep {keep}, per token {per_token}");
+                }
+            }
         });
     }
 

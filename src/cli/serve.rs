@@ -4,7 +4,7 @@ use std::net::TcpListener;
 
 use clap::Args;
 
-use super::common::{chat_context, describe, CacheArgs, ModelArgs, SamplingArgs, TemplateArgs};
+use super::common::{chat_context, describe, describe_speculation, CacheArgs, ModelArgs, SamplingArgs, SpeculationArgs, TemplateArgs};
 use super::images::ServerImageArgs;
 use trit::inference::server::{Server, ServerConfig};
 use trit::memory::format_bytes;
@@ -20,6 +20,8 @@ pub struct ServeArgs {
     pub cache: CacheArgs,
     #[command(flatten)]
     pub template: TemplateArgs,
+    #[command(flatten)]
+    pub speculation: SpeculationArgs,
     /// Address to listen on (0.0.0.0 exposes the server on the LAN).
     #[arg(long, default_value = "127.0.0.1")]
     pub host: String,
@@ -43,7 +45,9 @@ pub struct ServeArgs {
 pub fn serve(a: ServeArgs) -> Result<()> {
     let (model, tok) = a.model.load_for_inference()?;
     let template = a.template.resolve(&tok);
-    let generator = a.cache.generator(&model, chat_context(a.ctx, &model))?;
+    let draft = a.speculation.load_draft(Some(&tok))?;
+    let mut generator = a.cache.generator(&model, chat_context(a.ctx, &model))?;
+    a.speculation.attach(&mut generator, draft.as_ref(), a.cache.cache_type)?;
     let name = a.model.model.file_stem().map_or_else(|| "trit".to_string(), |s| s.to_string_lossy().into_owned());
     let config = ServerConfig {
         sampling: a.sampling.config(),
@@ -62,5 +66,8 @@ pub fn serve(a: ServeArgs) -> Result<()> {
         config.template,
         listener.local_addr()?,
     );
+    if let Some(line) = describe_speculation(&generator) {
+        eprintln!("{line}");
+    }
     Server::new(generator, &tok, config).run(&listener)
 }

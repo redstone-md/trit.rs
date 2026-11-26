@@ -235,9 +235,9 @@ impl Generator<'_> {
         self.model.vision().map(|v| v.config())
     }
 
-    /// [`Generator::feed`] when queued images fall into `tokens`: their pad
+    /// [`Generator::run`] when queued images fall into `tokens`: their pad
     /// tokens take the image embeddings and all tokens get M-RoPE positions.
-    pub(super) fn feed_multimodal(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
+    pub(super) fn feed_multimodal(&mut self, tokens: &[u32]) -> Result<Vec<Vec<f32>>> {
         let base = self.history.len();
         let end = base + tokens.len();
         let (images, rest): (Vec<ImageSpan>, Vec<ImageSpan>) =
@@ -280,11 +280,8 @@ impl Generator<'_> {
             self.cache.set_position(base + s.end(), after);
         }
         let hidden = hidden.expect("at least one chunk");
-        let logits = self.model.logits(&hidden.narrow(1, hidden.size(1) - 1, 1)).to_vec();
-        self.history.extend_from_slice(tokens);
         self.vision.history.extend(images);
-        self.last_logits = Some(logits.clone());
-        Ok(logits)
+        Ok(vec![self.model.logits(&hidden.narrow(1, hidden.size(1) - 1, 1)).to_vec()])
     }
 }
 
