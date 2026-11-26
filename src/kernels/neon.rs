@@ -90,9 +90,10 @@ macro_rules! block_dot {
 /// `smlal` products of block half `half` go to in [`block_mull`]. A single
 /// token spreads them over four chains. With several tokens every token keeps
 /// one: the multiply-accumulate forwarding of the Cortex-A72 still issues one
-/// `smlal` per cycle, and tiles of three or four no longer spill accumulators
-/// (llvm-mca, built for the Cortex-A72: 16.5–17.5 instead of 18.8–21 cycles
-/// per block and token in [`mull::scaled`] tiles of two to four tokens).
+/// `smlal` per cycle, and tiles spill fewer accumulators (llvm-mca, built
+/// for the Cortex-A72: 17.2–17.5 instead of 18.3–21.4 cycles per block and
+/// token in [`mull::scaled`] tiles of two to four tokens). A build for generic
+/// AArch64 schedules the loads differently and spills more (22.5–27.4).
 const fn chain<const T: usize>(half: usize, hi: usize) -> usize {
     if T == 1 {
         2 * half + hi
