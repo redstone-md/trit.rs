@@ -480,5 +480,29 @@ mod tests {
             g.resume_with_images(&p.ids, &p.images);
             assert!(g.feed(&p.ids).unwrap_err().to_string().contains("no vision tower"));
         }
+
+        #[test]
+        fn speculative_decoding_after_an_image_matches_plain_decoding() {
+            use crate::inference::{SpeculationConfig, Speculator};
+            for hybrid in [false, true] {
+                crate::rng::manual_seed(24);
+                let model = Transformer::new(tiny_vision_config(hybrid)).unwrap();
+                let img = image(&model, 30, 20, 9);
+                let p = prompt(&model, "see ", &img, " ab ab ab ab");
+                let cfg = greedy(12);
+                let run = |speculate: bool| {
+                    let mut g = Generator::with_cache(&model, 96, DType::F32).unwrap();
+                    if speculate {
+                        let spec = SpeculationConfig { max_draft: 4, lookup: Some(1), adaptive: false };
+                        g.set_speculator(Some(Speculator::new(spec, None).unwrap())).unwrap();
+                    }
+                    g.resume_with_images(&p.ids, &p.images);
+                    g.generate(&p.ids, &cfg, |_| true).unwrap()
+                };
+                let (plain, fast) = (run(false), run(true));
+                assert_eq!(fast.tokens, plain.tokens, "hybrid: {hybrid}");
+                assert!(fast.stats.draft_tokens > 0, "hybrid: {hybrid}");
+            }
+        }
     }
 }
