@@ -401,7 +401,8 @@ impl TransformerConfig {
 
     /// Bytes of a KV cache for `batch × seq` tokens stored as `dtype`,
     /// including the recurrent states of linear-attention layers, their
-    /// checkpoint copies and the spare slots used by speculative decoding.
+    /// checkpoint copies (as many as [`crate::models::KvCache::DEFAULT_CHECKPOINTS`])
+    /// and the spare slots used by speculative decoding.
     ///
     /// # Panics
     /// If `dtype` is not a float type (see [`crate::models::KvCache::check_dtype`]).
@@ -409,7 +410,8 @@ impl TransformerConfig {
         let element = dtype.float_size().expect("KV cache dtype is a float type");
         let linear = (0..self.num_layers).filter(|&i| self.layer_attention(i) == LayerAttention::Linear).count();
         let state = self.linear_attention.map_or(0, |l| l.state_len()) * crate::dtype::F32_BYTES;
-        (2 * (self.num_layers - linear) * batch * seq * self.kv_dim() * element + 3 * linear * batch * state) as u64
+        let copies = 2 + crate::models::KvCache::DEFAULT_CHECKPOINTS;
+        (2 * (self.num_layers - linear) * batch * seq * self.kv_dim() * element + copies * linear * batch * state) as u64
     }
 
     /// Bytes of packed inference weights: ternary projections in the compute

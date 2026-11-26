@@ -1,14 +1,62 @@
 //! `trit serve`: OpenAI-compatible HTTP server (see [`trit::inference::server`]).
 
 use std::net::TcpListener;
+use std::path::PathBuf;
+use std::time::Instant;
 
 use clap::Args;
 
 use super::common::{chat_context, describe, describe_speculation, CacheArgs, ModelArgs, SamplingArgs, SpeculationArgs, TemplateArgs};
 use super::images::ServerImageArgs;
 use trit::inference::server::{Server, ServerConfig};
-use trit::memory::format_bytes;
+use trit::inference::{DiskConfig, PromptCacheConfig};
+use trit::memory::{format_bytes, parse_bytes};
+use trit::models::KvCache;
 use trit::Result;
+
+/// Prompt caching flags.
+#[derive(Args)]
+pub struct PromptCacheArgs {
+    /// Conversations kept in memory besides the current one, so that
+    /// interleaved requests (an agent's title or summary requests,
+    /// sub-agents, another chat) do not evict each other's cache (0: none).
+    #[arg(long, default_value_t = PromptCacheConfig::DEFAULT_SLOTS)]
+    pub cache_slots: usize,
+    /// Memory for them, e.g. 2G or 512M (default: an eighth of the RAM).
+    #[arg(long, value_parser = parse_bytes)]
+    pub cache_ram: Option<u64>,
+    /// Directory where long prompts' caches are saved, to be reused after a
+    /// restart (one subdirectory per model).
+    #[arg(long)]
+    pub cache_dir: Option<PathBuf>,
+    /// Disk space for --cache-dir, e.g. 20G (least recently used files go first).
+    #[arg(long, value_parser = parse_bytes, default_value = "8G")]
+    pub cache_disk: u64,
+    /// Shortest prompt saved to --cache-dir; a conversation is saved again
+    /// once it grew by as many tokens.
+    #[arg(long, default_value_t = DiskConfig::DEFAULT_MIN_TOKENS)]
+    pub cache_min_tokens: usize,
+    /// A chat request (the JSON body of /v1/chat/completions, e.g. an
+    /// agent's system prompt and tools) whose prompt is processed at
+    /// startup, so that the first request starting with it is fast.
+    #[arg(long)]
+    pub cache_warm: Option<PathBuf>,
+    /// Message boundaries per conversation that hybrid (Gated DeltaNet)
+    /// models can resume from: the end of the system prompt and the latest
+    /// turns (each a copy of the recurrent state).
+    #[arg(long, default_value_t = KvCache::DEFAULT_CHECKPOINTS)]
+    pub checkpoints: usize,
+}
+
+impl PromptCacheArgs {
+    pub fn config(&self) -> PromptCacheConfig {
+        PromptCacheConfig {
+            slots: self.cache_slots,
+            ram_bytes: self.cache_ram.unwrap_or_else(PromptCacheConfig::default_ram_bytes),
+            disk: self.cache_dir.clone().map(|dir| DiskConfig { dir, max_bytes: self.cache_disk, min_tokens: self.cache_min_tokens }),
+        }
+    }
+}
 
 #[derive(Args)]
 pub struct ServeArgs {
@@ -40,6 +88,8 @@ pub struct ServeArgs {
     pub api_key: Option<String>,
     #[command(flatten)]
     pub images: ServerImageArgs,
+    #[command(flatten)]
+    pub prompt_cache: PromptCacheArgs,
 }
 
 pub fn serve(a: ServeArgs) -> Result<()> {
@@ -48,6 +98,7 @@ pub fn serve(a: ServeArgs) -> Result<()> {
     let draft = a.speculation.load_draft(Some(&tok))?;
     let mut generator = a.cache.generator(&model, chat_context(a.ctx, &model))?;
     a.speculation.attach(&mut generator, draft.as_ref(), a.cache.cache_type)?;
+    generator.set_max_checkpoints(a.prompt_cache.checkpoints);
     let name = a.model.model.file_stem().map_or_else(|| "trit".to_string(), |s| s.to_string_lossy().into_owned());
     let config = ServerConfig {
         sampling: a.sampling.config(),
@@ -55,6 +106,7 @@ pub fn serve(a: ServeArgs) -> Result<()> {
         api_key: a.api_key.clone(),
         log: true,
         images: a.images.limits(),
+        cache: a.prompt_cache.config(),
         ..ServerConfig::new(name, template)
     };
     let listener = TcpListener::bind((a.host.as_str(), a.port))?;
@@ -69,5 +121,12 @@ pub fn serve(a: ServeArgs) -> Result<()> {
     if let Some(line) = describe_speculation(&generator) {
         eprintln!("{line}");
     }
-    Server::new(generator, &tok, config).run(&listener)
+    let mut server = Server::new(generator, &tok, config)?;
+    eprintln!("{}", server.prompt_cache().describe());
+    if let Some(path) = &a.prompt_cache.cache_warm {
+        let t0 = Instant::now();
+        let (tokens, cached) = server.warm(&std::fs::read(path)?)?;
+        eprintln!("warmed {}: {tokens} tokens ({cached} cached) in {:.1}s", path.display(), t0.elapsed().as_secs_f64());
+    }
+    server.run(&listener)
 }

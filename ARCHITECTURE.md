@@ -716,15 +716,15 @@ safetensors-ридер/райтер, BPE-токенизатор и HTTP-серв
 | `kernels` | `gemm` (nn/nt/tn, rayon), `ternary` (f32 и int8 ядра, транспонированное ядро для backward, AVX2), `attention` (GQA, causal, KV-stride) |
 | `quant` | `Ternary`, absmean/absmax-квантизация (единый источник для обучения и инференса), `PackedTernary` |
 | `nn` | `Module` (параметры, буферы, дети; `state_dict`, заморозка, режимы), `Forward`, `Projection`, слои, `ParamBuilder`, `functional` |
-| `models` | `TransformerConfig` (пресеты nano…large), `Transformer`, `Attention`, `Mlp`, `Block`, `KvCache` |
+| `models` | `TransformerConfig` (пресеты nano…large), `Transformer` (с `fingerprint()` для кэша на диске), `Attention`, `Mlp`, `Block`, `KvCache` (контрольные точки на границах сообщений, `save`/`restore` префикса в `CacheState`) |
 | `optim` | `Optimizer`, `GradientOptimizer<R: UpdateRule>` (общая бухгалтерия), правила `AdamWConfig` / `SgdConfig`, `ParamGroup`, `LrScheduler`, `clip_grad_norm` |
 | `data` | `Dataset`, `DataLoader`, `Batch`, `Tokens`, `TokenDataset` (mmap) |
 | `tokenizer` | `Tokenizer`, `BpeTokenizer` (byte-level, обучаемый), `CharTokenizer`, `HfBpeTokenizer` (HuggingFace `tokenizer.json`), `StreamDecoder` |
 | `io` | `safetensors`, `Checkpoint`, `TritFile` / `export_trit`, `HfModel`, `load_model` |
-| `inference` | `Generator` (персистентный KV-кэш, чанковый prefill), `Sampler` (temperature, top-k, top-p, min-p, repetition penalty) |
+| `inference` | `Generator` (персистентный KV-кэш, чанковый prefill, `save_context`/`load_context`), `PromptCache` (контексты в памяти по LRU и файлы `.ctx` на диске для `trit serve`), `Sampler` (temperature, top-k, top-p, min-p, repetition penalty) |
 | `train` | `Trainer` (gradient accumulation, clipping, расписание LR, eval, события сохранения) |
 | `memory` | `MemoryBudget` (определение RAM, pre-flight проверки), `TrainingFootprint` (пиковая память шага обучения по графу autograd, сверена с замерами) |
-| `storage` | `ByteStorage` (owned / mmap), `MappedFile` (mmap + заголовки с длиной), `write_atomic` |
+| `storage` | `ByteStorage` (owned / mmap), `MappedFile` (mmap + заголовки с длиной), `write_atomic`, `crc32`, `Fnv64` (стабильный хэш имён файлов) |
 | `stats`, `testing` | общие хелперы метрик и тестов |
 
 ### Принцип единого источника (DRY)

@@ -13,8 +13,11 @@
 //! Requests are served one at a time by one persistent [`Generator`]: on a
 //! small CPU, decoding two requests in parallel would only slow both down.
 //! Coding assistants resend the whole conversation every turn, so the KV
-//! cache of the longest common prefix with the previous request is kept
-//! ([`Generator::resume_from`]) and only the new tail is processed.
+//! cache of the longest common prefix with an earlier request is reused and
+//! only the new tail is processed: from the generator's live context, from
+//! other conversations' contexts kept in memory, or from files that survive
+//! restarts ([`PromptCache`]). `usage.prompt_tokens_details.cached_tokens`
+//! reports the reused tokens.
 
 pub mod api;
 pub mod http;
@@ -31,7 +34,11 @@ use self::api::{ChatDialect, ChatRequest, Dialect, Finished, LlamaDialect, Meta,
 use self::http::{EventStream, HttpError, Request};
 use self::images::ImageLimits;
 use crate::inference::tools::{ReplyConstraint, ReplySpec};
-use crate::inference::{no_vision, ChatTemplate, Constraint, GenerationConfig, Generator, ImageSpan, MultimodalPrompt, SamplingConfig};
+use crate::inference::{
+    no_vision, ChatTemplate, Constraint, GenerationConfig, Generator, ImageSpan, MultimodalPrompt, PromptCache, PromptCacheConfig,
+    SamplingConfig,
+};
+use crate::memory::format_bytes;
 use crate::tokenizer::Tokenizer;
 use crate::{Result, TritError};
 
@@ -55,6 +62,8 @@ pub struct ServerConfig {
     pub log: bool,
     /// Limits of images in chat requests (vision-language models).
     pub images: ImageLimits,
+    /// Contexts kept for reuse besides the live one.
+    pub cache: PromptCacheConfig,
 }
 
 impl ServerConfig {
@@ -68,6 +77,7 @@ impl ServerConfig {
             io_timeout: Duration::from_secs(60),
             log: false,
             images: ImageLimits::default(),
+            cache: PromptCacheConfig::default(),
         }
     }
 }
@@ -78,9 +88,11 @@ type Answer = std::result::Result<Option<Value>, Failure>;
 /// Status of a request that was answered.
 type Status = u16;
 
-/// The completion server: owns the generator whose KV cache persists across requests.
+/// The completion server: owns the generator whose KV cache persists across
+/// requests, and the contexts kept besides.
 pub struct Server<'m> {
     generator: Generator<'m>,
+    cache: PromptCache,
     tokenizer: &'m dyn Tokenizer,
     config: ServerConfig,
     /// Start time, reported as the model's `created`.
@@ -144,13 +156,31 @@ fn route(path: &str) -> String {
 }
 
 impl<'m> Server<'m> {
-    /// Serve with `generator`, whose context capacity bounds every request.
-    pub fn new(generator: Generator<'m>, tokenizer: &'m dyn Tokenizer, config: ServerConfig) -> Self {
-        Self { generator, tokenizer, config, started: unix_time(), requests: 0, streaming: false }
+    /// Serve with `generator`, whose context capacity bounds every request
+    /// (fails when the prompt cache directory cannot be opened).
+    pub fn new(generator: Generator<'m>, tokenizer: &'m dyn Tokenizer, config: ServerConfig) -> Result<Self> {
+        let cache = PromptCache::new(config.cache.clone(), &generator)?;
+        Ok(Self { generator, cache, tokenizer, config, started: unix_time(), requests: 0, streaming: false })
     }
 
     pub fn config(&self) -> &ServerConfig {
         &self.config
+    }
+
+    pub fn prompt_cache(&self) -> &PromptCache {
+        &self.cache
+    }
+
+    /// Process the prompt of a chat request (a `/v1/chat/completions`
+    /// body, e.g. an agent's system prompt and tools) without generating,
+    /// so that requests starting with it find it cached; returns the
+    /// prompt's length and how many of its tokens were cached already.
+    pub fn warm(&mut self, body: &[u8]) -> Result<(usize, usize)> {
+        let (mut job, _) = self.chat_job(body).map_err(|f| TritError::config(f.2))?;
+        job.cfg.max_new_tokens = 0;
+        let done = self.generate(&job, |_| true)?;
+        self.cache.flush();
+        Ok((done.prompt_tokens, done.cached_tokens))
     }
 
     pub fn context_capacity(&self) -> usize {
@@ -281,9 +311,16 @@ impl<'m> Server<'m> {
 
     /// `/v1/chat/completions`. `Ok(None)` means the response was streamed.
     fn chat(&mut self, req: &Request, out: &TcpStream) -> Answer {
-        let body: Value = serde_json::from_slice(&req.body).map_err(TritError::from)?;
+        let (job, (tools, include_usage)) = self.chat_job(&req.body)?;
+        let mut dialect = ChatDialect::new(self.meta("chatcmpl"), self.config.template.splitter(), tools, include_usage);
+        self.execute(&job, &mut dialect, out)
+    }
+
+    /// The job of a chat request `raw`, and whether it offers tools and asks for usage when streaming.
+    fn chat_job(&self, raw: &[u8]) -> std::result::Result<(Job, (bool, bool)), Failure> {
+        let body: Value = serde_json::from_slice(raw).map_err(TritError::from)?;
         let params = Params::parse(&body, &self.config.sampling)?;
-        let mut chat = ChatRequest::parse(&req.body, &body)?;
+        let mut chat = ChatRequest::parse(raw, &body)?;
         chat.add_format_instruction();
         let template = &self.config.template;
         let mut stops = params.stop.clone();
@@ -310,9 +347,7 @@ impl<'m> Server<'m> {
             c
         });
         job.prefill = prefill;
-        let splitter = template.splitter();
-        let mut dialect = ChatDialect::new(self.meta("chatcmpl"), splitter, !chat.tools.is_empty(), params.include_usage);
-        self.execute(&job, &mut dialect, out)
+        Ok((job, (!chat.tools.is_empty(), params.include_usage)))
     }
 
     /// `/v1/completions`, or llama.cpp's `/completion` when `llama`.
@@ -360,11 +395,23 @@ impl<'m> Server<'m> {
 
     /// Generate from the longest cached prefix of `job.ids`, calling `on_text` with new text.
     fn generate(&mut self, job: &Job, on_text: impl FnMut(&str) -> bool) -> Result<Finished> {
-        let cached = self.generator.resume_with_images(&job.ids, &job.images);
+        let t0 = Instant::now();
+        let resumed = self.cache.resume(&mut self.generator, &job.ids, &job.images);
+        let (cached, resume_secs) = (resumed.tokens, t0.elapsed().as_secs_f64());
         let mut constraint = job.constraint.clone();
         let constraint = constraint.as_mut().map(|c| c as &mut dyn Constraint);
         let out = self.generator.generate_text_guided(self.tokenizer, &job.ids[cached..], &job.cfg, &job.stops, constraint, on_text)?;
         let g = out.generation;
+        self.log(format_args!(
+            "prompt {} tokens, {cached} cached ({:?}, restored in {resume_secs:.2}s), {:.2}s prefill; {} generated; {} contexts saved in memory ({})",
+            job.ids.len(),
+            resumed.hit,
+            g.stats.prefill_secs,
+            g.tokens.len(),
+            self.cache.len(),
+            format_bytes(self.cache.ram_bytes()),
+        ));
+        self.cache.finish(&self.generator);
         Ok(Finished {
             text: format!("{}{}", job.prefill, out.text),
             finish: api::finish_reason(g.stop),

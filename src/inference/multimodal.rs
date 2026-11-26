@@ -165,19 +165,15 @@ impl VisionState {
         std::mem::take(&mut self.encode_secs)
     }
 
-    /// The part of a common token prefix of length `common` that may be
-    /// reused when the new prompt has `images`: it ends before the first
-    /// image (of either side) that is not the same picture at the same place.
-    pub(super) fn matching_prefix(&self, common: usize, images: &[ImageSpan]) -> usize {
-        let mismatch = |mine: &[ImageSpan], theirs: &[ImageSpan]| {
-            mine.iter().filter(|s| s.start < common && (common < s.end() || !theirs.iter().any(|o| o.same_as(s)))).map(|s| s.start).min()
-        };
-        [mismatch(&self.history, images), mismatch(images, &self.history), Some(common)].into_iter().flatten().min().unwrap_or(common)
+    /// Spans of the history.
+    pub(super) fn history(&self) -> &[ImageSpan] {
+        &self.history
     }
 
-    /// The largest length `≤ len` that does not end inside an image of the history.
-    pub(super) fn boundary_at_or_before(&self, len: usize) -> usize {
-        self.history.iter().find(|s| s.start < len && len < s.end()).map_or(len, |s| s.start)
+    /// Replace the history by `spans` (absolute, ordered) and forget queued images.
+    pub(super) fn set_history(&mut self, spans: Vec<ImageSpan>) {
+        self.history = spans;
+        self.pending.clear();
     }
 
     /// Forget the history after `len` tokens and any queued images.
@@ -211,16 +207,66 @@ impl VisionState {
     }
 }
 
+/// The part of a common token prefix of length `common` of a context whose
+/// images are `history` that may be reused when the new prompt has `images`:
+/// it ends before the first image (of either side) that is not the same
+/// picture at the same place.
+fn matching_prefix(history: &[ImageSpan], common: usize, images: &[ImageSpan]) -> usize {
+    let mismatch = |mine: &[ImageSpan], theirs: &[ImageSpan]| {
+        mine.iter().filter(|s| s.start < common && (common < s.end() || !theirs.iter().any(|o| o.same_as(s)))).map(|s| s.start).min()
+    };
+    [mismatch(history, images), mismatch(images, history), Some(common)].into_iter().flatten().min().unwrap_or(common)
+}
+
+/// Whether `tokens` with `images` start with all of `prefix` with `prefix_images`.
+pub(super) fn starts_with(tokens: &[u32], images: &[ImageSpan], prefix: &[u32], prefix_images: &[ImageSpan]) -> bool {
+    tokens.starts_with(prefix) && matching_prefix(prefix_images, prefix.len(), images) == prefix.len()
+}
+
+/// The largest length `≤ len` that does not end inside an image of `history`.
+fn boundary_at_or_before(history: &[ImageSpan], len: usize) -> usize {
+    history.iter().find(|s| s.start < len && len < s.end()).map_or(len, |s| s.start)
+}
+
+/// Length of the longest prefix of a prompt `ids` with `images` that a
+/// context of `tokens` with images `history` can resume from, where
+/// `reachable(n)` is the prefix of at most `n` tokens the context can
+/// return to (see [`crate::models::KvCache::reachable`]). An image is kept
+/// whole or not at all, and at least one prompt token is always left to
+/// feed, so that logits for the next token exist.
+pub(super) fn reusable_prefix(
+    tokens: &[u32],
+    history: &[ImageSpan],
+    ids: &[u32],
+    images: &[ImageSpan],
+    reachable: impl Fn(usize) -> usize,
+) -> usize {
+    let common = tokens.iter().zip(ids).take_while(|(a, b)| a == b).count();
+    let mut keep = matching_prefix(history, common, images).min(ids.len().saturating_sub(1));
+    loop {
+        let at = boundary_at_or_before(history, reachable(keep));
+        if at == keep {
+            return keep;
+        }
+        keep = at;
+    }
+}
+
 impl Generator<'_> {
     /// [`Generator::resume_from`] for a prompt `ids` with `images`: the
     /// cached prefix extends through an image only if it holds the same
     /// image, and the prompt's remaining images are queued for the tokens
     /// fed next (`ids[n..]` for the returned `n`).
     pub fn resume_with_images(&mut self, ids: &[u32], images: &[ImageSpan]) -> usize {
-        let common = self.history.iter().zip(ids).take_while(|(a, b)| a == b).count();
-        let keep = self.keep_prefix(self.vision.matching_prefix(common, images), ids.len());
+        let keep = self.reusable(ids, images);
+        self.keep_prefix(keep);
         self.vision.queue(images.iter().filter(|s| s.start >= keep).cloned());
         keep
+    }
+
+    /// Length of the prefix [`Generator::resume_with_images`] would keep.
+    pub fn reusable(&self, ids: &[u32], images: &[ImageSpan]) -> usize {
+        reusable_prefix(&self.history, self.vision.history(), ids, images, |n| self.cache.reachable(n))
     }
 
     /// Queue `images`, spans of the tokens that will be fed next (relative to
@@ -318,19 +364,19 @@ mod tests {
 
     #[test]
     fn prefixes_stop_before_a_different_image() {
-        let state = VisionState { history: vec![ImageSpan { start: 3, patches: patches(2, 4, 7) }], ..Default::default() };
+        let history = [ImageSpan { start: 3, patches: patches(2, 4, 7) }];
         let same = [ImageSpan { start: 3, patches: patches(2, 4, 7) }];
         let other = [ImageSpan { start: 3, patches: patches(2, 4, 8) }];
-        assert_eq!(state.matching_prefix(10, &same), 10);
-        assert_eq!(state.matching_prefix(10, &other), 3);
-        assert_eq!(state.matching_prefix(10, &[]), 3);
+        assert_eq!(matching_prefix(&history, 10, &same), 10);
+        assert_eq!(matching_prefix(&history, 10, &other), 3);
+        assert_eq!(matching_prefix(&history, 10, &[]), 3);
         // A prefix ending inside the image cannot keep it.
-        assert_eq!(state.matching_prefix(4, &same), 3);
-        assert_eq!(state.matching_prefix(2, &other), 2);
+        assert_eq!(matching_prefix(&history, 4, &same), 3);
+        assert_eq!(matching_prefix(&history, 2, &other), 2);
         // An image only the new prompt has also ends the reusable prefix.
-        assert_eq!(VisionState::default().matching_prefix(10, &same), 3);
-        assert_eq!(state.boundary_at_or_before(4), 3);
-        assert_eq!(state.boundary_at_or_before(5), 5);
+        assert_eq!(matching_prefix(&[], 10, &same), 3);
+        assert_eq!(boundary_at_or_before(&history, 4), 3);
+        assert_eq!(boundary_at_or_before(&history, 5), 5);
     }
 
     mod generation {
