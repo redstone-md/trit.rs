@@ -4,20 +4,19 @@
 //! named by a hash of their tokens and images, and are written in the
 //! background (one at a time, atomically: a temporary file renamed into
 //! place). A context is saved after a request when it is at least
-//! [`DiskConfig::min_tokens`] long and the files can restore all but less
-//! than as many of its tokens; files it extends are then deleted (it holds
-//! their tokens and the checkpoint at its first message boundary, the end
-//! of the shared system prompt). The least recently used files go first
-//! when the directory outgrows its budget.
+//! [`DiskConfig::min_tokens`] long, the files can restore all but less
+//! than as many of its tokens and it fits the budget; files it can restore
+//! all of are then deleted (it holds their tokens and, for recurrent
+//! layers, a checkpoint where they end). The least recently used files go
+//! first when the directory outgrows its budget.
 
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::thread::JoinHandle;
 use std::time::{Instant, SystemTime};
 
-use super::context::SavedContext;
+use super::context::{restores_all, SavedContext};
 use super::file::{self, ContextFile, ModelKey, Record, EXTENSION};
-use crate::inference::multimodal::starts_with;
 use crate::inference::{Generator, ImageSpan};
 use crate::memory::format_bytes;
 use crate::storage::Fnv64;
@@ -62,9 +61,9 @@ impl Entry {
         self.record.tokens.len()
     }
 
-    /// Whether `tokens` with `images` start with this whole context.
-    fn is_prefix_of(&self, tokens: &[u32], images: &[ImageSpan]) -> bool {
-        starts_with(tokens, images, &self.record.tokens, &self.images)
+    /// Whether this file restores all of `other` (see [`SavedContext::restores`]).
+    fn restores(&self, other: &Entry) -> bool {
+        restores_all(|ids, images| self.record.reusable(ids, images), &other.record.tokens, &other.images)
     }
 }
 
@@ -76,6 +75,8 @@ pub(super) struct DiskCache {
     entries: Vec<Entry>,
     /// The file being written, and the seconds it took once written.
     writing: Option<JoinHandle<Result<(Entry, f64)>>>,
+    /// Whether a context too large for the budget was refused (it is told once).
+    refused: bool,
 }
 
 impl DiskCache {
@@ -97,7 +98,7 @@ impl DiskCache {
                 forget(&path, "unfinished");
             }
         }
-        let mut cache = Self { config, models, entries, writing: None };
+        let mut cache = Self { config, models, entries, writing: None, refused: false };
         cache.evict();
         Ok(cache)
     }
@@ -145,9 +146,9 @@ impl DiskCache {
         }
     }
 
-    /// Save the context of `g` in the background if it is long enough and
-    /// adds enough to the longest saved prefix of it (unless a file is still
-    /// being written).
+    /// Save the context of `g` in the background if it is long enough, adds
+    /// enough to the longest saved prefix of it and fits the budget (unless
+    /// a file is still being written).
     pub fn offer(&mut self, g: &Generator<'_>) {
         self.settle(false);
         let len = g.saved_len();
@@ -159,6 +160,18 @@ impl DiskCache {
         let (history, images) = (g.history(), g.vision.history());
         let covered = self.entries.iter().map(|e| e.record.reusable(history, images)).max().unwrap_or(0);
         if len < covered + self.config.min_tokens {
+            return;
+        }
+        // Written, it would be evicted right away, along with older files.
+        let bytes = g.saved_bytes();
+        if bytes > self.config.max_bytes {
+            if !std::mem::replace(&mut self.refused, true) {
+                let budget = format_bytes(self.config.max_bytes);
+                eprintln!(
+                    "prompt cache: not saving a context of {len} tokens ({}): larger than the disk budget of {budget}",
+                    format_bytes(bytes)
+                );
+            }
             return;
         }
         let ctx = g.save_context();
@@ -177,17 +190,15 @@ impl DiskCache {
     }
 
     /// Index a finished write (waiting for it with `wait`), delete the
-    /// files it extends and keep within the budget.
+    /// files it restores all of and keep within the budget.
     fn settle(&mut self, wait: bool) {
         let Some(writing) = self.writing.take_if(|w| wait || w.is_finished()) else { return };
         match writing.join() {
             Ok(Ok((new, secs))) => {
                 eprintln!("prompt cache: saved {} tokens to {} ({}) in {secs:.2}s", new.len(), new.path.display(), format_bytes(new.bytes));
-                let (extended, kept) = std::mem::take(&mut self.entries)
-                    .into_iter()
-                    .partition(|e| e.path == new.path || e.is_prefix_of(&new.record.tokens, &new.images));
+                let (replaced, kept) = std::mem::take(&mut self.entries).into_iter().partition(|e| e.path == new.path || new.restores(e));
                 self.entries = kept;
-                for e in extended.into_iter().filter(|e| e.path != new.path) {
+                for e in replaced.into_iter().filter(|e| e.path != new.path) {
                     forget(&e.path, "");
                 }
                 self.entries.push(new);

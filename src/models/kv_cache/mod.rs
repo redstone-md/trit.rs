@@ -517,7 +517,8 @@ impl KvCache {
     }
 
     /// Keep at most `n` (at least 1) checkpoints, dropping the oldest but
-    /// the first beyond it (see [`KvCache::checkpoint`]).
+    /// the first beyond it, or all but the latest for `n = 1` (see
+    /// [`KvCache::checkpoint`]).
     pub fn set_max_checkpoints(&mut self, n: usize) {
         self.max_checkpoints = n.max(1);
         while self.checkpoints.len() > self.max_checkpoints {
@@ -539,7 +540,8 @@ impl KvCache {
     /// whose state is copied. Beyond [`KvCache::max_checkpoints`] the
     /// oldest but the first is forgotten: the first marks the end of a
     /// shared prefix (system prompt and tools), the latest the turns most
-    /// likely to be resent. No-op at a position already recorded.
+    /// likely to be resent; a cap of one keeps the latest. No-op at a
+    /// position already recorded.
     pub fn checkpoint(&mut self) {
         if self.checkpoints.last().is_some_and(|c| c.at == self.len) {
             return;
@@ -551,9 +553,9 @@ impl KvCache {
         self.checkpoints.push(Checkpoint { at: self.len, states });
     }
 
-    /// Forget the second checkpoint (the first if it is the only one).
+    /// Forget the second checkpoint, or the first with a cap of one.
     fn drop_checkpoint(&mut self) {
-        self.checkpoints.remove(1.min(self.checkpoints.len() - 1));
+        self.checkpoints.remove(usize::from(self.max_checkpoints > 1));
     }
 
     /// Make the coming forward passes revertible: until [`KvCache::commit`]
@@ -675,6 +677,10 @@ mod tests {
         let mut other = KvCache::new(&config, 1, 64, DType::F32).unwrap();
         assert_eq!(other.restore(&saved, 12).unwrap(), 4);
         assert_eq!((other.len(), other.checkpoints().collect::<Vec<_>>()), (4, vec![4]));
+        // A cap of one keeps the checkpoint restored to.
+        other.set_max_checkpoints(1);
+        assert_eq!(other.restore(&saved, 40).unwrap(), 16);
+        assert_eq!(other.checkpoints().collect::<Vec<_>>(), [16]);
         assert!(KvCache::new(&config, 1, 64, DType::F16).unwrap().restore(&saved, 12).is_err());
         cache.clear();
         assert_eq!(cache.checkpoints().count(), 0);

@@ -9,7 +9,7 @@ use clap::Args;
 use super::common::{chat_context, describe, describe_speculation, CacheArgs, ModelArgs, SamplingArgs, SpeculationArgs, TemplateArgs};
 use super::images::ServerImageArgs;
 use trit::inference::server::{Server, ServerConfig};
-use trit::inference::{DiskConfig, PromptCacheConfig};
+use trit::inference::{DiskConfig, Generator, PromptCacheConfig};
 use trit::memory::{format_bytes, parse_bytes};
 use trit::models::KvCache;
 use trit::Result;
@@ -43,7 +43,8 @@ pub struct PromptCacheArgs {
     pub cache_warm: Option<PathBuf>,
     /// Message boundaries per conversation that hybrid (Gated DeltaNet)
     /// models can resume from: the end of the system prompt and the latest
-    /// turns (each a copy of the recurrent state).
+    /// turns (each a copy of the recurrent state, counted in the memory
+    /// check at startup).
     #[arg(long, default_value_t = KvCache::DEFAULT_CHECKPOINTS)]
     pub checkpoints: usize,
 }
@@ -96,9 +97,8 @@ pub fn serve(a: ServeArgs) -> Result<()> {
     let (model, tok) = a.model.load_for_inference()?;
     let template = a.template.resolve(&tok);
     let draft = a.speculation.load_draft(Some(&tok))?;
-    let mut generator = a.cache.generator(&model, chat_context(a.ctx, &model))?;
+    let mut generator = Generator::with_checkpoints(&model, chat_context(a.ctx, &model), a.cache.cache_type, a.prompt_cache.checkpoints)?;
     a.speculation.attach(&mut generator, draft.as_ref(), a.cache.cache_type)?;
-    generator.set_max_checkpoints(a.prompt_cache.checkpoints);
     let name = a.model.model.file_stem().map_or_else(|| "trit".to_string(), |s| s.to_string_lossy().into_owned());
     let config = ServerConfig {
         sampling: a.sampling.config(),

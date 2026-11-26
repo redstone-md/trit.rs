@@ -116,7 +116,8 @@ impl SpeculationArgs {
     }
 
     /// Let `generator` decode speculatively with `draft` (from
-    /// [`SpeculationArgs::load_draft`]) and/or prompt lookup; no-op without either.
+    /// [`SpeculationArgs::load_draft`], its cache keeping as many
+    /// checkpoints) and/or prompt lookup; no-op without either.
     pub fn attach<'m>(&self, generator: &mut Generator<'m>, draft: Option<&'m Transformer>, cache: DType) -> Result<()> {
         if draft.is_none() && !self.lookup {
             return Ok(());
@@ -126,7 +127,8 @@ impl SpeculationArgs {
             None => SpeculationConfig::DEFAULT_LOOKUP_NGRAM,
         });
         let cfg = SpeculationConfig { max_draft: self.draft_max, lookup: self.lookup.then_some(ngram), adaptive: !self.draft_fixed };
-        let draft = draft.map(|m| Generator::with_cache(m, generator.context_capacity(), cache)).transpose()?;
+        let draft = draft.map(|m| Generator::with_checkpoints(m, generator.context_capacity(), cache, generator.max_checkpoints()));
+        let draft = draft.transpose()?;
         generator.set_speculator(Some(Speculator::new(cfg, draft)?))
     }
 }
