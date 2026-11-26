@@ -400,17 +400,18 @@ impl TransformerConfig {
     }
 
     /// Bytes of a KV cache for `batch × seq` tokens stored as `dtype`,
-    /// including the recurrent states of linear-attention layers, their
-    /// checkpoint copies (as many as [`crate::models::KvCache::DEFAULT_CHECKPOINTS`])
-    /// and the spare slots used by speculative decoding.
+    /// including the recurrent states of linear-attention layers, as many
+    /// checkpoint copies of them as `checkpoints` (see
+    /// [`crate::models::KvCache::set_max_checkpoints`]) and the spare slots
+    /// used by speculative decoding.
     ///
     /// # Panics
     /// If `dtype` is not a float type (see [`crate::models::KvCache::check_dtype`]).
-    pub fn kv_cache_bytes(&self, batch: usize, seq: usize, dtype: DType) -> u64 {
+    pub fn kv_cache_bytes(&self, batch: usize, seq: usize, dtype: DType, checkpoints: usize) -> u64 {
         let element = dtype.float_size().expect("KV cache dtype is a float type");
         let linear = (0..self.num_layers).filter(|&i| self.layer_attention(i) == LayerAttention::Linear).count();
         let state = self.linear_attention.map_or(0, |l| l.state_len()) * crate::dtype::F32_BYTES;
-        let copies = 2 + crate::models::KvCache::DEFAULT_CHECKPOINTS;
+        let copies = 2 + checkpoints;
         (2 * (self.num_layers - linear) * batch * seq * self.kv_dim() * element + copies * linear * batch * state) as u64
     }
 
@@ -453,8 +454,8 @@ mod tests {
     fn sizes() {
         let c = TransformerConfig::new(100, 64, 2, 4, 2, 32);
         assert_eq!(c.intermediate_size, 192);
-        assert_eq!(c.kv_cache_bytes(1, 10, DType::F32), 2 * 2 * 10 * 32 * 4);
-        assert_eq!(c.kv_cache_bytes(1, 10, DType::F16), 2 * 2 * 10 * 32 * 2);
+        assert_eq!(c.kv_cache_bytes(1, 10, DType::F32, 4), 2 * 2 * 10 * 32 * 4);
+        assert_eq!(c.kv_cache_bytes(1, 10, DType::F16, 4), 2 * 2 * 10 * 32 * 2);
         assert!(c.packed_bytes(2) < (c.num_params() * 4) as u64);
     }
 }
