@@ -84,7 +84,7 @@ pub struct SpeculationArgs {
     /// when the guesses are good).
     #[arg(long)]
     pub draft: Option<PathBuf>,
-    /// Most guessed tokens per pass.
+    /// Most guessed tokens per pass (up to 255).
     #[arg(long, default_value_t = SpeculationConfig::DEFAULT_MAX_DRAFT)]
     pub draft_max: usize,
     /// Always guess `--draft-max` tokens (by default fewer after rejections,
@@ -95,9 +95,10 @@ pub struct SpeculationArgs {
     /// context's last n-gram (code edits, quotes; tried before `--draft`).
     #[arg(long)]
     pub lookup: bool,
-    /// Shortest n-gram prompt lookup matches.
-    #[arg(long, default_value_t = SpeculationConfig::DEFAULT_LOOKUP_NGRAM)]
-    pub lookup_ngram: usize,
+    /// Shortest n-gram prompt lookup matches (default: 2; with `--draft`, 8:
+    /// the draft model guesses better than shorter matches do).
+    #[arg(long)]
+    pub lookup_ngram: Option<usize>,
 }
 
 impl SpeculationArgs {
@@ -120,8 +121,11 @@ impl SpeculationArgs {
         if draft.is_none() && !self.lookup {
             return Ok(());
         }
-        let cfg =
-            SpeculationConfig { max_draft: self.draft_max, lookup: self.lookup.then_some(self.lookup_ngram), adaptive: !self.draft_fixed };
+        let ngram = self.lookup_ngram.unwrap_or(match draft {
+            Some(_) => SpeculationConfig::DEFAULT_LOOKUP_NGRAM_WITH_DRAFT,
+            None => SpeculationConfig::DEFAULT_LOOKUP_NGRAM,
+        });
+        let cfg = SpeculationConfig { max_draft: self.draft_max, lookup: self.lookup.then_some(ngram), adaptive: !self.draft_fixed };
         let draft = draft.map(|m| Generator::with_cache(m, generator.context_capacity(), cache)).transpose()?;
         generator.set_speculator(Some(Speculator::new(cfg, draft)?))
     }
