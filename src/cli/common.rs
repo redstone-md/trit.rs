@@ -6,7 +6,8 @@ use clap::Args;
 
 use trit::dtype::{DType, F32_BYTES};
 use trit::inference::{
-    check_same_vocabulary, ChatTemplate, GenerationStats, Generator, SamplingConfig, SpeculationConfig, Speculator, Thinking,
+    check_same_vocabulary, ChatTemplate, Drafter, GenerationStats, Generator, MtpDrafter, SamplingConfig, SpeculationConfig, Speculator,
+    Thinking,
 };
 use trit::io::{load_model, ExportOptions, LoadOptions, LoadedModel};
 use trit::memory::format_bytes;
@@ -84,6 +85,10 @@ pub struct SpeculationArgs {
     /// when the guesses are good).
     #[arg(long)]
     pub draft: Option<PathBuf>,
+    /// Guess with the model's own multi-token prediction head (added to a
+    /// `.trit` file by `trit convert --mtp`) instead of a draft model.
+    #[arg(long, conflicts_with = "draft")]
+    pub mtp: bool,
     /// Most guessed tokens per pass (up to 255).
     #[arg(long, default_value_t = SpeculationConfig::DEFAULT_MAX_DRAFT)]
     pub draft_max: usize,
@@ -92,7 +97,7 @@ pub struct SpeculationArgs {
     #[arg(long)]
     pub draft_fixed: bool,
     /// Guess by prompt lookup: continue the latest earlier occurrence of the
-    /// context's last n-gram (code edits, quotes; tried before `--draft`).
+    /// context's last n-gram (code edits, quotes; tried before `--draft` and `--mtp`).
     #[arg(long)]
     pub lookup: bool,
     /// Shortest n-gram prompt lookup matches (default: 2; with `--draft`, 8:
@@ -116,20 +121,21 @@ impl SpeculationArgs {
     }
 
     /// Let `generator` decode speculatively with `draft` (from
-    /// [`SpeculationArgs::load_draft`], its cache keeping as many
-    /// checkpoints) and/or prompt lookup; no-op without either.
+    /// [`SpeculationArgs::load_draft`], its cache keeping as many checkpoints)
+    /// or the model's prediction head, and/or prompt lookup; no-op without any.
     pub fn attach<'m>(&self, generator: &mut Generator<'m>, draft: Option<&'m Transformer>, cache: DType) -> Result<()> {
-        if draft.is_none() && !self.lookup {
+        let capacity = generator.context_capacity();
+        let drafter = match draft {
+            Some(m) => Some(Drafter::Model(Generator::with_checkpoints(m, capacity, cache, generator.max_checkpoints())?)),
+            None if self.mtp => Some(Drafter::Mtp(MtpDrafter::new(generator.model(), capacity, cache)?)),
+            None => None,
+        };
+        if drafter.is_none() && !self.lookup {
             return Ok(());
         }
-        let ngram = self.lookup_ngram.unwrap_or(match draft {
-            Some(_) => SpeculationConfig::DEFAULT_LOOKUP_NGRAM_WITH_DRAFT,
-            None => SpeculationConfig::DEFAULT_LOOKUP_NGRAM,
-        });
+        let ngram = self.lookup_ngram.unwrap_or_else(|| SpeculationConfig::default_lookup_ngram(drafter.as_ref()));
         let cfg = SpeculationConfig { max_draft: self.draft_max, lookup: self.lookup.then_some(ngram), adaptive: !self.draft_fixed };
-        let draft = draft.map(|m| Generator::with_checkpoints(m, generator.context_capacity(), cache, generator.max_checkpoints()));
-        let draft = draft.transpose()?;
-        generator.set_speculator(Some(Speculator::new(cfg, draft)?))
+        generator.set_speculator(Some(Speculator::new(cfg, drafter)?))
     }
 }
 
@@ -141,14 +147,16 @@ pub fn describe_speculation(generator: &Generator<'_>) -> Option<String> {
     if let Some(n) = c.lookup {
         sources.push(format!("prompt lookup (n-grams ≥ {n})"));
     }
-    if let Some(d) = s.draft_model() {
-        let cfg = d.config();
-        sources.push(format!(
-            "draft model ({} layers, hidden {}; cache {})",
-            cfg.num_layers,
-            cfg.hidden_size,
-            format_bytes(s.cache_bytes() as u64)
-        ));
+    let cache = format_bytes(s.cache_bytes() as u64);
+    match s.drafter() {
+        Some(Drafter::Model(d)) => {
+            let cfg = d.model().config();
+            sources.push(format!("draft model ({} layers, hidden {}; cache {cache})", cfg.num_layers, cfg.hidden_size));
+        }
+        Some(Drafter::Mtp(m)) => {
+            sources.push(format!("multi-token prediction head ({} layers; cache {cache})", m.model().config().mtp_layers))
+        }
+        None => {}
     }
     Some(format!(
         "speculative decoding: {}, up to {} tokens per pass{}",
@@ -272,12 +280,13 @@ pub fn print_stats(s: &GenerationStats) {
 pub fn print_draft_stats(s: &GenerationStats) {
     if s.draft_tokens > 0 {
         eprintln!(
-            "      draft: {:>5} tokens, {} accepted ({:.1}%); {} passes for {} tokens",
+            "      draft: {:>5} tokens, {} accepted ({:.1}%); {} passes for {} tokens; guessing took {:.1} ms",
             s.draft_tokens,
             s.accepted_tokens,
             100.0 * s.acceptance_rate(),
             s.decode_passes,
-            s.generated_tokens
+            s.generated_tokens,
+            s.draft_secs * 1e3
         );
     }
 }
@@ -343,14 +352,30 @@ pub fn describe(model: &Transformer) -> String {
         model.num_trainable_parameters() as f64 / 1e6,
         weight_memory(model),
     ) + &describe_vision(model)
+        + &describe_mtp(model)
+}
+
+/// A line about the multi-token prediction head, if the model has one.
+fn describe_mtp(model: &Transformer) -> String {
+    let Some(head) = model.mtp() else { return String::new() };
+    format!(
+        "\nmulti-token prediction head: {} layer(s), {:.1} M parameters in {} (guesses with --mtp)",
+        model.config().mtp_layers,
+        head.num_parameters() as f64 / 1e6,
+        format_bytes(module_bytes(head))
+    )
+}
+
+/// Bytes of the weights of `module` in memory.
+fn module_bytes(module: &dyn Module) -> u64 {
+    let frozen: usize = module.named_buffers().iter().map(|(_, b)| b.bytes()).sum();
+    (frozen + module.named_parameters().iter().map(|(_, t)| t.numel() * F32_BYTES).sum::<usize>()) as u64
 }
 
 /// A line about the vision tower, if the model has one.
 fn describe_vision(model: &Transformer) -> String {
     let Some(v) = model.vision() else { return String::new() };
     let c = v.config();
-    let bytes: usize = v.named_buffers().iter().map(|(_, b)| b.bytes()).sum::<usize>()
-        + v.named_parameters().iter().map(|(_, t)| t.numel() * F32_BYTES).sum::<usize>();
     format!(
         "\nvision: {} blocks, hidden {}, {} heads, patch {}×{} (merge {}×{}), {:.1} M parameters in {}; images resized to {}–{} pixels",
         c.depth,
@@ -361,7 +386,7 @@ fn describe_vision(model: &Transformer) -> String {
         c.spatial_merge_size,
         c.spatial_merge_size,
         c.num_params() as f64 / 1e6,
-        format_bytes(bytes as u64),
+        format_bytes(module_bytes(v)),
         c.preprocessing.min_pixels,
         c.preprocessing.max_pixels,
     )

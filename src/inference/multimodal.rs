@@ -223,6 +223,14 @@ fn boundary_at_or_before(history: &[ImageSpan], len: usize) -> usize {
     history.iter().find(|s| s.start < len && len < s.end()).map_or(len, |s| s.start)
 }
 
+/// Length of the longest prefix of `tokens` with images `history` and of
+/// `ids` with `images` that is the same: same tokens, and any image in it
+/// the same picture at the same place.
+pub(super) fn shared_prefix(tokens: &[u32], history: &[ImageSpan], ids: &[u32], images: &[ImageSpan]) -> usize {
+    let common = tokens.iter().zip(ids).take_while(|(a, b)| a == b).count();
+    matching_prefix(history, common, images)
+}
+
 /// Length of the longest prefix of a prompt `ids` with `images` that a
 /// context of `tokens` with images `history` can resume from, where
 /// `reachable(n)` is the prefix of at most `n` tokens the context can
@@ -236,8 +244,7 @@ pub(super) fn reusable_prefix(
     images: &[ImageSpan],
     reachable: impl Fn(usize) -> usize,
 ) -> usize {
-    let common = tokens.iter().zip(ids).take_while(|(a, b)| a == b).count();
-    let mut keep = matching_prefix(history, common, images).min(ids.len().saturating_sub(1));
+    let mut keep = shared_prefix(tokens, history, ids, images).min(ids.len().saturating_sub(1));
     loop {
         let at = boundary_at_or_before(history, reachable(keep));
         if at == keep {
@@ -254,6 +261,9 @@ impl Generator<'_> {
     /// fed next (`ids[n..]` for the returned `n`).
     pub fn resume_with_images(&mut self, ids: &[u32], images: &[ImageSpan]) -> usize {
         let keep = self.reusable(ids, images);
+        // The prediction head keeps what the model's hidden states up to
+        // here gave; past it they may differ although the tokens do not.
+        self.forget_from(shared_prefix(&self.history, self.vision.history(), ids, images));
         self.keep_prefix(keep);
         self.vision.queue(images.iter().filter(|s| s.start >= keep).cloned());
         keep
@@ -312,7 +322,9 @@ impl Generator<'_> {
                 }
                 Tensor::from_vec(data, x.shape().clone())
             };
-            hidden = Some(self.model.forward_embedded(x, &Positions::Grid(&positions[at..at + chunk.len()]), Some(&mut self.cache)));
+            let h = self.model.forward_embedded(x, &Positions::Grid(&positions[at..at + chunk.len()]), Some(&mut self.cache));
+            self.observe(&tokens[..at + chunk.len()], &h)?;
+            hidden = Some(h);
         }
         // A mark right after each image (not only after the whole feed), so
         // cutting the cache anywhere past an image keeps its position offset.
@@ -524,25 +536,31 @@ mod tests {
 
         #[test]
         fn speculative_decoding_after_an_image_matches_plain_decoding() {
-            use crate::inference::{SpeculationConfig, Speculator};
+            use crate::inference::{Drafter, MtpDrafter, SpeculationConfig, Speculator};
+            use crate::models::TransformerConfig;
             for hybrid in [false, true] {
                 crate::rng::manual_seed(24);
-                let model = Transformer::new(tiny_vision_config(hybrid)).unwrap();
+                let model = Transformer::new(TransformerConfig { mtp_layers: 1, ..tiny_vision_config(hybrid) }).unwrap();
                 let img = image(&model, 30, 20, 9);
                 let p = prompt(&model, "see ", &img, " ab ab ab ab");
                 let cfg = greedy(12);
-                let run = |speculate: bool| {
+                // Without guesses, with prompt lookup, with the prediction head.
+                let run = |lookup: Option<usize>, head: bool| {
                     let mut g = Generator::with_cache(&model, 96, DType::F32).unwrap();
-                    if speculate {
-                        let spec = SpeculationConfig { max_draft: 4, lookup: Some(1), adaptive: false };
-                        g.set_speculator(Some(Speculator::new(spec, None).unwrap())).unwrap();
+                    if lookup.is_some() || head {
+                        let spec = SpeculationConfig { max_draft: 4, lookup, adaptive: false };
+                        let drafter = head.then(|| Drafter::Mtp(MtpDrafter::new(&model, 96, DType::F32).unwrap()));
+                        g.set_speculator(Some(Speculator::new(spec, drafter).unwrap())).unwrap();
                     }
                     g.resume_with_images(&p.ids, &p.images);
                     g.generate(&p.ids, &cfg, |_| true).unwrap()
                 };
-                let (plain, fast) = (run(false), run(true));
-                assert_eq!(fast.tokens, plain.tokens, "hybrid: {hybrid}");
-                assert!(fast.stats.draft_tokens > 0, "hybrid: {hybrid}");
+                let plain = run(None, false);
+                for (lookup, head) in [(Some(1), false), (None, true)] {
+                    let fast = run(lookup, head);
+                    assert_eq!(fast.tokens, plain.tokens, "hybrid: {hybrid}, head: {head}");
+                    assert!(fast.stats.draft_tokens > 0, "hybrid: {hybrid}, head: {head}");
+                }
             }
         }
     }
