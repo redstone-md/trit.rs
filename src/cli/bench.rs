@@ -13,7 +13,7 @@ use trit::io::{export_trit, load_model, ExportOptions, LoadOptions};
 use trit::kernels::{gemm, ternary};
 use trit::memory::format_bytes;
 use trit::models::{preset_names, Transformer, TransformerConfig};
-use trit::quant::{PackedTernary, TernaryLayout};
+use trit::quant::{ActQuant, PackedTernary, TernaryLayout};
 use trit::Result;
 
 #[derive(Args)]
@@ -49,12 +49,25 @@ fn time(reps: usize, mut f: impl FnMut()) -> f64 {
         .fold(f64::INFINITY, f64::min)
 }
 
+/// Token counts of the kernel table: batch-1 decoding, speculative
+/// verification batches and a prefill chunk.
+const KERNEL_TOKENS: [usize; 5] = [1, 2, 4, 8, 32];
+
+/// A `Planar2` copy of `w` with random `f16` block scales (as in group-ternary models).
+fn with_random_block_scales(w: &PackedTernary) -> PackedTernary {
+    let scales: Vec<f32> = trit::Tensor::randn([w.rows() * w.blocks()]).to_vec().iter().map(|v| 0.5 + v.abs()).collect();
+    let mut bytes = vec![0u8; scales.len() * trit::dtype::HALF_BYTES];
+    trit::dtype::Half::F16.encode_into(&scales, &mut bytes);
+    w.clone().with_block_scales(trit::storage::ByteStorage::owned(bytes)).expect("one scale per block")
+}
+
 fn kernels(dim: usize) {
     println!("kernels: [{dim} × {dim}] weights, ISA {:?}, {} threads", ternary::isa(), rayon::current_num_threads());
     trit::manual_seed(0);
     let w = trit::Tensor::randn([dim, dim]).to_vec();
     let planar = PackedTernary::quantize(&w, dim, dim, TernaryLayout::Planar2).expect("valid shape");
     let onehot = planar.to_layout(TernaryLayout::OneHot3);
+    let blocked = with_random_block_scales(&planar);
     let f32_bytes = dim * dim * F32_BYTES;
     println!(
         "  weight memory: f32 {} | ternary 3-bit {} | ternary 2-bit {}",
@@ -62,26 +75,34 @@ fn kernels(dim: usize) {
         format_bytes(onehot.bytes().len() as u64),
         format_bytes(planar.bytes().len() as u64)
     );
-    println!("  {:<16} {:>6} {:>10} {:>10} {:>12} {:>9}", "kernel", "tokens", "ms", "GOP/s", "weights GB/s", "vs f32");
-    for tokens in [1usize, 32] {
+    println!("  {:<16} {:>6} {:>10} {:>10} {:>12} {:>9} {:>9}", "kernel", "tokens", "ms", "GOP/s", "weights GB/s", "vs f32", "vs 1 tok");
+    let mut single = Vec::new();
+    for tokens in KERNEL_TOKENS {
         let x = trit::Tensor::randn([tokens, dim]).to_vec();
         let mut y = vec![0.0; tokens * dim];
         let ops = 2.0 * (tokens * dim * dim) as f64 / 1e9;
         let q = ternary::QuantizedRows::quantize(&x, dim);
-        let rows: [(&str, usize, f64); 4] = [
+        let qb = ternary::QuantizedRows::quantize_with(&x, dim, ActQuant::Block);
+        let rows: [(&str, usize, f64); 5] = [
             ("f32 dense", f32_bytes, time(5, || gemm::matmul_nt(&x, &w, &mut y, tokens, dim, dim, false))),
             ("tern f32 act", planar.bytes().len(), time(5, || ternary::matmul_f32(&x, tokens, &planar, &mut y))),
             ("tern i8 3-bit", onehot.bytes().len(), time(5, || ternary::matmul_i8(&q, &onehot, &mut y))),
             ("tern i8 2-bit", planar.bytes().len(), time(5, || ternary::matmul_i8(&q, &planar, &mut y))),
+            // Bonsai-style: f16 scale per 128 weights, int8 activations scaled per 128.
+            ("tern i8 2b block", planar.bytes().len(), time(5, || ternary::matmul_i8(&qb, &blocked, &mut y))),
         ];
+        if single.is_empty() {
+            single = rows.iter().map(|r| r.2).collect();
+        }
         let base = rows[0].2;
-        for (name, bytes, secs) in rows {
+        for ((name, bytes, secs), one) in rows.into_iter().zip(&single) {
             println!(
-                "  {name:<16} {tokens:>6} {:>10.3} {:>10.2} {:>12.2} {:>8.1}×",
+                "  {name:<16} {tokens:>6} {:>10.3} {:>10.2} {:>12.2} {:>8.1}× {:>8.1}×",
                 secs * 1e3,
                 ops / secs,
                 bytes as f64 / secs / 1e9,
-                base / secs
+                base / secs,
+                secs / one
             );
         }
     }
