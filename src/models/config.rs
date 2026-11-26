@@ -377,7 +377,9 @@ impl TransformerConfig {
         ActQuant::new(self.quantize_activations, self.activation_blocks)
     }
 
-    /// Bytes of a KV cache for `batch × seq` tokens stored as `dtype`.
+    /// Bytes of a KV cache for `batch × seq` tokens stored as `dtype`,
+    /// including the recurrent states of linear-attention layers and their
+    /// checkpoint copies.
     ///
     /// # Panics
     /// If `dtype` is not a float type (see [`crate::models::KvCache::check_dtype`]).
@@ -385,7 +387,7 @@ impl TransformerConfig {
         let element = dtype.float_size().expect("KV cache dtype is a float type");
         let linear = (0..self.num_layers).filter(|&i| self.layer_attention(i) == LayerAttention::Linear).count();
         let state = self.linear_attention.map_or(0, |l| l.state_len()) * crate::dtype::F32_BYTES;
-        (2 * (self.num_layers - linear) * batch * seq * self.kv_dim() * element + linear * batch * state) as u64
+        (2 * (self.num_layers - linear) * batch * seq * self.kv_dim() * element + 2 * linear * batch * state) as u64
     }
 
     /// Bytes of packed inference weights: ternary projections in the compute

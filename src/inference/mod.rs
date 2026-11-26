@@ -35,6 +35,11 @@ pub struct GenerationConfig {
     pub eos_id: Option<u32>,
     /// Additional token ids that end generation.
     pub stop_tokens: Vec<u32>,
+    /// Token opening a conversation turn. Recurrent layers save their state
+    /// before its last occurrence in the prompt rather than at the end, so a
+    /// resent conversation whose reply header is rendered differently (e.g.
+    /// without an empty think block) still resumes from the checkpoint.
+    pub checkpoint_before: Option<u32>,
 }
 
 impl GenerationConfig {
@@ -49,13 +54,19 @@ impl GenerationConfig {
 
     /// Configuration that stops at `tokenizer`'s end-of-text token unless `ignore_eos`.
     pub fn for_tokenizer(max_new_tokens: usize, sampling: SamplingConfig, tokenizer: &dyn Tokenizer, ignore_eos: bool) -> Self {
-        Self { max_new_tokens, sampling, eos_id: if ignore_eos { None } else { tokenizer.eos_id() }, stop_tokens: Vec::new() }
+        Self {
+            max_new_tokens,
+            sampling,
+            eos_id: if ignore_eos { None } else { tokenizer.eos_id() },
+            stop_tokens: Vec::new(),
+            checkpoint_before: None,
+        }
     }
 }
 
 impl Default for GenerationConfig {
     fn default() -> Self {
-        Self { max_new_tokens: 256, sampling: SamplingConfig::default(), eos_id: None, stop_tokens: Vec::new() }
+        Self { max_new_tokens: 256, sampling: SamplingConfig::default(), eos_id: None, stop_tokens: Vec::new(), checkpoint_before: None }
     }
 }
 
@@ -190,6 +201,22 @@ impl<'m> Generator<'m> {
         Ok(logits)
     }
 
+    /// Feed `prompt` and checkpoint recurrent (linear-attention) layers, so a
+    /// later request resending it can resume through them: before the last
+    /// `marker` token when the prompt has one, else before its last token
+    /// (resuming always leaves one prompt token to feed).
+    fn feed_prompt(&mut self, prompt: &[u32], marker: Option<u32>) -> Result<Vec<f32>> {
+        if !self.cache.has_linear() || prompt.is_empty() {
+            return self.feed(prompt);
+        }
+        let at = marker.and_then(|m| prompt.iter().rposition(|&t| t == m)).unwrap_or(prompt.len() - 1);
+        if at > 0 {
+            self.feed(&prompt[..at])?;
+        }
+        self.cache.checkpoint();
+        self.feed(&prompt[at..])
+    }
+
     /// Text-level generation: stream decoded text to `on_text` and stop at
     /// any of `stops` (which are never emitted).
     pub fn generate_text(
@@ -269,10 +296,7 @@ impl<'m> Generator<'m> {
     ) -> Result<Generation> {
         let mut sampler = Sampler::new(cfg.sampling.clone());
         let t0 = Instant::now();
-        let mut logits = self.feed(prompt)?;
-        // A later request resending this prompt can resume here even through
-        // recurrent (linear-attention) layers.
-        self.cache.checkpoint();
+        let mut logits = self.feed_prompt(prompt, cfg.checkpoint_before)?;
         let mut stats = GenerationStats { prompt_tokens: prompt.len(), prefill_secs: t0.elapsed().as_secs_f64(), ..Default::default() };
 
         let t1 = Instant::now();
@@ -447,6 +471,35 @@ mod tests {
         }
         assert_eq!(g.resume_from(&[]), 0);
         assert!(g.history().is_empty());
+    }
+
+    #[test]
+    fn hybrid_models_resume_before_the_last_turn_marker() {
+        use crate::models::{LayerAttention, LinearAttentionConfig};
+        crate::rng::manual_seed(9);
+        let mut c = TransformerConfig::new(20, 32, 4, 4, 2, 64);
+        c.head_dim = 16;
+        c.layer_types = vec![LayerAttention::Linear, LayerAttention::Full, LayerAttention::Linear, LayerAttention::Linear];
+        c.linear_attention = Some(LinearAttentionConfig { key_heads: 2, value_heads: 4, key_dim: 8, value_dim: 6, conv_kernel: 4 });
+        let m = Transformer::new(c).unwrap();
+        let marker = 19;
+        let greedy = GenerationConfig { max_new_tokens: 3, sampling: SamplingConfig::greedy(), ..Default::default() };
+        let marked = GenerationConfig { checkpoint_before: Some(marker), ..greedy.clone() };
+        let fresh = |prompt: &[u32]| Generator::with_cache(&m, 64, DType::F32).unwrap().generate(prompt, &greedy, |_| true).unwrap().tokens;
+        // The first request ends with the reply header `marker, 4, 8`; the
+        // resent conversation renders that header differently. Without the
+        // marker the checkpoint sits before the last prompt token.
+        let first = [3, 1, marker, 2, 6, marker, 4, 8];
+        let resent = [3, 1, marker, 2, 6, marker, 4, 5, 7, marker, 4, 8];
+        for (cfg, reused) in [(&marked, 5), (&greedy, 7)] {
+            let mut g = Generator::with_cache(&m, 64, DType::F32).unwrap();
+            g.generate(&first, cfg, |_| true).unwrap();
+            assert_eq!(g.resume_from(&first), if cfg.checkpoint_before.is_some() { 5 } else { first.len() - 1 }, "identical resend");
+            let mut g = Generator::with_cache(&m, 64, DType::F32).unwrap();
+            g.generate(&first, cfg, |_| true).unwrap();
+            assert_eq!(g.resume_from(&resent), reused);
+            assert_eq!(g.generate(&resent[reused..], cfg, |_| true).unwrap().tokens, fresh(&resent));
+        }
     }
 
     #[test]

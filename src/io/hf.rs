@@ -44,6 +44,8 @@ pub struct HfModel {
     norm_offset: bool,
     /// MLX affine quantisation of the checkpoint (`quantization` in its config).
     mlx: Option<MlxQuant>,
+    /// Per-module MLX settings overriding `mlx`, by checkpoint name without `.weight`.
+    mlx_overrides: HashMap<String, MlxQuant>,
 }
 
 /// MLX affine quantisation: `w = scale · q + bias` per `group` columns, with
@@ -62,6 +64,18 @@ struct MlxMatrix {
     rows: usize,
     cols: usize,
     q: MlxQuant,
+}
+
+impl MlxQuant {
+    /// Settings of a `quantization` config entry, if it has any.
+    fn parse(q: &Value) -> Result<Option<Self>> {
+        let Some((bits, group)) = q["bits"].as_u64().zip(q["group_size"].as_u64()) else { return Ok(None) };
+        let m = Self { group: group as usize, bits: bits as usize };
+        if !matches!(m.bits, 2 | 4 | 8) || m.group == 0 || q["mode"].as_str().is_some_and(|mode| mode != "affine") {
+            bail!(Config, "MLX quantisation {q} is not supported (affine 2/4/8-bit only)");
+        }
+        Ok(Some(m))
+    }
 }
 
 impl MlxMatrix {
@@ -134,16 +148,40 @@ impl HfModel {
         }
         let model_type = text["model_type"].as_str().unwrap_or_default();
         let q = &raw["quantization"];
-        let mlx =
-            q["bits"].as_u64().zip(q["group_size"].as_u64()).map(|(bits, group)| MlxQuant { group: group as usize, bits: bits as usize });
-        if let Some(m) = mlx {
-            if !matches!(m.bits, 2 | 4 | 8) || m.group == 0 || q["mode"].as_str().is_some_and(|mode| mode != "affine") {
-                bail!(Config, "MLX quantisation {q} is not supported (affine 2/4/8-bit only)");
-            }
-        }
-        // MLX checkpoints already store `1 + w`.
-        let norm_offset = (model_type.starts_with("qwen3_5") || model_type.starts_with("qwen3_next")) && mlx.is_none();
-        Ok(Self { dir, shards, index, config, model_prefix: model_prefix.into(), head_prefix: head_prefix.into(), norm_offset, mlx })
+        let mlx = MlxQuant::parse(q)?;
+        let mlx_overrides = match q.as_object() {
+            Some(entries) if mlx.is_some() => entries
+                .iter()
+                .filter(|(_, v)| v.is_object())
+                .map(|(name, v)| Ok((name.clone(), MlxQuant::parse(v)?.unwrap_or(mlx.expect("checked above")))))
+                .collect::<Result<_>>()?,
+            _ => HashMap::new(),
+        };
+        let norm_offset = (model_type.starts_with("qwen3_5") || model_type.starts_with("qwen3_next")) && !Self::mlx_layout(&shards, mlx);
+        Ok(Self {
+            dir,
+            shards,
+            index,
+            config,
+            model_prefix: model_prefix.into(),
+            head_prefix: head_prefix.into(),
+            norm_offset,
+            mlx,
+            mlx_overrides,
+        })
+    }
+
+    /// Whether the weights went through mlx-lm's conversion, which already
+    /// stores zero-centred norms as `1 + w`: quantised, or with depthwise
+    /// convolutions in MLX's `[channels, kernel, 1]` layout (HF: `[channels, 1, kernel]`).
+    fn mlx_layout(shards: &[SafeTensors], mlx: Option<MlxQuant>) -> bool {
+        mlx.is_some()
+            || shards.iter().any(|s| {
+                s.names()
+                    .find(|n| n.ends_with("conv1d.weight"))
+                    .and_then(|n| s.shape(n))
+                    .is_some_and(|shape| shape.len() == 3 && shape[2] == 1 && shape[1] > 1)
+            })
     }
 
     pub fn config(&self) -> &TransformerConfig {
@@ -164,20 +202,29 @@ impl HfModel {
     /// The MLX-quantised matrix stored for `name` (`<base>.weight` with
     /// `<base>.scales` and `<base>.biases`), if any.
     fn mlx_matrix(&self, name: &str) -> Option<Result<MlxMatrix>> {
-        let q = self.mlx?;
         let (shard, hf) = self.locate(name)?;
         let (dtype, shape, codes) = shard.raw(&hf)?;
         let base = hf.strip_suffix(".weight")?;
+        let q = self.mlx_overrides.get(base).copied().or(self.mlx)?;
         Some((|| {
             let &[rows, words] = shape else { bail!(Shape, "'{hf}': MLX weights must be 2-D") };
             if dtype != "U32" {
                 bail!(Format, "'{hf}': MLX weights must be U32, got {dtype}");
             }
-            let cols = words * 32 / q.bits;
-            if !cols.is_multiple_of(q.group) {
-                bail!(Shape, "'{hf}': {cols} columns are not a multiple of the group size {}", q.group);
+            if codes.len() != rows * words * 4 {
+                bail!(Shape, "'{hf}': [{rows}, {words}] u32 words need {} bytes, got {}", rows * words * 4, codes.len());
             }
-            let side = |s: &str| self.locate_raw(&format!("{base}.{s}")).ok_or_else(|| TritError::MissingTensor(format!("{base}.{s}")))?;
+            let cols = words * 32 / q.bits;
+            if cols == 0 || !cols.is_multiple_of(q.group) {
+                bail!(Shape, "'{hf}': {cols} columns are not a positive multiple of the group size {}", q.group);
+            }
+            let side = |s: &str| -> Result<Tensor> {
+                let t = self.locate_raw(&format!("{base}.{s}")).ok_or_else(|| TritError::MissingTensor(format!("{base}.{s}")))??;
+                if t.numel() != rows * (cols / q.group) {
+                    bail!(Shape, "'{base}.{s}' has {} values, [{rows}, {}] expected", t.numel(), cols / q.group);
+                }
+                Ok(t)
+            };
             let (scales, biases) = (side("scales")?, side("biases")?);
             Ok(MlxMatrix { codes, scales, biases, rows, cols, q })
         })())
