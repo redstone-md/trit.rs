@@ -77,28 +77,50 @@ pub fn dot_scalar(half: Half, x: &[f32], w: &[u8]) -> f32 {
 /// `y[i] += a · w[i]` over the first `y.len()` elements of `w`.
 #[inline]
 pub fn axpy(half: Half, a: f32, w: &[u8], y: &mut [f32]) {
+    widen_into::<true>(half, a, w, y)
+}
+
+/// `y[i] = a · w[i]` over the first `y.len()` elements of `w`.
+#[inline]
+pub fn scale(half: Half, a: f32, w: &[u8], y: &mut [f32]) {
+    widen_into::<false>(half, a, w, y)
+}
+
+/// `y[i] += a · w[i]` (`ACC`) or `y[i] = a · w[i]`.
+#[inline]
+fn widen_into<const ACC: bool>(half: Half, a: f32, w: &[u8], y: &mut [f32]) {
     assert!(w.len() >= y.len() * HALF_BYTES, "16-bit operand too short");
     #[cfg(target_arch = "x86_64")]
     if has_simd() {
         // SAFETY: as in `dot`.
-        return unsafe { axpy_avx2(a, w, y, half == Half::BF16) };
+        return unsafe { axpy_avx2::<ACC>(a, w, y, half == Half::BF16) };
     }
     #[cfg(target_arch = "aarch64")]
     if has_simd() {
         // SAFETY: as in `dot`.
-        let done = unsafe { neon::half_axpy(a, w, y, half == Half::BF16) };
-        return axpy_scalar(half, a, &w[done * HALF_BYTES..], &mut y[done..]);
+        let done = unsafe { neon::half_axpy::<ACC>(a, w, y, half == Half::BF16) };
+        return widen_into_scalar::<ACC>(half, a, &w[done * HALF_BYTES..], &mut y[done..]);
     }
-    axpy_scalar(half, a, w, y)
+    widen_into_scalar::<ACC>(half, a, w, y)
 }
 
 /// Portable `axpy`, chunked like [`dot_scalar`].
 pub fn axpy_scalar(half: Half, a: f32, w: &[u8], y: &mut [f32]) {
-    let mut buf = [0.0f32; SCALAR_CHUNK];
+    widen_into_scalar::<true>(half, a, w, y)
+}
+
+/// Portable [`widen_into`].
+fn widen_into_scalar<const ACC: bool>(half: Half, a: f32, w: &[u8], y: &mut [f32]) {
     for (yc, wc) in y.chunks_mut(SCALAR_CHUNK).zip(w.chunks(SCALAR_CHUNK * HALF_BYTES)) {
-        let b = &mut buf[..yc.len()];
-        widen(half, wc, b);
-        vector::axpy(a, b, yc);
+        if ACC {
+            let mut buf = [0.0f32; SCALAR_CHUNK];
+            let b = &mut buf[..yc.len()];
+            widen(half, wc, b);
+            vector::axpy(a, b, yc);
+        } else {
+            widen(half, wc, yc);
+            yc.iter_mut().for_each(|y| *y *= a);
+        }
     }
 }
 
@@ -143,18 +165,19 @@ unsafe fn dot_avx2(x: &[f32], w: &[u8], bf16: bool) -> f32 {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,f16c")]
-unsafe fn axpy_avx2(a: f32, w: &[u8], y: &mut [f32], bf16: bool) {
+unsafe fn axpy_avx2<const ACC: bool>(a: f32, w: &[u8], y: &mut [f32], bf16: bool) {
     use std::arch::x86_64::*;
     let n = y.len();
     let va = _mm256_set1_ps(a);
     let mut i = 0;
     while i + 8 <= n {
         let p = y.as_mut_ptr().add(i);
-        _mm256_storeu_ps(p, _mm256_fmadd_ps(va, load8(w, i, bf16), _mm256_loadu_ps(p)));
+        let base = if ACC { _mm256_loadu_ps(p) } else { _mm256_setzero_ps() };
+        _mm256_storeu_ps(p, _mm256_fmadd_ps(va, load8(w, i, bf16), base));
         i += 8;
     }
     let half = if bf16 { Half::BF16 } else { Half::F16 };
-    axpy_scalar(half, a, &w[i * HALF_BYTES..], &mut y[i..]);
+    widen_into_scalar::<ACC>(half, a, &w[i * HALF_BYTES..], &mut y[i..]);
 }
 
 /// `y[t, j] = Σ_i x[t, i] · W[j, i]`.
@@ -228,6 +251,9 @@ mod tests {
                 axpy(half, 0.7, row, &mut simd);
                 axpy_scalar(half, 0.7, row, &mut scalar);
                 assert_close(&simd, &scalar, 1e-5);
+                // `scale` overwrites: exactly `0.7 · w` whatever `y` held.
+                scale(half, 0.7, row, &mut simd);
+                assert_eq!(simd, wf[..inp].iter().map(|&v| 0.7 * v).collect::<Vec<_>>());
                 let dy = randn_vec(tokens * out, 3);
                 let mut dx = vec![0.0; tokens * inp];
                 matmul_transposed(&dy, tokens, &w, &mut dx);
