@@ -13,6 +13,11 @@ categories = ["science", "algorithms"]
 name = "trit"
 path = "src/main.rs"
 
+[[example]]
+name = "agreement"
+# Run its unit tests with the rest of `cargo test`.
+test = true
+
 [lib]
 name = "trit"
 path = "src/lib.rs"

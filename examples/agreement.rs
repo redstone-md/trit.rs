@@ -117,6 +117,7 @@ fn force(model_path: &Path, seq_path: &Path, out: &Path) -> Result<()> {
         bail!(Config, "{} needs a prompt and an output", seq_path.display());
     }
     let (model, _) = load(model_path)?;
+    check_vocab(&prompt, &output, model.config().vocab_size)?;
     let mut cache = model.new_cache(1, prompt.len() + output.len(), KvCache::default_dtype())?;
     let t0 = Instant::now();
     // The logits after `inputs[i]` predict `output[i]`.
@@ -153,6 +154,15 @@ fn force(model_path: &Path, seq_path: &Path, out: &Path) -> Result<()> {
         "target_rank": column(&|r| json!(r.target_rank)),
     });
     write_json(out, &value)
+}
+
+/// Reject a recorded sequence whose ids the model cannot embed or score, e.g.
+/// one from a target with a larger vocabulary or another tokenizer family.
+fn check_vocab(prompt: &[u32], output: &[u32], vocab: usize) -> Result<()> {
+    if let Some(&id) = prompt.iter().chain(output).find(|&&id| id as usize >= vocab) {
+        bail!(Config, "token id {id} is out of range for the draft's vocabulary of {vocab}: the tokenizers differ");
+    }
+    Ok(())
 }
 
 /// What a model predicts at one position, relative to the recorded token.
@@ -206,4 +216,17 @@ fn compare_tokenizers(a: &Path, b: &Path, texts: &[&str]) -> Result<()> {
     }
     println!("{identical}/{} texts encode identically", texts.len());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_vocab_rejects_ids_beyond_the_draft_vocabulary() {
+        assert!(check_vocab(&[0, 151_668], &[42], 151_669).is_ok());
+        let err = check_vocab(&[1, 2], &[248_045], 151_669).unwrap_err().to_string();
+        assert!(err.contains("248045"), "{err}");
+        assert!(check_vocab(&[151_669], &[0], 151_669).is_err());
+    }
 }
