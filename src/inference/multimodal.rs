@@ -273,7 +273,12 @@ impl Generator<'_> {
             };
             hidden = Some(self.model.forward_embedded(x, &Positions::Grid(&positions[at..at + chunk.len()]), Some(&mut self.cache)));
         }
-        self.cache.set_next_position(next);
+        // A mark right after each image (not only after the whole feed), so
+        // cutting the cache anywhere past an image keeps its position offset.
+        for s in &local {
+            let after = positions.get(s.end()).map_or(next, |p| p[0] as usize);
+            self.cache.set_position(base + s.end(), after);
+        }
         let hidden = hidden.expect("at least one chunk");
         let logits = self.model.logits(&hidden.narrow(1, hidden.size(1) - 1, 1)).to_vec();
         self.history.extend_from_slice(tokens);
@@ -425,6 +430,38 @@ mod tests {
             assert_eq!(g.generate(&pb.ids[n..], &cfg, |_| true).unwrap().tokens, fresh(&pb));
             // A text prompt with the same pad tokens cannot reuse the image either.
             assert_eq!(g.resume_from(&pb.ids), pb.images[0].start);
+        }
+
+        #[test]
+        fn reusing_a_prefix_past_an_image_keeps_its_positions() {
+            // Pure attention: the cache is cut exactly where the prompts diverge,
+            // after the image but before the end of the feed that held it.
+            crate::rng::manual_seed(24);
+            let model = Transformer::new(tiny_vision_config(false)).unwrap();
+            let vocab = model.config().vocab_size;
+            let img = image(&model, 30, 20, 5);
+            let pa = prompt(&model, "img ", &img, " what is it?");
+            let mut g = Generator::with_cache(&model, 64, DType::F32).unwrap();
+            g.resume_with_images(&pa.ids, &pa.images);
+            let first = g.feed(&pa.ids).unwrap();
+            let check = |g: &mut Generator, p: &MultimodalPrompt, what: &str| {
+                let n = g.resume_with_images(&p.ids, &p.images);
+                assert!(n >= p.images[0].end() && n < p.ids.len(), "{what}: kept {n}");
+                let full = reference(&model, p);
+                for (at, &t) in p.ids.iter().enumerate().skip(n) {
+                    let logits = g.feed(&[t]).unwrap();
+                    assert!(crate::stats::all_close(&logits, &full[at * vocab..(at + 1) * vocab], 1e-4, 1e-4), "{what}, position {at}");
+                }
+            };
+            // Another question about the same image.
+            check(&mut g, &prompt(&model, "img ", &img, " what colour?"), "new question");
+            // The same prompt resent: all but its last token reused.
+            let mut g = Generator::with_cache(&model, 64, DType::F32).unwrap();
+            g.resume_with_images(&pa.ids, &pa.images);
+            g.feed(&pa.ids).unwrap();
+            check(&mut g, &pa, "resend");
+            let n = g.resume_with_images(&pa.ids, &pa.images);
+            assert!(crate::stats::all_close(&g.feed(&pa.ids[n..]).unwrap(), &first, 1e-4, 1e-4));
         }
 
         #[test]
