@@ -184,7 +184,7 @@ trit chat -m bonsai-8b.trit --no-think
 
 ```bash
 trit convert path/to/Ternary-Bonsai-2.5-27B-mlx-2bit bonsai-25-27b.trit
-trit serve -m bonsai-25-27b.trit --no-think --repeat-penalty 1.0
+trit serve -m bonsai-25-27b.trit --no-think
 ```
 
 | Модель | `.trit` | x86, 4 потока (замер) | Raspberry Pi 5 (оценка) |
@@ -444,7 +444,7 @@ trit convert path/to/Ternary-Bonsai-2-2B-mlx-2bit bonsai-2-2b.trit
 ```
 
 ```bash
-trit serve -m bonsai-25-27b.trit --draft bonsai-2-2b.trit --lookup --no-think --repeat-penalty 1.0 --host 0.0.0.0 --ctx 8192
+trit serve -m bonsai-25-27b.trit --draft bonsai-2-2b.trit --lookup --no-think --host 0.0.0.0 --ctx 8192
 ```
 
 ```bash
@@ -527,7 +527,7 @@ opencode, агентный режим Continue, Cline (нативные и XML-�
 Agents SDK, LangChain, SDK `openai` для Python/JS и curl.
 
 ```bash
-trit serve -m bonsai-8b.trit --host 0.0.0.0 --port 8080 --ctx 8192 --no-think --repeat-penalty 1.0
+trit serve -m bonsai-8b.trit --host 0.0.0.0 --port 8080 --ctx 8192 --no-think
 ```
 
 | Эндпоинт | Что делает |
@@ -543,9 +543,9 @@ trit serve -m bonsai-8b.trit --host 0.0.0.0 --port 8080 --ctx 8192 --no-think --
 `tool_choice` с неизвестной функцией или некорректной JSON-схемы). Запросы обслуживаются
 по одному; весь запрос должен прийти за 60 с, а генерация без стриминга прерывается, если
 клиент отключился. Чат без `max_tokens` генерирует до конца ответа (в пределах контекста).
-Штраф за повтор задаёт только флаг сервера `--repeat-penalty` (по умолчанию 1.1, как в чате);
-для кода нужен `--repeat-penalty 1.0`: штраф портит отступы и снижает долю принятых догадок
-`--lookup`/`--draft` (см. [«Raspberry Pi»](#raspberry-pi-локальный-coding-ассистент)).
+Штраф за повтор задаёт только флаг сервера `--repeat-penalty` (по умолчанию 1.0 — выключен,
+как в llama.cpp): штраф портит отступы в коде и снижает долю принятых догадок `--lookup`/`--draft`
+(см. [«Raspberry Pi»](#raspberry-pi-локальный-coding-ассистент)).
 
 * **Шаблон чата** — `--template auto|plain|chatml`: `auto` выбирает ChatML, если в токенизаторе
   есть `<|im_start|>`/`<|im_end|>` (Qwen), иначе префиксы `--user-prefix`/`--assistant-prefix`.
@@ -619,6 +619,11 @@ trit serve -m bonsai-25-27b.trit --no-think --cache-dir ~/.cache/trit --cache-wa
 * **Прогрев** — `--cache-warm agent.json`: тело запроса `/v1/chat/completions` (системный
   промпт и `tools` агента) считается при старте, и первый запрос агента начинается с кэша.
   С `--cache-dir` прогрев после перезапуска — это чтение файла.
+* **Спекуляция** — с `--draft` контекст черновой модели откладывается и пишется на диск
+  вместе с контекстом основной. Кэш головы `--mtp` не сохраняется: после восстановления
+  контекста из памяти или с диска у неё нет пар для восстановленной части (модель её не
+  пересчитывает), и до конца диалога она угадывает по новым токенам — на результат это не
+  влияет, только на долю принятых догадок.
 
 В логе сервера на каждый запрос видно, сколько токенов взято из кэша и откуда (`Live` —
 текущий контекст, `Memory`, `Disk`), за сколько секунд восстановлен контекст и сколько занимают
@@ -841,10 +846,10 @@ print(llm.bind_tools([get_weather]).invoke("Weather in Paris?").tool_calls)
 пустой блок `<think>`: написать `top_k_frequent` с подсказками типов, doctest и проверкой входа
 и переименовать переменную в функции на 40 строк. 4B и 9B пишут верную функцию (обе ошибаются
 в одном doctest при равных частотах) и переименовывают без ошибок; 2B теряет `records = []` и
-портит одну строку. **Штраф за повтор портит код**: со значением по умолчанию 1.1 4B ломает
+портит одну строку. **Штраф за повтор портит код**: со значением 1.1 (прежнее по умолчанию) 4B ломает
 отступы в переименовании (табы вместо пробелов), 2B и 9B начинают рассуждать в комментариях, а
-принятие догадок черновой 2B падает с 85–99% до 63–65%. Клиенты OpenAI его не присылают, поэтому
-для кода запускайте сервер с `--repeat-penalty 1.0`.
+принятие догадок черновой 2B падает с 85–99% до 63–65%. Поэтому по умолчанию штраф теперь
+выключен (1.0); для прозы его можно включить флагом `--repeat-penalty 1.1`.
 
 ### Скорость на Pi (оценка)
 
@@ -916,13 +921,13 @@ trit convert bonsai2-4b-mlx bonsai-2-4b.trit --no-vision
 Сервер:
 
 ```bash
-trit serve -m bonsai-2-4b.trit --lookup --no-think --repeat-penalty 1.0 --ctx 16384 --host 0.0.0.0 --port 8080
+trit serve -m bonsai-2-4b.trit --lookup --no-think --ctx 16384 --host 0.0.0.0 --port 8080
 ```
 
 9B с черновой 2B (`prism-ml/Ternary-Bonsai-2-9B-mlx-2bit`, `prism-ml/Ternary-Bonsai-2-2B-mlx-2bit`):
 
 ```bash
-trit serve -m bonsai-2-9b.trit --draft bonsai-2-2b.trit --lookup --no-think --repeat-penalty 1.0 --ctx 16384 --host 0.0.0.0 --port 8080
+trit serve -m bonsai-2-9b.trit --draft bonsai-2-2b.trit --lookup --no-think --ctx 16384 --host 0.0.0.0 --port 8080
 ```
 
 opencode (`opencode.json`; лимит контекста — тот же, что `--ctx`, `timeout: false` — первый

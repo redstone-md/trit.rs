@@ -36,7 +36,7 @@ impl Default for SamplingConfig {
 impl SamplingConfig {
     /// Default sampling settings.
     pub const DEFAULT: Self =
-        Self { temperature: 0.8, top_k: 40, top_p: 0.95, min_p: 0.05, repetition_penalty: 1.1, repetition_window: 64, seed: None };
+        Self { temperature: 0.8, top_k: 40, top_p: 0.95, min_p: 0.05, repetition_penalty: 1.0, repetition_window: 64, seed: None };
 
     /// Plain temperature-1 sampling from the full distribution (every filter off).
     pub const UNFILTERED: Self = Self { temperature: 1.0, top_k: 0, top_p: 1.0, min_p: 0.0, repetition_penalty: 1.0, ..Self::DEFAULT };
