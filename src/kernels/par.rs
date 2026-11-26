@@ -59,19 +59,30 @@ pub fn for_each_output<S>(
     init: impl Fn() -> S + Sync + Send,
     f: impl Fn(&mut S, usize, &mut [f32]) + Sync + Send,
 ) {
+    for_each_output_run(rows, cols, tokens, y, init, |state, first, block| {
+        for (i, col) in block.chunks_mut(tokens).enumerate() {
+            f(state, first + i, col);
+        }
+    })
+}
+
+/// [`for_each_output`] with `f(state, first, outputs)` called once per task
+/// for its whole run of rows `first..`: `outputs` holds one `tokens`-long
+/// column per row, for kernels that order their loops over several rows.
+pub fn for_each_output_run<S>(
+    rows: usize,
+    cols: usize,
+    tokens: usize,
+    y: &mut [f32],
+    init: impl Fn() -> S + Sync + Send,
+    f: impl Fn(&mut S, usize, &mut [f32]) + Sync + Send,
+) {
     assert_eq!(y.len(), tokens * rows, "output buffer has wrong size");
     if rows == 0 || tokens == 0 {
         return;
     }
     let per_task = rows_per_task(cols, tokens);
-    let run = |yt: &mut [f32]| {
-        pool::for_each_chunk(yt, per_task * tokens, |k, block| {
-            let mut state = init();
-            for (i, col) in block.chunks_mut(tokens).enumerate() {
-                f(&mut state, k * per_task + i, col);
-            }
-        })
-    };
+    let run = |yt: &mut [f32]| pool::for_each_chunk(yt, per_task * tokens, |k, block| f(&mut init(), k * per_task, block));
     if tokens == 1 {
         run(y);
     } else {

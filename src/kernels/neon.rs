@@ -19,7 +19,7 @@
 use std::arch::aarch64::*;
 use std::arch::asm;
 
-use super::planar2::ScaledToken;
+use super::planar2::{Partial, ScaledToken};
 use crate::quant::{PLANAR_BLOCK, PLANAR_BLOCK_BYTES};
 
 /// `acc += Σ a[4i..4i+4] · b[4i..4i+4]` per `i32` lane (`sdot`).
@@ -142,14 +142,15 @@ macro_rules! planar2_tiles {
                 out
             }
 
-            /// `Σ_b s_w(b) · (s_x(t, b) · Σ_{i ∈ b} code · x − o(t, b))` for every
-            /// token. Pairwise adds gather the sums of four blocks into one vector,
-            /// so a group costs one convert and one multiply-add per token.
+            /// Add `Σ_b s_w(b) · (s_x(t, b) · Σ_{i ∈ b} code · x − o(t, b))` to the
+            /// first four lanes of the partial sum of every token. Pairwise adds
+            /// gather the sums of four blocks into one vector, so a group costs
+            /// one convert and one multiply-add per token.
             #[target_feature(enable = $features)]
-            pub unsafe fn scaled<const T: usize>(row: &[u8], w_scales: &[f32], x: &[ScaledToken; T]) -> [f32; T] {
+            pub unsafe fn scaled<const T: usize>(row: &[u8], w_scales: &[f32], x: &[ScaledToken; T], partials: &mut [Partial; T]) {
                 let blocks = row.len() / PLANAR_BLOCK_BYTES;
                 let mut ptrs = x.map(|t| t.x.as_ptr());
-                let mut total = [vdupq_n_f32(0.0); T];
+                let mut total: [float32x4_t; T] = std::array::from_fn(|t| vld1q_f32(partials[t].as_ptr()));
                 // Lanes of `Σ code · x` of block `first + $i` for every token
                 // (zero past `first + $n`).
                 macro_rules! block {
@@ -187,11 +188,9 @@ macro_rules! planar2_tiles {
                 if full < blocks {
                     group!(full, blocks - full);
                 }
-                let mut out = [0.0; T];
-                for (o, y) in out.iter_mut().zip(&total) {
-                    *o = vaddvq_f32(*y);
+                for (p, y) in partials.iter_mut().zip(total) {
+                    vst1q_f32(p.as_mut_ptr(), y);
                 }
-                out
             }
         }
     };
@@ -257,16 +256,22 @@ pub unsafe fn half_dot(x: &[f32], w: &[u8], bf16: bool) -> (f32, usize) {
     (vaddvq_f32(vaddq_f32(vaddq_f32(acc[0], acc[1]), vaddq_f32(acc[2], acc[3]))), n)
 }
 
-/// `y[i] += a · w[i]` over whole groups of eight; returns the elements consumed.
+/// `y[i] += a · w[i]` (`ACC`) or `y[i] = a · w[i]` over whole groups of
+/// eight; returns the elements consumed.
 #[target_feature(enable = "neon")]
-pub unsafe fn half_axpy(a: f32, w: &[u8], y: &mut [f32], bf16: bool) -> usize {
+pub unsafe fn half_axpy<const ACC: bool>(a: f32, w: &[u8], y: &mut [f32], bf16: bool) -> usize {
     let n = y.len() / 8 * 8;
     let va = vdupq_n_f32(a);
     for i in (0..n).step_by(8) {
         let h = load8(w.as_ptr(), i, bf16);
         let p = y.as_mut_ptr().add(i);
-        vst1q_f32(p, vfmaq_f32(vld1q_f32(p), va, h[0]));
-        vst1q_f32(p.add(4), vfmaq_f32(vld1q_f32(p.add(4)), va, h[1]));
+        if ACC {
+            vst1q_f32(p, vfmaq_f32(vld1q_f32(p), va, h[0]));
+            vst1q_f32(p.add(4), vfmaq_f32(vld1q_f32(p.add(4)), va, h[1]));
+        } else {
+            vst1q_f32(p, vmulq_f32(va, h[0]));
+            vst1q_f32(p.add(4), vmulq_f32(va, h[1]));
+        }
     }
     n
 }
