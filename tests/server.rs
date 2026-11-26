@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 
 use trit::dtype::DType;
 use trit::inference::server::{Server, ServerConfig};
-use trit::inference::{ChatTemplate, Generator, Thinking};
+use trit::inference::{ChatTemplate, Generator, SpeculationConfig, Speculator, Thinking};
 use trit::prelude::*;
 
 const ALPHABET: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ .,:!?\n";
@@ -23,15 +23,25 @@ fn tokenizer() -> CharTokenizer {
     CharTokenizer::from_text(ALPHABET)
 }
 
-/// Start a server for a tiny random model on an ephemeral port in a background thread.
-fn serve(alphabet: String, template: ChatTemplate, context: usize) -> SocketAddr {
+/// Start a server for a tiny random model on an ephemeral port in a background
+/// thread; with `speculate`, decoding guesses with prompt lookup and another
+/// random model.
+fn serve(alphabet: String, template: ChatTemplate, context: usize, speculate: bool) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     std::thread::spawn(move || {
-        manual_seed(11);
         let tok = CharTokenizer::from_text(&alphabet);
-        let model = Transformer::new(TransformerConfig::new(tok.vocab_size(), 32, 2, 4, 2, context.max(256))).unwrap();
-        let generator = Generator::with_cache(&model, context, DType::F32).unwrap();
+        let random_model = |seed| {
+            manual_seed(seed);
+            Transformer::new(TransformerConfig::new(tok.vocab_size(), 32, 2, 4, 2, context.max(256))).unwrap()
+        };
+        let (model, draft) = (random_model(11), random_model(12));
+        let mut generator = Generator::with_cache(&model, context, DType::F32).unwrap();
+        if speculate {
+            let draft = Generator::with_cache(&draft, context, DType::F32).unwrap();
+            let cfg = SpeculationConfig { lookup: Some(2), ..SpeculationConfig::default() };
+            generator.set_speculator(Some(Speculator::new(cfg, Some(draft)).unwrap())).unwrap();
+        }
         let config = ServerConfig { api_key: Some(KEY.into()), max_tokens: 6, ..ServerConfig::new("tiny", template) };
         Server::new(generator, &tok, config).run(&listener).unwrap();
     });
@@ -39,12 +49,16 @@ fn serve(alphabet: String, template: ChatTemplate, context: usize) -> SocketAddr
 }
 
 fn start() -> SocketAddr {
-    serve(ALPHABET.into(), ChatTemplate::Plain { user: "User: ".into(), assistant: "Assistant:".into() }, CONTEXT)
+    serve(ALPHABET.into(), ChatTemplate::Plain { user: "User: ".into(), assistant: "Assistant:".into() }, CONTEXT, false)
 }
 
 /// A ChatML server whose tokenizer can spell JSON and tool calls.
+fn start_tools_with(speculate: bool) -> SocketAddr {
+    serve(format!("{ALPHABET}{JSON_CHARS}"), ChatTemplate::ChatMl { think: Thinking::Unsupported }, TOOLS_CONTEXT, speculate)
+}
+
 fn start_tools() -> SocketAddr {
-    serve(format!("{ALPHABET}{JSON_CHARS}"), ChatTemplate::ChatMl { think: Thinking::Unsupported }, TOOLS_CONTEXT)
+    start_tools_with(false)
 }
 
 struct Reply {
@@ -520,4 +534,52 @@ fn text_models_refuse_images() {
     assert!(r.json()["error"]["message"].as_str().unwrap().contains("no vision tower"), "{}", r.body);
     let text = post(addr, "/v1/chat/completions", &vision_request(json!("hi")));
     assert_eq!(text.status, 200, "{}", text.body);
+}
+
+/// `v` without the (random) `id` fields of tool calls.
+fn without_ids(mut v: Value) -> Value {
+    match &mut v {
+        Value::Object(o) => {
+            o.remove("id");
+            o.values_mut().for_each(|x| *x = without_ids(x.take()));
+        }
+        Value::Array(a) => a.iter_mut().for_each(|x| *x = without_ids(x.take())),
+        _ => {}
+    }
+    v
+}
+
+#[test]
+fn speculative_decoding_gives_the_same_replies() {
+    let (plain, speculative) = (start_tools_with(false), start_tools_with(true));
+    let requests = [
+        chat_request(false),
+        tool_request(json!({ "tool_choice": "required", "temperature": 0 })),
+        tool_request(json!({ "temperature": 0, "max_tokens": 30, "response_format": { "type": "json_object" } })),
+        json!({ "prompt": "abc abc abc abc", "temperature": 0, "max_tokens": 24 }),
+    ];
+    for (i, body) in requests.iter().enumerate() {
+        let path = if body["prompt"].is_string() { "/v1/completions" } else { "/v1/chat/completions" };
+        for stream in [false, true] {
+            let mut body = body.clone();
+            body["stream"] = json!(stream);
+            let (want, got) = (post(plain, path, &body), post(speculative, path, &body));
+            assert_eq!(got.status, 200, "{}", got.body);
+            if stream {
+                // The same pieces of text arrive (ids and timestamps differ).
+                let content = |r: &Reply| -> Vec<Value> {
+                    let events = r.events();
+                    let chunks = events.iter().filter_map(|e| serde_json::from_str::<Value>(e).ok());
+                    chunks.map(|c| without_ids(c["choices"].clone())).collect()
+                };
+                assert_eq!(content(&got), content(&want), "request {i}");
+            } else {
+                let (want, got) = (want.json(), got.json());
+                assert_eq!(without_ids(got["choices"].clone()), without_ids(want["choices"].clone()), "request {i}");
+                assert_eq!(got["usage"], want["usage"], "request {i}");
+                assert_eq!(want["timings"]["draft_n"], 0);
+                assert!(got["timings"]["draft_n"].as_u64().unwrap() > 0, "request {i}: {got}");
+            }
+        }
+    }
 }

@@ -388,13 +388,15 @@ impl Finished {
         })
     }
 
-    /// llama.cpp `timings` object (`prompt_n` counts only the processed, uncached tokens).
+    /// llama.cpp `timings` object (`prompt_n` counts only the processed,
+    /// uncached tokens; `draft_n` the tokens guessed by speculative decoding).
     pub fn timings(&self) -> Value {
         let s = &self.stats;
         json!({
             "cache_n": self.cached_tokens,
             "prompt_n": s.prompt_tokens, "prompt_ms": s.prefill_secs * 1e3, "prompt_per_second": s.prefill_tokens_per_sec(),
             "predicted_n": s.generated_tokens, "predicted_ms": s.decode_secs * 1e3, "predicted_per_second": s.decode_tokens_per_sec(),
+            "draft_n": s.draft_tokens, "draft_n_accepted": s.accepted_tokens,
         })
     }
 }

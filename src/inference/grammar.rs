@@ -41,6 +41,12 @@ pub trait Constraint {
         let _ = bytes;
         None
     }
+
+    /// An independent copy of the current state (speculative decoding checks
+    /// draft tokens on it); `None` if the constraint cannot be copied.
+    fn fork(&self) -> Option<Box<dyn Constraint>> {
+        None
+    }
 }
 
 /// Index of a schema node.
@@ -1003,6 +1009,10 @@ impl Constraint for JsonMachine {
     fn completion_after(&self, bytes: &[u8]) -> Option<Vec<u8>> {
         let mut m = self.clone();
         m.feed(bytes).then(|| JsonMachine::completion(&m)).flatten()
+    }
+
+    fn fork(&self) -> Option<Box<dyn Constraint>> {
+        Some(Box::new(self.clone()))
     }
 }
 

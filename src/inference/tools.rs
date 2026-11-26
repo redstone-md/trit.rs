@@ -392,6 +392,10 @@ impl Constraint for ReplyConstraint {
         let mut c = self.clone();
         bytes.iter().all(|&b| c.feed_byte(b)).then(|| c.completion()).flatten()
     }
+
+    fn fork(&self) -> Option<Box<dyn Constraint>> {
+        Some(Box::new(self.clone()))
+    }
 }
 
 /// A piece of the visible part of a reply.
