@@ -38,9 +38,11 @@ cargo build --release
 
 Бинарник: `target/release/trit`. Тесты: `cargo test`.
 
-SIMD-ядра выбираются во время работы: AVX2+FMA(+F16C) на x86-64, NEON на AArch64
-(Raspberry Pi 4/5, Apple silicon, Graviton), а при наличии ARMv8.2 `sdot` (Cortex-A76 в Pi 5)
-тернарное ядро использует его. `trit bench` печатает выбранный ISA.
+SIMD-ядра выбираются во время работы: AVX2+FMA(+F16C) на x86-64 (тернарное int8-ядро — с AVX-VNNI
+`vpdpbusd`, если он есть: Alder Lake, Sapphire Rapids, Zen 5), NEON на AArch64 (Raspberry Pi 4/5,
+Apple silicon, Graviton), а при наличии ARMv8.2 `sdot` (Cortex-A76 в Pi 5) тернарное ядро использует
+его. `trit bench` печатает выбранный ISA; переменная окружения `TRIT_ISA` (`scalar`, `avx2`,
+`avxvnni`, `neon`, `neondot`) выбирает более простой из доступных — например, чтобы сравнить ядра.
 
 Кросс-сборка для Raspberry Pi (64-битная ОС) с x86-машины:
 

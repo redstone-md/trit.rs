@@ -7,6 +7,14 @@
 //! tokens (speculative verification, prefill chunks) costs little more than
 //! one token in unpacking and weight traffic. A single token is a tile of one.
 //!
+//! Every row reads the activations of all its tokens again, so they must
+//! stay in L1D. A batch too large for it (four tokens of the 17408 columns of
+//! a 27B MLP down projection take 68 KiB) goes through the rows in column
+//! [`chunks`] instead, which needs no change of arithmetic: [`sums`] adds to
+//! its integer outputs, and [`scaled`] carries its vector accumulators across
+//! calls as [`Partial`] sums, reduced once by [`finish`]. A token therefore
+//! gets the same result whatever batch it is in.
+//!
 //! Two forms cover both scaling modes:
 //!
 //! * [`sums`] — `Σ code · x` over the whole row for every token, for one scale
@@ -24,6 +32,8 @@
 //!
 //! [`TernaryLayout::Planar2`]: crate::quant::TernaryLayout::Planar2
 
+use std::ops::Range;
+
 use super::ternary::Isa;
 use crate::quant::{PLANAR_BLOCK, PLANAR_BLOCK_BYTES};
 
@@ -34,6 +44,27 @@ pub const MAX_TILE: usize = 4;
 /// zeros to a multiple of this many blocks, so kernels load whole vectors.
 pub const SCALE_PAD: usize = 8;
 
+/// Blocks (128 columns) per column chunk: the activations of four tokens over
+/// one chunk take 24 KiB, half of a 48 KiB L1D. A multiple of [`SCALE_PAD`]
+/// and of the block groups of every kernel, so that a chunk boundary never
+/// splits a group.
+pub const CHUNK_BLOCKS: usize = 48;
+const _: () = assert!(CHUNK_BLOCKS.is_multiple_of(SCALE_PAD));
+
+/// Column chunks of a row of `blocks` blocks, as block ranges.
+pub fn chunks(blocks: usize) -> impl Iterator<Item = Range<usize>> {
+    (0..blocks).step_by(CHUNK_BLOCKS).map(move |b| b..blocks.min(b + CHUNK_BLOCKS))
+}
+
+/// Vector lanes of a token's running [`scaled`] sum (lanes a kernel does not
+/// use stay zero); start from zeros and reduce with [`finish`].
+pub type Partial = [f32; 8];
+
+/// The sum of a [`Partial`].
+pub fn finish(partial: &Partial) -> f32 {
+    partial.iter().sum()
+}
+
 /// Block-scaled operands of one token of a tile.
 #[derive(Clone, Copy, Debug)]
 pub struct ScaledToken<'a> {
@@ -43,6 +74,14 @@ pub struct ScaledToken<'a> {
     pub scales: &'a [f32],
     /// `scale · Σ x` of every block, padded likewise.
     pub offsets: &'a [f32],
+}
+
+impl<'a> ScaledToken<'a> {
+    /// The operands from block `first` on (a multiple of [`SCALE_PAD`]).
+    pub fn from_block(self, first: usize) -> Self {
+        debug_assert_eq!(first % SCALE_PAD, 0, "chunks start at whole scale vectors");
+        Self { x: &self.x[first * PLANAR_BLOCK..], scales: &self.scales[first..], offsets: &self.offsets[first..] }
+    }
 }
 
 /// Split `tokens` into tiles of at most [`MAX_TILE`] tokens of near-equal
@@ -81,8 +120,16 @@ fn blocks_of(row: &[u8], xs: impl Iterator<Item = usize>) -> usize {
     blocks
 }
 
-/// `out[t] = Σ_i code(row, i) · x[t][i]` for a tile of `x.len()` tokens.
+/// Panic unless this CPU can run `isa`: the kernels below execute its
+/// instructions, and calling them on a CPU without them is undefined.
+#[inline]
+fn check(isa: Isa) {
+    assert!(isa.supported(), "{isa:?} is not supported by this CPU");
+}
+
+/// `out[t] += Σ_i code(row, i) · x[t][i]` for a tile of `x.len()` tokens.
 pub fn sums(isa: Isa, row: &[u8], x: &[&[i8]], out: &mut [i32]) {
+    check(isa);
     assert_eq!(x.len(), out.len(), "one output per token");
     blocks_of(row, x.iter().map(|x| x.len()));
     fn run<const T: usize>(isa: Isa, row: &[u8], x: &[&[i8]], out: &mut [i32]) {
@@ -90,50 +137,52 @@ pub fn sums(isa: Isa, row: &[u8], x: &[&[i8]], out: &mut [i32]) {
         let sums = match isa {
             Isa::Scalar => sums_scalar(row, x),
             #[cfg(target_arch = "x86_64")]
-            // SAFETY: AVX2 was detected by `isa()`; operand lengths were checked.
+            // SAFETY: `check` found AVX2; operand lengths were checked.
             Isa::Avx2 => unsafe { avx2::sums(row, x) },
             #[cfg(target_arch = "x86_64")]
-            // SAFETY: AVX-VNNI was detected by `isa()`; operand lengths were checked.
+            // SAFETY: `check` found AVX-VNNI; operand lengths were checked.
             Isa::AvxVnni => unsafe { vnni::sums(row, x) },
             #[cfg(target_arch = "aarch64")]
             // SAFETY: NEON is baseline; operand lengths were checked.
             Isa::Neon => unsafe { super::neon::mull::sums(row, x) },
             #[cfg(target_arch = "aarch64")]
-            // SAFETY: `dotprod` was detected by `isa()`; operand lengths were checked.
+            // SAFETY: `check` found `dotprod`; operand lengths were checked.
             Isa::NeonDot => unsafe { super::neon::dotprod::sums(row, x) },
         };
-        out.copy_from_slice(&sums);
+        out.iter_mut().zip(sums).for_each(|(o, s)| *o += s);
     }
     with_tile!(x.len(), run(isa, row, x, out))
 }
 
-/// `out[t] = Σ_b w_scales[b] · (s_x(t, b) · Σ_{i ∈ b} code · x[t][i] − o(t, b))`
-/// for a tile of `x.len()` tokens; `w_scales` is padded to [`SCALE_PAD`].
-pub fn scaled(isa: Isa, row: &[u8], w_scales: &[f32], x: &[ScaledToken], out: &mut [f32]) {
-    assert_eq!(x.len(), out.len(), "one output per token");
+/// Add `Σ_b w_scales[b] · (s_x(t, b) · Σ_{i ∈ b} code · x[t][i] − o(t, b))`
+/// to the running sums `acc[t]` of a tile of `x.len()` tokens; `w_scales` is
+/// padded to [`SCALE_PAD`]. A row gives the same partial sums in one call as
+/// in calls over its [`chunks`] with the same `isa`.
+pub fn scaled(isa: Isa, row: &[u8], w_scales: &[f32], x: &[ScaledToken], acc: &mut [Partial]) {
+    check(isa);
+    assert_eq!(x.len(), acc.len(), "one output per token");
     let padded = blocks_of(row, x.iter().map(|t| t.x.len())).next_multiple_of(SCALE_PAD);
     assert!(w_scales.len() >= padded, "weight scales must be padded to {SCALE_PAD} blocks");
     assert!(x.iter().all(|t| t.scales.len() >= padded && t.offsets.len() >= padded), "activation scales must be padded");
-    fn run<const T: usize>(isa: Isa, row: &[u8], w_scales: &[f32], x: &[ScaledToken], out: &mut [f32]) {
-        let x: &[ScaledToken; T] = x.try_into().expect("tile size");
-        let y = match isa {
-            Isa::Scalar => scaled_scalar(row, w_scales, x),
+    fn run<const T: usize>(isa: Isa, row: &[u8], w_scales: &[f32], x: &[ScaledToken], acc: &mut [Partial]) {
+        let (x, acc): (&[ScaledToken; T], &mut [Partial; T]) = (x.try_into().expect("tile size"), acc.try_into().expect("tile size"));
+        match isa {
+            Isa::Scalar => scaled_scalar(row, w_scales, x, acc),
             #[cfg(target_arch = "x86_64")]
-            // SAFETY: AVX2 and FMA were detected by `isa()`; operand lengths were checked.
-            Isa::Avx2 => unsafe { avx2::scaled(row, w_scales, x) },
+            // SAFETY: `check` found AVX2 and FMA; operand lengths were checked.
+            Isa::Avx2 => unsafe { avx2::scaled(row, w_scales, x, acc) },
             #[cfg(target_arch = "x86_64")]
-            // SAFETY: AVX-VNNI was detected by `isa()`; operand lengths were checked.
-            Isa::AvxVnni => unsafe { vnni::scaled(row, w_scales, x) },
+            // SAFETY: `check` found AVX-VNNI; operand lengths were checked.
+            Isa::AvxVnni => unsafe { vnni::scaled(row, w_scales, x, acc) },
             #[cfg(target_arch = "aarch64")]
             // SAFETY: NEON is baseline; operand lengths were checked.
-            Isa::Neon => unsafe { super::neon::mull::scaled(row, w_scales, x) },
+            Isa::Neon => unsafe { super::neon::mull::scaled(row, w_scales, x, acc) },
             #[cfg(target_arch = "aarch64")]
-            // SAFETY: `dotprod` was detected by `isa()`; operand lengths were checked.
-            Isa::NeonDot => unsafe { super::neon::dotprod::scaled(row, w_scales, x) },
-        };
-        out.copy_from_slice(&y);
+            // SAFETY: `check` found `dotprod`; operand lengths were checked.
+            Isa::NeonDot => unsafe { super::neon::dotprod::scaled(row, w_scales, x, acc) },
+        }
     }
-    with_tile!(x.len(), run(isa, row, w_scales, x, out))
+    with_tile!(x.len(), run(isa, row, w_scales, x, acc))
 }
 
 /// `Σ code · x` of one block (`bytes`: 32 packed bytes) for every token.
@@ -165,15 +214,13 @@ fn sums_scalar<const T: usize>(row: &[u8], x: &[&[i8]; T]) -> [i32; T] {
     acc
 }
 
-fn scaled_scalar<const T: usize>(row: &[u8], w_scales: &[f32], x: &[ScaledToken; T]) -> [f32; T] {
-    let mut total = [0.0f32; T];
+fn scaled_scalar<const T: usize>(row: &[u8], w_scales: &[f32], x: &[ScaledToken; T], acc: &mut [Partial; T]) {
     for (blk, bytes) in row.chunks_exact(PLANAR_BLOCK_BYTES).enumerate() {
         let sums = block_scalar::<T>(bytes, block_of(|t| x[t].x, blk));
-        for ((y, s), x) in total.iter_mut().zip(sums).zip(x) {
-            *y += w_scales[blk] * x.scales[blk] * s as f32 - w_scales[blk] * x.offsets[blk];
+        for ((y, s), x) in acc.iter_mut().zip(sums).zip(x) {
+            y[0] += w_scales[blk] * x.scales[blk] * s as f32 - w_scales[blk] * x.offsets[blk];
         }
     }
-    total
 }
 
 /// AVX2 tiles: `vpmaddubsw` multiplies the unsigned codes with the signed
@@ -225,15 +272,6 @@ macro_rules! avx2_tiles {
                 _mm_cvtsi128_si32(_mm_add_epi32(s, _mm_shuffle_epi32::<0b10_11_00_01>(s)))
             }
 
-            /// Horizontal sum of eight `f32` lanes.
-            #[inline]
-            #[target_feature(enable = $features)]
-            unsafe fn hsum_ps(v: __m256) -> f32 {
-                let s = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps::<1>(v));
-                let s = _mm_add_ps(s, _mm_movehl_ps(s, s));
-                _mm_cvtss_f32(_mm_add_ss(s, _mm_shuffle_ps::<1>(s, s)))
-            }
-
             #[target_feature(enable = $features)]
             pub(super) unsafe fn sums<const T: usize>(row: &[u8], x: &[&[i8]; T]) -> [i32; T] {
                 let ptrs = x.map(|x| x.as_ptr());
@@ -252,10 +290,10 @@ macro_rules! avx2_tiles {
             }
 
             #[target_feature(enable = $features)]
-            pub(super) unsafe fn scaled<const T: usize>(row: &[u8], w_scales: &[f32], x: &[ScaledToken; T]) -> [f32; T] {
+            pub(super) unsafe fn scaled<const T: usize>(row: &[u8], w_scales: &[f32], x: &[ScaledToken; T], partials: &mut [Partial; T]) {
                 let blocks = row.len() / PLANAR_BLOCK_BYTES;
                 let ptrs = x.map(|t| t.x.as_ptr());
-                let mut total = [_mm256_setzero_ps(); T];
+                let mut total: [__m256; T] = std::array::from_fn(|t| _mm256_loadu_ps(partials[t].as_ptr()));
                 // `s_w · s_x` of every block of the group, for broadcasting.
                 let mut combined = [[0.0f32; GROUP]; T];
                 for first in (0..blocks).step_by(GROUP) {
@@ -271,11 +309,9 @@ macro_rules! avx2_tiles {
                         }
                     }
                 }
-                let mut out = [0.0; T];
-                for (o, y) in out.iter_mut().zip(total) {
-                    *o = hsum_ps(y);
+                for (p, y) in partials.iter_mut().zip(total) {
+                    _mm256_storeu_ps(p.as_mut_ptr(), y);
                 }
-                out
             }
         }
     };
@@ -395,14 +431,21 @@ mod tests {
         2.0f32.powi(rng.gen_range(-1..=1))
     }
 
+    /// Weight scales of `blocks` blocks, zero padded.
+    fn weight_scales(rng: &mut StdRng, blocks: usize, scale: impl Fn(&mut StdRng) -> f32) -> Vec<f32> {
+        let mut w_scales = vec![0.0; blocks.next_multiple_of(SCALE_PAD)];
+        w_scales[..blocks].iter_mut().for_each(|s| *s = scale(rng));
+        w_scales
+    }
+
     impl Scaled {
-        fn random(rng: &mut StdRng, blocks: usize) -> Self {
+        fn random(rng: &mut StdRng, blocks: usize, scale: impl Fn(&mut StdRng) -> f32) -> Self {
             let x = random_levels(rng, blocks * PLANAR_BLOCK);
             let padded = blocks.next_multiple_of(SCALE_PAD);
             let mut scales = vec![0.0; padded];
             let mut offsets = vec![0.0; padded];
             for b in 0..blocks {
-                scales[b] = power_of_two(rng);
+                scales[b] = scale(rng);
                 offsets[b] = scales[b] * x[b * PLANAR_BLOCK..(b + 1) * PLANAR_BLOCK].iter().map(|&v| v as f32).sum::<f32>();
             }
             Self { x, scales, offsets }
@@ -419,13 +462,13 @@ mod tests {
         for isa in isas() {
             for blocks in [1, 4, 7, 8, 9, 16, 21] {
                 let row = random_row(&mut rng, blocks);
-                let mut w_scales = vec![0.0; blocks.next_multiple_of(SCALE_PAD)];
-                w_scales[..blocks].iter_mut().for_each(|s| *s = power_of_two(&mut rng));
+                let w_scales = weight_scales(&mut rng, blocks, power_of_two);
                 for tokens in 1..=MAX_TILE {
-                    let ops: Vec<Scaled> = (0..tokens).map(|_| Scaled::random(&mut rng, blocks)).collect();
+                    let ops: Vec<Scaled> = (0..tokens).map(|_| Scaled::random(&mut rng, blocks, power_of_two)).collect();
                     let x: Vec<ScaledToken> = ops.iter().map(Scaled::token).collect();
-                    let mut got = vec![0.0; tokens];
-                    scaled(isa, &row, &w_scales, &x, &mut got);
+                    let mut partials = vec![[0.0; 8]; tokens];
+                    scaled(isa, &row, &w_scales, &x, &mut partials);
+                    let got: Vec<f32> = partials.iter().map(finish).collect();
                     let want: Vec<f32> = ops
                         .iter()
                         .map(|o| {
@@ -438,6 +481,31 @@ mod tests {
                         })
                         .collect();
                     assert_eq!(got, want, "{isa:?}, {blocks} blocks, {tokens} tokens");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn chunked_rows_give_the_same_partial_sums() {
+        let mut rng = StdRng::seed_from_u64(9);
+        let scale = |rng: &mut StdRng| rng.gen_range(0.01..2.0f32);
+        for isa in isas() {
+            for blocks in [CHUNK_BLOCKS + 1, 2 * CHUNK_BLOCKS, 136] {
+                let row = random_row(&mut rng, blocks);
+                let w_scales = weight_scales(&mut rng, blocks, scale);
+                for tokens in 1..=MAX_TILE {
+                    let ops: Vec<Scaled> = (0..tokens).map(|_| Scaled::random(&mut rng, blocks, scale)).collect();
+                    let x: Vec<ScaledToken> = ops.iter().map(Scaled::token).collect();
+                    let mut whole = vec![[0.0; 8]; tokens];
+                    scaled(isa, &row, &w_scales, &x, &mut whole);
+                    let mut chunked = vec![[0.0; 8]; tokens];
+                    for c in chunks(blocks) {
+                        let x: Vec<ScaledToken> = x.iter().map(|t| t.from_block(c.start)).collect();
+                        let bytes = &row[c.start * PLANAR_BLOCK_BYTES..c.end * PLANAR_BLOCK_BYTES];
+                        scaled(isa, bytes, &w_scales[c.start..], &x, &mut chunked);
+                    }
+                    assert_eq!(whole, chunked, "{isa:?}, {blocks} blocks, {tokens} tokens");
                 }
             }
         }
