@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 
 use super::TensorSource;
 use crate::dtype::DType;
-use crate::models::names::{EMBED_TOKENS, LM_HEAD};
+use crate::models::names::{EMBED_TOKENS, LM_HEAD, MTP};
 use crate::models::vision_names::{POS_EMBED, VISUAL};
 use crate::models::{Transformer, TransformerConfig};
 use crate::nn::names::WEIGHT;
@@ -209,9 +209,10 @@ pub struct ExportOptions {
     pub dense_dtype: DType,
     /// Bit layout of ternary tensors.
     pub ternary_layout: TernaryLayout,
-    /// Storage of the token embedding table and the output head when they are
-    /// dense: `None` keeps them like other dense tensors, `Some(DType::Q8)`
-    /// stores 8-bit codes (half the memory traffic of `f16`).
+    /// Storage of the token embedding table, the output head and the
+    /// matrices of a multi-token prediction head when they are dense: `None`
+    /// keeps them like other dense tensors, `Some(DType::Q8)` stores 8-bit
+    /// codes (half the memory traffic of `f16`).
     pub head_dtype: Option<DType>,
     /// Storage of the vision tower's weight matrices: `None` keeps them like
     /// other dense tensors, `Some(DType::Q8)` stores 8-bit codes (half the
@@ -273,10 +274,11 @@ impl Payload {
     }
 
     /// A dense 2-D matrix given by `row(r, out)` as 8-bit codes when it is an
-    /// embedding table or output head and `head_dtype` asks for that, or a
-    /// weight matrix of the vision tower and `vision_dtype` does; else `None`.
+    /// embedding table, output head or matrix of a prediction head and
+    /// `head_dtype` asks for that, or a weight matrix of the vision tower and
+    /// `vision_dtype` does; else `None`.
     fn head(name: &str, rows: usize, cols: usize, opts: &ExportOptions, row: impl Fn(usize, &mut [f32]) + Sync) -> Option<Vec<Self>> {
-        let is_head = [EMBED_TOKENS, LM_HEAD].iter().any(|h| name == join_path(h, WEIGHT));
+        let is_head = [EMBED_TOKENS, LM_HEAD].iter().any(|h| name == join_path(h, WEIGHT)) || name.starts_with(&format!("{MTP}."));
         let is_vision = name.starts_with(&format!("{VISUAL}.")) && name.ends_with(&format!(".{WEIGHT}")) && !name.contains(POS_EMBED);
         let q8 = (is_head && opts.head_dtype == Some(DType::Q8)) || (is_vision && opts.vision_dtype == Some(DType::Q8));
         q8.then(|| Self::q8(name.to_string(), &Q8Matrix::quantize_rows(rows, cols, row)))
