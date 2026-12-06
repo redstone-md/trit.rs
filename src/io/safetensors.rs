@@ -129,10 +129,53 @@ impl SafeTensors {
         Ok(self.file.storage(self.range(self.entry(name)?)))
     }
 
-    /// Decode a floating-point tensor to `f32`.
+    /// Decode a floating-point tensor to `f32`. FP8 (`F8_E4M3`) weights are
+    /// dequantised with their blockwise `{name}_scale_inv` companion: the
+    /// scale grid is f32 `[ceil(rows/128), ceil(cols/128)]` and each element
+    /// multiplies the fp8 codes of its block — the block dimensions are
+    /// derived from the shape ratio, which cannot disagree with the data.
     pub fn tensor(&self, name: &str) -> Result<Tensor> {
-        let e = self.entry(name)?;
-        Tensor::try_from_vec(e.dtype.decode_f32(&self.file.bytes()[self.range(e)])?, e.shape.clone())
+        if let Some(e) = self.entries.get(name) {
+            return Tensor::try_from_vec(e.dtype.decode_f32(&self.file.bytes()[self.range(e)])?, e.shape.clone());
+        }
+        if let Some(re) = self.raw.get(name) {
+            if re.dtype == "F8_E4M3" {
+                return self.fp8_tensor(name, re);
+            }
+        }
+        Err(TritError::MissingTensor(name.to_string()))
+    }
+
+    /// `F8_E4M3` tensor scaled by its blockwise inverse-scale companion.
+    fn fp8_tensor(&self, name: &str, re: &RawEntry) -> Result<Tensor> {
+        let [rows, cols] = re.shape.as_slice() else {
+            return Err(self.file.error(&format!("fp8 tensor '{name}' is not a matrix")));
+        };
+        let (rows, cols) = (*rows, *cols);
+        let scale_name = format!("{name}_scale_inv");
+        let se = self.entries.get(&scale_name).ok_or_else(|| self.file.error(&format!("fp8 tensor '{name}' has no '{scale_name}'")))?;
+        let scales = se.dtype.decode_f32(&self.file.bytes()[self.range(se)])?;
+        let [sr, sc] = se.shape.as_slice() else {
+            return Err(self.file.error(&format!("fp8 scale '{scale_name}' is not a matrix")));
+        };
+        let (sr, sc) = (*sr, *sc);
+        if rows % sr != 0 || cols % sc != 0 || sr == 0 || sc == 0 {
+            return Err(self.file.error(&format!("fp8 scale '{scale_name}' grid {sr}x{sc} does not divide {rows}x{cols}")));
+        }
+        let (br, bc) = (rows / sr, cols / sc);
+        let codes = &self.file.bytes()[self.data_start + re.start..self.data_start + re.end];
+        if codes.len() != rows * cols {
+            return Err(self.file.error(&format!("fp8 tensor '{name}': {} bytes for {rows}x{cols}", codes.len())));
+        }
+        let mut out = vec![0.0f32; rows * cols];
+        for r in 0..rows {
+            let srow = (r / br) * sc;
+            let wrow = r * cols;
+            for c in 0..cols {
+                out[wrow + c] = decode_e4m3(codes[wrow + c]) * scales[srow + c / bc];
+            }
+        }
+        Tensor::try_from_vec(out, re.shape.clone())
     }
 
     /// A 2-D `f16`/`bf16` tensor as a zero-copy [`HalfMatrix`] (`None` for other types).
@@ -163,6 +206,26 @@ pub struct RawTensor {
 impl RawTensor {
     pub fn from_tensor(name: impl Into<String>, t: &Tensor, dtype: DType) -> Result<Self> {
         Ok(Self { name: name.into(), dtype, shape: t.dims().to_vec(), bytes: dtype.encode_f32(&t.data())? })
+    }
+}
+
+/// Decode one `e4m3fn` byte (OCP FP8: sign, 4 exponent bits bias 7, 3 mantissa
+/// bits; no infinity — `exp 15, mantissa 7` is NaN, maximum magnitude 448).
+pub fn decode_e4m3(byte: u8) -> f32 {
+    let sign = byte >> 7;
+    let exp = (byte >> 3) & 0xF;
+    let man = byte & 0x7;
+    let v = if exp == 0 {
+        // Subnormals: mantissa/8 · 2^-6, no implicit leading one.
+        man as f32 * 0.001953125
+    } else {
+        (1.0 + man as f32 / 8.0) * 2f32.powi(exp as i32 - 7)
+    };
+    let v = if exp == 15 && man == 7 { f32::NAN } else { v };
+    if sign == 1 {
+        -v
+    } else {
+        v
     }
 }
 
@@ -211,5 +274,25 @@ mod tests {
         assert_eq!(st.dtype("b"), Some(DType::F16));
         assert_eq!(st.metadata()["k"], "v");
         assert!(st.tensor("c").is_err());
+    }
+}
+
+#[cfg(test)]
+mod fp8_tests {
+    use super::decode_e4m3;
+
+    #[test]
+    fn e4m3_reference_values() {
+        assert_eq!(decode_e4m3(0x00), 0.0);
+        assert_eq!(decode_e4m3(0x80), -0.0f32.copysign(-1.0) * 0.0);
+        assert_eq!(decode_e4m3(0x38), 1.0, "exp 7 (bias) man 0");
+        assert_eq!(decode_e4m3(0x7E), 448.0, "maximum magnitude");
+        assert_eq!(decode_e4m3(0xFE), -448.0);
+        assert!(decode_e4m3(0x7F).is_nan(), "s=0 e=15 m=7 is NaN");
+        assert!(decode_e4m3(0xFF).is_nan());
+        assert_eq!(decode_e4m3(0x01), 2f32.powi(-9), "smallest subnormal");
+        assert_eq!(decode_e4m3(0x07), 7.0 * 2f32.powi(-9), "largest subnormal");
+        assert_eq!(decode_e4m3(0x08), 2f32.powi(-6), "smallest normal");
+        assert_eq!(decode_e4m3(0xB8), -1.0);
     }
 }
