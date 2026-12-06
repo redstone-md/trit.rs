@@ -81,6 +81,13 @@ pub struct MoeConfig {
     /// Multiply the (normalised) routing weights by this (DeepSeek/GLM 2.5).
     #[serde(default = "default_one", skip_serializing_if = "is_one")]
     pub routed_scaling_factor: f32,
+    /// Expert groups of group-limited routing (DeepSeek-V3/GLM-5 `n_group`;
+    /// 0 or 1: no group restriction). Experts are selected only inside the
+    /// `topk_group` best groups, scored by the sum of their top-2 experts.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub n_group: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub topk_group: usize,
 }
 
 impl MoeConfig {
@@ -90,6 +97,8 @@ impl MoeConfig {
         experts_per_token: 0,
         expert_intermediate_size: 0,
         normalize_weights: true,
+        n_group: 0,
+        topk_group: 0,
         routing: Routing::Softmax,
         dense_layers: 0,
         shared_intermediate_size: 0,

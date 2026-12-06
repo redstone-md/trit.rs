@@ -18,6 +18,27 @@ fn reference_logits() -> Vec<f32> {
 }
 
 #[test]
+fn glm4moe_group_routing_matches_the_reference() {
+    // DeepSeek-V3/GLM-5 group-limited routing: only the best `topk_group` of
+    // `n_group` expert groups may activate, groups scored by the sum of the
+    // top-2 bias-corrected expert scores in each.
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/glm4moe_tiny_groups");
+    let hf = HfModel::open(dir).expect("fixture opens");
+    let mut cfg = hf.config().clone();
+    cfg.projection = ProjectionKind::Dense;
+    cfg.quantize_activations = false;
+    assert_eq!(cfg.moe.map(|m| (m.n_group, m.topk_group)), Some((2, 1)), "group config parsed");
+    let model = Transformer::build(cfg, &mut SourceBuilder::new(&hf)).expect("fixture builds");
+    let out = no_grad(|| model.forward(&Tokens::single(&TOKENS), None)).to_vec();
+    let raw = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/glm4moe_tiny_groups/ref_logits.npy")).unwrap();
+    let data = &raw[raw.len() - 6 * 80 * 4..];
+    let reference: Vec<f32> = data.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+    assert_eq!(out.len(), reference.len(), "{} vs {}", out.len(), reference.len());
+    let max = out.iter().zip(&reference).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+    assert!(max < 1e-4, "max logit difference {max}");
+}
+
+#[test]
 fn glm4moe_forward_matches_the_reference() {
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/glm4moe_tiny");
     let hf = HfModel::open(dir).expect("fixture opens");
