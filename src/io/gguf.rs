@@ -191,6 +191,7 @@ fn type_spec(ty: u32) -> Option<(usize, usize, &'static str)> {
         7 => (32, 24, "q5_1"),
         8 => (32, 34, "q8_0"),
         9 => (32, 36, "q8_1"),
+        20 => (32, 18, "iq4_nl"),
         10 => (256, 84, "q2_k"),
         11 => (256, 110, "q3_k"),
         12 => (256, 144, "q4_k"),
@@ -623,7 +624,7 @@ pub fn dequantize_row(ty: u32, row: &[u8], out: &mut [f32]) -> Result<()> {
                 *o = half.decode(u16::from_le_bytes([b[0], b[1]]));
             }
         }
-        2 | 3 | 6 | 7 | 8 | 9 => dequantize_legacy(ty, row, out)?,
+        2 | 3 | 6 | 7 | 8 | 9 | 20 => dequantize_legacy(ty, row, out)?,
         10 | 11 | 12 | 13 | 14 | 34 | 35 => {
             let (_, block_bytes, _) = type_spec(ty).expect("k-quant");
             for (rb, ob) in row.chunks_exact(block_bytes).zip(out.chunks_exact_mut(256)) {
@@ -684,6 +685,17 @@ fn dequantize_legacy(ty: u32, row: &[u8], out: &mut [f32]) -> Result<()> {
                 let qs = if ty == 8 { &b[2..34] } else { &b[4..36] };
                 for (o, &q) in chunk.iter_mut().zip(qs) {
                     *o = (q as i8) as f32 * d;
+                }
+            }
+            // Importance-matrix 4-bit non-linear (mixed-quant files use it for
+            // down-projections): 4-bit indices into a fixed table, fp16 scale.
+            20 => {
+                const KVALUES: [f32; 16] = [-127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0, 1.0, 13.0, 25.0, 38.0, 53.0, 69.0, 89.0, 113.0];
+                let d = h16(&b[0..2]);
+                let qs = &b[2..18];
+                for j in 0..16 {
+                    chunk[j] = d * KVALUES[(qs[j] & 0xF) as usize];
+                    chunk[j + 16] = d * KVALUES[(qs[j] >> 4) as usize];
                 }
             }
             _ => unreachable!(),
@@ -888,6 +900,26 @@ mod tests {
     }
 
     #[test]
+    /// IQ4_NL: fp16 scale times the fixed nonlinear table, low nibble first
+    /// half / high nibble second half, verified against the ggml reference
+    /// layout (`y[j] = d·kvalues[qs[j]&0xf]`, `y[j+16] = d·kvalues[qs[j]>>4]`).
+    #[test]
+    fn dequantize_iq4nl_matches_reference_layout() {
+        const KVALUES: [f32; 16] = [-127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0, 1.0, 13.0, 25.0, 38.0, 53.0, 69.0, 89.0, 113.0];
+        let mut row = vec![0u8; 18];
+        // scale 0.5 in fp16
+        row[0..2].copy_from_slice(&crate::dtype::Half::F16.encode(0.5).to_le_bytes());
+        for j in 0..16 {
+            row[2 + j] = (j as u8) | ((15 - j as u8) << 4);
+        }
+        let mut out = vec![0.0f32; 32];
+        dequantize_row(20, &row, &mut out).expect("iq4nl dequantizes");
+        for j in 0..16 {
+            assert_eq!(out[j], 0.5 * KVALUES[j], "low nibble position {j}");
+            assert_eq!(out[j + 16], 0.5 * KVALUES[15 - j], "high nibble position {j}");
+        }
+    }
+
     fn dequantize_q4_0_matches_reference_layout() {
         let mut row = vec![0u8; 18];
         put_f16(&mut row, 0.5);
