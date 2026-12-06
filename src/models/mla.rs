@@ -132,10 +132,7 @@ impl Mla {
         for r in 0..rows {
             latents[r * vl..(r + 1) * vl].copy_from_slice(&compressed[r * (vl + rd)..r * (vl + rd) + vl]);
         }
-        let c_kv = self
-            .kv_a_norm
-            .forward(&Tensor::from_vec(latents, [rows, vl]))
-            .to_vec();
+        let c_kv = self.kv_a_norm.forward(&Tensor::from_vec(latents, [rows, vl])).to_vec();
 
         // Rotary: interleaved over the rope slice only. k_rot is one shared head.
         let mut k_rot = Tensor::from_vec(
@@ -167,25 +164,22 @@ impl Mla {
         let kv_b = self.kv_b.data();
         let stride = nope + cfg.v_head_dim;
         let mut queries = vec![0.0f32; rows * heads * width];
-        queries
-            .par_chunks_mut(heads * width)
-            .enumerate()
-            .for_each(|(r, qr)| {
-                for hh in 0..heads {
-                    let wk = &kv_b[hh * stride * vl..(hh * stride + nope) * vl]; // [nope, vl] rows
-                    let qn = &q[r * heads * (nope + rd) + hh * (nope + rd)..r * heads * (nope + rd) + hh * (nope + rd) + nope];
-                    let out = &mut qr[hh * width..hh * width + vl];
-                    // out[j] = Σ_d qn[d] · W_k[h][d][j] — columnwise accumulation.
-                    for d in 0..nope {
-                        let a = qn[d];
-                        if a != 0.0 {
-                            let row = &wk[d * vl..(d + 1) * vl];
-                            out.iter_mut().zip(row).for_each(|(o, &w)| *o += a * w);
-                        }
+        queries.par_chunks_mut(heads * width).enumerate().for_each(|(r, qr)| {
+            for hh in 0..heads {
+                let wk = &kv_b[hh * stride * vl..(hh * stride + nope) * vl]; // [nope, vl] rows
+                let qn = &q[r * heads * (nope + rd) + hh * (nope + rd)..r * heads * (nope + rd) + hh * (nope + rd) + nope];
+                let out = &mut qr[hh * width..hh * width + vl];
+                // out[j] = Σ_d qn[d] · W_k[h][d][j] — columnwise accumulation.
+                for d in 0..nope {
+                    let a = qn[d];
+                    if a != 0.0 {
+                        let row = &wk[d * vl..(d + 1) * vl];
+                        out.iter_mut().zip(row).for_each(|(o, &w)| *o += a * w);
                     }
-                    qr[hh * width + vl..(hh + 1) * width].copy_from_slice(&q_rot[(r * heads + hh) * rd..(r * heads + hh + 1) * rd]);
                 }
-            });
+                qr[hh * width + vl..(hh + 1) * width].copy_from_slice(&q_rot[(r * heads + hh) * rd..(r * heads + hh + 1) * rd]);
+            }
+        });
 
         // ── attention over the compressed rows (MQA, one kv head) ───────
         let scale = self.gain_sq / (cfg.qk_head_dim() as f32).sqrt();
@@ -246,20 +240,17 @@ impl Mla {
         // ── expand values: out_v[h] = W_v[h] · attn_latent[h] ───────────
         let vd = cfg.v_head_dim;
         let mut expanded = vec![0.0f32; rows * heads * vd];
-        expanded
-            .par_chunks_mut(heads * vd)
-            .enumerate()
-            .for_each(|(r, er)| {
-                for hh in 0..heads {
-                    let latent = &attn[r * heads * width + hh * width..r * heads * width + hh * width + vl];
-                    let wv = &kv_b[(hh * stride + nope) * vl..(hh * stride + nope + vd) * vl]; // [vd, vl] rows
-                    let out = &mut er[hh * vd..(hh + 1) * vd];
-                    for row in 0..vd {
-                        let w = &wv[row * vl..(row + 1) * vl];
-                        out[row] = w.iter().zip(latent).map(|(&a, &b)| a * b).sum();
-                    }
+        expanded.par_chunks_mut(heads * vd).enumerate().for_each(|(r, er)| {
+            for hh in 0..heads {
+                let latent = &attn[r * heads * width + hh * width..r * heads * width + hh * width + vl];
+                let wv = &kv_b[(hh * stride + nope) * vl..(hh * stride + nope + vd) * vl]; // [vd, vl] rows
+                let out = &mut er[hh * vd..(hh + 1) * vd];
+                for row in 0..vd {
+                    let w = &wv[row * vl..(row + 1) * vl];
+                    out[row] = w.iter().zip(latent).map(|(&a, &b)| a * b).sum();
                 }
-            });
+            }
+        });
 
         let merged = Tensor::from_vec(expanded, [b, t, heads * vd]);
         self.o_proj.forward(&merged)

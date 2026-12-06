@@ -271,7 +271,13 @@ fn moe_export_matches_latent_model() {
     let dir = TempDir::new("moe");
     manual_seed(21);
     let mut cfg = tiny_config(30);
-    cfg.moe = Some(trit::models::MoeConfig { num_experts: 8, experts_per_token: 3, expert_intermediate_size: 24, normalize_weights: true, ..trit::models::MoeConfig::DEFAULTS });
+    cfg.moe = Some(trit::models::MoeConfig {
+        num_experts: 8,
+        experts_per_token: 3,
+        expert_intermediate_size: 24,
+        normalize_weights: true,
+        ..trit::models::MoeConfig::DEFAULTS
+    });
     cfg.mlp_clamp = Some(0.1);
     let latent = Transformer::new(cfg).unwrap();
     let path = dir.file("moe.trit");
@@ -545,7 +551,9 @@ fn gemma4_shaped_tiny_forward() {
     cfg.v_norm = true;
     cfg.sliding_window = Some(7);
     cfg.num_layers = 2;
-    cfg.layer_types = (0..cfg.num_layers).map(|i| if i % 2 == 1 { trit::models::LayerAttention::Full } else { trit::models::LayerAttention::Sliding }).collect();
+    cfg.layer_types = (0..cfg.num_layers)
+        .map(|i| if i % 2 == 1 { trit::models::LayerAttention::Full } else { trit::models::LayerAttention::Sliding })
+        .collect();
     cfg.layer_scalar = true;
     cfg.full_attention = Some(trit::models::AttentionOverride {
         num_kv_heads: 1,

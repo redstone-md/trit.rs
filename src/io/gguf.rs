@@ -310,7 +310,10 @@ impl GgufModel {
 
     fn read_config(&self) -> Result<TransformerConfig> {
         const MLA_ARCHS: &[&str] = &["deepseek2", "deepseek32", "glm4moe"];
-        if !matches!(self.arch.as_str(), "llama" | "mistral" | "qwen2" | "qwen3" | "bitnet" | "glm4" | "glm4moe" | "deepseek2" | "deepseek32") {
+        if !matches!(
+            self.arch.as_str(),
+            "llama" | "mistral" | "qwen2" | "qwen3" | "bitnet" | "glm4" | "glm4moe" | "deepseek2" | "deepseek32"
+        ) {
             bail!(Config, "GGUF architecture '{}' is not supported yet (supported: llama, mistral, qwen2, qwen3, bitnet, glm4, glm4moe, deepseek2, deepseek32)", self.arch);
         }
         let moe_arch = self.opt_u64("expert_count").is_some_and(|n| n > 0);
@@ -371,9 +374,9 @@ impl GgufModel {
             moe: if moe_arch {
                 use crate::models::{MoeConfig, Routing};
                 let sigmoid = self.opt_u64("expert_gating_func").is_some_and(|g| g == 2);
-                let shared = self
-                    .opt_u64("expert_shared_feed_forward_length")
-                    .unwrap_or_else(|| self.opt_u64("expert_shared_count").unwrap_or(0) * self.opt_u64("expert_feed_forward_length").unwrap_or(0));
+                let shared = self.opt_u64("expert_shared_feed_forward_length").unwrap_or_else(|| {
+                    self.opt_u64("expert_shared_count").unwrap_or(0) * self.opt_u64("expert_feed_forward_length").unwrap_or(0)
+                });
                 Some(MoeConfig {
                     num_experts: self.need_u64("expert_count")?,
                     experts_per_token: self.need_u64("expert_used_count")?,

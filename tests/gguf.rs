@@ -101,14 +101,14 @@ fn deepseek2_mla_moe_mapping_and_expert_slicing() {
         ("deepseek2.attention.head_count", 4),
         ("deepseek2.context_length", 2048),
         ("deepseek2.vocab_size", 50),
-        ("deepseek2.attention.key_length", 12),   // nope 8 + rope 4
+        ("deepseek2.attention.key_length", 12), // nope 8 + rope 4
         ("deepseek2.attention.value_length", 16),
         ("deepseek2.attention.kv_lora_rank", kv_lora),
         ("deepseek2.attention.q_lora_rank", 8),
         ("deepseek2.expert_count", 4),
         ("deepseek2.expert_used_count", 2),
         ("deepseek2.expert_feed_forward_length", 8),
-        ("deepseek2.expert_gating_func", 2),      // sigmoid
+        ("deepseek2.expert_gating_func", 2), // sigmoid
         ("deepseek2.leading_dense_block_count", 1),
     ] {
         kv_u32(&mut b, k, v as u32);

@@ -627,7 +627,9 @@ impl TransformerConfig {
 
     /// Whether attention layers come in more than one shape.
     pub fn heterogeneous_attention(&self) -> bool {
-        self.full_attention.is_some() && self.layer_types.iter().any(|t| *t == LayerAttention::Full) && self.layer_types.iter().any(|t| *t != LayerAttention::Full)
+        self.full_attention.is_some()
+            && self.layer_types.iter().any(|t| *t == LayerAttention::Full)
+            && self.layer_types.iter().any(|t| *t != LayerAttention::Full)
     }
 
     /// Dimensions of every head rotated by RoPE.
@@ -717,7 +719,8 @@ impl TransformerConfig {
         let linear = (0..self.num_layers).filter(|&i| self.layer_attention(i) == LayerAttention::Linear).count();
         let state = self.linear_attention.map_or(0, |l| l.state_len()) * crate::dtype::F32_BYTES;
         let copies = 2 + checkpoints;
-        let attn_kv: usize = (0..self.num_layers).filter(|&i| self.layer_attention(i) != LayerAttention::Linear).map(|i| self.layer_kv_dim(i)).sum();
+        let attn_kv: usize =
+            (0..self.num_layers).filter(|&i| self.layer_attention(i) != LayerAttention::Linear).map(|i| self.layer_kv_dim(i)).sum();
         (2 * attn_kv * batch * seq * element + copies * linear * batch * state) as u64
     }
 

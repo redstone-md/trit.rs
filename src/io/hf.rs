@@ -11,7 +11,10 @@ use super::safetensors::SafeTensors;
 use super::TensorSource;
 use crate::image::ImageProcessorConfig;
 use crate::models::names::{EMBED_TOKENS, LM_HEAD, NORM};
-use crate::models::{ActivationKind, AttentionOverride, LayerAttention, LinearAttentionConfig, MoeConfig, Routing, TransformerConfig, VisionActivation, VisionConfig};
+use crate::models::{
+    ActivationKind, AttentionOverride, LayerAttention, LinearAttentionConfig, MoeConfig, Routing, TransformerConfig, VisionActivation,
+    VisionConfig,
+};
 use crate::nn::join_path;
 use crate::nn::names::WEIGHT;
 use crate::nn::{Mrope, RopeScaling};
@@ -341,7 +344,11 @@ pub fn config_from_hf(v: &Value, has_lm_head: bool) -> Result<TransformerConfig>
         num_kv_heads: opt("num_key_value_heads").unwrap_or(heads),
         head_dim: opt("head_dim").unwrap_or_else(|| TransformerConfig::default_head_dim(hidden, heads)),
         max_seq_len: opt("max_position_embeddings").unwrap_or(2048).min(MAX_IMPORTED_CONTEXT),
-        activation: if v["hidden_activation"].as_str().is_some_and(|a| a.starts_with("gelu")) { ActivationKind::Gelu } else { ActivationKind::Silu },
+        activation: if v["hidden_activation"].as_str().is_some_and(|a| a.starts_with("gelu")) {
+            ActivationKind::Gelu
+        } else {
+            ActivationKind::Silu
+        },
         final_logit_softcap: v["final_logit_softcapping"].as_f64().map(|x| x as f32),
         embedding_scale: gemma4.then(|| (hidden as f32).sqrt()),
         attention_scale: gemma4.then_some(1.0),

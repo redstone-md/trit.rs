@@ -201,7 +201,8 @@ fn reason(status: u16) -> &'static str {
 
 /// Status line and headers, including the ones every response carries.
 fn head(status: u16, headers: &[(&str, &str)]) -> String {
-    let mut out = format!("HTTP/1.1 {status} {}\r\nAccess-Control-Allow-Origin: {}\r\nConnection: close\r\n", reason(status), cors_origin());
+    let mut out =
+        format!("HTTP/1.1 {status} {}\r\nAccess-Control-Allow-Origin: {}\r\nConnection: close\r\n", reason(status), cors_origin());
     for (k, v) in headers {
         out.push_str(&format!("{k}: {v}\r\n"));
     }

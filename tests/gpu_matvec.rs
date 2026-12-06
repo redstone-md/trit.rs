@@ -44,7 +44,12 @@ fn check(rows: usize, cols: usize, seed: u64) {
     assert_eq!(gpu_out.len(), cpu_out.len());
     let max = gpu_out.iter().zip(&cpu_out).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
     let magnitude = cpu_out.iter().map(|v| v.abs()).fold(0f32, f32::max).max(1.0);
-    assert!(max < 1e-3 * magnitude, "max difference {max} (magnitude {magnitude})\ncpu  {:?}\ngpu  {:?}", &cpu_out[..4.min(rows)], &gpu_out[..4.min(rows)]);
+    assert!(
+        max < 1e-3 * magnitude,
+        "max difference {max} (magnitude {magnitude})\ncpu  {:?}\ngpu  {:?}",
+        &cpu_out[..4.min(rows)],
+        &gpu_out[..4.min(rows)]
+    );
 }
 
 #[test]
