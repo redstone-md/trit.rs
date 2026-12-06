@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 pub use bpe::BpeTokenizer;
 pub use char_level::CharTokenizer;
 pub use hf::HfBpeTokenizer;
+pub(crate) use hf::Pattern;
 
 use crate::{Result, TritError};
 
