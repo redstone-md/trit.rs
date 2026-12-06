@@ -55,11 +55,152 @@ pub struct Mla {
     /// `[heads * (nope + v), kv_lora]` dense weight of the joint K/V up-projection.
     kv_b: Tensor,
     o_proj: Box<dyn Projection>,
+    indexer: Option<Indexer>,
     rope: RotaryEmbedding,
     cfg: MlaConfig,
     heads: usize,
     /// Squared YaRN attention gain folded into the softmax scale (1.0 without scaling).
     gain_sq: f32,
+}
+
+/// DSA indexer of one layer (GLM-5/DeepSeek-V3.2): scores the cached positions
+/// against every query so the MLA attention runs over the top-k only.
+/// Inference-only like the rest of MLA; HF computes it under `no_grad` anyway
+/// (the selection itself is integer and non-differentiable).
+pub struct Indexer {
+    /// Query projection from the MLA query latent `[heads*dim, q_lora_rank]`.
+    wq_b: Box<dyn Projection>,
+    /// Shared key projection from the input `[dim, hidden]`.
+    wk: Box<dyn Projection>,
+    /// LayerNorm(dim) of the keys — with weight AND bias, unlike the RMSNorms.
+    k_norm_weight: Tensor,
+    k_norm_bias: Tensor,
+    /// Per-head combining weights `[heads, hidden]`.
+    weights_proj: Box<dyn Projection>,
+    cfg: crate::models::config::IndexerConfig,
+}
+
+impl Indexer {
+    fn build(f: &mut LayerFactory<'_>, path: &str, cfg: crate::models::config::IndexerConfig) -> Result<Self> {
+        let c = f.cfg;
+        let ipath = join_path(path, "indexer");
+        let norm_w = f.builder.tensor(&join_path(&join_path(&ipath, "k_norm"), "weight"), &[cfg.head_dim], Init::Ones)?;
+        let norm_b = f.builder.tensor(&join_path(&join_path(&ipath, "k_norm"), "bias"), &[cfg.head_dim], Init::Zeros)?;
+        Ok(Self {
+            wq_b: f.projection(
+                &join_path(&ipath, "wq_b"),
+                c.mla.map_or(0, |m| m.q_lora_rank),
+                cfg.heads * cfg.head_dim,
+                crate::nn::ProjectionKind::Dense,
+                0.02,
+            )?,
+            wk: f.projection(&join_path(&ipath, "wk"), c.hidden_size, cfg.head_dim, crate::nn::ProjectionKind::Dense, 0.02)?,
+            k_norm_weight: norm_w,
+            k_norm_bias: norm_b,
+            weights_proj: f.projection(
+                &join_path(&ipath, "weights_proj"),
+                c.hidden_size,
+                cfg.heads,
+                crate::nn::ProjectionKind::Dense,
+                0.02,
+            )?,
+            cfg,
+        })
+    }
+
+    /// `layernorm(wk(x))` rows `[rows, dim]` — before rotary.
+    fn keys(&self, x: &Tensor) -> Vec<f32> {
+        let dim = self.cfg.head_dim;
+        let mut k = self.wk.forward(x).to_vec();
+        let (w, b) = (self.k_norm_weight.data(), self.k_norm_bias.data());
+        for row in k.chunks_exact_mut(dim) {
+            let mean = row.iter().sum::<f32>() / dim as f32;
+            let var = row.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / dim as f32;
+            let inv = 1.0 / (var + 1e-6).sqrt();
+            for (j, v) in row.iter_mut().enumerate() {
+                *v = (*v - mean) * inv * w[j] + b[j];
+            }
+        }
+        k
+    }
+
+    /// Scaled per-head combining weights of the rows: `weights_proj(x)/sqrt(heads)`,
+    /// `[rows, heads]`.
+    fn weights(&self, x: &Tensor) -> Vec<f32> {
+        let mut w = self.weights_proj.forward(x).to_vec();
+        let scale = 1.0 / (self.cfg.heads as f32).sqrt();
+        w.iter_mut().for_each(|v| *v *= scale);
+        w
+    }
+}
+
+/// Rotary of the first `rd` dimensions of every row/head, in place — the DSA
+/// indexer keeps its rotary slice FIRST (the main attention keeps it last).
+fn rope_indexer_slice(
+    data: &mut [f32],
+    rows: usize,
+    heads: usize,
+    dim: usize,
+    rd: usize,
+    rope: &RotaryEmbedding,
+    b: usize,
+    t: usize,
+    start: usize,
+) {
+    let mut part = vec![0.0f32; rows * heads * rd];
+    for r in 0..rows {
+        for h in 0..heads {
+            let src = (r * heads + h) * dim;
+            part[(r * heads + h) * rd..(r * heads + h + 1) * rd].copy_from_slice(&data[src..src + rd]);
+        }
+    }
+    let rotated = rope.apply_interleaved(&Tensor::from_vec(part, [b, t, heads, rd]), start).to_vec();
+    for r in 0..rows {
+        for h in 0..heads {
+            let dst = (r * heads + h) * dim;
+            data[dst..dst + rd].copy_from_slice(&rotated[(r * heads + h) * rd..(r * heads + h + 1) * rd]);
+        }
+    }
+}
+
+/// The `k` best positions of `scores` — by descending score, ties by ascending
+/// position — returned in ascending order, so attention over them iterates the
+/// cache rows in the same order dense attention would (bitwise reproducible,
+/// cache-friendly).
+fn topk_positions(scores: &[f32], k: usize) -> Vec<u32> {
+    let mut order: Vec<u32> = (0..scores.len() as u32).collect();
+    order.sort_by(|&a, &b| scores[b as usize].total_cmp(&scores[a as usize]).then(a.cmp(&b)));
+    order.truncate(k.min(scores.len()));
+    order.sort_unstable();
+    order
+}
+
+/// Index lists of the `t` query rows of one batch entry: every query scored
+/// against the eligible indexer keys (`t ≤ s`, own position included) and
+/// truncated to the `topk` best. `ikeys` are the cached rows `[kv_len, dim]`;
+/// `iq`/`iw` the batch's rotated queries `[t, heads·dim]` and scaled combining
+/// weights `[t, heads]`.
+fn dsa_select(ikeys: &[f32], kv_len: usize, iq: &[f32], iw: &[f32], t: usize, heads: usize, dim: usize, topk: usize) -> Vec<Vec<u32>> {
+    let inv = 1.0 / (dim as f32).sqrt();
+    (0..t)
+        .map(|i| {
+            let eligible = kv_len - t + i + 1;
+            let qv = &iq[i * heads * dim..(i + 1) * heads * dim];
+            let wv = &iw[i * heads..(i + 1) * heads];
+            let mut scores = vec![0.0f32; eligible];
+            for pos in 0..eligible {
+                let k = &ikeys[pos * dim..(pos + 1) * dim];
+                let mut acc = 0.0f32;
+                for h in 0..heads {
+                    let q = &qv[h * dim..(h + 1) * dim];
+                    let raw: f32 = q.iter().zip(k).map(|(&a, &b)| a * b).sum::<f32>() * inv;
+                    acc += wv[h] * raw.max(0.0);
+                }
+                scores[pos] = acc;
+            }
+            topk_positions(&scores, topk)
+        })
+        .collect()
 }
 
 impl Mla {
@@ -85,6 +226,10 @@ impl Mla {
             Init::Normal { mean: 0.0, std: 0.02 },
         )?;
         let o_proj = f.block_projection(&join_path(path, O_PROJ), heads * cfg.v_head_dim, h, true)?;
+        let indexer = match f.cfg.indexer {
+            Some(icfg) => Some(Indexer::build(f, path, icfg)?),
+            None => None,
+        };
         Ok(Self {
             q_a_proj,
             q_a_norm,
@@ -94,6 +239,7 @@ impl Mla {
             kv_a_norm,
             kv_b,
             o_proj,
+            indexer,
             rope: RotaryEmbedding::interleaved_scaled(cfg.qk_rope_head_dim, c.max_seq_len, c.rope_theta, c.rope_scaling.as_ref()),
             cfg: *cfg,
             heads,
@@ -116,12 +262,12 @@ impl Mla {
         let heads = self.heads;
 
         // ── queries ─────────────────────────────────────────────────────
-        let q = match (&self.q_a_proj, &self.q_proj) {
+        let (q, q_resid) = match (&self.q_a_proj, &self.q_proj) {
             (Some(qa), _) => {
                 let q_resid = self.q_a_norm.as_ref().unwrap().forward(&qa.forward(x));
-                self.q_b_proj.as_ref().unwrap().forward(&q_resid).to_vec()
+                (self.q_b_proj.as_ref().unwrap().forward(&q_resid).to_vec(), Some(q_resid))
             }
-            (None, Some(qp)) => qp.forward(x).to_vec(),
+            (None, Some(qp)) => (qp.forward(x).to_vec(), None),
             _ => unreachable!(),
         }; // [B,T,heads*(nope+rope)]
 
@@ -181,6 +327,22 @@ impl Mla {
             }
         });
 
+        // ── DSA indexer keys/queries/weights of the new rows ────────────
+        // The keys are position-immutable once written; scoring happens after
+        // the cache append below, where all positions are in place.
+        let indexer_rows = self.indexer.as_ref().map(|idx| {
+            let idim = idx.cfg.head_dim;
+            let ih = idx.cfg.heads;
+            let rd2 = cfg.qk_rope_head_dim;
+            let mut ikeys = idx.keys(x); // [rows, idim], rope slice first
+            rope_indexer_slice(&mut ikeys, rows, 1, idim, rd2, &self.rope, b, t, start);
+            let qr = q_resid.as_ref().expect("DSA indexer needs the low-rank query path");
+            let mut iq = idx.wq_b.forward(qr).to_vec(); // [rows, ih*idim]
+            rope_indexer_slice(&mut iq, rows, ih, idim, rd2, &self.rope, b, t, start);
+            let iw = idx.weights(x); // [rows, ih], already scaled
+            (ikeys, iq, iw)
+        });
+
         // ── attention over the compressed rows (MQA, one kv head) ───────
         let scale = self.gain_sq / (cfg.qk_head_dim() as f32).sqrt();
         let mut attn = vec![0.0f32; rows * heads * width];
@@ -202,22 +364,49 @@ impl Mla {
                     };
                     let q_off = batch * t * heads * width;
                     let k_off = batch * t * width;
-                    attention::forward(
-                        &shape,
-                        &queries[q_off..q_off + t * heads * width],
-                        &kv_src[k_off..k_off + t * width],
-                        &kv_src[k_off..k_off + t * width],
-                        &mut attn[q_off..q_off + t * heads * width],
-                        None,
-                    );
+                    match &indexer_rows {
+                        Some((ikeys, iq, iw)) => {
+                            let idx = self.indexer.as_ref().unwrap();
+                            let bt = batch * t;
+                            let idx = dsa_select(
+                                ikeys,
+                                t,
+                                &iq[bt * idx.cfg.heads * idx.cfg.head_dim..(bt + t) * idx.cfg.heads * idx.cfg.head_dim],
+                                &iw[bt * idx.cfg.heads..(bt + t) * idx.cfg.heads],
+                                t,
+                                idx.cfg.heads,
+                                idx.cfg.head_dim,
+                                idx.cfg.topk,
+                            );
+                            let refs: Vec<&[u32]> = idx.iter().map(Vec::as_slice).collect();
+                            attention::forward_indexed(
+                                &shape,
+                                &queries[q_off..q_off + t * heads * width],
+                                &kv_src[k_off..k_off + t * width],
+                                &kv_src[k_off..k_off + t * width],
+                                &refs,
+                                &mut attn[q_off..q_off + t * heads * width],
+                            );
+                        }
+                        None => attention::forward(
+                            &shape,
+                            &queries[q_off..q_off + t * heads * width],
+                            &kv_src[k_off..k_off + t * width],
+                            &kv_src[k_off..k_off + t * width],
+                            &mut attn[q_off..q_off + t * heads * width],
+                            None,
+                        ),
+                    }
                 }
             }
             Some(cache) => {
                 cache.append(&rows_kv, &rows_kv, t);
+                if let Some((ikeys, _, _)) = &indexer_rows {
+                    cache.append_indexer(ikeys, t);
+                }
                 let kv_len = cache.len();
-                let _ = kv_len;
                 for batch in 0..b {
-                    let mut shape = AttentionShape {
+                    let shape = AttentionShape {
                         batch: 1,
                         q_len: t,
                         kv_len,
@@ -229,11 +418,35 @@ impl Mla {
                         scale,
                         window: None,
                     };
-                    shape.kv_batch_stride = cache.batch_stride();
                     let q_off = batch * t * heads * width;
-                    cache.attend(&shape, &queries[q_off..q_off + t * heads * width], &mut attn[q_off..q_off + t * heads * width]);
+                    match &indexer_rows {
+                        Some((_, iq, iw)) => {
+                            let idx = self.indexer.as_ref().unwrap();
+                            let (ih, idim) = (idx.cfg.heads, idx.cfg.head_dim);
+                            let bt = batch * t;
+                            let lists = dsa_select(
+                                cache.indexer_keys(batch),
+                                kv_len,
+                                &iq[bt * ih * idim..(bt + t) * ih * idim],
+                                &iw[bt * ih..(bt + t) * ih],
+                                t,
+                                ih,
+                                idim,
+                                idx.cfg.topk,
+                            );
+                            let refs: Vec<&[u32]> = lists.iter().map(Vec::as_slice).collect();
+                            cache.attend_indexed(
+                                &shape,
+                                &queries[q_off..q_off + t * heads * width],
+                                &refs,
+                                &mut attn[q_off..q_off + t * heads * width],
+                            );
+                        }
+                        None => {
+                            cache.attend(&shape, &queries[q_off..q_off + t * heads * width], &mut attn[q_off..q_off + t * heads * width])
+                        }
+                    }
                 }
-                let _ = kv_len;
             }
         }
 
@@ -257,6 +470,23 @@ impl Mla {
     }
 }
 
+impl Module for Indexer {
+    fn children(&self) -> Vec<(String, &dyn Module)> {
+        vec![
+            ("wq_b".into(), self.wq_b.as_ref() as &dyn Module),
+            ("wk".into(), self.wk.as_ref() as &dyn Module),
+            ("weights_proj".into(), self.weights_proj.as_ref() as &dyn Module),
+        ]
+    }
+
+    fn own_params(&self) -> Vec<crate::nn::Param> {
+        vec![
+            crate::nn::Param::dense(&join_path("k_norm", "weight"), &self.k_norm_weight),
+            crate::nn::Param::dense(&join_path("k_norm", "bias"), &self.k_norm_bias),
+        ]
+    }
+}
+
 impl Module for Mla {
     fn children(&self) -> Vec<(String, &dyn Module)> {
         let mut v: Vec<(String, &dyn Module)> = Vec::new();
@@ -275,6 +505,9 @@ impl Module for Mla {
             (KV_A_NORM.into(), &self.kv_a_norm as &dyn Module),
             (O_PROJ.into(), self.o_proj.as_ref() as &dyn Module),
         ]);
+        if let Some(idx) = &self.indexer {
+            v.push(("indexer".into(), idx as &dyn Module));
+        }
         v
     }
 

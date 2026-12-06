@@ -88,23 +88,47 @@ impl Store {
 pub struct LayerCache {
     keys: Store,
     values: Store,
+    /// DSA indexer keys `[batch, capacity, indexer_dim]`, always f32: the
+    /// top-k selection is discrete, so the keys must not be quantized less
+    /// exactly than the reference (unlike the attention operands themselves).
+    indexer: Store,
     len: usize,
     capacity: usize,
     batch: usize,
     kv_dim: usize,
+    indexer_dim: usize,
 }
 
 impl LayerCache {
     fn new(batch: usize, capacity: usize, kv_dim: usize, dtype: DType) -> Self {
         let n = batch * capacity * kv_dim;
-        Self { keys: Store::new(dtype, n), values: Store::new(dtype, n), len: 0, capacity, batch, kv_dim }
+        Self {
+            keys: Store::new(dtype, n),
+            values: Store::new(dtype, n),
+            indexer: Store::new(DType::F32, 0),
+            len: 0,
+            capacity,
+            batch,
+            kv_dim,
+            indexer_dim: 0,
+        }
     }
 
     /// Cache whose values are the keys (MLA: the compressed latent rows serve
     /// as both) — the values store is not allocated, halving the layer's memory.
-    fn new_shared(batch: usize, capacity: usize, kv_dim: usize, dtype: DType) -> Self {
+    /// `indexer_dim` allocates the DSA indexer key rows alongside.
+    fn new_shared(batch: usize, capacity: usize, kv_dim: usize, dtype: DType, indexer_dim: usize) -> Self {
         let n = batch * capacity * kv_dim;
-        Self { keys: Store::new(dtype, n), values: Store::new(dtype, 0), len: 0, capacity, batch, kv_dim }
+        Self {
+            keys: Store::new(dtype, n),
+            values: Store::new(dtype, 0),
+            indexer: Store::new(DType::F32, batch * capacity * indexer_dim),
+            len: 0,
+            capacity,
+            batch,
+            kv_dim,
+            indexer_dim,
+        }
     }
 
     fn shared(&self) -> bool {
@@ -125,6 +149,25 @@ impl LayerCache {
         self.len += t;
     }
 
+    /// Indexer keys of the `t` positions the last [`Self::append`] added
+    /// (`[batch, t, indexer_dim]`).
+    pub fn append_indexer(&mut self, keys: &[f32], t: usize) {
+        if self.indexer_dim == 0 {
+            return;
+        }
+        let row = t * self.indexer_dim;
+        for b in 0..self.batch {
+            let dst = (b * self.capacity + self.len - t) * self.indexer_dim;
+            self.indexer.write(dst, &keys[b * row..(b + 1) * row]);
+        }
+    }
+
+    /// Indexer keys of batch entry `b`, positions `0..len` (`[len, indexer_dim]`).
+    pub fn indexer_keys(&self, b: usize) -> &[f32] {
+        let Store::F32(data) = &self.indexer else { unreachable!("indexer keys are f32") };
+        &data[b * self.capacity * self.indexer_dim..b * self.capacity * self.indexer_dim + self.len * self.indexer_dim]
+    }
+
     pub fn len(&self) -> usize {
         self.len
     }
@@ -136,6 +179,19 @@ impl LayerCache {
     /// Elements between consecutive batch entries.
     pub fn batch_stride(&self) -> usize {
         self.capacity * self.kv_dim
+    }
+
+    /// [`Self::attend`] over explicitly selected positions (DSA indexer).
+    pub fn attend_indexed(&self, shape: &AttentionShape, q: &[f32], indices: &[&[u32]], out: &mut [f32]) {
+        let values = if self.shared() { &self.keys } else { &self.values };
+        match (&self.keys, values) {
+            (Store::F32(k), Store::F32(v)) => attention::forward_indexed(shape, q, &k[..], &v[..], indices, out),
+            (Store::Half(k, half), Store::Half(v, _)) => {
+                let (k, v) = (HalfBuffer { data: k, half: *half }, HalfBuffer { data: v, half: *half });
+                attention::forward_indexed(shape, q, &k, &v, indices, out)
+            }
+            _ => unreachable!("keys and values share a dtype"),
+        }
     }
 
     /// Attention of queries `q` over the cached positions (see
@@ -444,7 +500,13 @@ impl KvCache {
                 (LayerAttention::Linear, Some(l)) => LayerState::Linear(LinearState::for_config(batch, l)),
                 // MLA rows are their own values: the compressed latent serves both
                 // sides of the attention, so the values store is not allocated.
-                _ if config.mla.is_some() => LayerState::Attention(LayerCache::new_shared(batch, capacity, config.layer_kv_dim(i), dtype)),
+                _ if config.mla.is_some() => LayerState::Attention(LayerCache::new_shared(
+                    batch,
+                    capacity,
+                    config.layer_kv_dim(i),
+                    dtype,
+                    config.indexer.map_or(0, |idx| idx.head_dim),
+                )),
                 _ => LayerState::Attention(LayerCache::new(batch, capacity, config.layer_kv_dim(i), dtype)),
             })
             .collect();
