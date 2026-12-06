@@ -371,6 +371,11 @@ impl GgufModel {
             } else {
                 None
             },
+            indexer: self.opt_u64("attention.indexer.top_k").map(|topk| crate::models::IndexerConfig {
+                heads: self.opt_u64("attention.indexer.head_count").expect("indexer head count") as usize,
+                head_dim: self.opt_u64("attention.indexer.key_length").expect("indexer key length") as usize,
+                topk: topk as usize,
+            }),
             moe: if moe_arch {
                 use crate::models::{MoeConfig, Routing};
                 let sigmoid = self.opt_u64("expert_gating_func").is_some_and(|g| g == 2);
@@ -464,6 +469,12 @@ impl GgufModel {
             "self_attn.kv_a_proj_with_mqa.weight" => "attn_kv_a_mqa.weight",
             "self_attn.kv_a_layernorm.weight" => "attn_kv_a_norm.weight",
             "self_attn.kv_b_proj.weight" => "attn_kv_b.weight",
+            // DSA lightning indexer (deepseek32 / glm_dsa naming).
+            "self_attn.indexer.wq_b.weight" => "indexer.attn_q_b.weight",
+            "self_attn.indexer.wk.weight" => "indexer.attn_k.weight",
+            "self_attn.indexer.weights_proj.weight" => "indexer.proj.weight",
+            "self_attn.indexer.k_norm.weight" => "indexer.k_norm.weight",
+            "self_attn.indexer.k_norm.bias" => "indexer.k_norm.bias",
             // Mixture-of-experts router, correction bias and shared expert.
             "mlp.gate.weight" => "ffn_gate_inp.weight",
             "mlp.gate.e_score_correction_bias" => "exp_probs_b.bias",
