@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use super::TensorSource;
 use crate::dtype::{DType, Half};
 use crate::models::TransformerConfig;
+use crate::nn::RopeScaling;
 use crate::quant::{HalfMatrix, PackedTernary, TernaryLayout};
 use crate::storage::{ByteStorage, MappedFile};
 use crate::tensor::Tensor;
@@ -343,9 +344,37 @@ impl GgufModel {
             .opt_u64("vocab_size")
             .or_else(|| self.tensors.get("token_embd.weight").and_then(|t| t.matrix_shape().ok()).map(|(rows, _)| rows))
             .ok_or_else(|| self.file.error("missing vocabulary size"))?;
-        if self.meta("rope.scaling.type").and_then(MetaValue::as_str).is_some_and(|s| !matches!(s, "none" | "default")) {
-            bail!(Config, "GGUF RoPE scaling is not supported yet");
-        }
+        let rope_scaling = match self.meta("rope.scaling.type").and_then(MetaValue::as_str) {
+            None | Some("none" | "default") => None,
+            // llama.cpp writes YaRN as scaling factor + original context length,
+            // with attention_factor / beta_fast / beta_slow when non-default.
+            Some("yarn") => {
+                let original = self
+                    .opt_u64("rope.scaling.original_context_length")
+                    .ok_or_else(|| self.file.error("YaRN scaling needs rope.scaling.original_context_length"))?;
+                let factor = self.meta("rope.scaling.factor").and_then(MetaValue::as_f64).map(|f| f as f32).unwrap_or(1.0);
+                let RopeScaling::Yarn { mut attention_factor, .. } = RopeScaling::yarn(factor, original as usize);
+                // llama.cpp stores the multiplier already scaled by 0.1, so the
+                // DeepSeek attention factor is multiplier·ln(factor)+1 directly.
+                let mscale = |m: f32| if factor <= 1.0 { 1.0 } else { m * factor.ln() + 1.0 };
+                if let Some(a) = self.meta("rope.scaling.attn_factor").and_then(MetaValue::as_f64).map(|f| f as f32) {
+                    attention_factor = a;
+                } else if let Some(log) =
+                    self.meta("rope.scaling.yarn_log_multiplier").and_then(MetaValue::as_f64).map(|f| f as f32).filter(|&m| m != 0.0)
+                {
+                    attention_factor = mscale(log);
+                }
+                Some(RopeScaling::Yarn {
+                    factor,
+                    original_max_positions: original as usize,
+                    beta_fast: self.meta("rope.scaling.beta_fast").and_then(MetaValue::as_f64).map(|f| f as f32).unwrap_or(32.0),
+                    beta_slow: self.meta("rope.scaling.beta_slow").and_then(MetaValue::as_f64).map(|f| f as f32).unwrap_or(1.0),
+                    attention_factor,
+                    truncate: true,
+                })
+            }
+            Some(other) => bail!(Config, "GGUF RoPE scaling '{other}' is not supported"),
+        };
         let rope_dim = self.opt_u64("rope.dimension_count").unwrap_or(head_dim);
         let cfg = TransformerConfig {
             vocab_size: vocab,
@@ -361,6 +390,7 @@ impl GgufModel {
             qk_norm: self.arch == "qwen3",
             activation_blocks: self.arch != "bitnet",
             rotary_fraction: (rope_dim as f32 / head_dim.max(1) as f32).min(1.0),
+            rope_scaling,
             tie_embeddings: !self.tensors.contains_key("output.weight"),
             mla: if mla_arch {
                 let kv_lora = self.need_u64("attention.kv_lora_rank")?;
@@ -690,7 +720,8 @@ fn dequantize_legacy(ty: u32, row: &[u8], out: &mut [f32]) -> Result<()> {
             // Importance-matrix 4-bit non-linear (mixed-quant files use it for
             // down-projections): 4-bit indices into a fixed table, fp16 scale.
             20 => {
-                const KVALUES: [f32; 16] = [-127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0, 1.0, 13.0, 25.0, 38.0, 53.0, 69.0, 89.0, 113.0];
+                const KVALUES: [f32; 16] =
+                    [-127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0, 1.0, 13.0, 25.0, 38.0, 53.0, 69.0, 89.0, 113.0];
                 let d = h16(&b[0..2]);
                 let qs = &b[2..18];
                 for j in 0..16 {
@@ -905,7 +936,8 @@ mod tests {
     /// layout (`y[j] = d·kvalues[qs[j]&0xf]`, `y[j+16] = d·kvalues[qs[j]>>4]`).
     #[test]
     fn dequantize_iq4nl_matches_reference_layout() {
-        const KVALUES: [f32; 16] = [-127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0, 1.0, 13.0, 25.0, 38.0, 53.0, 69.0, 89.0, 113.0];
+        const KVALUES: [f32; 16] =
+            [-127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0, 1.0, 13.0, 25.0, 38.0, 53.0, 69.0, 89.0, 113.0];
         let mut row = vec![0u8; 18];
         // scale 0.5 in fp16
         row[0..2].copy_from_slice(&crate::dtype::Half::F16.encode(0.5).to_le_bytes());
