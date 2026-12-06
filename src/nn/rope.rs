@@ -183,9 +183,8 @@ impl RotaryEmbedding {
         assert!(head_dim.is_multiple_of(2), "rotary embedding needs an even dimension");
         let rotated = (factor * head_dim as f32 / 2.0) as usize;
         let half = head_dim / 2;
-        let freqs: Vec<f32> = (0..half)
-            .map(|i| if i < rotated { 1.0 / theta.powf((2 * i) as f32 / head_dim as f32) } else { 0.0 })
-            .collect();
+        let freqs: Vec<f32> =
+            (0..half).map(|i| if i < rotated { 1.0 / theta.powf((2 * i) as f32 / head_dim as f32) } else { 0.0 }).collect();
         Self { tables: Arc::new(RopeTables::from_frequencies(&freqs, max_positions, 1.0)), axes: None }
     }
 

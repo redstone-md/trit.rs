@@ -27,9 +27,7 @@ struct Cache {
 
 fn cache() -> Option<&'static Mutex<Cache>> {
     static CACHE: OnceLock<Option<Mutex<Cache>>> = OnceLock::new();
-    CACHE
-        .get_or_init(|| gpu().map(|gpu| Mutex::new(Cache { gpu, matrices: HashMap::new() })))
-        .as_ref()
+    CACHE.get_or_init(|| gpu().map(|gpu| Mutex::new(Cache { gpu, matrices: HashMap::new() }))).as_ref()
 }
 
 /// `x · wᵀ` of one token on the GPU; `None` when the GPU path does not apply

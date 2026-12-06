@@ -448,11 +448,7 @@ impl Block {
             span: f.cfg.layer_attention(layer),
             post_mixer_norm: sandwich.then(|| f.norm(&join_path(path, POST_MIXER_NORM))).transpose()?,
             post_mlp_norm: sandwich.then(|| f.norm(&join_path(path, POST_FFN_NORM))).transpose()?,
-            layer_scalar: f
-                .cfg
-                .layer_scalar
-                .then(|| f.builder.tensor(&join_path(path, LAYER_SCALAR), &[1], Init::Ones))
-                .transpose()?,
+            layer_scalar: f.cfg.layer_scalar.then(|| f.builder.tensor(&join_path(path, LAYER_SCALAR), &[1], Init::Ones)).transpose()?,
         })
     }
 
@@ -785,8 +781,13 @@ mod tests {
     /// Maple-like: experts, sliding window and NoPE layers, partial RoPE, clamp.
     fn tiny_moe() -> TransformerConfig {
         let mut c = TransformerConfig::new(17, 32, 3, 4, 2, 32);
-        c.moe =
-            Some(super::super::MoeConfig { num_experts: 6, experts_per_token: 2, expert_intermediate_size: 16, normalize_weights: true, ..super::super::MoeConfig::DEFAULTS });
+        c.moe = Some(super::super::MoeConfig {
+            num_experts: 6,
+            experts_per_token: 2,
+            expert_intermediate_size: 16,
+            normalize_weights: true,
+            ..super::super::MoeConfig::DEFAULTS
+        });
         (c.layer_types, c.sliding_window) = (vec![LayerAttention::Sliding, LayerAttention::Sliding, LayerAttention::Full], Some(3));
         (c.nope_full_attention, c.rotary_fraction, c.qk_norm, c.mlp_clamp) = (true, 0.5, true, Some(0.05));
         c

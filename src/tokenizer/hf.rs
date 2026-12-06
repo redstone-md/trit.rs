@@ -487,7 +487,9 @@ fn parse_split(v: &Value) -> Result<Pattern> {
 fn is_deepseek_chain(parts: &[Value]) -> bool {
     let split_is = |i: usize, regex_prefix: &str| {
         parts.get(i).is_some_and(|p| {
-            p["type"] == "Split" && p["behavior"] == "Isolated" && p["pattern"]["Regex"].as_str().is_some_and(|r| r.starts_with(regex_prefix))
+            p["type"] == "Split"
+                && p["behavior"] == "Isolated"
+                && p["pattern"]["Regex"].as_str().is_some_and(|r| r.starts_with(regex_prefix))
         })
     };
     parts.len() == 7
