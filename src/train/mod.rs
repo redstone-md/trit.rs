@@ -149,6 +149,11 @@ impl<'m, M: LossModel> Trainer<'m, M> {
             Some(max) => clip_grad_norm(&params, max),
             None => grad_norm(&params),
         };
+        // Non-finite gradients skip the update entirely (the loss-scale skip of
+        // mixed-precision training, minus the scale): latent weights stay as they
+        // were, the step counter still advances, and the offending norm is
+        // reported in `StepStats::grad_norm` so the divergence is visible in logs
+        // rather than silent.
         if norm.is_finite() {
             self.optimizer.step();
         }
