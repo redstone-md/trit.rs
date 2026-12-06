@@ -237,6 +237,20 @@ weight. As a rule of thumb on a 32 GB machine, from-scratch training is comforta
 ~1B parameters; LoRA fine-tuning of frozen ternary weights goes far beyond that since only
 the adapters train.
 
+## Operational notes
+
+* **Memory-mapped weight files** (`.trit`, GGUF, safetensors) are mapped read-only and
+  must not be modified, replaced or truncated while in use: like every mmap-based engine,
+  external mutation can corrupt state or crash the process. Copy models onto local
+  storage before serving; do not serve directly off a network mount or a sync folder.
+* **The server is unauthenticated** and binds localhost by default. The CORS origin
+  defaults to reflecting same-origin tooling; set `TRIT_CORS_ORIGIN` explicitly when
+  exposing it beyond localhost, and put it behind your own auth proxy in multi-user
+  environments.
+* **Trainer gradient skips**: when a non-finite gradient norm is detected, the optimizer
+  step is skipped for that batch (and gradients are zeroed) rather than poisoning the
+  latent weights — visible as a flat loss step in the log, not a failure.
+
 ## Contributing and license
 
 Licensed under either of [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE) at your option.
