@@ -58,7 +58,6 @@ pub struct Mla {
     rope: RotaryEmbedding,
     cfg: MlaConfig,
     heads: usize,
-    max_positions: usize,
     /// Squared YaRN attention gain folded into the softmax scale (1.0 without scaling).
     gain_sq: f32,
 }
@@ -98,7 +97,6 @@ impl Mla {
             rope: RotaryEmbedding::interleaved_scaled(cfg.qk_rope_head_dim, c.max_seq_len, c.rope_theta, c.rope_scaling.as_ref()),
             cfg: *cfg,
             heads,
-            max_positions: c.max_seq_len,
             gain_sq: {
                 let g = RotaryEmbedding::attention_gain(c.rope_scaling.as_ref());
                 g * g
@@ -192,10 +190,7 @@ impl Mla {
         // ── attention over the compressed rows (MQA, one kv head) ───────
         let scale = self.gain_sq / (cfg.qk_head_dim() as f32).sqrt();
         let mut attn = vec![0.0f32; rows * heads * width];
-        let (kv_len, kv_src): (usize, std::borrow::Cow<'_, [f32]>) = match &cache {
-            Some(_) => (0, std::borrow::Cow::Borrowed(&[][..])), // handled below
-            None => (t, std::borrow::Cow::Borrowed(&rows_kv[..])),
-        };
+        let kv_src = std::borrow::Cow::Borrowed(&rows_kv[..]);
         match cache {
             None => {
                 for batch in 0..b {
@@ -226,6 +221,7 @@ impl Mla {
             Some(cache) => {
                 cache.append(&rows_kv, &rows_kv, t);
                 let kv_len = cache.len();
+                let _ = kv_len;
                 for batch in 0..b {
                     let mut shape = AttentionShape {
                         batch: 1,
