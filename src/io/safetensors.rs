@@ -64,7 +64,8 @@ impl SafeTensors {
                 info["shape"].as_array().ok_or_else(|| err("missing shape"))?.iter().map(|v| v.as_u64().unwrap_or(0) as usize).collect();
             let offs = info["data_offsets"].as_array().ok_or_else(|| err("missing data_offsets"))?;
             let (start, end) = (offs[0].as_u64().unwrap_or(0) as usize, offs[1].as_u64().unwrap_or(0) as usize);
-            if start > end || data_start + end > file.len() {
+            let bounded = end.checked_add(data_start).is_some_and(|x| x <= file.len());
+            if start > end || !bounded {
                 return Err(err(&format!("tensor '{name}' is out of bounds")));
             }
             match DType::from_safetensors_name(dtype_name) {
