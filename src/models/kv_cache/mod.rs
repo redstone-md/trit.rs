@@ -25,6 +25,14 @@ enum Store {
 }
 
 impl Store {
+    /// Elements the store was allocated for (0 for the shared-keys MLA values).
+    fn len(&self) -> usize {
+        match self {
+            Self::F32(data) => data.len(),
+            Self::Half(data, half) => data.len() / half.dtype().float_size().unwrap_or(2).max(1),
+        }
+    }
+
     fn new(dtype: DType, len: usize) -> Self {
         match Half::of(dtype) {
             Some(half) => Self::Half(vec![0; len * half.dtype().float_size().expect("16-bit")], half),
@@ -92,6 +100,17 @@ impl LayerCache {
         Self { keys: Store::new(dtype, n), values: Store::new(dtype, n), len: 0, capacity, batch, kv_dim }
     }
 
+    /// Cache whose values are the keys (MLA: the compressed latent rows serve
+    /// as both) — the values store is not allocated, halving the layer's memory.
+    fn new_shared(batch: usize, capacity: usize, kv_dim: usize, dtype: DType) -> Self {
+        let n = batch * capacity * kv_dim;
+        Self { keys: Store::new(dtype, n), values: Store::new(dtype, 0), len: 0, capacity, batch, kv_dim }
+    }
+
+    fn shared(&self) -> bool {
+        self.values.len() == 0
+    }
+
     /// Append `t` new positions of `[batch, t, kv_dim]` keys and values.
     pub fn append(&mut self, keys: &[f32], values: &[f32], t: usize) {
         assert!(self.len + t <= self.capacity, "KV cache overflow: {} + {t} > {}", self.len, self.capacity);
@@ -99,7 +118,9 @@ impl LayerCache {
         for b in 0..self.batch {
             let dst = (b * self.capacity + self.len) * self.kv_dim;
             self.keys.write(dst, &keys[b * row..(b + 1) * row]);
-            self.values.write(dst, &values[b * row..(b + 1) * row]);
+            if !self.shared() {
+                self.values.write(dst, &values[b * row..(b + 1) * row]);
+            }
         }
         self.len += t;
     }
@@ -122,7 +143,8 @@ impl LayerCache {
     pub fn attend(&self, shape: &AttentionShape, q: &[f32], out: &mut [f32]) {
         assert_eq!(shape.kv_batch_stride, self.batch_stride(), "attention shape does not match the cache");
         assert!(shape.kv_len <= self.len, "attending past the cached positions");
-        match (&self.keys, &self.values) {
+        let values = if self.shared() { &self.keys } else { &self.values };
+        match (&self.keys, values) {
             (Store::F32(k), Store::F32(v)) => attention::forward(shape, q, &k[..], &v[..], out, None),
             (Store::Half(k, half), Store::Half(v, _)) => {
                 let (k, v) = (HalfBuffer { data: k, half: *half }, HalfBuffer { data: v, half: *half });
@@ -420,6 +442,9 @@ impl KvCache {
         let layers = (0..config.num_layers)
             .map(|i| match (config.layer_attention(i), &config.linear_attention) {
                 (LayerAttention::Linear, Some(l)) => LayerState::Linear(LinearState::for_config(batch, l)),
+                // MLA rows are their own values: the compressed latent serves both
+                // sides of the attention, so the values store is not allocated.
+                _ if config.mla.is_some() => LayerState::Attention(LayerCache::new_shared(batch, capacity, config.layer_kv_dim(i), dtype)),
                 _ => LayerState::Attention(LayerCache::new(batch, capacity, config.layer_kv_dim(i), dtype)),
             })
             .collect();
