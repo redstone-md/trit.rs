@@ -124,6 +124,39 @@ impl RotaryEmbedding {
         Self { tables: Arc::new(RopeTables::from_frequencies(&freqs, max_positions, gain)), axes: None }
     }
 
+    /// GPT-J-style interleaved rotation of a full head: pairs `(0, 1)`,
+    /// `(2, 3)`, … — unlike the rotate-half layout — as in the rope slice of
+    /// MLA (GLM-5, DeepSeek, Kimi).
+    pub fn interleaved(head_dim: usize, max_positions: usize, theta: f32) -> Self {
+        assert!(head_dim.is_multiple_of(2), "rotary embedding needs an even dimension");
+        let (freqs, _) = RopeScaling::frequencies(None, head_dim, theta);
+        Self { tables: Arc::new(RopeTables::from_frequencies(&freqs, max_positions, 1.0)), axes: None }
+    }
+
+    /// Rotate `x: [B, T, H, D]` with interleaved pair layout `(0,1), (2,3), …`.
+    /// Self-contained (no gradient: MLA paths are inference-only).
+    pub fn apply_interleaved(&self, x: &Tensor, start: usize) -> Tensor {
+        assert_eq!(x.ndim(), 4, "rope expects [B, T, H, D]");
+        let half = self.tables.half;
+        assert_eq!(x.size(3), 2 * half, "interleaved rope covers the whole head");
+        let (seq, heads, d) = (x.size(1), x.size(2), x.size(3));
+        let mut out = x.to_vec();
+        let cos = &self.tables.cos;
+        let sin = &self.tables.sin;
+        for (r, row) in out.chunks_mut(heads * d).enumerate() {
+            let pos = start + r % seq;
+            let (c, s) = (&cos[pos * half..(pos + 1) * half], &sin[pos * half..(pos + 1) * half]);
+            for head in row.chunks_mut(d) {
+                for i in 0..half {
+                    let (a, b) = (head[2 * i], head[2 * i + 1]);
+                    head[2 * i] = a * c[i] - b * s[i];
+                    head[2 * i + 1] = b * c[i] + a * s[i];
+                }
+            }
+        }
+        Tensor::from_vec(out, x.shape().clone())
+    }
+
     /// Gemma 4 "proportional" frequencies of full layers: the first
     /// `int(factor * head_dim / 2)` frequency slots rotate with the spectrum of
     /// the full `head_dim` (exponent denominator `head_dim`, not the rotary

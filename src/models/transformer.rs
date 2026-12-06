@@ -400,10 +400,11 @@ impl Forward for FeedForward {
     }
 }
 
-/// Token mixer of a block: softmax attention or Gated DeltaNet.
+/// Token mixer of a block: softmax attention, Gated DeltaNet or MLA.
 pub enum Mixer {
     Attention(Attention),
     Linear(GatedDeltaNet),
+    Mla(super::mla::Mla),
 }
 
 /// Pre-norm transformer block.
@@ -441,8 +442,9 @@ impl Block {
         let pre_ffn = if sandwich { PRE_FFN_NORM } else { POST_ATTENTION_LAYERNORM };
         Ok(Self {
             input_layernorm: f.norm(&join_path(path, INPUT_LAYERNORM))?,
-            mixer: match (f.cfg.layer_attention(layer), f.cfg.linear_attention) {
-                (LayerAttention::Linear, Some(cfg)) => Mixer::Linear(GatedDeltaNet::build(f, &join_path(path, LINEAR_ATTN), cfg)?),
+            mixer: match (f.cfg.layer_attention(layer), f.cfg.linear_attention, f.cfg.mla) {
+                (LayerAttention::Linear, Some(cfg), _) => Mixer::Linear(GatedDeltaNet::build(f, &join_path(path, LINEAR_ATTN), cfg)?),
+                (_, _, Some(mla)) => Mixer::Mla(super::mla::Mla::build(f, &join_path(path, SELF_ATTN), &mla)?),
                 _ => Mixer::Attention(Attention::build(f, &join_path(path, SELF_ATTN), layer)?),
             },
             post_attention_layernorm: f.norm(&join_path(path, pre_ffn))?,
@@ -470,6 +472,8 @@ impl Block {
             (Mixer::Attention(a), None) => a.forward(&normed, rope, positions, None),
             (Mixer::Linear(l), Some(LayerState::Linear(s))) => l.forward(&normed, Some(s)),
             (Mixer::Linear(l), None) => l.forward(&normed, None),
+            (Mixer::Mla(m), Some(LayerState::Attention(c))) => m.forward(&normed, positions, Some(c)),
+            (Mixer::Mla(m), None) => m.forward(&normed, positions, None),
             _ => panic!("cache layout does not match the model"),
         };
         let attn = match &self.post_mixer_norm {
@@ -498,6 +502,7 @@ impl Module for Block {
             match &self.mixer {
                 Mixer::Attention(a) => (SELF_ATTN.into(), a as &dyn Module),
                 Mixer::Linear(l) => (LINEAR_ATTN.into(), l as &dyn Module),
+                Mixer::Mla(m) => (SELF_ATTN.into(), m as &dyn Module),
             },
             ((if sandwich { PRE_FFN_NORM } else { POST_ATTENTION_LAYERNORM }).into(), &self.post_attention_layernorm as &dyn Module),
             (MLP.into(), &self.mlp),

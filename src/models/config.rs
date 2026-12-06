@@ -198,6 +198,35 @@ pub struct AttentionOverride {
     pub rope_proportional: bool,
 }
 
+/// Multi-head latent attention (DeepSeek-V2/V3, GLM-5, Kimi, GLM-4.7-Flash):
+/// keys and values share a compressed latent cache of `kv_lora_rank + qk_rope_head_dim`
+/// elements per token instead of per-head K/V.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct MlaConfig {
+    /// Query low-rank dimension (`q_lora_rank`); 0: direct query projection.
+    pub q_lora_rank: usize,
+    /// Key/value latent dimension (`kv_lora_rank`).
+    pub kv_lora_rank: usize,
+    /// Non-positional part of every query/key head (`qk_nope_head_dim`).
+    pub qk_nope_head_dim: usize,
+    /// Rotary part of every query/key head (`qk_rope_head_dim`), interleaved layout.
+    pub qk_rope_head_dim: usize,
+    /// Value head width (`v_head_dim`).
+    pub v_head_dim: usize,
+}
+
+impl MlaConfig {
+    /// Cache elements per token: latent plus the shared rope key.
+    pub fn cache_width(&self) -> usize {
+        self.kv_lora_rank + self.qk_rope_head_dim
+    }
+
+    /// Width of every query/key head.
+    pub fn qk_head_dim(&self) -> usize {
+        self.qk_nope_head_dim + self.qk_rope_head_dim
+    }
+}
+
 /// Routing function of mixture-of-experts layers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -269,6 +298,9 @@ pub struct TransformerConfig {
     /// rest (Gemma 4 hybrids); the base fields describe the other layers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub full_attention: Option<AttentionOverride>,
+    /// Multi-head latent attention on every layer (GLM-5, DeepSeek, Kimi).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mla: Option<MlaConfig>,
     /// Multiply input embeddings by this (Gemma scales by `sqrt(hidden)`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embedding_scale: Option<f32>,
@@ -353,6 +385,7 @@ impl TransformerConfig {
         attn_output_gate: false,
         activation: ActivationKind::Silu,
         full_attention: None,
+        mla: None,
         embedding_scale: None,
         final_logit_softcap: None,
         attention_scale: None,
@@ -554,7 +587,11 @@ impl TransformerConfig {
 
     /// `kv_heads × head_dim` of layer `i` (the width of its K and V projections each).
     pub fn layer_kv_dim(&self, i: usize) -> usize {
-        self.layer_kv_heads(i) * self.layer_head_dim(i)
+        match self.mla {
+            // MLA cache rows are the compressed latent plus the shared rotary key.
+            Some(mla) if self.layer_attention(i) != LayerAttention::Linear => mla.cache_width(),
+            _ => self.layer_kv_heads(i) * self.layer_head_dim(i),
+        }
     }
 
     /// Query width of layer `i`.

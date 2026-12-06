@@ -348,6 +348,13 @@ pub fn config_from_hf(v: &Value, has_lm_head: bool) -> Result<TransformerConfig>
         sandwich_norms: gemma4,
         layer_scalar: gemma4,
         v_norm: gemma4,
+        mla: v["kv_lora_rank"].as_u64().filter(|&r| r > 0).map(|kv| crate::models::MlaConfig {
+            q_lora_rank: v["q_lora_rank"].as_u64().unwrap_or(0) as usize,
+            kv_lora_rank: kv as usize,
+            qk_nope_head_dim: v["qk_nope_head_dim"].as_u64().expect("qk_nope_head_dim") as usize,
+            qk_rope_head_dim: v["qk_rope_head_dim"].as_u64().expect("qk_rope_head_dim") as usize,
+            v_head_dim: v["v_head_dim"].as_u64().expect("v_head_dim") as usize,
+        }),
         full_attention: if gemma4 {
             let full_rope = &rope["full_attention"];
             Some(AttentionOverride {
@@ -459,7 +466,9 @@ fn linear_attention_from_hf(v: &Value) -> Result<LinearAttentionConfig> {
 
 /// Mixture-of-experts settings (Qwen3-MoE / Maple / DeepSeek-GLM naming), if the model has experts.
 fn moe_from_hf(v: &Value) -> Result<Option<MoeConfig>> {
-    let Some(num_experts) = v["num_experts"].as_u64().filter(|&n| n > 0) else { return Ok(None) };
+    // DeepSeek/GLM-5 name the routed experts `n_routed_experts`; Qwen/GLM-4.x use `num_experts`.
+    let count = v["num_experts"].as_u64().or(v["n_routed_experts"].as_u64());
+    let Some(num_experts) = count.filter(|&n| n > 0) else { return Ok(None) };
     if v["decoder_sparse_step"].as_u64().unwrap_or(1) != 1 || v["mlp_only_layers"].as_array().is_some_and(|l| !l.is_empty()) {
         bail!(Config, "mixing dense and expert layers within the stack is not supported (only dense first layers)");
     }
