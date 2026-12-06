@@ -16,6 +16,7 @@
 //! validated against the scalar CPU kernel on the software Vulkan adapter
 //! (llvmpipe), which needs no GPU hardware.
 
+pub mod dispatch;
 mod matmul;
 
 pub use matmul::{Gpu, W2a8Matrix};

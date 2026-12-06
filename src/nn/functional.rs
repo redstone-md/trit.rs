@@ -173,7 +173,20 @@ pub fn packed_linear(x: &Tensor, weight: &Arc<PackedTernary>, act: impl Into<Act
     let act = act.into();
     frozen_linear(x, weight, |xd, tokens, y| match act {
         ActQuant::None => ternary::matmul_f32(xd, tokens, weight, y),
-        mode => ternary::matmul_i8(&ternary::QuantizedRows::quantize_with(xd, weight.cols(), mode), weight, y),
+        mode => {
+            let q = ternary::QuantizedRows::quantize_with(xd, weight.cols(), mode);
+            // Decode of one token is the GPU case: the matrix streams once per
+            // token either way, and the device has an order of magnitude more
+            // memory bandwidth. Everything else stays on the CPU kernels.
+            #[cfg(feature = "gpu")]
+            if tokens == 1 {
+                if let Some(out) = crate::gpu::dispatch::matvec(&q, weight) {
+                    y.copy_from_slice(&out);
+                    return;
+                }
+            }
+            ternary::matmul_i8(&q, weight, y)
+        }
     })
 }
 
