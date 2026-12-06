@@ -9,3 +9,6 @@ Thumbs.db
 training/
 runs/
 *.trit
+
+# Local research and working notes
+.knowledge/

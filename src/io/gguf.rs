@@ -1,0 +1,760 @@
+//! Memory-mapped GGUF import (llama.cpp's GGML Universal Format).
+//!
+//! The reader is deliberately a [`TensorSource`], not a separate model loader:
+//! projections are dequantised row-by-row and packed straight into trit's 2-bit
+//! layout, so conversion never materialises a whole fp32 model in memory.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use super::TensorSource;
+use crate::dtype::{DType, Half};
+use crate::models::TransformerConfig;
+use crate::quant::{HalfMatrix, PackedTernary, TernaryLayout};
+use crate::storage::{ByteStorage, MappedFile};
+use crate::tensor::Tensor;
+use crate::{bail, Result, TritError};
+
+pub const MAGIC: [u8; 4] = *b"GGUF";
+const DEFAULT_ALIGNMENT: usize = 32;
+const MAX_IMPORTED_CONTEXT: usize = 32768;
+
+#[derive(Debug, Clone)]
+enum MetaValue {
+    U64(u64),
+    I64(i64),
+    F64(f64),
+    Bool,
+    Str(String),
+    Array(Vec<MetaValue>),
+}
+
+impl MetaValue {
+    fn as_u64(&self) -> Option<u64> {
+        match self {
+            Self::U64(x) => Some(*x),
+            Self::I64(x) if *x >= 0 => Some(*x as u64),
+            Self::Array(a) => a.first().and_then(Self::as_u64),
+            _ => None,
+        }
+    }
+
+    fn as_f64(&self) -> Option<f64> {
+        match self {
+            Self::U64(x) => Some(*x as f64),
+            Self::I64(x) => Some(*x as f64),
+            Self::F64(x) => Some(*x),
+            Self::Array(a) => a.first().and_then(Self::as_f64),
+            _ => None,
+        }
+    }
+
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+}
+
+struct Cursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+
+    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+        let end = self.pos.checked_add(n).ok_or_else(|| TritError::format("GGUF offset overflow"))?;
+        let out = self.bytes.get(self.pos..end).ok_or_else(|| TritError::format("truncated GGUF file"))?;
+        self.pos = end;
+        Ok(out)
+    }
+
+    fn u8(&mut self) -> Result<u8> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn u16(&mut self) -> Result<u16> {
+        Ok(u16::from_le_bytes(self.take(2)?.try_into().expect("2 bytes")))
+    }
+
+    fn u32(&mut self) -> Result<u32> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().expect("4 bytes")))
+    }
+
+    fn u64(&mut self) -> Result<u64> {
+        Ok(u64::from_le_bytes(self.take(8)?.try_into().expect("8 bytes")))
+    }
+
+    fn f32(&mut self) -> Result<f32> {
+        Ok(f32::from_bits(self.u32()?))
+    }
+
+    fn f64(&mut self) -> Result<f64> {
+        Ok(f64::from_bits(self.u64()?))
+    }
+
+    fn string(&mut self) -> Result<String> {
+        let len = self.u64()? as usize;
+        let bytes = self.take(len)?;
+        String::from_utf8(bytes.to_vec()).map_err(|e| TritError::format(format!("invalid UTF-8 string in GGUF: {e}")))
+    }
+
+    fn value(&mut self, ty: u32) -> Result<MetaValue> {
+        Ok(match ty {
+            0 => MetaValue::U64(self.u8()? as u64),
+            1 => MetaValue::I64(self.u8()? as i8 as i64),
+            2 => MetaValue::U64(self.u16()? as u64),
+            3 => MetaValue::I64(self.u16()? as i16 as i64),
+            4 => MetaValue::U64(self.u32()? as u64),
+            5 => MetaValue::I64(self.u32()? as i32 as i64),
+            6 => MetaValue::F64(self.f32()? as f64),
+            7 => {
+                self.u8()?;
+                MetaValue::Bool
+            }
+            8 => MetaValue::Str(self.string()?),
+            9 => {
+                let item_ty = self.u32()?;
+                let len = self.u64()? as usize;
+                let mut items = Vec::with_capacity(len.min(1024));
+                for _ in 0..len {
+                    items.push(self.value(item_ty)?);
+                }
+                MetaValue::Array(items)
+            }
+            10 => MetaValue::U64(self.u64()?),
+            11 => MetaValue::I64(self.u64()? as i64),
+            12 => MetaValue::F64(self.f64()?),
+            other => bail!(Format, "unsupported GGUF metadata type {other}"),
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+struct TensorInfo {
+    /// GGML dimensions (`ne[0]` is contiguous); matrices are exposed reversed.
+    dims: Vec<usize>,
+    ty: u32,
+    offset: usize,
+}
+
+impl TensorInfo {
+    fn matrix_shape(&self) -> Result<(usize, usize)> {
+        match self.dims[..] {
+            [cols] => Ok((1, cols)),
+            [cols, rows] => Ok((rows, cols)),
+            ref d => bail!(Format, "GGUF tensors with shape {d:?} are not supported for language-model weights"),
+        }
+    }
+}
+
+/// `(values per block, bytes per block, mnemonic)` of a GGUF tensor type.
+fn type_spec(ty: u32) -> Option<(usize, usize, &'static str)> {
+    Some(match ty {
+        0 => (1, 4, "f32"),
+        1 => (1, 2, "f16"),
+        2 => (32, 18, "q4_0"),
+        3 => (32, 20, "q4_1"),
+        6 => (32, 22, "q5_0"),
+        7 => (32, 24, "q5_1"),
+        8 => (32, 34, "q8_0"),
+        9 => (32, 36, "q8_1"),
+        10 => (256, 84, "q2_k"),
+        11 => (256, 110, "q3_k"),
+        12 => (256, 144, "q4_k"),
+        13 => (256, 176, "q5_k"),
+        14 => (256, 210, "q6_k"),
+        30 => (1, 2, "bf16"),
+        34 => (256, 54, "tq1_0"),
+        35 => (256, 66, "tq2_0"),
+        _ => return None,
+    })
+}
+
+fn type_supported(ty: u32) -> bool {
+    type_spec(ty).is_some()
+}
+
+fn type_name(ty: u32) -> &'static str {
+    type_spec(ty).map(|(_, _, n)| n).unwrap_or("unknown")
+}
+
+/// A memory-mapped GGUF file exposing LLaMA-family weights as a tensor source.
+pub struct GgufModel {
+    file: MappedFile,
+    path: PathBuf,
+    metadata: BTreeMap<String, MetaValue>,
+    tensors: BTreeMap<String, TensorInfo>,
+    data_start: usize,
+    config: TransformerConfig,
+    arch: String,
+}
+
+impl GgufModel {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        let file = MappedFile::open(&path)?;
+        let mut c = Cursor::new(file.bytes());
+        if c.take(4)? != MAGIC {
+            return Err(file.error("not a GGUF file"));
+        }
+        let version = c.u32()?;
+        if !(2..=3).contains(&version) {
+            return Err(file.error(format!("unsupported GGUF version {version}")));
+        }
+        let tensor_count = c.u64()? as usize;
+        let kv_count = c.u64()? as usize;
+        let mut metadata = BTreeMap::new();
+        for _ in 0..kv_count {
+            let key = c.string()?;
+            let ty = c.u32()?;
+            metadata.insert(key, c.value(ty)?);
+        }
+        let mut tensors = BTreeMap::new();
+        for _ in 0..tensor_count {
+            let name = c.string()?;
+            let nd = c.u32()? as usize;
+            if nd == 0 || nd > 4 {
+                return Err(file.error(format!("tensor '{name}' has invalid rank {nd}")));
+            }
+            let mut dims = Vec::with_capacity(nd);
+            for _ in 0..nd {
+                dims.push(c.u64()? as usize);
+            }
+            let ty = c.u32()?;
+            let offset = c.u64()? as usize;
+            tensors.insert(name, TensorInfo { dims, ty, offset });
+        }
+        let alignment = metadata.get("general.alignment").and_then(MetaValue::as_u64).map_or(DEFAULT_ALIGNMENT, |x| x as usize);
+        if alignment == 0 || alignment > 4096 {
+            return Err(file.error(format!("invalid GGUF alignment {alignment}")));
+        }
+        let data_start = c.pos.next_multiple_of(alignment);
+        let mut model = Self { file, path, metadata, tensors, data_start, config: TransformerConfig::DEFAULTS, arch: String::new() };
+        model.validate_tensors()?;
+        model.arch = model.metadata.get("general.architecture").and_then(MetaValue::as_str).unwrap_or_default().to_ascii_lowercase();
+        model.config = model.read_config()?;
+        Ok(model)
+    }
+
+    fn validate_tensors(&self) -> Result<()> {
+        for (name, t) in &self.tensors {
+            let (rows, cols) = match t.matrix_shape() {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
+            let (bs, ts, ty) = type_spec(t.ty).ok_or_else(|| self.file.error(format!("tensor '{name}' uses unsupported type {} ({}); supported: f32/f16/bf16, q4_0/q4_1/q5_0/q5_1/q8_0/q2_k..q6_k, tq1_0/tq2_0", t.ty, type_name(t.ty))))?;
+            if cols % bs != 0 {
+                return Err(self.file.error(format!("tensor '{name}' ({ty}) has {cols} columns, not a multiple of block size {bs}")));
+            }
+            let end = self.data_start + t.offset + rows * (cols / bs) * ts;
+            if end > self.file.len() {
+                return Err(self.file.error(format!("tensor '{name}' is out of bounds")));
+            }
+        }
+        Ok(())
+    }
+
+    fn meta(&self, suffix: &str) -> Option<&MetaValue> {
+        self.metadata.get(&format!("{}.{suffix}", self.arch))
+    }
+
+    fn need_u64(&self, suffix: &str) -> Result<usize> {
+        self.meta(suffix)
+            .and_then(MetaValue::as_u64)
+            .map(|x| x as usize)
+            .ok_or_else(|| self.file.error(format!("missing metadata {}.{suffix}", self.arch)))
+    }
+
+    fn opt_u64(&self, suffix: &str) -> Option<usize> {
+        self.meta(suffix).and_then(MetaValue::as_u64).map(|x| x as usize)
+    }
+
+    fn opt_f64(&self, suffix: &str) -> Option<f64> {
+        self.meta(suffix).and_then(MetaValue::as_f64)
+    }
+
+    fn read_config(&self) -> Result<TransformerConfig> {
+        if !matches!(self.arch.as_str(), "llama" | "mistral" | "qwen2" | "qwen3" | "bitnet") {
+            bail!(Config, "GGUF architecture '{}' is not supported yet (supported: llama, mistral, qwen2, qwen3, bitnet)", self.arch);
+        }
+        let hidden = self.need_u64("embedding_length")?;
+        let heads = self.need_u64("attention.head_count")?;
+        let kv_heads = self.opt_u64("attention.head_count_kv").unwrap_or(heads);
+        let head_dim = self
+            .opt_u64("attention.key_length")
+            .or_else(|| (self.arch == "llama" || self.arch == "mistral").then(|| self.opt_u64("rope.dimension_count")).flatten())
+            .unwrap_or_else(|| TransformerConfig::default_head_dim(hidden, heads));
+        let vocab = self
+            .opt_u64("vocab_size")
+            .or_else(|| self.tensors.get("token_embd.weight").and_then(|t| t.matrix_shape().ok()).map(|(rows, _)| rows))
+            .ok_or_else(|| self.file.error("missing vocabulary size"))?;
+        if self.meta("rope.scaling.type").and_then(MetaValue::as_str).is_some_and(|s| !matches!(s, "none" | "default")) {
+            bail!(Config, "GGUF RoPE scaling is not supported yet");
+        }
+        let rope_dim = self.opt_u64("rope.dimension_count").unwrap_or(head_dim);
+        let cfg = TransformerConfig {
+            vocab_size: vocab,
+            hidden_size: hidden,
+            intermediate_size: self.need_u64("feed_forward_length")?,
+            num_layers: self.need_u64("block_count")?,
+            num_heads: heads,
+            num_kv_heads: kv_heads,
+            head_dim,
+            max_seq_len: self.need_u64("context_length")?.min(MAX_IMPORTED_CONTEXT),
+            rope_theta: self.opt_f64("rope.freq_base").map_or(TransformerConfig::DEFAULTS.rope_theta, |x| x as f32),
+            norm_eps: self.opt_f64("attention.layer_norm_rms_epsilon").map_or(TransformerConfig::DEFAULTS.norm_eps, |x| x as f32),
+            qk_norm: self.arch == "qwen3",
+            activation_blocks: self.arch != "bitnet",
+            rotary_fraction: (rope_dim as f32 / head_dim.max(1) as f32).min(1.0),
+            tie_embeddings: !self.tensors.contains_key("output.weight"),
+            ..TransformerConfig::DEFAULTS
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn config(&self) -> &TransformerConfig {
+        &self.config
+    }
+
+    pub fn tensor_count(&self) -> usize {
+        self.tensors.len()
+    }
+
+    /// Names of the raw GGUF tensors, for diagnostics.
+    pub fn tensor_names(&self) -> impl Iterator<Item = &str> {
+        self.tensors.keys().map(String::as_str)
+    }
+
+    /// GGUF tensor name for a trit parameter name.
+    fn gguf_name(name: &str) -> Option<String> {
+        if name == "embed_tokens.weight" {
+            return Some("token_embd.weight".into());
+        }
+        if name == "norm.weight" {
+            return Some("output_norm.weight".into());
+        }
+        if name == "lm_head.weight" {
+            return Some("output.weight".into());
+        }
+        let rest = name.strip_prefix("layers.")?;
+        let (layer, rest) = rest.split_once('.')?;
+        let leaf = match rest {
+            "input_layernorm.weight" => "attn_norm.weight",
+            "post_attention_layernorm.weight" => "ffn_norm.weight",
+            "self_attn.q_proj.weight" => "attn_q.weight",
+            "self_attn.k_proj.weight" => "attn_k.weight",
+            "self_attn.v_proj.weight" => "attn_v.weight",
+            "self_attn.o_proj.weight" => "attn_output.weight",
+            "self_attn.q_norm.weight" => "attn_q_norm.weight",
+            "self_attn.k_norm.weight" => "attn_k_norm.weight",
+            "mlp.gate_proj.weight" => "ffn_gate.weight",
+            "mlp.up_proj.weight" => "ffn_up.weight",
+            "mlp.down_proj.weight" => "ffn_down.weight",
+            _ => return None,
+        };
+        Some(format!("blk.{layer}.{leaf}"))
+    }
+
+    fn locate(&self, name: &str) -> Option<&TensorInfo> {
+        let gg = Self::gguf_name(name)?;
+        self.tensors.get(&gg)
+    }
+
+    fn range(&self, t: &TensorInfo) -> std::ops::Range<usize> {
+        let (rows, cols) = t.matrix_shape().expect("validated");
+        let (bs, ts, _) = type_spec(t.ty).expect("validated");
+        let len = rows * (cols / bs) * ts;
+        self.data_start + t.offset..self.data_start + t.offset + len
+    }
+
+    fn storage(&self, t: &TensorInfo) -> ByteStorage {
+        self.file.storage(self.range(t))
+    }
+
+    fn row_bytes(t: &TensorInfo) -> usize {
+        let (_, cols) = t.matrix_shape().expect("validated");
+        let (bs, ts, _) = type_spec(t.ty).expect("validated");
+        cols / bs * ts
+    }
+
+    fn dequantize_tensor(&self, t: &TensorInfo) -> Result<Vec<f32>> {
+        let (rows, cols) = t.matrix_shape()?;
+        if !type_supported(t.ty) {
+            bail!(Format, "GGUF type {} ({}) is not supported", t.ty, type_name(t.ty));
+        }
+        let bytes = self.storage(t);
+        let rb = Self::row_bytes(t);
+        let mut out = vec![0.0; rows * cols];
+        for (r, dst) in out.chunks_exact_mut(cols).enumerate() {
+            dequantize_row(t.ty, &bytes[r * rb..(r + 1) * rb], dst)?;
+        }
+        Ok(out)
+    }
+
+    fn dequantize_row(&self, t: &TensorInfo, row: usize, out: &mut [f32]) {
+        let bytes = self.storage(t);
+        let rb = Self::row_bytes(t);
+        dequantize_row(t.ty, &bytes[row * rb..(row + 1) * rb], out).expect("validated GGUF tensor row")
+    }
+}
+
+impl TensorSource for GgufModel {
+    fn describe(&self) -> String {
+        format!("GGUF model at {}", self.path.display())
+    }
+
+    fn dense(&self, name: &str) -> Option<Result<Tensor>> {
+        let t = self.locate(name)?;
+        Some((|| {
+            let (rows, cols) = t.matrix_shape()?;
+            let values = self.dequantize_tensor(t)?;
+            Tensor::try_from_vec(values, if rows == 1 { vec![cols] } else { vec![rows, cols] })
+        })())
+    }
+
+    fn half(&self, name: &str) -> Option<Result<HalfMatrix>> {
+        let t = self.locate(name)?;
+        let dtype = match t.ty {
+            1 => DType::F16,
+            30 => DType::BF16,
+            _ => return None,
+        };
+        let (rows, cols) = t.matrix_shape().ok()?;
+        (rows > 1).then(|| HalfMatrix::from_storage(self.storage(t), rows, cols, dtype))
+    }
+
+    fn packed(&self, name: &str) -> Option<Result<PackedTernary>> {
+        let projection =
+            name.contains(".self_attn.") && name.ends_with("_proj.weight") || name.contains(".mlp.") && name.ends_with("_proj.weight");
+        if !projection {
+            return None;
+        }
+        let t = self.locate(name)?;
+        let (rows, cols) = t.matrix_shape().ok()?;
+        (rows > 1)
+            .then(|| PackedTernary::quantize_grouped_rows(rows, cols, TernaryLayout::COMPUTE, |r, out| self.dequantize_row(t, r, out)))
+    }
+}
+
+#[inline]
+fn h16(bytes: &[u8]) -> f32 {
+    crate::dtype::f16_to_f32(u16::from_le_bytes([bytes[0], bytes[1]]))
+}
+
+fn get_scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
+    if j < 4 {
+        (q[j] & 63, q[j + 4] & 63)
+    } else {
+        ((q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4), (q[j + 4] >> 4) | ((q[j] >> 6) << 4))
+    }
+}
+
+/// Dequantise one contiguous row of a supported GGUF tensor type.
+pub fn dequantize_row(ty: u32, row: &[u8], out: &mut [f32]) -> Result<()> {
+    let cols = out.len();
+    match ty {
+        0 => {
+            for (o, b) in out.iter_mut().zip(row.chunks_exact(4)) {
+                *o = f32::from_le_bytes(b.try_into().expect("4 bytes"));
+            }
+        }
+        1 | 30 => {
+            let half = if ty == 1 { Half::F16 } else { Half::BF16 };
+            for (o, b) in out.iter_mut().zip(row.chunks_exact(2)) {
+                *o = half.decode(u16::from_le_bytes([b[0], b[1]]));
+            }
+        }
+        2 | 3 | 6 | 7 | 8 | 9 => dequantize_legacy(ty, row, out)?,
+        10 => dequantize_q2_k(row, out)?,
+        11 => dequantize_q3_k(row, out)?,
+        12 | 13 => dequantize_q45_k(ty, row, out)?,
+        14 => dequantize_q6_k(row, out)?,
+        34 => dequantize_tq1(row, out)?,
+        35 => dequantize_tq2(row, out)?,
+        _ => bail!(Format, "GGUF type {ty} ({}) is not supported", type_name(ty)),
+    }
+    debug_assert_eq!(cols, out.len());
+    Ok(())
+}
+
+fn dequantize_legacy(ty: u32, row: &[u8], out: &mut [f32]) -> Result<()> {
+    for (bi, chunk) in out.chunks_mut(32).enumerate() {
+        let block_size = type_spec(ty).expect("legacy type").1;
+        let b = &row[bi * block_size..(bi + 1) * block_size];
+        match ty {
+            2 | 3 | 6 | 7 => {
+                let d = h16(&b[0..2]);
+                let min = if ty == 3 || ty == 7 { h16(&b[2..4]) } else { 0.0 };
+                let base = if ty == 3 || ty == 7 { 4 } else { 2 };
+                let (qh, qs) = if ty == 6 || ty == 7 {
+                    (Some(u32::from_le_bytes(b[base..base + 4].try_into().expect("qh"))), &b[base + 4..base + 20])
+                } else {
+                    (None, &b[base..base + 16])
+                };
+                for j in 0..16 {
+                    let (mut x0, mut x1) = ((qs[j] & 0xF) as i32, (qs[j] >> 4) as i32);
+                    if let Some(h) = qh {
+                        x0 |= (((h >> j) << 4) & 0x10) as i32;
+                        x1 |= ((h >> (j + 12)) & 0x10) as i32;
+                    }
+                    let signed = ty == 2 || ty == 6;
+                    let (v0, v1) = if signed {
+                        ((x0 - 8 - 8 * i32::from(ty == 6)) as f32 * d, (x1 - 8 - 8 * i32::from(ty == 6)) as f32 * d)
+                    } else {
+                        (x0 as f32 * d + min, x1 as f32 * d + min)
+                    };
+                    chunk[j] = v0;
+                    chunk[j + 16] = v1;
+                }
+            }
+            8 | 9 => {
+                let d = h16(&b[0..2]);
+                let qs = if ty == 8 { &b[2..34] } else { &b[4..36] };
+                for (o, &q) in chunk.iter_mut().zip(qs) {
+                    *o = (q as i8) as f32 * d;
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+    Ok(())
+}
+
+fn dequantize_q2_k(row: &[u8], out: &mut [f32]) -> Result<()> {
+    if out.len() != 256 {
+        bail!(Shape, "q2_k rows must have 256 values per superblock");
+    }
+    let scales = &row[..16];
+    let qs = &row[16..80];
+    let d = h16(&row[80..82]);
+    let min = h16(&row[82..84]);
+    let mut is = 0;
+    let mut pos = 0;
+    for q in qs.chunks_exact(32) {
+        let mut shift = 0;
+        for _ in 0..4 {
+            let sc = scales[is];
+            is += 1;
+            let (dl, ml) = (d * (sc & 0xF) as f32, min * (sc >> 4) as f32);
+            for l in 0..16 {
+                out[pos] = dl * ((q[l] >> shift) & 3) as f32 - ml;
+                pos += 1;
+            }
+            let sc = scales[is];
+            is += 1;
+            let (dl, ml) = (d * (sc & 0xF) as f32, min * (sc >> 4) as f32);
+            for l in 0..16 {
+                out[pos] = dl * ((q[l + 16] >> shift) & 3) as f32 - ml;
+                pos += 1;
+            }
+            shift += 2;
+        }
+    }
+    Ok(())
+}
+
+fn dequantize_q3_k(row: &[u8], out: &mut [f32]) -> Result<()> {
+    if out.len() != 256 {
+        bail!(Shape, "q3_k rows must have 256 values per superblock");
+    }
+    let hm = &row[..32];
+    let qbase = &row[32..96];
+    let packed = &row[96..108];
+    let d_all = h16(&row[108..110]);
+    let kmask1 = 0x0303_0303u32;
+    let kmask2 = 0x0f0f_0f0fu32;
+    let mut aux = [0u32; 4];
+    for i in 0..3 {
+        aux[i] = u32::from_le_bytes(packed[i * 4..i * 4 + 4].try_into().expect("4 bytes"));
+    }
+    let tmp = aux[2];
+    aux[2] = ((aux[0] >> 4) & kmask2) | (((tmp >> 4) & kmask1) << 4);
+    aux[3] = ((aux[1] >> 4) & kmask2) | (((tmp >> 6) & kmask1) << 4);
+    aux[0] = (aux[0] & kmask2) | ((tmp & kmask1) << 4);
+    aux[1] = (aux[1] & kmask2) | (((tmp >> 2) & kmask1) << 4);
+    let scales: Vec<i8> = aux.iter().flat_map(|x| x.to_le_bytes()).map(|b| b as i8).collect();
+    let mut is = 0;
+    let mut m = 1u8;
+    let mut pos = 0;
+    for q in qbase.chunks_exact(32) {
+        let mut shift = 0;
+        for _ in 0..4 {
+            for half in [0usize, 16] {
+                let dl = d_all * (scales[is] as f32 - 32.0);
+                is += 1;
+                for l in 0..16 {
+                    let high = if hm[l + half] & m != 0 { 0 } else { 4 };
+                    out[pos] = dl * (((q[l + half] >> shift) & 3) as i32 - high) as f32;
+                    pos += 1;
+                }
+            }
+            shift += 2;
+            m = m.wrapping_shl(1);
+        }
+    }
+    Ok(())
+}
+
+fn dequantize_q45_k(ty: u32, row: &[u8], out: &mut [f32]) -> Result<()> {
+    if out.len() != 256 {
+        bail!(Shape, "q4_k/q5_k rows must have 256 values per superblock");
+    }
+    let d = h16(&row[0..2]);
+    let min = h16(&row[2..4]);
+    let scales = &row[4..16];
+    let (qs, qh) = if ty == 12 { (&row[16..144], None) } else { (&row[48..176], Some(&row[16..48])) };
+    let mut is = 0;
+    let mut pos = 0;
+    let (mut u1, mut u2) = (1u8, 2u8);
+    for q in qs.chunks_exact(32) {
+        let (sc, m) = get_scale_min_k4(is, scales);
+        let (d1, m1) = (d * sc as f32, min * m as f32);
+        let (sc, m) = get_scale_min_k4(is + 1, scales);
+        let (d2, m2) = (d * sc as f32, min * m as f32);
+        for l in 0..32 {
+            let hi = qh.is_some_and(|h| h[l] & u1 != 0) as i32 * 16;
+            out[pos] = d1 * ((q[l] & 0xF) as i32 + hi) as f32 - m1;
+            pos += 1;
+        }
+        for l in 0..32 {
+            let hi = qh.is_some_and(|h| h[l] & u2 != 0) as i32 * 16;
+            out[pos] = d2 * ((q[l] >> 4) as i32 + hi) as f32 - m2;
+            pos += 1;
+        }
+        is += 2;
+        u1 = u1.wrapping_shl(2);
+        u2 = u2.wrapping_shl(2);
+    }
+    Ok(())
+}
+
+fn dequantize_q6_k(row: &[u8], out: &mut [f32]) -> Result<()> {
+    if out.len() != 256 {
+        bail!(Shape, "q6_k rows must have 256 values per superblock");
+    }
+    let d = h16(&row[208..210]);
+    let scales = &row[192..208];
+    let mut pos = 0;
+    for half in 0..2 {
+        let ql = &row[half * 64..half * 64 + 64];
+        let qh = &row[128 + half * 32..128 + half * 32 + 32];
+        let sc = &scales[half * 8..half * 8 + 8];
+        for l in 0..32 {
+            let is = l / 16;
+            let q1 = ((ql[l] & 0xF) | (((qh[l] >> 0) & 3) << 4)) as i8 as i32 - 32;
+            let q2 = ((ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4)) as i8 as i32 - 32;
+            let q3 = ((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) as i8 as i32 - 32;
+            let q4 = ((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) as i8 as i32 - 32;
+            out[pos + l] = d * (sc[is] as i8) as f32 * q1 as f32;
+            out[pos + l + 32] = d * (sc[is + 2] as i8) as f32 * q2 as f32;
+            out[pos + l + 64] = d * (sc[is + 4] as i8) as f32 * q3 as f32;
+            out[pos + l + 96] = d * (sc[is + 6] as i8) as f32 * q4 as f32;
+        }
+        pos += 128;
+    }
+    Ok(())
+}
+
+fn dequantize_tq2(row: &[u8], out: &mut [f32]) -> Result<()> {
+    if out.len() != 256 {
+        bail!(Shape, "tq2_0 rows must have 256 values per block");
+    }
+    let d = h16(&row[64..66]);
+    let mut pos = 0;
+    for q in row[..64].chunks_exact(32) {
+        for shift in [0, 2, 4, 6] {
+            for &b in q {
+                out[pos] = ((((b >> shift) & 3) as i32) - 1) as f32 * d;
+                pos += 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn dequantize_tq1(row: &[u8], out: &mut [f32]) -> Result<()> {
+    if out.len() != 256 {
+        bail!(Shape, "tq1_0 rows must have 256 values per block");
+    }
+    let d = h16(&row[52..54]);
+    let pow3 = [1u8, 3, 9, 27, 81, 243];
+    let qs = &row[..48];
+    let mut pos = 0;
+    for n in 0..5 {
+        for &q0 in &qs[..32] {
+            let q = q0.wrapping_mul(pow3[n]);
+            let xi = ((q as u16 * 3) >> 8) as i32;
+            out[pos] = (xi - 1) as f32 * d;
+            pos += 1;
+        }
+    }
+    for n in 0..5 {
+        for &q0 in &qs[32..48] {
+            let q = q0.wrapping_mul(pow3[n]);
+            let xi = ((q as u16 * 3) >> 8) as i32;
+            out[pos] = (xi - 1) as f32 * d;
+            pos += 1;
+        }
+    }
+    for n in 0..4 {
+        for &q0 in &row[48..52] {
+            let q = q0.wrapping_mul(pow3[n]);
+            let xi = ((q as u16 * 3) >> 8) as i32;
+            out[pos] = (xi - 1) as f32 * d;
+            pos += 1;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn put_f16(out: &mut [u8], x: f32) {
+        out[..2].copy_from_slice(&Half::F16.encode(x).to_le_bytes());
+    }
+
+    #[test]
+    fn dequantize_q4_0_matches_reference_layout() {
+        let mut row = vec![0u8; 18];
+        put_f16(&mut row, 0.5);
+        for j in 0..16 {
+            row[2 + j] = 15;
+        }
+        let mut out = [0.0; 32];
+        dequantize_row(2, &row, &mut out).unwrap();
+        assert_eq!(&out[..16], &[3.5; 16]);
+        assert_eq!(&out[16..], &[-4.0; 16]);
+    }
+
+    #[test]
+    fn dequantize_q8_0_matches_reference_layout() {
+        let mut row = vec![0u8; 34];
+        put_f16(&mut row, 0.25);
+        row[2..].copy_from_slice(&(0..32).map(|i| i as i8).map(|x| x as u8).collect::<Vec<_>>());
+        let mut out = [0.0; 32];
+        dequantize_row(8, &row, &mut out).unwrap();
+        for (i, v) in out.iter().enumerate() {
+            assert_eq!(*v, i as f32 * 0.25);
+        }
+    }
+
+    #[test]
+    fn dequantize_tq2_preserves_ternary_codes() {
+        let mut row = vec![0u8; 66];
+        put_f16(&mut row[64..], 1.0);
+        // Every 2-bit lane is 10 (+1): the first output of each shift group is +1.
+        row[..64].fill(0b1010_1010);
+        let mut out = [0.0; 256];
+        dequantize_row(35, &row, &mut out).unwrap();
+        assert!(out.iter().all(|&x| x == 1.0));
+    }
+}

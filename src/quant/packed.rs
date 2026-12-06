@@ -135,6 +135,45 @@ impl PackedTernary {
         packed.with_block_scales(ByteStorage::owned(bytes)).map(Some)
     }
 
+    /// Quantise dense row-major weights with one absmean scale per
+    /// [`SCALE_BLOCK`]-column group of every row. This is the accurate import
+    /// path for weights that were not trained ternary: a single tensor scale is
+    /// too coarse for the varying magnitudes of ordinary fp16/GGUF checkpoints.
+    pub fn quantize_grouped(weights: &[f32], rows: usize, cols: usize, layout: TernaryLayout) -> Result<Self> {
+        if weights.len() != rows * cols {
+            bail!(Shape, "expected {} values for [{rows}, {cols}], got {}", rows * cols, weights.len());
+        }
+        Self::quantize_grouped_rows(rows, cols, layout, |r, out| out.copy_from_slice(&weights[r * cols..(r + 1) * cols]))
+    }
+
+    /// [`PackedTernary::quantize_grouped`] over rows produced by `row(r, out)`,
+    /// so conversion of large matrices streams one row at a time.
+    pub fn quantize_grouped_rows(rows: usize, cols: usize, layout: TernaryLayout, row: impl Fn(usize, &mut [f32]) + Sync) -> Result<Self> {
+        let (rb, blocks) = (layout.row_bytes(cols), Self::blocks_of(cols));
+        let mut data = vec![0u8; rows * rb];
+        let mut scales = vec![0u16; rows * blocks];
+        data.par_chunks_mut(rb.max(1)).zip(scales.par_chunks_mut(blocks.max(1))).enumerate().take(rows).try_for_each_init(
+            || (vec![0.0f32; cols], vec![0i8; cols]),
+            |(values, levels), (r, (out, s))| {
+                row(r, values);
+                for (b, (group, lv)) in values.chunks(SCALE_BLOCK).zip(levels.chunks_mut(SCALE_BLOCK)).enumerate() {
+                    let scale = crate::quant::absmean_scale(group);
+                    for (dst, &w) in lv.iter_mut().zip(group) {
+                        *dst = Ternary::quantize(w, scale).to_i8();
+                    }
+                    s[b] = Half::F16.encode(if group.iter().all(|&w| w == 0.0) { 0.0 } else { scale });
+                    let back = Half::F16.decode(s[b]);
+                    if s[b] != 0 && (back == 0.0 || !back.is_finite()) {
+                        return Err(crate::TritError::format("block scale does not fit f16"));
+                    }
+                }
+                layout.encode_row(levels, out)
+            },
+        )?;
+        let bytes = scales.iter().flat_map(|s| s.to_le_bytes()).collect();
+        Self::from_storage(ByteStorage::owned(data), rows, cols, 1.0, layout)?.with_block_scales(ByteStorage::owned(bytes))
+    }
+
     /// Attach block scales (`f16`, `[rows, ceil(cols / 128)]`, little-endian).
     pub fn with_block_scales(mut self, scales: ByteStorage) -> Result<Self> {
         let expected = self.rows * self.blocks() * HALF_BYTES;

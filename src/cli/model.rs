@@ -7,7 +7,7 @@ use clap::Args;
 use super::common::{describe, load_with_tokenizer};
 use trit::dtype::DType;
 use trit::io::{
-    export_trit, load_model, Checkpoint, ExportOptions, HfModel, LoadOptions, ModelFormat, MtpSidecar, SourceBuilder, TritFile,
+    export_trit, load_model, Checkpoint, ExportOptions, GgufModel, HfModel, LoadOptions, ModelFormat, MtpSidecar, SourceBuilder, TritFile,
 };
 use trit::memory::format_bytes;
 use trit::nn::Module;
@@ -148,6 +148,11 @@ pub fn info(a: InfoArgs) -> Result<()> {
                     println!("  {name:<48} {}", t.shape());
                 }
             }
+        }
+        ModelFormat::Gguf => {
+            let g = GgufModel::open(&a.path)?;
+            println!("tensors: {}", g.tensor_count());
+            println!("mapped config: {}", serde_json::to_string_pretty(g.config())?);
         }
         ModelFormat::HuggingFace => {
             let h = HfModel::open(&a.path)?;
