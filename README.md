@@ -107,13 +107,17 @@ verified by comparing logits against independent reference implementations
 | **Gemma 4** (26B-A4B/32B) | heterogeneous hybrid attention (sliding + full layers with different head widths), K=V on full layers, partial/proportional RoPE, qk/v-norms, sandwich norms, trained `layer_scalar`, GeGLU, logit softcap | parity-tested vs NumPy reference, incl. cached decode |
 | **GLM-4.x / DeepSeek-style MoE** | sigmoid routing with selection-only correction bias, `routed_scaling_factor`, shared experts, dense-first layers, q/k/v biases | parity-tested vs NumPy reference |
 | **MLA: GLM-4.7-Flash, GLM-5.x, DeepSeek-V2/V3, Kimi K2/K3** | multi-head latent attention: compressed latent KV cache (576 values/token at GLM-5 geometry vs 16384 expanded), absorbed-form attention (exact by associativity), interleaved RoPE, YaRN mscale, optional q-lora path, group-limited routing (DeepSeek-V3/GLM-5 `n_group`/`topk_group`) | parity-tested vs expanded-form reference; DeepSeek-V2-Lite 15.7B real-checkpoint smoke test (converts to 4.77 GiB `.trit`, generates at 10.8 tok/s on a 6-core CPU) |
+| **DSA: GLM-5.x, DeepSeek-V3.2** | sparse attention indexer over MLA: lightning-indexer scoring (per-query causal ReLU dot products), per-query top-k selection, indexed attention; shared-indexer threading of GLM-5.2/5.3 (layers without indexer weights reuse the preceding full layer's selection) | parity-tested vs NumPy reference incl. cached decode, fixture reproduces the exact GLM-5.2 shared layout |
 | **Qwen3 / Qwen3-MoE / Maple** | GQA, qk-norm, softmax routing | base support |
 | **Qwen3.5/3.6 (Gated DeltaNet)** | linear attention + hybrid layers | base support |
 
-Current limitations: the DSA indexer of GLM-5 (sparse attention over MLA) is not yet
-implemented — GLM-5.x runs in full-MLA mode; FP8-quantized checkpoints (GLM-5.3's
-default) cannot load yet — use the BF16 repos; Kimi KDA layers and the KV-sharing of the
-smaller Gemma 4 variants (E2B/E4B) are documented but not yet implemented.
+FP8 checkpoints (`F8_E4M3` weights with blockwise inverse scales — the GLM-5.x-FP8
+and GLM-5.3 layout) import transparently: codes are dequantised to f32 at load and
+feed the same quantisation pipeline, verified byte-for-byte against real GLM-5.3
+checkpoint shards.
+
+Current limitations: Kimi KDA layers and the KV-sharing of the smaller Gemma 4
+variants (E2B/E4B) are documented but not yet implemented.
 
 ## Converting models
 
@@ -144,7 +148,12 @@ trit info model.gguf
 Streaming import of GGUF v2/v3: llama, mistral, qwen2/qwen3, bitnet, plus the MLA/MoE
 families (deepseek2/deepseek32/glm4moe — fused expert tensors are sliced per expert at
 row granularity). Dequantizes `f32/f16/bf16`, `q8_0/q8_1`, `q4_0/q4_1`, `q5_0/q5_1`,
-`q2_K`–`q6_K`, `tq1_0/tq2_0` row-by-row without materializing the model in memory.
+`q2_K`–`q6_K`, `tq1_0/tq2_0` and the importance-matrix `iq4_nl` row-by-row without
+materializing the model in memory. The embedded tokenizer (`tokenizer.ggml.*`) is
+extracted automatically — verified token-for-token identical to the reference
+`tokenizer.json` — so conversion needs no extra flags, and YaRN rope-scaling metadata
+maps exactly (attention factor bit-matched against the safetensors conversion).
+Measured: a 15.7B-param MoE GGUF converts in 25 seconds on a 6-core CPU.
 
 ### Ternary models worth running
 
