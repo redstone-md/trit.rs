@@ -37,7 +37,7 @@ fn parses_minimal_llama_gguf() {
         ("llama.vocab_size", 100),
         ("llama.attention.head_count_kv", 2),
     ] {
-        kv_u32(&mut b, k, v);
+        kv_u32(&mut b, k, v as u32);
     }
     s(&mut b, "token_embd.weight");
     b.extend_from_slice(&2u32.to_le_bytes());
@@ -54,5 +54,102 @@ fn parses_minimal_llama_gguf() {
     let c = gguf.config();
     assert_eq!((c.hidden_size, c.num_layers, c.num_heads, c.num_kv_heads, c.vocab_size), (64, 2, 4, 2, 100));
     assert!(c.tie_embeddings);
+    std::fs::remove_dir_all(dir).ok();
+}
+
+fn kv_f32(out: &mut Vec<u8>, k: &str, v: f32) {
+    s(out, k);
+    out.extend_from_slice(&6u32.to_le_bytes());
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn tensor_header(out: &mut Vec<u8>, name: &str, dims: &[u64], ty: u32, offset: u64) {
+    s(out, name);
+    out.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+    for d in dims {
+        out.extend_from_slice(&d.to_le_bytes());
+    }
+    out.extend_from_slice(&ty.to_le_bytes());
+    out.extend_from_slice(&offset.to_le_bytes());
+}
+
+#[test]
+fn deepseek2_mla_moe_mapping_and_expert_slicing() {
+    let dir = std::env::temp_dir().join(format!("trit-gguf-moe-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("tiny-moe.gguf");
+    let mut b = Vec::new();
+    b.extend_from_slice(b"GGUF");
+    b.extend_from_slice(&3u32.to_le_bytes());
+
+    // tensors: token_embd f32 [hidden=32, vocab=50] + kv_a_mqa [hidden, kv_lora+rope=20]
+    //          + fused gate exps f32 [cols=32, rows=8, experts=4]
+    let kv_lora = 16u64;
+    let rope_dim = 4u64;
+    let hidden = 32u64;
+    let embd_len = (32 * 50 * 4) as u64;
+    let kva_len = (hidden * (kv_lora + rope_dim) * 4) as u64;
+    let exps_len = (32 * 8 * 4 * 4) as u64;
+    b.extend_from_slice(&3u64.to_le_bytes()); // tensor count
+    let nkvs = 18u64;
+    b.extend_from_slice(&nkvs.to_le_bytes());
+    kv_str(&mut b, "general.architecture", "deepseek2");
+    for (k, v) in [
+        ("deepseek2.embedding_length", hidden),
+        ("deepseek2.block_count", 2),
+        ("deepseek2.feed_forward_length", 64),
+        ("deepseek2.attention.head_count", 4),
+        ("deepseek2.context_length", 2048),
+        ("deepseek2.vocab_size", 50),
+        ("deepseek2.attention.key_length", 12),   // nope 8 + rope 4
+        ("deepseek2.attention.value_length", 16),
+        ("deepseek2.attention.kv_lora_rank", kv_lora),
+        ("deepseek2.attention.q_lora_rank", 8),
+        ("deepseek2.expert_count", 4),
+        ("deepseek2.expert_used_count", 2),
+        ("deepseek2.expert_feed_forward_length", 8),
+        ("deepseek2.expert_gating_func", 2),      // sigmoid
+        ("deepseek2.leading_dense_block_count", 1),
+    ] {
+        kv_u32(&mut b, k, v as u32);
+    }
+    kv_f32(&mut b, "deepseek2.expert_weights_scale", 1.8);
+    kv_u32(&mut b, "deepseek2.expert_weights_norm", 1);
+
+    tensor_header(&mut b, "token_embd.weight", &[hidden, 50], 0, 0);
+    tensor_header(&mut b, "blk.0.attn_kv_a_mqa.weight", &[hidden, kv_lora + rope_dim], 0, embd_len);
+    tensor_header(&mut b, "blk.1.ffn_gate_exps.weight", &[hidden, 8, 4], 0, embd_len + kva_len);
+    b.resize((b.len() + 31) / 32 * 32, 0);
+
+    // data: embeddings zeros; kv_a zeros; fused experts: expert e filled with value e+1
+    let mut data = vec![0u8; (embd_len + kva_len) as usize];
+    let mut exps = Vec::new();
+    for e in 0..4usize {
+        for _ in 0..(8 * 32) {
+            exps.extend_from_slice(&((e + 1) as f32).to_le_bytes());
+        }
+    }
+    data.extend_from_slice(&exps);
+    assert_eq!(data.len() as u64, embd_len + kva_len + exps_len);
+    b.write_all(&data).unwrap();
+    std::fs::write(&path, b).unwrap();
+
+    use trit::io::TensorSource;
+    let gguf = GgufModel::open(&path).unwrap();
+    let c = gguf.config();
+    let mla = c.mla.expect("MLA config parsed");
+    assert_eq!((mla.kv_lora_rank, mla.q_lora_rank, mla.qk_nope_head_dim, mla.qk_rope_head_dim, mla.v_head_dim), (16, 8, 8, 4, 16));
+    let moe = c.moe.expect("MoE config parsed");
+    assert_eq!((moe.num_experts, moe.experts_per_token, moe.expert_intermediate_size, moe.dense_layers), (4, 2, 8, 1));
+    assert_eq!(moe.routing, trit::models::Routing::Sigmoid);
+    assert!((moe.routed_scaling_factor - 1.8).abs() < 1e-6);
+    assert!(moe.normalize_weights);
+
+    // expert slicing: expert 2 of the fused tensor must read as rows of twos+1=3.0
+    let t = gguf.dense("layers.1.mlp.experts.2.gate_proj.weight").expect("expert resolves").expect("expert loads");
+    assert_eq!(t.shape().dims(), &[8, 32]);
+    assert!(t.to_vec().iter().all(|&v| v == 3.0), "expert 2 slice");
+    let t0 = gguf.dense("layers.1.mlp.experts.0.gate_proj.weight").expect("expert 0 resolves").expect("expert 0 loads");
+    assert!(t0.to_vec().iter().all(|&v| v == 1.0), "expert 0 slice");
     std::fs::remove_dir_all(dir).ok();
 }
