@@ -152,7 +152,7 @@ impl Gpu {
         let row_stride_bytes = blocks * 32;
         debug_assert_eq!(bytes.len(), rows * row_stride_bytes);
         debug_assert_eq!(scales.len(), rows * blocks * 2);
-        let scales_f32: Vec<f32> = scales.chunks_exact(2).map(|c| crate::dtype::f16_to_f32(u16::from_le_bytes([c[0], c[1]]))).collect();
+        let scales_f32: Vec<f32> = scales.as_chunks::<2>().0.iter().map(|c| crate::dtype::f16_to_f32(u16::from_le_bytes(*c))).collect();
         W2a8Matrix {
             weights: self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("w2a8 weights"),
@@ -243,7 +243,7 @@ impl Gpu {
         slice.map_async(wgpu::MapMode::Read, |_| ());
         self.device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| TritError::config(format!("gpu poll failed: {e}")))?;
         let data = slice.get_mapped_range().map_err(|e| TritError::config(format!("gpu readback failed: {e}")))?;
-        let out: Vec<f32> = data.chunks_exact(4).take(matrix.rows).map(|c| f32::from_le_bytes(c.try_into().expect("4 bytes"))).collect();
+        let out: Vec<f32> = data.as_chunks::<4>().0.iter().take(matrix.rows).map(|c| f32::from_le_bytes(*c)).collect();
         drop(data);
         readback.unmap();
         Ok(out)
