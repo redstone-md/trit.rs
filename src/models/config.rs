@@ -191,6 +191,11 @@ pub struct AttentionOverride {
     /// Fraction of every head's dimensions rotated by RoPE on these layers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rotary_fraction: Option<f32>,
+    /// Gemma 4 "proportional" frequencies: the rotated slots use the spectrum
+    /// of the full head width and the rest is zero-frequency passthrough,
+    /// rather than a contiguous partial rotary block.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rope_proportional: bool,
 }
 
 /// Routing function of mixture-of-experts layers.
@@ -280,6 +285,10 @@ pub struct TransformerConfig {
     /// RMS-normalise every value head (without a learned weight, Gemma 4).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub v_norm: bool,
+    /// Trained per-layer scalar multiplying the whole residual stream at the
+    /// end of every decoder layer (Gemma 4 `layer_scalar` buffer).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub layer_scalar: bool,
     /// Share the embedding matrix with the output projection.
     #[serde(default = "default_tie_embeddings")]
     pub tie_embeddings: bool,
@@ -349,6 +358,7 @@ impl TransformerConfig {
         attention_scale: None,
         sandwich_norms: false,
         v_norm: false,
+        layer_scalar: false,
         hadamard_block: None,
         tie_embeddings: true,
         projection: ProjectionKind::Ternary,

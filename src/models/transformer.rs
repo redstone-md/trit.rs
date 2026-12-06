@@ -418,12 +418,17 @@ pub struct Block {
     /// Gemma-style sandwich norms after attention/MLP, before the residual.
     post_mixer_norm: Option<RMSNorm>,
     post_mlp_norm: Option<RMSNorm>,
+    /// Trained scalar the whole residual stream is multiplied by at the end of
+    /// the layer (Gemma 4 `layer_scalar`); absent in other architectures.
+    layer_scalar: Option<Tensor>,
 }
 
 /// Gemma sandwich-norm names (HuggingFace `post_attention_layernorm` /
 /// `post_feedforward_layernorm`); trit's `post_attention_layernorm` field is
 /// the pre-MLP norm, which HuggingFace calls `pre_feedforward_layernorm`.
 pub const POST_MIXER_NORM: &str = "post_attention_layernorm";
+/// Trained per-layer residual scalar of Gemma 4 (a unitless `[1]` tensor).
+pub const LAYER_SCALAR: &str = "layer_scalar";
 pub const PRE_FFN_NORM: &str = "pre_feedforward_layernorm";
 pub const POST_FFN_NORM: &str = "post_feedforward_layernorm";
 
@@ -449,6 +454,11 @@ impl Block {
             span: f.cfg.layer_attention(layer),
             post_mixer_norm: sandwich.then(|| f.norm(&join_path(path, POST_MIXER_NORM))).transpose()?,
             post_mlp_norm: sandwich.then(|| f.norm(&join_path(path, POST_FFN_NORM))).transpose()?,
+            layer_scalar: f
+                .cfg
+                .layer_scalar
+                .then(|| f.builder.tensor(&join_path(path, LAYER_SCALAR), &[1], Init::Ones))
+                .transpose()?,
         })
     }
 
@@ -472,7 +482,11 @@ impl Block {
             Some(norm) => norm.forward(&mlp),
             None => mlp,
         };
-        x.add(&self.dropout.forward(&mlp))
+        let out = x.add(&self.dropout.forward(&mlp));
+        match &self.layer_scalar {
+            Some(scalar) => out.mul(scalar),
+            None => out,
+        }
     }
 }
 
@@ -496,6 +510,13 @@ impl Module for Block {
             children.push((POST_FFN_NORM.into(), norm as &dyn Module));
         }
         children
+    }
+
+    fn own_params(&self) -> Vec<crate::nn::Param> {
+        match &self.layer_scalar {
+            Some(scalar) => vec![crate::nn::Param::dense(LAYER_SCALAR, scalar)],
+            None => Vec::new(),
+        }
     }
 }
 
@@ -554,10 +575,19 @@ impl Transformer {
             .with_mrope(config.mrope.as_ref());
         let rope_full = if config.heterogeneous_attention() {
             let full_layer = (0..config.num_layers).find(|&i| config.layer_attention(i) == LayerAttention::Full).expect("checked");
+            let o = config.full_attention.as_ref().expect("heterogeneous");
+            let theta = config.layer_rope_theta(full_layer);
             let dim = config.layer_rotary_dim(full_layer);
-            (dim != config.rotary_dim() || config.layer_rope_theta(full_layer) != config.rope_theta).then(|| {
-                RotaryEmbedding::with_scaling(dim, config.max_seq_len, config.layer_rope_theta(full_layer), config.rope_scaling.as_ref())
-                    .with_mrope(config.mrope.as_ref())
+            let differs = o.rope_proportional || dim != config.rotary_dim() || theta != config.rope_theta;
+            differs.then(|| {
+                let rope = if o.rope_proportional {
+                    // Proportional frequencies span the whole head width; the
+                    // fraction only decides how many leading slots rotate.
+                    RotaryEmbedding::proportional(o.head_dim, config.max_seq_len, theta, o.rotary_fraction.unwrap_or(1.0))
+                } else {
+                    RotaryEmbedding::with_scaling(dim, config.max_seq_len, theta, config.rope_scaling.as_ref())
+                };
+                rope.with_mrope(config.mrope.as_ref())
             })
         } else {
             None
