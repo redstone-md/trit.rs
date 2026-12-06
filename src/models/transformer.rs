@@ -273,6 +273,18 @@ impl Module for Attention {
         }
         children
     }
+
+    fn own_params(&self) -> Vec<crate::nn::Param> {
+        let mut params = Vec::new();
+        if let Some((qb, kb, vb)) = &self.biases {
+            params.push(crate::nn::Param::dense(&join_path(Q_PROJ, "bias"), qb));
+            params.push(crate::nn::Param::dense(&join_path(K_PROJ, "bias"), kb));
+            if let Some(vb) = vb {
+                params.push(crate::nn::Param::dense(&join_path(V_PROJ, "bias"), vb));
+            }
+        }
+        params
+    }
 }
 
 /// SwiGLU feed-forward network: `down(silu(gate(x)) · up(x))`, optionally
