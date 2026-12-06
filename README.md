@@ -252,7 +252,27 @@ trit convert path/to/maple-preview maple.trit --head-dtype q8
 слоя Maple совпадают с независимой torch-реализацией её `modeling_maple.py` до 3·10⁻⁵ по
 логитам (f32-активации, 645 токенов). Qwen3-MoE (`Qwen3MoeForCausalLM`) импортируется так
 же, но имеет смысл только для тернарных чекпоинтов: тернаризация обычной bf16-модели без
-дообучения разрушает её качество. Общие (shared) эксперты и обучение MoE не поддерживаются.
+дообучения разрушает её качество. Обучение MoE не поддерживается (инференс-only).
+
+## Поддерживаемые архитектуры
+
+Помимо Llama-подобных плотных моделей, trit инференсит современные архитектуры напрямую из
+HuggingFace-чекпоинтов (safetensors) и GGUF. Численная эквивалентность каждой проверена
+сравнением логитов с независимыми эталонными реализациями (`tests/*_parity.rs`):
+
+| Семейство | Ключевая механика | Статус |
+|---|---|---|
+| **Gemma 4** (E2B/E4B/26B-A4B/32B) | гетерогенное гибридное внимание (sliding + full слои с разной шириной голов), K=V на full-слоях, partial/proportional RoPE, qk/v-нормы, sandwich-нормы, обучаемый `layer_scalar`, GeGLU, logit softcap | parity-тест против NumPy-эталона, включая кэшированное декодирование |
+| **GLM-4.x / DeepSeek-style MoE** | sigmoid-роутинг с коррекционным смещением (только для выбора), `routed_scaling_factor`, shared-эксперты, первые k плотных слоёв, q/k/v-смещения | parity-тест против NumPy-эталона |
+| **MLA: GLM-4.7-Flash, GLM-5.x, DeepSeek-V2/V3, Kimi K2/K3** | multi-head latent attention: сжатый латентный KV-кэш (576 значений на токен у GLM-5 вместо 16384 развёрнутых), absorbed-form внимание (точное по ассоциативности), interleaved RoPE на rope-срезе, YaRN mscale, опциональный q-lora-путь | parity-тест против expanded-эталона `modeling_glm_moe_dsa.py` |
+| **Qwen3 / Qwen3-MoE / Maple** | GQA, qk-norm, softmax-роутинг | базовая поддержка |
+| **Qwen3.5/3.6 (Gated DeltaNet)** | линейное внимание + гибридные слои | базовая поддержка |
+
+Ограничения текущей версии: DSA-индексер GLM-5 (sparse attention поверх MLA) пока не
+реализован — GLM-5.x работает в полноразмерном MLA-режиме; KV-sharing младших Gemma 4
+(E2B/E4B делят KV между слоями) и их per-layer rope_parameters читайте в `.knowledge`;
+групповой роутинг DeepSeek-V3 (`topk_group` > 1) не реализован; FP8/MXFP4-веса
+конвертируются через dequant при импорте.
 
 ## Изображения (vision-language модели Qwen3.5)
 

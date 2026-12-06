@@ -512,10 +512,10 @@ fn rope_scaling_from_hf(rope: &Value, max_positions: Option<u64>) -> Result<Opti
             let mscale = |m: f64| if factor <= 1.0 { 1.0 } else { 0.1 * m as f32 * factor.ln() + 1.0 };
             if let Some(a) = rope["attention_factor"].as_f64() {
                 attention_factor = a as f32;
-            } else if let (Some(m), Some(all)) = (rope["mscale"].as_f64(), rope["mscale_all_dim"].as_f64()) {
-                if m != 0.0 && all != 0.0 {
-                    attention_factor = mscale(m) / mscale(all);
-                }
+            } else if let Some(all) = rope["mscale_all_dim"].as_f64().filter(|&m| m != 0.0) {
+                // DeepSeek/Kimi mscale: the softmax scale is multiplied by
+                // mscale², and rope tables carry one mscale each for q and k.
+                attention_factor = mscale(all);
             }
             Ok(Some(RopeScaling::Yarn {
                 factor,
