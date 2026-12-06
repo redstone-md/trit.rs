@@ -249,54 +249,49 @@ pub struct ExportSummary {
 }
 
 /// One tensor waiting to be written.
-struct Payload {
-    name: String,
-    record: TensorRecord,
-    bytes: ByteStorage,
+/// Whether `name` is stored as 8-bit codes: an embedding table, output head
+/// or prediction-head matrix with `head_dtype` q8, or a vision-tower weight
+/// with `vision_dtype` q8.
+fn q8_head(name: &str, opts: &ExportOptions) -> bool {
+    let is_head = [EMBED_TOKENS, LM_HEAD].iter().any(|h| name == join_path(h, WEIGHT)) || name.starts_with(&format!("{MTP}."));
+    let is_vision = name.starts_with(&format!("{VISUAL}.")) && name.ends_with(&format!(".{WEIGHT}")) && !name.contains(POS_EMBED);
+    (is_head && opts.head_dtype == Some(DType::Q8)) || (is_vision && opts.vision_dtype == Some(DType::Q8))
 }
 
-impl Payload {
-    fn new(name: String, dtype: DType, shape: Vec<usize>, scale: Option<f32>, bytes: ByteStorage) -> Self {
-        let record = TensorRecord { dtype, shape, offset: 0, nbytes: bytes.len() as u64, scale, crc32: Some(crc32(&bytes)) };
-        Self { name, record, bytes }
-    }
+/// One output tensor described analytically — everything except the CRC,
+/// which the streaming writer fills in once the bytes exist.
+struct Out {
+    name: String,
+    dtype: DType,
+    shape: Vec<usize>,
+    scale: Option<f32>,
+    nbytes: u64,
+}
 
-    /// 8-bit codes and their block scales.
-    fn q8(name: String, q: &Q8Matrix) -> Vec<Self> {
-        let scales = Self::new(
-            format!("{name}{BLOCK_SCALES_SUFFIX}"),
-            DType::F16,
-            vec![q.rows(), Q8Matrix::blocks_of(q.cols())],
-            None,
-            q.scales().clone(),
-        );
-        vec![Self::new(name, DType::Q8, vec![q.rows(), q.cols()], None, q.codes().clone()), scales]
+impl Out {
+    fn new(name: String, dtype: DType, shape: Vec<usize>, scale: Option<f32>, nbytes: usize) -> Self {
+        Self { name, dtype, shape, scale, nbytes: nbytes as u64 }
     }
+}
 
-    /// A dense 2-D matrix given by `row(r, out)` as 8-bit codes when it is an
-    /// embedding table, output head or matrix of a prediction head and
-    /// `head_dtype` asks for that, or a weight matrix of the vision tower and
-    /// `vision_dtype` does; else `None`.
-    fn head(name: &str, rows: usize, cols: usize, opts: &ExportOptions, row: impl Fn(usize, &mut [f32]) + Sync) -> Option<Vec<Self>> {
-        let is_head = [EMBED_TOKENS, LM_HEAD].iter().any(|h| name == join_path(h, WEIGHT)) || name.starts_with(&format!("{MTP}."));
-        let is_vision = name.starts_with(&format!("{VISUAL}.")) && name.ends_with(&format!(".{WEIGHT}")) && !name.contains(POS_EMBED);
-        let q8 = (is_head && opts.head_dtype == Some(DType::Q8)) || (is_vision && opts.vision_dtype == Some(DType::Q8));
-        q8.then(|| Self::q8(name.to_string(), &Q8Matrix::quantize_rows(rows, cols, row)))
-    }
-
-    /// The packed weights and, if any, their block scales.
-    fn packed(name: String, p: &PackedTernary) -> Vec<Self> {
-        let scales = p
-            .block_scales()
-            .map(|s| Self::new(format!("{name}{BLOCK_SCALES_SUFFIX}"), DType::F16, vec![p.rows(), p.blocks()], None, s.clone()));
-        std::iter::once(Self::new(name, p.layout().dtype(), vec![p.rows(), p.cols()], Some(p.scale()), p.storage().clone()))
-            .chain(scales)
-            .collect()
-    }
+/// One encoding unit: outputs of a job encode together (the 8-bit codes and
+/// their scales come out of one quantization), but file order and sizes are
+/// fixed before any encoding starts.
+struct Job {
+    outs: Vec<Out>,
+    encode: Box<dyn FnOnce() -> Result<Vec<ByteStorage>>>,
 }
 
 /// Write `model` as a packed `.trit` file. Latent ternary weights are
 /// quantised; already packed weights are copied verbatim.
+///
+/// Streaming: tensor bytes are encoded and written one job at a time and
+/// dropped immediately, so peak memory is the resident model plus the largest
+/// single tensor rather than plus the whole output file. This is possible
+/// because every record's size is a pure function of shape and dtype: offsets
+/// are assigned analytically, the header reservation uses maximum-width CRC
+/// placeholders, and the real header — never larger — is patched in
+/// space-padded after the last payload lands.
 pub fn export_trit(
     path: impl AsRef<Path>,
     model: &Transformer,
@@ -307,30 +302,70 @@ pub fn export_trit(
         bail!(Config, "dense tensors cannot be stored as ternary");
     }
     let mut summary = ExportSummary::default();
-    let mut payloads: Vec<Payload> = Vec::new();
+    let mut jobs: Vec<Job> = Vec::new();
+    let dense_dtype = opts.dense_dtype;
+
+    let packed_job = |name: String, packed: PackedTernary| -> Job {
+        let mut outs = vec![Out::new(
+            name.clone(),
+            packed.layout().dtype(),
+            vec![packed.rows(), packed.cols()],
+            Some(packed.scale()),
+            packed.storage().len(),
+        )];
+        if let Some(s) = packed.block_scales() {
+            outs.push(Out::new(format!("{name}{BLOCK_SCALES_SUFFIX}"), DType::F16, vec![packed.rows(), packed.blocks()], None, s.len()));
+        }
+        Job {
+            outs,
+            encode: Box::new(move || {
+                let mut v = vec![packed.storage().clone()];
+                if let Some(s) = packed.block_scales() {
+                    v.push(s.clone());
+                }
+                Ok(v)
+            }),
+        }
+    };
+    let q8_outs = |name: &str, rows: usize, cols: usize| -> Vec<Out> {
+        let blocks = Q8Matrix::blocks_of(cols);
+        vec![
+            Out::new(name.to_string(), DType::Q8, vec![rows, cols], None, rows * cols),
+            Out::new(format!("{name}{BLOCK_SCALES_SUFFIX}"), DType::F16, vec![rows, blocks], None, rows * blocks * 2),
+        ]
+    };
+
     for p in model.named_params() {
-        let t = &p.tensor;
+        let t = p.tensor;
         match p.kind {
             ParamKind::Ternary => {
                 summary.ternary_tensors += 1;
                 summary.ternary_params += t.numel();
-                payloads.extend(Payload::packed(p.name, &PackedTernary::from_weight(t, opts.ternary_layout)?));
+                let packed = PackedTernary::from_weight(&t, opts.ternary_layout)?;
+                jobs.push(packed_job(p.name, packed));
             }
             ParamKind::Dense => {
                 summary.dense_tensors += 1;
                 summary.dense_params += t.numel();
-                let data = t.data();
-                let q8 = (t.ndim() == 2).then(|| {
-                    Payload::head(&p.name, t.size(0), t.size(-1), opts, |r, out| {
-                        out.copy_from_slice(&data[r * out.len()..(r + 1) * out.len()])
-                    })
-                });
-                if let Some(Some(q8)) = q8 {
-                    payloads.extend(q8);
+                let q8_head = t.ndim() == 2 && q8_head(&p.name, opts);
+                if q8_head {
+                    let (rows, cols) = (t.size(0), t.size(-1));
+                    let outs = q8_outs(&p.name, rows, cols);
+                    jobs.push(Job {
+                        outs,
+                        encode: Box::new(move || {
+                            let data = t.data();
+                            let q = Q8Matrix::quantize_rows(rows, cols, |r, out| out.copy_from_slice(&data[r * cols..(r + 1) * cols]));
+                            Ok(vec![q.codes().clone(), q.scales().clone()])
+                        }),
+                    });
                     continue;
                 }
-                let bytes = ByteStorage::owned(opts.dense_dtype.encode_f32(&data)?);
-                payloads.push(Payload::new(p.name, opts.dense_dtype, t.dims().to_vec(), None, bytes));
+                let nbytes = t.numel() * opts.dense_dtype.float_size().expect("a float type");
+                jobs.push(Job {
+                    outs: vec![Out::new(p.name, opts.dense_dtype, t.dims().to_vec(), None, nbytes)],
+                    encode: Box::new(move || Ok(vec![ByteStorage::owned(dense_dtype.encode_f32(&t.data())?)])),
+                });
             }
         }
     }
@@ -339,70 +374,158 @@ pub fn export_trit(
             Buffer::Packed(packed) => {
                 summary.ternary_tensors += 1;
                 summary.ternary_params += packed.numel();
-                payloads.extend(Payload::packed(name, &packed.to_layout(opts.ternary_layout)));
+                jobs.push(packed_job(name, packed.to_layout(opts.ternary_layout)));
             }
             Buffer::Q8(q) => {
                 summary.dense_tensors += 1;
                 summary.dense_params += q.numel();
                 match opts.head_dtype {
-                    Some(DType::Q8) | None => payloads.extend(Payload::q8(name, &q)),
+                    Some(DType::Q8) | None => {
+                        let outs = q8_outs(&name, q.rows(), q.cols());
+                        jobs.push(Job { outs, encode: Box::new(move || Ok(vec![q.codes().clone(), q.scales().clone()])) });
+                    }
                     Some(dtype) if dtype.float_size().is_none() => bail!(Config, "{dtype} is not a storage type for '{name}'"),
-                    Some(dtype) => payloads.push(Payload::new(
-                        name,
-                        dtype,
-                        vec![q.rows(), q.cols()],
-                        None,
-                        ByteStorage::owned(dtype.encode_f32(&q.to_f32())?),
-                    )),
+                    Some(dtype) => {
+                        let nbytes = q.numel() * dtype.float_size().unwrap();
+                        jobs.push(Job {
+                            outs: vec![Out::new(name, dtype, vec![q.rows(), q.cols()], None, nbytes)],
+                            encode: Box::new(move || Ok(vec![ByteStorage::owned(dtype.encode_f32(&q.to_f32())?)])),
+                        });
+                    }
                 }
             }
             Buffer::Half(h) => {
                 summary.dense_tensors += 1;
                 summary.dense_params += h.numel();
-                if let Some(q8) = Payload::head(&name, h.rows(), h.cols(), opts, |r, out| h.row_f32(r, out)) {
-                    payloads.extend(q8);
+                if q8_head(&name, opts) {
+                    let (rows, cols) = (h.rows(), h.cols());
+                    let outs = q8_outs(&name, rows, cols);
+                    jobs.push(Job {
+                        outs,
+                        encode: Box::new(move || {
+                            let q = Q8Matrix::quantize_rows(rows, cols, |r, out| h.row_f32(r, out));
+                            Ok(vec![q.codes().clone(), q.scales().clone()])
+                        }),
+                    });
                     continue;
                 }
-                let bytes = if h.dtype() == opts.dense_dtype {
-                    h.storage().clone()
-                } else {
-                    ByteStorage::owned(opts.dense_dtype.encode_f32(&h.to_f32())?)
-                };
-                payloads.push(Payload::new(name, opts.dense_dtype, vec![h.rows(), h.cols()], None, bytes));
+                let nbytes = h.numel() * opts.dense_dtype.float_size().expect("a float type");
+                let passthrough = h.dtype() == opts.dense_dtype;
+                jobs.push(Job {
+                    outs: vec![Out::new(name, opts.dense_dtype, vec![h.rows(), h.cols()], None, nbytes)],
+                    encode: Box::new(move || {
+                        if passthrough {
+                            Ok(vec![h.storage().clone()])
+                        } else {
+                            Ok(vec![ByteStorage::owned(dense_dtype.encode_f32(&h.to_f32())?)])
+                        }
+                    }),
+                });
             }
         }
     }
 
-    let mut tensors = BTreeMap::new();
+    // ── offsets analytically, worst-case header reservation ─────────────
+    let mut names = Vec::new();
+    let mut records = Vec::new();
     let mut offset = 0u64;
-    for p in &mut payloads {
-        p.record.offset = offset;
-        offset = (offset + p.record.nbytes).next_multiple_of(ALIGN as u64);
-        tensors.insert(p.name.clone(), p.record.clone());
+    for job in &jobs {
+        for out in &job.outs {
+            names.push(out.name.clone());
+            records.push(TensorRecord {
+                dtype: out.dtype,
+                shape: out.shape.clone(),
+                offset,
+                nbytes: out.nbytes,
+                scale: out.scale,
+                crc32: Some(u32::MAX),
+            });
+            offset = (offset + out.nbytes).next_multiple_of(ALIGN as u64);
+        }
     }
     let tokenizer = tokenizer.map(serde_json::to_value).transpose()?;
-    let header = Header { config: model.config().clone(), tokenizer, tensors, metadata: opts.metadata.clone() };
-    let header = serde_json::to_vec(&header)?;
+    let header_cap = {
+        let tensors: BTreeMap<String, TensorRecord> = names.iter().cloned().zip(records.iter().cloned()).collect();
+        serde_json::to_vec(&Header {
+            config: model.config().clone(),
+            tokenizer: tokenizer.clone(),
+            tensors,
+            metadata: opts.metadata.clone(),
+        })?
+        .len()
+    };
 
+    // ── stream: encode one job, write it, drop the bytes ────────────────
     let mut written = 0usize;
+    let mut write_err = None;
     write_atomic(path, |w| {
-        // Each block is followed by zero padding up to the next 64-byte boundary.
-        let mut block = |w: &mut BufWriter<File>, parts: &[&[u8]]| -> Result<()> {
+        let pad_block = |w: &mut BufWriter<File>, parts: &[&[u8]], written: &mut usize| -> Result<()> {
             for part in parts {
                 w.write_all(part)?;
-                written += part.len();
+                *written += part.len();
             }
-            let pad = written.next_multiple_of(ALIGN) - written;
+            let pad = written.next_multiple_of(ALIGN) - *written;
             w.write_all(&vec![0u8; pad])?;
-            written += pad;
+            *written += pad;
             Ok(())
         };
-        block(w, &[MAGIC, &VERSION.to_le_bytes(), &(header.len() as u64).to_le_bytes(), &header])?;
-        for p in &payloads {
-            block(w, &[&p.bytes])?;
+        let reservation = vec![0u8; header_cap];
+        pad_block(w, &[MAGIC, &VERSION.to_le_bytes(), &(header_cap as u64).to_le_bytes(), &reservation], &mut written)?;
+        drop(reservation);
+        let mut next = 0usize;
+        for job in jobs {
+            let encoded = match (job.encode)() {
+                Ok(e) => e,
+                Err(e) => {
+                    write_err = Some(e);
+                    return Ok(());
+                }
+            };
+            assert_eq!(encoded.len(), job.outs.len(), "encoding produced a different number of payloads than analysis");
+            for (bytes, out) in encoded.iter().zip(&job.outs) {
+                assert_eq!(bytes.len() as u64, out.nbytes, "encoded size of '{}' differs from the analytic size", out.name);
+                records[next].crc32 = Some(crc32(bytes));
+                next += 1;
+                if let Err(e) = pad_block(w, &[bytes], &mut written) {
+                    write_err = Some(e);
+                    return Ok(());
+                }
+            }
+        }
+        // Patch the real header into the reservation, space-padded to the cap:
+        // trailing whitespace is valid JSON, and the length prefix is fixed.
+        let tensors: BTreeMap<String, TensorRecord> = names.iter().cloned().zip(records.iter().cloned()).collect();
+        let real = match serde_json::to_vec(&Header {
+            config: model.config().clone(),
+            tokenizer: tokenizer.clone(),
+            tensors,
+            metadata: opts.metadata.clone(),
+        }) {
+            Ok(r) => r,
+            Err(e) => {
+                write_err = Some(e.into());
+                return Ok(());
+            }
+        };
+        assert!(real.len() <= header_cap, "header grew past its reservation");
+        if let Err(e) = (|w: &mut BufWriter<File>| -> Result<()> {
+            w.flush()?;
+            use std::io::{Seek, SeekFrom};
+            let file = w.get_mut();
+            file.seek(SeekFrom::Start(PREAMBLE as u64))?;
+            file.write_all(&real)?;
+            file.write_all(&vec![b' '; header_cap - real.len()])?;
+            file.flush()?;
+            Ok(())
+        })(w)
+        {
+            write_err = Some(e);
         }
         Ok(())
     })?;
+    if let Some(e) = write_err {
+        return Err(e);
+    }
     summary.file_bytes = written as u64;
     Ok(summary)
 }
