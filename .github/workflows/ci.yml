@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master, release/*]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: check
+        run: cargo check --all-targets
+      - name: test
+        run: cargo test --release
+      - name: clippy
+        run: cargo clippy --all-targets -- -D warnings
+        continue-on-error: true
+      - name: fmt
+        run: cargo fmt --check
+        continue-on-error: true
+
+  cross:
+    name: aarch64 cross-compile
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu
+      - run: cargo build --target aarch64-unknown-linux-gnu
