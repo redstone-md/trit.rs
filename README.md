@@ -111,8 +111,9 @@ verified by comparing logits against independent reference implementations
 | **Qwen3.5/3.6 (Gated DeltaNet)** | linear attention + hybrid layers | base support |
 
 Current limitations: the DSA indexer of GLM-5 (sparse attention over MLA) is not yet
-implemented — GLM-5.x runs in full-MLA mode; Kimi KDA layers and the KV-sharing of the
-smaller Gemma 4 variants (E2B/E4B) are documented in `.knowledge` but not yet implemented.
+implemented — GLM-5.x runs in full-MLA mode; FP8-quantized checkpoints (GLM-5.3's
+default) cannot load yet — use the BF16 repos; Kimi KDA layers and the KV-sharing of the
+smaller Gemma 4 variants (E2B/E4B) are documented but not yet implemented.
 
 ## Converting models
 

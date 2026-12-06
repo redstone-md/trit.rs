@@ -201,7 +201,7 @@ fn reason(status: u16) -> &'static str {
 
 /// Status line and headers, including the ones every response carries.
 fn head(status: u16, headers: &[(&str, &str)]) -> String {
-    let mut out = format!("HTTP/1.1 {status} {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n", reason(status));
+    let mut out = format!("HTTP/1.1 {status} {}\r\nAccess-Control-Allow-Origin: {}\r\nConnection: close\r\n", reason(status), cors_origin());
     for (k, v) in headers {
         out.push_str(&format!("{k}: {v}\r\n"));
     }
@@ -216,6 +216,13 @@ pub fn write_response(out: &mut impl Write, status: u16, content_type: &str, bod
     bytes.extend_from_slice(body);
     out.write_all(&bytes)?;
     out.flush()
+}
+
+/// The `Access-Control-Allow-Origin` value: `*` (the local inference default,
+/// same as ollama) unless `TRIT_CORS_ORIGIN` overrides it — set it when serving
+/// beyond localhost.
+fn cors_origin() -> String {
+    std::env::var("TRIT_CORS_ORIGIN").unwrap_or_else(|_| "*".to_string())
 }
 
 /// Answer a CORS preflight (`OPTIONS`) request.
