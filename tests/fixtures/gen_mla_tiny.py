@@ -25,10 +25,27 @@ def rms_norm(x, w, eps=EPS):
 def silu(x):
     return x / (1.0 + np.exp(-x))
 
-def rope_interleaved(x, pos, theta):
+def yarn_freqs(half, dim, theta, factor, beta_fast, beta_slow, orig):
+    """YaRN-interpolated frequencies, exactly the reference formula."""
+    base = 1.0 / (theta ** (np.arange(half, dtype=np.float64) * 2.0 / dim))
+    def corr(rot):
+        return dim * np.log(orig / (rot * 2 * np.pi)) / (2 * np.log(theta))
+    low, high = np.floor(corr(beta_fast)), np.ceil(corr(beta_slow))
+    low, high = max(low, 0), min(high, dim - 1)
+    span = max(high - low, 0.001)
+    out = []
+    for i, f in enumerate(base):
+        extrapolate = 1.0 - np.clip((i - low) / span, 0.0, 1.0)
+        out.append(f / factor * (1.0 - extrapolate) + f * extrapolate)
+    return np.array(out)
+
+def rope_interleaved(x, pos, theta, yarn=None):
     """GPT-J-style interleaved rope; x [T, heads, rd]."""
     half = x.shape[-1] // 2
-    freq = 1.0 / (theta ** (np.arange(half, dtype=np.float64) * 2.0 / x.shape[-1]))
+    if yarn:
+        freq = yarn_freqs(half, x.shape[-1], theta, *yarn)
+    else:
+        freq = 1.0 / (theta ** (np.arange(half, dtype=np.float64) * 2.0 / x.shape[-1]))
     ang = pos[:, None].astype(np.float64) * freq[None, :]       # [T, half]
     cos, sin = np.cos(ang).astype(np.float32), np.sin(ang).astype(np.float32)
     out = x.copy()
@@ -67,7 +84,7 @@ T = len(tokens)
 pos = np.arange(T)
 x = W["embed_tokens.weight"][tokens][None, :, :].astype(np.float32)
 
-def mla_attention(x, i):
+def mla_attention(x, i, yarn=None, gain_sq=1.0):
     """Expanded reference form, exactly per HF modeling."""
     p = f"layers.{i}.self_attn."
     Tcur = x.shape[1]
@@ -77,15 +94,15 @@ def mla_attention(x, i):
     compressed = x @ W[p + "kv_a_proj_with_mqa.weight"].T          # [1,T,KVLORA+RD]
     kv_pass, k_rot = compressed[..., :KVLORA], compressed[..., KVLORA:]
     c_kv = rms_norm(kv_pass, W[p + "kv_a_layernorm.weight"])       # [1,T,KVLORA]
-    k_rot = rope_interleaved(k_rot.reshape(Tcur, 1, RD), pos, THETA)         # [T,1,RD]
-    q_rot = rope_interleaved(q_rot.reshape(Tcur, NH, RD), pos, THETA)
+    k_rot = rope_interleaved(k_rot.reshape(Tcur, 1, RD), pos, THETA, yarn)         # [T,1,RD]
+    q_rot = rope_interleaved(q_rot.reshape(Tcur, NH, RD), pos, THETA, yarn)
     # expand per head
     kvb = (c_kv @ W[p + "kv_b_proj.weight"].T).reshape(1, Tcur, NH, NOPE + VD)
     k_nope, v = kvb[..., :NOPE], kvb[..., NOPE:]
     # K = cat(k_nope, broadcast k_rot)  per head: [T,NH,QK]
     kb = np.concatenate([k_nope[0], np.broadcast_to(k_rot, (Tcur, NH, RD))], axis=-1)
     qb = np.concatenate([q_nope[0], q_rot], axis=-1)               # [T,NH,QK]
-    scale = QK ** -0.5
+    scale = QK ** -0.5 * gain_sq
     out = np.zeros((Tcur, NH, VD), dtype=np.float32)
     qi = np.arange(Tcur)[:, None]; ki = np.arange(Tcur)[None, :]
     mask = ki <= qi
@@ -100,14 +117,24 @@ def mla_attention(x, i):
 def swiglu(h, gw, uw, dw):
     return (silu(h @ gw.T) * (h @ uw.T)) @ dw.T
 
-for i in range(NLAYERS):
-    p = f"layers.{i}."
-    x = x + mla_attention(rms_norm(x, W[p + "input_layernorm.weight"]), i)
-    h = rms_norm(x, W[p + "post_attention_layernorm.weight"])
-    x = x + swiglu(h, W[p + "mlp.gate_proj.weight"], W[p + "mlp.up_proj.weight"], W[p + "mlp.down_proj.weight"])
+# ── second fixture: same weights, DeepSeek-style YaRN rope scaling ─────────
+YARN = (40.0, 32.0, 1.0, 256)   # factor, beta_fast, beta_slow, original positions
+MSCALE = 0.1 * 0.707 * np.log(40.0) + 1.0
+GAIN_SQ = float(MSCALE ** 2)
 
-x = rms_norm(x, W["norm.weight"])
-logits = x @ W["lm_head.weight"].T
+def forward_with(yarn=None, gain_sq=1.0):
+    xx = W["embed_tokens.weight"][tokens][None, :, :].astype(np.float32)
+    for i in range(NLAYERS):
+        p = f"layers.{i}."
+        xx = xx + mla_attention(rms_norm(xx, W[p + "input_layernorm.weight"]), i, yarn, gain_sq)
+        h = rms_norm(xx, W[p + "post_attention_layernorm.weight"])
+        xx = xx + swiglu(h, W[p + "mlp.gate_proj.weight"], W[p + "mlp.up_proj.weight"], W[p + "mlp.down_proj.weight"])
+    xx = rms_norm(xx, W["norm.weight"])
+    return xx @ W["lm_head.weight"].T
+
+logits = forward_with()
+logits_yarn = forward_with(YARN, GAIN_SQ)
+
 
 os.makedirs(out_dir, exist_ok=True)
 config = {
@@ -137,3 +164,16 @@ with open(f"{out_dir}/model.safetensors", "wb") as f:
     f.write(blob)
 np.save(f"{out_dir}/ref_logits.npy", logits[0].astype(np.float32))
 print("fixture written:", out_dir, "| checksum", float(logits.sum()))
+
+yarn_dir = out_dir + "_yarn"
+os.makedirs(yarn_dir, exist_ok=True)
+config_yarn = dict(config)
+config_yarn["rope_scaling"] = {
+    "type": "yarn", "factor": 40.0, "beta_fast": 32.0, "beta_slow": 1.0,
+    "mscale": 0.707, "mscale_all_dim": 0.707, "original_max_position_embeddings": 256,
+}
+json.dump(config_yarn, open(f"{yarn_dir}/config.json", "w"), indent=1)
+import shutil
+shutil.copy(f"{out_dir}/model.safetensors", f"{yarn_dir}/model.safetensors")
+np.save(f"{yarn_dir}/ref_logits.npy", logits_yarn[0].astype(np.float32))
+print("yarn fixture written:", yarn_dir, "| checksum", float(logits_yarn.sum()))

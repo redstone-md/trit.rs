@@ -457,6 +457,8 @@ fn check_normalizer(v: &Value) -> Result<()> {
         Value::Null => Ok(()),
         // Skipped: inputs are expected to be NFC already.
         v if v["type"] == "NFC" => Ok(()),
+        // An empty normalizer sequence is no normalization at all (DeepSeek).
+        v if v["type"] == "Sequence" && v["normalizers"].as_array().is_some_and(|n| n.is_empty()) => Ok(()),
         v => Err(unsupported(format_args!("normalizer {v}"))),
     }
 }
@@ -480,11 +482,31 @@ fn parse_split(v: &Value) -> Result<Pattern> {
     v["pattern"]["Regex"].as_str().and_then(Pattern::from_regex).ok_or_else(|| unsupported(format_args!("Split pattern {}", v["pattern"])))
 }
 
-/// `ByteLevel` with its own regex, or `Sequence[Split, ByteLevel]`.
+/// The DeepSeek chain: isolating splits of newlines/letters/punctuation/
+/// trailing whitespace/wide scripts, then individual digits and byte-level.
+fn is_deepseek_chain(parts: &[Value]) -> bool {
+    let split_is = |i: usize, regex_prefix: &str| {
+        parts.get(i).is_some_and(|p| {
+            p["type"] == "Split" && p["behavior"] == "Isolated" && p["pattern"]["Regex"].as_str().is_some_and(|r| r.starts_with(regex_prefix))
+        })
+    };
+    parts.len() == 7
+        && split_is(0, "[\r\n]")
+        && split_is(1, "\\s?[A-Za-z")
+        && split_is(2, "\\s?[!-/")
+        && split_is(3, "\\s+$")
+        && split_is(4, "[一-")
+        && parts[5]["type"] == "Digits"
+        && parts[5]["individual_digits"].as_bool() == Some(true)
+        && parts[6]["type"] == "ByteLevel"
+}
+
+/// `ByteLevel` with its own regex, `Sequence[Split, ByteLevel]` or the DeepSeek chain.
 fn parse_pre_tokenizer(v: &Value) -> Result<Pattern> {
     match v["type"].as_str() {
         Some("ByteLevel") if byte_level_uses_regex(v)? => Ok(Pattern::Gpt2),
         Some("Sequence") => match v["pretokenizers"].as_array().map(Vec::as_slice) {
+            Some(parts) if is_deepseek_chain(parts) => Ok(Pattern::DeepSeek),
             Some([split, byte_level]) if !byte_level_uses_regex(byte_level)? => parse_split(split),
             _ => Err(unsupported(format_args!("pre_tokenizer {v}: expected [Split, ByteLevel]"))),
         },
