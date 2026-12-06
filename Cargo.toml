@@ -1,15 +1,16 @@
 [package]
-name = "trit"
+name = "tritlm"
 version = "0.3.0"
 edition = "2021"
 rust-version = "1.89"
 description = "Ternary deep learning framework and LLM engine: tensors with autograd, BitNet-style training, 2-bit packed inference"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/redstone-md/trit.rs.git"
-documentation = "https://docs.rs/trit"
+documentation = "https://docs.rs/tritlm"
 readme = "README.md"
 keywords = ["ternary", "bitnet", "llm", "autograd", "inference"]
 categories = ["science", "algorithms"]
+exclude = ["/.knowledge/", "/.github/"]
 
 [[bin]]
 name = "trit"

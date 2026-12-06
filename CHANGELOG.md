@@ -31,6 +31,22 @@ All notable changes to this project are documented here. The format follows
 - **Optional GPU backend** (`--features gpu`): portable wgpu compute path for
   W2A8 projection matvecs with per-matrix weight upload caching and
   transparent CPU fallback. Correctness verified on software Vulkan.
+- **DSA sparse-attention indexer** (GLM-5.x, DeepSeek-V3.2): lightning-indexer
+  scoring, per-query top-k selection, indexed attention — parity-verified
+  against the NumPy reference including cached decode. Shared-indexer threading
+  of GLM-5.2/5.3: layers without indexer weights reuse the preceding full
+  layer's selection, exactly matching the checkpoint layout.
+- **FP8 import**: `F8_E4M3` safetensors weights with blockwise inverse scales
+  (the GLM-5.x-FP8 / GLM-5.3 layout) dequantise transparently at load —
+  verified byte-for-byte against real checkpoint shards.
+- **GGUF tokenizer extraction**: the embedded `tokenizer.ggml.*` BPE is
+  reassembled and written into the converted `.trit` — verified token-for-token
+  identical to the reference `tokenizer.json`. GGUF YaRN rope scaling and
+  `iq4_nl` dequantisation are supported; bool metadata parses correctly.
+- **Streaming `.trit` export**: peak conversion memory no longer includes the
+  whole output file — payloads encode and write one tensor at a time under an
+  analytically-planned layout. Measured: a 15.7B-param MoE GGUF converts in
+  25 seconds on a 6-core CPU.
 - MIT and Apache-2.0 license texts, CI workflow (tests + aarch64 cross-build).
 
 ### Fixed
