@@ -67,6 +67,38 @@ pub struct MoeConfig {
     /// Rescale the selected routing weights to sum to one.
     #[serde(default = "default_true")]
     pub normalize_weights: bool,
+    /// Routing function (softmax or sigmoid with bias correction).
+    #[serde(default)]
+    pub routing: Routing,
+    /// The first layers use the dense MLP instead of experts
+    /// (`first_k_dense_replace` of DeepSeek/GLM checkpoints).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub dense_layers: usize,
+    /// Hidden size of the always-on shared expert added to the routed output
+    /// (0: none; DeepSeek/GLM share one or more expert-sized MLPs).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub shared_intermediate_size: usize,
+    /// Multiply the (normalised) routing weights by this (DeepSeek/GLM 2.5).
+    #[serde(default = "default_one", skip_serializing_if = "is_one")]
+    pub routed_scaling_factor: f32,
+}
+
+impl MoeConfig {
+    /// Defaults of the routing fields (dimensions are zero).
+    pub const DEFAULTS: Self = Self {
+        num_experts: 0,
+        experts_per_token: 0,
+        expert_intermediate_size: 0,
+        normalize_weights: true,
+        routing: Routing::Softmax,
+        dense_layers: 0,
+        shared_intermediate_size: 0,
+        routed_scaling_factor: 1.0,
+    };
+}
+
+fn default_one() -> f32 {
+    1.0
 }
 
 fn default_true() -> bool {
@@ -117,6 +149,61 @@ impl LinearAttentionConfig {
     pub fn state_len(&self) -> usize {
         self.conv_dim() * (self.conv_kernel - 1) + self.value_heads * self.key_dim * self.value_dim
     }
+}
+
+/// Hidden activation of the feed-forward layers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ActivationKind {
+    /// `silu(gate) · up` (Llama, Qwen, most models).
+    #[default]
+    Silu,
+    /// `gelu_tanh(gate) · up` (Gemma).
+    Gelu,
+}
+
+impl ActivationKind {
+    /// `act(gate) · up` of one hidden unit.
+    pub fn apply(&self, gate: f32, up: f32) -> f32 {
+        match self {
+            Self::Silu => gate / (1.0 + (-gate).exp()) * up,
+            Self::Gelu => {
+                let inner = gate + 0.044_715 * gate * gate * gate;
+                0.5 * gate * (1.0 + (0.797_884_560_802_865_4 * inner).tanh()) * up
+            }
+        }
+    }
+}
+
+/// Attention geometry of full-attention layers when it differs from the
+/// model's other layers (Gemma 4 hybrids, whose sliding-window layers carry
+/// the default geometry).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct AttentionOverride {
+    pub num_kv_heads: usize,
+    pub head_dim: usize,
+    /// Values reuse the keys (`v_proj` absent, Gemma 4 global layers).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub k_eq_v: bool,
+    /// RoPE base frequency of these layers, if different.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rope_theta: Option<f32>,
+    /// Fraction of every head's dimensions rotated by RoPE on these layers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotary_fraction: Option<f32>,
+}
+
+/// Routing function of mixture-of-experts layers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Routing {
+    /// Softmax probabilities over all experts (Qwen3-MoE).
+    #[default]
+    Softmax,
+    /// Independent sigmoid scores (DeepSeek-V3, GLM-4.5+): tokens are picked
+    /// by `sigmoid(logit) + bias` but weighted by the plain sigmoid, with the
+    /// bias balancing the load at training time (inference only reads it).
+    Sigmoid,
 }
 
 /// Hyper-parameters of a Llama-style model (GQA, RoPE, SwiGLU, RMSNorm) whose
@@ -170,6 +257,29 @@ pub struct TransformerConfig {
     /// produced by `q_proj` alongside the queries (Qwen3.5 / Qwen3-Next).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub attn_output_gate: bool,
+    /// Hidden activation of the feed-forward layers.
+    #[serde(default)]
+    pub activation: ActivationKind,
+    /// Attention geometry of full-attention layers when it differs from the
+    /// rest (Gemma 4 hybrids); the base fields describe the other layers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_attention: Option<AttentionOverride>,
+    /// Multiply input embeddings by this (Gemma scales by `sqrt(hidden)`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedding_scale: Option<f32>,
+    /// Soft-cap the final logits: `cap · tanh(logits / cap)` (Gemma).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_logit_softcap: Option<f32>,
+    /// Attention score scale override (default `1/sqrt(head_dim)`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attention_scale: Option<f32>,
+    /// RMS-normalise attention and MLP outputs again before the residual
+    /// addition (Gemma 3/4 "sandwich" norms).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sandwich_norms: bool,
+    /// RMS-normalise every value head (without a learned weight, Gemma 4).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub v_norm: bool,
     /// Share the embedding matrix with the output projection.
     #[serde(default = "default_tie_embeddings")]
     pub tie_embeddings: bool,
@@ -232,6 +342,13 @@ impl TransformerConfig {
         moe: None,
         linear_attention: None,
         attn_output_gate: false,
+        activation: ActivationKind::Silu,
+        full_attention: None,
+        embedding_scale: None,
+        final_logit_softcap: None,
+        attention_scale: None,
+        sandwich_norms: false,
+        v_norm: false,
         hadamard_block: None,
         tie_embeddings: true,
         projection: ProjectionKind::Ternary,
@@ -328,6 +445,31 @@ impl TransformerConfig {
                     m.expert_intermediate_size
                 );
             }
+            if m.dense_layers >= self.num_layers {
+                bail!(Config, "moe.dense_layers ({}) must be below num_layers ({})", m.dense_layers, self.num_layers);
+            }
+        }
+        if let Some(o) = &self.full_attention {
+            if o.num_kv_heads == 0 || !self.num_heads.is_multiple_of(o.num_kv_heads) {
+                bail!(Config, "full_attention: num_heads ({}) must be a multiple of num_kv_heads ({})", self.num_heads, o.num_kv_heads);
+            }
+            if o.head_dim == 0 || !o.head_dim.is_multiple_of(2) {
+                bail!(Config, "full_attention head_dim ({}) must be positive and even", o.head_dim);
+            }
+            if !self.layer_types.contains(&LayerAttention::Full) && !self.layer_types.is_empty() {
+                bail!(Config, "full_attention override without full-attention layers");
+            }
+            if let Some(f) = o.rotary_fraction {
+                if !(f > 0.0 && f <= 1.0) || ((o.head_dim as f32 * f) as usize) & !1 == 0 {
+                    bail!(Config, "full_attention rotary_fraction {f} leaves no rotary dimensions");
+                }
+            }
+        }
+        if self.attention_scale.is_some_and(|x| !(x > 0.0 && x.is_finite())) {
+            bail!(Config, "attention_scale must be positive");
+        }
+        if self.final_logit_softcap.is_some_and(|x| !(x > 0.0 && x.is_finite())) {
+            bail!(Config, "final_logit_softcap must be positive");
         }
         if !(0.0..1.0).contains(&self.dropout) {
             bail!(Config, "dropout {} must be in [0, 1)", self.dropout);
@@ -354,12 +496,27 @@ impl TransformerConfig {
     /// `[out, in]` shapes of the ternary projections of one block: q, k, v, o,
     /// then gate, up, down of the MLP or of every expert.
     pub fn projection_shapes(&self) -> Vec<(usize, usize)> {
-        let (h, q, kv) = (self.hidden_size, self.q_dim(), self.kv_dim());
+        self.layer_projection_shapes(0)
+    }
+
+    /// [`Self::projection_shapes`] of layer `i` (heterogeneous hybrids differ).
+    pub fn layer_projection_shapes(&self, i: usize) -> Vec<(usize, usize)> {
+        let h = self.hidden_size;
+        let (q, kv) = (self.layer_q_dim(i), self.layer_kv_dim(i));
         let (f, mlps) = self.moe.map_or((self.intermediate_size, 1), |m| (m.expert_intermediate_size, m.num_experts));
         let q_out = if self.attn_output_gate { 2 * q } else { q };
-        let mut shapes = vec![(q_out, h), (kv, h), (kv, h), (h, q)];
+        let k_eq_v = matches!((&self.full_attention, self.layer_attention(i)), (Some(o), LayerAttention::Full) if o.k_eq_v);
+        let mut shapes = vec![(q_out, h), (kv, h)];
+        if !k_eq_v {
+            shapes.push((kv, h));
+        }
+        shapes.push((h, q));
         for _ in 0..mlps {
             shapes.extend([(f, h), (f, h), (h, f)]);
+        }
+        if self.moe.is_some_and(|m| m.shared_intermediate_size > 0) {
+            let sf = self.moe.expect("checked").shared_intermediate_size;
+            shapes.extend([(sf, h), (sf, h), (h, sf)]);
         }
         shapes
     }
@@ -369,6 +526,54 @@ impl TransformerConfig {
         self.layer_types.get(i).copied().unwrap_or_default()
     }
 
+    /// Head width of layer `i` (overridden on full-attention layers of hybrids).
+    pub fn layer_head_dim(&self, i: usize) -> usize {
+        match (&self.full_attention, self.layer_attention(i)) {
+            (Some(o), LayerAttention::Full) => o.head_dim,
+            _ => self.head_dim,
+        }
+    }
+
+    /// KV head count of layer `i`.
+    pub fn layer_kv_heads(&self, i: usize) -> usize {
+        match (&self.full_attention, self.layer_attention(i)) {
+            (Some(o), LayerAttention::Full) => o.num_kv_heads,
+            _ => self.num_kv_heads,
+        }
+    }
+
+    /// `kv_heads × head_dim` of layer `i` (the width of its K and V projections each).
+    pub fn layer_kv_dim(&self, i: usize) -> usize {
+        self.layer_kv_heads(i) * self.layer_head_dim(i)
+    }
+
+    /// Query width of layer `i`.
+    pub fn layer_q_dim(&self, i: usize) -> usize {
+        self.num_heads * self.layer_head_dim(i)
+    }
+
+    /// Rotary dimensions of layer `i`'s heads.
+    pub fn layer_rotary_dim(&self, i: usize) -> usize {
+        let (dim, fraction) = match (&self.full_attention, self.layer_attention(i)) {
+            (Some(o), LayerAttention::Full) => (o.head_dim, o.rotary_fraction.unwrap_or(self.rotary_fraction)),
+            _ => (self.head_dim, self.rotary_fraction),
+        };
+        ((dim as f32 * fraction) as usize) & !1
+    }
+
+    /// RoPE base frequency of layer `i`.
+    pub fn layer_rope_theta(&self, i: usize) -> f32 {
+        match (&self.full_attention, self.layer_attention(i)) {
+            (Some(o), LayerAttention::Full) => o.rope_theta.unwrap_or(self.rope_theta),
+            _ => self.rope_theta,
+        }
+    }
+
+    /// Whether attention layers come in more than one shape.
+    pub fn heterogeneous_attention(&self) -> bool {
+        self.full_attention.is_some() && self.layer_types.iter().any(|t| *t == LayerAttention::Full) && self.layer_types.iter().any(|t| *t != LayerAttention::Full)
+    }
+
     /// Dimensions of every head rotated by RoPE.
     pub fn rotary_dim(&self) -> usize {
         ((self.head_dim as f32 * self.rotary_fraction) as usize) & !1
@@ -376,20 +581,26 @@ impl TransformerConfig {
 
     /// Projection parameters of one block.
     pub fn block_projection_params(&self) -> usize {
-        self.projection_shapes().iter().map(|(r, c)| r * c).sum()
+        self.layer_projection_shapes(0).iter().map(|(r, c)| r * c).sum()
     }
 
     /// Parameters of one transformer block (projections, router, norms).
     pub fn block_params(&self) -> usize {
-        let router = self.moe.map_or(0, |m| m.num_experts * self.hidden_size);
-        let qk_norm = if self.qk_norm { 2 * self.head_dim } else { 0 };
-        self.block_projection_params() + router + qk_norm + 2 * self.hidden_size
+        self.layer_block_params(0)
+    }
+
+    /// [`Self::block_params`] of layer `i`.
+    pub fn layer_block_params(&self, i: usize) -> usize {
+        let router = self.moe.map_or(0, |m| if i < m.dense_layers { 0 } else { m.num_experts * self.hidden_size });
+        let qk_norm = if self.qk_norm { 2 * self.layer_head_dim(i) } else { 0 };
+        let norms = if self.sandwich_norms { 4 } else { 2 } * self.hidden_size;
+        self.layer_projection_shapes(i).iter().map(|(r, c)| r * c).sum::<usize>() + router + qk_norm + norms
     }
 
     /// Parameters stored as ternary weights.
     pub fn ternary_params(&self) -> usize {
         if self.projection == ProjectionKind::Ternary {
-            self.num_layers * self.block_projection_params()
+            (0..self.num_layers).map(|i| self.layer_projection_shapes(i).iter().map(|(r, c)| r * c).sum::<usize>()).sum()
         } else {
             0
         }
@@ -401,7 +612,8 @@ impl TransformerConfig {
         let emb = self.vocab_size * self.hidden_size;
         let head = if self.tie_embeddings { 0 } else { emb };
         let vision = self.vision.as_ref().map_or(0, VisionConfig::num_params);
-        emb + head + self.num_layers * self.block_params() + self.hidden_size + vision + self.mtp_params()
+        let blocks: usize = (0..self.num_layers).map(|i| self.layer_block_params(i)).sum();
+        emb + head + blocks + self.hidden_size + vision + self.mtp_params()
     }
 
     /// The layers of the multi-token prediction head as a model of their
@@ -449,14 +661,17 @@ impl TransformerConfig {
         let linear = (0..self.num_layers).filter(|&i| self.layer_attention(i) == LayerAttention::Linear).count();
         let state = self.linear_attention.map_or(0, |l| l.state_len()) * crate::dtype::F32_BYTES;
         let copies = 2 + checkpoints;
-        (2 * (self.num_layers - linear) * batch * seq * self.kv_dim() * element + copies * linear * batch * state) as u64
+        let attn_kv: usize = (0..self.num_layers).filter(|&i| self.layer_attention(i) != LayerAttention::Linear).map(|i| self.layer_kv_dim(i)).sum();
+        (2 * attn_kv * batch * seq * element + copies * linear * batch * state) as u64
     }
 
     /// Bytes of packed inference weights: ternary projections in the compute
     /// layout, everything else at `dense_bytes` per element.
     pub fn packed_bytes(&self, dense_bytes: usize) -> u64 {
         let ternary = if self.projection == ProjectionKind::Ternary {
-            self.num_layers * self.projection_shapes().iter().map(|&(r, c)| TernaryLayout::COMPUTE.packed_len(r, c)).sum::<usize>()
+            (0..self.num_layers)
+                .map(|i| self.layer_projection_shapes(i).iter().map(|&(r, c)| TernaryLayout::COMPUTE.packed_len(r, c)).sum::<usize>())
+                .sum()
         } else {
             0
         };

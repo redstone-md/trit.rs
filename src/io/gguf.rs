@@ -472,16 +472,29 @@ pub fn dequantize_row(ty: u32, row: &[u8], out: &mut [f32]) -> Result<()> {
             }
         }
         2 | 3 | 6 | 7 | 8 | 9 => dequantize_legacy(ty, row, out)?,
-        10 => dequantize_q2_k(row, out)?,
-        11 => dequantize_q3_k(row, out)?,
-        12 | 13 => dequantize_q45_k(ty, row, out)?,
-        14 => dequantize_q6_k(row, out)?,
-        34 => dequantize_tq1(row, out)?,
-        35 => dequantize_tq2(row, out)?,
+        10 | 11 | 12 | 13 | 14 | 34 | 35 => {
+            let (_, block_bytes, _) = type_spec(ty).expect("k-quant");
+            for (rb, ob) in row.chunks_exact(block_bytes).zip(out.chunks_exact_mut(256)) {
+                dequantize_superblock(ty, rb, ob)?;
+            }
+        }
         _ => bail!(Format, "GGUF type {ty} ({}) is not supported", type_name(ty)),
     }
     debug_assert_eq!(cols, out.len());
     Ok(())
+}
+
+/// Dequantise one 256-value superblock of a K-quant or ternary type.
+fn dequantize_superblock(ty: u32, row: &[u8], out: &mut [f32]) -> Result<()> {
+    match ty {
+        10 => dequantize_q2_k(row, out),
+        11 => dequantize_q3_k(row, out),
+        12 | 13 => dequantize_q45_k(ty, row, out),
+        14 => dequantize_q6_k(row, out),
+        34 => dequantize_tq1(row, out),
+        35 => dequantize_tq2(row, out),
+        _ => unreachable!(),
+    }
 }
 
 fn dequantize_legacy(ty: u32, row: &[u8], out: &mut [f32]) -> Result<()> {

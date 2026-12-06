@@ -420,7 +420,7 @@ impl KvCache {
         let layers = (0..config.num_layers)
             .map(|i| match (config.layer_attention(i), &config.linear_attention) {
                 (LayerAttention::Linear, Some(l)) => LayerState::Linear(LinearState::for_config(batch, l)),
-                _ => LayerState::Attention(LayerCache::new(batch, capacity, config.kv_dim(), dtype)),
+                _ => LayerState::Attention(LayerCache::new(batch, capacity, config.layer_kv_dim(i), dtype)),
             })
             .collect();
         Ok(Self {
