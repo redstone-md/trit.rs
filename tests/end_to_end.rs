@@ -546,12 +546,14 @@ fn gemma4_shaped_tiny_forward() {
     cfg.sliding_window = Some(7);
     cfg.num_layers = 2;
     cfg.layer_types = (0..cfg.num_layers).map(|i| if i % 2 == 1 { trit::models::LayerAttention::Full } else { trit::models::LayerAttention::Sliding }).collect();
+    cfg.layer_scalar = true;
     cfg.full_attention = Some(trit::models::AttentionOverride {
         num_kv_heads: 1,
         head_dim: cfg.head_dim,
         k_eq_v: true,
         rope_theta: Some(1e6),
         rotary_fraction: Some(0.5),
+        rope_proportional: true,
     });
     cfg.validate().expect("valid");
     let model = Transformer::new(cfg).expect("build");
@@ -565,6 +567,9 @@ fn gemma4_shaped_tiny_forward() {
     assert!(names.iter().any(|n| n.contains("post_feedforward_layernorm")));
     // v_norm is weight-less: no parameters for it.
     assert!(!names.iter().any(|n| n.contains("v_norm")));
+    // Every layer carries its trained residual scalar.
+    assert!(names.iter().any(|n| n == "layers.0.layer_scalar"), "{names:?}");
+    assert!(names.iter().any(|n| n == "layers.1.layer_scalar"), "{names:?}");
 }
 
 /// DeepSeek/GLM-shaped MoE: sigmoid routing with correction bias, shared

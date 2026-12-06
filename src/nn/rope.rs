@@ -124,6 +124,22 @@ impl RotaryEmbedding {
         Self { tables: Arc::new(RopeTables::from_frequencies(&freqs, max_positions, gain)), axes: None }
     }
 
+    /// Gemma 4 "proportional" frequencies of full layers: the first
+    /// `int(factor * head_dim / 2)` frequency slots rotate with the spectrum of
+    /// the full `head_dim` (exponent denominator `head_dim`, not the rotary
+    /// width), the remaining slots are zero-frequency passthrough. Because the
+    /// rotation pairs span the whole head (`i` with `i + head_dim/2`), this is
+    /// a full-width table with a zero tail — not a contiguous partial block.
+    pub fn proportional(head_dim: usize, max_positions: usize, theta: f32, factor: f32) -> Self {
+        assert!(head_dim.is_multiple_of(2), "rotary embedding needs an even dimension");
+        let rotated = (factor * head_dim as f32 / 2.0) as usize;
+        let half = head_dim / 2;
+        let freqs: Vec<f32> = (0..half)
+            .map(|i| if i < rotated { 1.0 / theta.powf((2 * i) as f32 / head_dim as f32) } else { 0.0 })
+            .collect();
+        Self { tables: Arc::new(RopeTables::from_frequencies(&freqs, max_positions, 1.0)), axes: None }
+    }
+
     /// Divide the frequencies among `[t, h, w]` positions (no-op for `None`).
     pub fn with_mrope(mut self, mrope: Option<&Mrope>) -> Self {
         self.axes = mrope.map(|m| Arc::new(m.axes(self.tables.half)));
@@ -161,6 +177,28 @@ impl Module for RotaryEmbedding {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proportional_frequencies_rotate_leading_slots_only() {
+        // Gemma 4 global layers: head_dim 512, factor 0.25, theta 1e6.
+        let rope = RotaryEmbedding::proportional(16, 32, 1e6, 0.25);
+        // rotated slots: int(0.25 * 16 / 2) = 2 of 8 frequency pairs.
+        let x = Tensor::ones([1, 1, 1, 16]);
+        let y = rope.apply(&x, 1).to_vec();
+        // Passthrough slots (pairs 2..8, i.e. dims 2..7 and 10..15) are identity.
+        for &d in &[2usize, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14, 15] {
+            assert_eq!(y[d], 1.0, "dim {d} must passthrough");
+        }
+        // Rotated pair 0: angle theta^0 * pos = 1 → (cos1 - sin1, cos1 + sin1).
+        let (c, sn) = (1f32.cos(), 1f32.sin());
+        assert!((y[0] - (c - sn)).abs() < 1e-6, "{}", y[0]);
+        assert!((y[8] - (c + sn)).abs() < 1e-6, "{}", y[8]);
+        // Pair 1: frequency theta^(-2/16), angle = pos * freq.
+        let angle = 1e6f32.powf(-2.0 / 16.0);
+        let (c, sn) = (angle.cos(), angle.sin());
+        assert!((y[1] - (c - sn)).abs() < 1e-5, "{} vs {}", y[1], c - sn);
+        assert!((y[9] - (c + sn)).abs() < 1e-5, "{} vs {}", y[9], c + sn);
+    }
 
     #[test]
     fn mrope_axes_interleave_or_split() {

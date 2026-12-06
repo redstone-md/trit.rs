@@ -346,6 +346,7 @@ pub fn config_from_hf(v: &Value, has_lm_head: bool) -> Result<TransformerConfig>
         embedding_scale: gemma4.then(|| (hidden as f32).sqrt()),
         attention_scale: gemma4.then_some(1.0),
         sandwich_norms: gemma4,
+        layer_scalar: gemma4,
         v_norm: gemma4,
         full_attention: if gemma4 {
             let full_rope = &rope["full_attention"];
@@ -355,6 +356,7 @@ pub fn config_from_hf(v: &Value, has_lm_head: bool) -> Result<TransformerConfig>
                 k_eq_v: v["attention_k_eq_v"].as_bool().unwrap_or(false),
                 rope_theta: full_rope["rope_theta"].as_f64().map(|x| x as f32),
                 rotary_fraction: full_rope["partial_rotary_factor"].as_f64().map(|x| x as f32),
+                rope_proportional: full_rope["rope_type"].as_str() == Some("proportional"),
             })
         } else {
             None
@@ -598,6 +600,8 @@ mod arch_tests {
         let o = c.full_attention.expect("hybrid override");
         assert_eq!((o.num_kv_heads, o.head_dim), (4, 512));
         assert!(o.k_eq_v);
+        assert!(o.rope_proportional);
+        assert!(c.layer_scalar);
         assert_eq!(o.rope_theta, Some(1_000_000.0));
         assert_eq!(o.rotary_fraction, Some(0.25));
         assert_eq!(c.rope_theta, 10_000.0);
