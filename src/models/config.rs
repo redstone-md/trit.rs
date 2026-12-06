@@ -326,6 +326,10 @@ pub struct TransformerConfig {
     /// DSA indexer of MLA layers (GLM-5/DeepSeek-V3.2); absent: full attention.
     #[serde(default)]
     pub indexer: Option<IndexerConfig>,
+    /// Per-layer indexer kind of GLM-5.2/5.3: `true` computes fresh indices,
+    /// `false` reuses the most recent full layer's. Absent: every layer full.
+    #[serde(default)]
+    pub indexer_types: Option<Vec<bool>>,
     /// Multiply input embeddings by this (Gemma scales by `sqrt(hidden)`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embedding_scale: Option<f32>,
@@ -412,6 +416,7 @@ impl TransformerConfig {
         full_attention: None,
         mla: None,
         indexer: None,
+        indexer_types: None,
         embedding_scale: None,
         final_logit_softcap: None,
         attention_scale: None,
@@ -472,6 +477,12 @@ impl TransformerConfig {
 
     pub fn q_dim(&self) -> usize {
         self.num_heads * self.head_dim
+    }
+
+    /// Whether layer `i` computes its own DSA indices (vs reusing the last
+    /// computing layer's). Without an indexer types list every layer does.
+    pub fn indexer_full(&self, i: usize) -> bool {
+        self.indexer_types.as_ref().map_or(true, |types| types.get(i).copied().unwrap_or(true))
     }
 
     pub fn validate(&self) -> Result<()> {
