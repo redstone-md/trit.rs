@@ -151,6 +151,35 @@ impl TensorInfo {
             ref d => bail!(Format, "GGUF tensors with shape {d:?} are not supported for language-model weights"),
         }
     }
+
+    /// `(experts, rows per expert, columns)` of a fused expert tensor (`ffn_*_exps`).
+    fn expert_shape(&self) -> Result<(usize, usize, usize)> {
+        match self.dims[..] {
+            [cols, rows, experts] => Ok((experts, rows, cols)),
+            ref d => bail!(Format, "GGUF expert tensor shape {d:?} is not [cols, rows, experts]"),
+        }
+    }
+
+    /// Bytes of one row of `cols` values in this tensor's encoding.
+    fn encoded_row_bytes(&self, cols: usize) -> Result<usize> {
+        let (bs, ts, _) = type_spec(self.ty).ok_or_else(|| TritError::format(format!("unknown GGUF type {}", self.ty)))?;
+        if cols % bs != 0 {
+            bail!(Format, "GGUF tensor width {cols} is not a multiple of block size {bs}");
+        }
+        Ok(cols / bs * ts)
+    }
+
+    /// A view restricted to expert `e` of a fused `ffn_*_exps` tensor: the
+    /// experts are contiguous, so the slice is the same encoding starting at
+    /// a row-aligned offset with the third dimension collapsed.
+    fn expert_view(&self, e: usize) -> Result<Self> {
+        let (experts, rows, cols) = self.expert_shape()?;
+        if e >= experts {
+            bail!(Format, "expert {e} of {experts} is out of range");
+        }
+        let stride = rows * self.encoded_row_bytes(cols)?;
+        Ok(Self { dims: vec![cols, rows], ty: self.ty, offset: self.offset + e * stride })
+    }
 }
 
 /// `(values per block, bytes per block, mnemonic)` of a GGUF tensor type.
@@ -280,9 +309,12 @@ impl GgufModel {
     }
 
     fn read_config(&self) -> Result<TransformerConfig> {
-        if !matches!(self.arch.as_str(), "llama" | "mistral" | "qwen2" | "qwen3" | "bitnet") {
-            bail!(Config, "GGUF architecture '{}' is not supported yet (supported: llama, mistral, qwen2, qwen3, bitnet)", self.arch);
+        const MLA_ARCHS: &[&str] = &["deepseek2", "deepseek32", "glm4moe"];
+        if !matches!(self.arch.as_str(), "llama" | "mistral" | "qwen2" | "qwen3" | "bitnet" | "glm4" | "glm4moe" | "deepseek2" | "deepseek32") {
+            bail!(Config, "GGUF architecture '{}' is not supported yet (supported: llama, mistral, qwen2, qwen3, bitnet, glm4, glm4moe, deepseek2, deepseek32)", self.arch);
         }
+        let moe_arch = self.opt_u64("expert_count").is_some_and(|n| n > 0);
+        let mla_arch = MLA_ARCHS.contains(&self.arch.as_str());
         let hidden = self.need_u64("embedding_length")?;
         let heads = self.need_u64("attention.head_count")?;
         let kv_heads = self.opt_u64("attention.head_count_kv").unwrap_or(heads);
@@ -313,6 +345,48 @@ impl GgufModel {
             activation_blocks: self.arch != "bitnet",
             rotary_fraction: (rope_dim as f32 / head_dim.max(1) as f32).min(1.0),
             tie_embeddings: !self.tensors.contains_key("output.weight"),
+            mla: if mla_arch {
+                let kv_lora = self.need_u64("attention.kv_lora_rank")?;
+                // The rotary share of the compressed projection is what remains
+                // after the latent rows: derivable from the tensor shape itself,
+                // which never lies about what the writer stored.
+                let rope_dim = self
+                    .tensors
+                    .get("blk.0.attn_kv_a_mqa.weight")
+                    .and_then(|t| t.matrix_shape().ok())
+                    .map(|(rows, _)| rows - kv_lora)
+                    .or_else(|| self.opt_u64("attention.rope_head_dim"))
+                    .ok_or_else(|| self.file.error("missing MLA rotary head width"))?;
+                let key_length = self.need_u64("attention.key_length")?;
+                Some(crate::models::MlaConfig {
+                    q_lora_rank: self.opt_u64("attention.q_lora_rank").unwrap_or(0),
+                    kv_lora_rank: kv_lora,
+                    qk_nope_head_dim: key_length - rope_dim,
+                    qk_rope_head_dim: rope_dim,
+                    v_head_dim: self.opt_u64("attention.value_length").unwrap_or(key_length - rope_dim),
+                })
+            } else {
+                None
+            },
+            moe: if moe_arch {
+                use crate::models::{MoeConfig, Routing};
+                let sigmoid = self.opt_u64("expert_gating_func").is_some_and(|g| g == 2);
+                let shared = self
+                    .opt_u64("expert_shared_feed_forward_length")
+                    .unwrap_or_else(|| self.opt_u64("expert_shared_count").unwrap_or(0) * self.opt_u64("expert_feed_forward_length").unwrap_or(0));
+                Some(MoeConfig {
+                    num_experts: self.need_u64("expert_count")?,
+                    experts_per_token: self.need_u64("expert_used_count")?,
+                    expert_intermediate_size: self.need_u64("expert_feed_forward_length")?,
+                    dense_layers: self.opt_u64("leading_dense_block_count").unwrap_or(0),
+                    shared_intermediate_size: shared,
+                    routing: if sigmoid { Routing::Sigmoid } else { Routing::Softmax },
+                    normalize_weights: self.opt_u64("expert_weights_norm").is_some_and(|n| n != 0),
+                    routed_scaling_factor: self.opt_f64("expert_weights_scale").map_or(1.0, |x| x as f32),
+                })
+            } else {
+                None
+            },
             ..TransformerConfig::DEFAULTS
         };
         cfg.validate()?;
@@ -330,6 +404,24 @@ impl GgufModel {
     /// Names of the raw GGUF tensors, for diagnostics.
     pub fn tensor_names(&self) -> impl Iterator<Item = &str> {
         self.tensors.keys().map(String::as_str)
+    }
+
+    /// GGUF tensor for a trit parameter name, with fused expert tensors
+    /// resolved down to the rows of their expert.
+    fn locate_name(&self, name: &str) -> Option<(String, Option<usize>)> {
+        // `layers.N.mlp.experts.E.<part>_proj.weight` fuses into `blk.N.ffn_<part>_exps.weight`.
+        if let Some((pre, post)) = name.split_once(".mlp.experts.") {
+            let (expert, part) = post.split_once('.')?;
+            let layer = pre.strip_prefix("layers.")?;
+            let leaf = match part {
+                "gate_proj.weight" => "ffn_gate_exps.weight",
+                "up_proj.weight" => "ffn_up_exps.weight",
+                "down_proj.weight" => "ffn_down_exps.weight",
+                _ => return None,
+            };
+            return Some((format!("blk.{layer}.{leaf}"), expert.parse().ok()));
+        }
+        Self::gguf_name(name).map(|n| (n, None))
     }
 
     /// GGUF tensor name for a trit parameter name.
@@ -352,19 +444,49 @@ impl GgufModel {
             "self_attn.k_proj.weight" => "attn_k.weight",
             "self_attn.v_proj.weight" => "attn_v.weight",
             "self_attn.o_proj.weight" => "attn_output.weight",
+            "self_attn.q_proj.bias" => "attn_q.bias",
+            "self_attn.k_proj.bias" => "attn_k.bias",
+            "self_attn.v_proj.bias" => "attn_v.bias",
             "self_attn.q_norm.weight" => "attn_q_norm.weight",
             "self_attn.k_norm.weight" => "attn_k_norm.weight",
             "mlp.gate_proj.weight" => "ffn_gate.weight",
             "mlp.up_proj.weight" => "ffn_up.weight",
             "mlp.down_proj.weight" => "ffn_down.weight",
+            // Multi-head latent attention (llama.cpp deepseek2/glm4moe naming).
+            "self_attn.q_a_proj.weight" => "attn_q_a.weight",
+            "self_attn.q_a_layernorm.weight" => "attn_q_a_norm.weight",
+            "self_attn.q_b_proj.weight" => "attn_q_b.weight",
+            "self_attn.kv_a_proj_with_mqa.weight" => "attn_kv_a_mqa.weight",
+            "self_attn.kv_a_layernorm.weight" => "attn_kv_a_norm.weight",
+            "self_attn.kv_b_proj.weight" => "attn_kv_b.weight",
+            // Mixture-of-experts router, correction bias and shared expert.
+            "mlp.gate.weight" => "ffn_gate_inp.weight",
+            "mlp.gate.e_score_correction_bias" => "exp_probs_b.bias",
+            "mlp.shared_experts.gate_proj.weight" => "ffn_gate_shexp.weight",
+            "mlp.shared_experts.up_proj.weight" => "ffn_up_shexp.weight",
+            "mlp.shared_experts.down_proj.weight" => "ffn_down_shexp.weight",
             _ => return None,
         };
         Some(format!("blk.{layer}.{leaf}"))
     }
 
-    fn locate(&self, name: &str) -> Option<&TensorInfo> {
-        let gg = Self::gguf_name(name)?;
-        self.tensors.get(&gg)
+    fn locate(&self, name: &str) -> Option<(std::borrow::Cow<'_, TensorInfo>, Option<usize>)> {
+        let (gg, expert) = self.locate_name(name)?;
+        // The correction bias is `exp_probs_b.bias` in llama.cpp conversions,
+        // but some writers store vectors with the `.weight` suffix instead.
+        let alt;
+        let gg = match self.tensors.get(&gg) {
+            Some(_) => gg,
+            None => {
+                alt = if gg.ends_with(".bias") { gg.replace(".bias", ".weight") } else { gg.replace(".weight", ".bias") };
+                alt
+            }
+        };
+        let t = self.tensors.get(&gg)?;
+        match expert {
+            Some(e) if t.dims.len() == 3 => Some((std::borrow::Cow::Owned(t.expert_view(e).ok()?), None)),
+            Some(_) | None => Some((std::borrow::Cow::Borrowed(t), None)),
+        }
     }
 
     fn range(&self, t: &TensorInfo) -> std::ops::Range<usize> {
@@ -411,23 +533,23 @@ impl TensorSource for GgufModel {
     }
 
     fn dense(&self, name: &str) -> Option<Result<Tensor>> {
-        let t = self.locate(name)?;
+        let (t, _) = self.locate(name)?;
         Some((|| {
             let (rows, cols) = t.matrix_shape()?;
-            let values = self.dequantize_tensor(t)?;
+            let values = self.dequantize_tensor(&t)?;
             Tensor::try_from_vec(values, if rows == 1 { vec![cols] } else { vec![rows, cols] })
         })())
     }
 
     fn half(&self, name: &str) -> Option<Result<HalfMatrix>> {
-        let t = self.locate(name)?;
+        let (t, _) = self.locate(name)?;
         let dtype = match t.ty {
             1 => DType::F16,
             30 => DType::BF16,
             _ => return None,
         };
         let (rows, cols) = t.matrix_shape().ok()?;
-        (rows > 1).then(|| HalfMatrix::from_storage(self.storage(t), rows, cols, dtype))
+        (rows > 1).then(|| HalfMatrix::from_storage(self.storage(&t), rows, cols, dtype))
     }
 
     fn packed(&self, name: &str) -> Option<Result<PackedTernary>> {
@@ -436,10 +558,10 @@ impl TensorSource for GgufModel {
         if !projection {
             return None;
         }
-        let t = self.locate(name)?;
+        let (t, _) = self.locate(name)?;
         let (rows, cols) = t.matrix_shape().ok()?;
         (rows > 1)
-            .then(|| PackedTernary::quantize_grouped_rows(rows, cols, TernaryLayout::COMPUTE, |r, out| self.dequantize_row(t, r, out)))
+            .then(|| PackedTernary::quantize_grouped_rows(rows, cols, TernaryLayout::COMPUTE, |r, out| self.dequantize_row(&t, r, out)))
     }
 }
 
