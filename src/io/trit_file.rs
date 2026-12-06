@@ -458,6 +458,7 @@ pub fn export_trit(
     // ── stream: encode one job, write it, drop the bytes ────────────────
     let mut written = 0usize;
     let mut write_err = None;
+    let path = path.as_ref();
     write_atomic(path, |w| {
         let pad_block = |w: &mut BufWriter<File>, parts: &[&[u8]], written: &mut usize| -> Result<()> {
             for part in parts {
@@ -492,40 +493,30 @@ pub fn export_trit(
                 }
             }
         }
-        // Patch the real header into the reservation, space-padded to the cap:
-        // trailing whitespace is valid JSON, and the length prefix is fixed.
-        let tensors: BTreeMap<String, TensorRecord> = names.iter().cloned().zip(records.iter().cloned()).collect();
-        let real = match serde_json::to_vec(&Header {
-            config: model.config().clone(),
-            tokenizer: tokenizer.clone(),
-            tensors,
-            metadata: opts.metadata.clone(),
-        }) {
-            Ok(r) => r,
-            Err(e) => {
-                write_err = Some(e.into());
-                return Ok(());
-            }
-        };
-        assert!(real.len() <= header_cap, "header grew past its reservation");
-        if let Err(e) = (|w: &mut BufWriter<File>| -> Result<()> {
-            w.flush()?;
-            use std::io::{Seek, SeekFrom};
-            let file = w.get_mut();
-            file.seek(SeekFrom::Start(PREAMBLE as u64))?;
-            file.write_all(&real)?;
-            file.write_all(&vec![b' '; header_cap - real.len()])?;
-            file.flush()?;
-            Ok(())
-        })(w)
-        {
-            write_err = Some(e);
-        }
         Ok(())
     })?;
     if let Some(e) = write_err {
         return Err(e);
     }
+    // Patch the real header into the reservation with a fresh handle: mixing
+    // seeks around a large BufWriter stream inside the closure is fragile, so
+    // the atomic rename completes first and the patch lands on the final file.
+    // Space padding is valid trailing JSON whitespace; the length prefix is
+    // fixed, so the file layout never changes.
+    let tensors: BTreeMap<String, TensorRecord> = names.iter().cloned().zip(records.iter().cloned()).collect();
+    let real = serde_json::to_vec(&Header {
+        config: model.config().clone(),
+        tokenizer: tokenizer.clone(),
+        tensors,
+        metadata: opts.metadata.clone(),
+    })?;
+    assert!(real.len() <= header_cap, "header grew past its reservation");
+    use std::io::{Seek, SeekFrom};
+    let mut file = std::fs::OpenOptions::new().write(true).open(path)?;
+    file.seek(SeekFrom::Start(PREAMBLE as u64))?;
+    file.write_all(&real)?;
+    file.write_all(&vec![b' '; header_cap - real.len()])?;
+    file.flush()?;
     summary.file_bytes = written as u64;
     Ok(summary)
 }

@@ -14,6 +14,7 @@ use crate::nn::RopeScaling;
 use crate::quant::{HalfMatrix, PackedTernary, TernaryLayout};
 use crate::storage::{ByteStorage, MappedFile};
 use crate::tensor::Tensor;
+use crate::tokenizer::AnyTokenizer;
 use crate::{bail, Result, TritError};
 
 pub const MAGIC: [u8; 4] = *b"GGUF";
@@ -287,6 +288,50 @@ impl GgufModel {
             }
         }
         Ok(())
+    }
+
+    /// The embedded tokenizer, if the file carries one: byte-level BPE parts
+    /// under `tokenizer.ggml.*` reassembled into the HuggingFace tokenizer
+    /// representation, so conversion needs no `--tokenizer` flag.
+    pub fn tokenizer(&self) -> Result<Option<AnyTokenizer>> {
+        // Tokenizer keys are global (`tokenizer.ggml.*`), not arch-prefixed.
+        let gmeta = |key: &str| self.metadata.get(key);
+        let strs = |key: &str| -> Option<Vec<String>> {
+            match gmeta(key)? {
+                MetaValue::Array(a) => a
+                    .iter()
+                    .map(|v| match v {
+                        MetaValue::Str(s) => Some(s.clone()),
+                        _ => None,
+                    })
+                    .collect::<Option<Vec<_>>>(),
+                _ => None,
+            }
+        };
+        let Some(tokens) = strs("tokenizer.ggml.tokens") else { return Ok(None) };
+        let merges = strs("tokenizer.ggml.merges").unwrap_or_default();
+        // llama.cpp token types: 3 = control, 4 = user-defined — both behave as
+        // added tokens; bytes (6) and normal pieces stay inside the BPE model.
+        let types: Vec<u64> = match gmeta("tokenizer.ggml.token_type") {
+            Some(MetaValue::Array(a)) => a.iter().filter_map(MetaValue::as_u64).collect(),
+            _ => Vec::new(),
+        };
+        let added: Vec<(String, u32)> = tokens
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| types.get(*i).is_some_and(|t| *t == 3 || *t == 4))
+            .map(|(i, t)| (t.clone(), i as u32))
+            .collect();
+        let pre = gmeta("tokenizer.ggml.pre").and_then(MetaValue::as_str).unwrap_or("gpt2");
+        let pattern = match pre {
+            // The DeepSeek chain (newline isolation, unicode-class splits,
+            // contractions) — identical to what the HF tokenizer.json encodes.
+            "deepseek-llm" | "deepseek-v3" | "deepseek-v2" => crate::tokenizer::Pattern::DeepSeek,
+            "gpt2" | "llama-bpe" | "qwen2" | "refact" | "dbrx" | "jina-v2-en" | "bloom" => crate::tokenizer::Pattern::Gpt2,
+            other => bail!(Config, "GGUF tokenizer pre-tokeniser '{other}' is not supported; pass --tokenizer"),
+        };
+        let eos = gmeta("tokenizer.ggml.eos_token_id").and_then(MetaValue::as_u64).map(|x| x as u32);
+        Ok(Some(AnyTokenizer::Hf(crate::tokenizer::HfBpeTokenizer::from_parts(tokens, &merges, added, pattern, eos)?)))
     }
 
     fn meta(&self, suffix: &str) -> Option<&MetaValue> {

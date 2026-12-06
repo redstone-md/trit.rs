@@ -299,7 +299,13 @@ pub fn load_model(path: impl AsRef<Path>, opts: &LoadOptions) -> Result<LoadedMo
             let gguf = GgufModel::open(path)?;
             let mode = if opts.latent { TernaryMode::Latent } else { TernaryMode::Pack };
             let model = build(&gguf, with_lora(gguf.config().clone()), mode)?;
-            Ok(LoadedModel { model, tokenizer: None, format, step: 0 })
+            // Like the HuggingFace path, an unsupported embedded tokenizer must
+            // not prevent loading the weights.
+            let tokenizer = gguf.tokenizer().unwrap_or_else(|e| {
+                eprintln!("warning: ignoring embedded GGUF tokenizer: {e}");
+                None
+            });
+            Ok(LoadedModel { model, tokenizer, format, step: 0 })
         }
         ModelFormat::HuggingFace => {
             let hf = HfModel::open(path)?;

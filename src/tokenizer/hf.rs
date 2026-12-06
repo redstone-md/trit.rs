@@ -24,7 +24,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use self::split::Pattern;
+pub(crate) use self::split::Pattern;
 use super::words::{encode_words, WordCache};
 use super::{Tokenizer, EOS_TOKEN};
 use crate::{Result, TritError};
@@ -259,6 +259,32 @@ impl<'de> Deserialize<'de> for HfBpeTokenizer {
 impl HfBpeTokenizer {
     fn from_spec(spec: Spec) -> Result<Self> {
         Ok(Self { core: Arc::new(Core::new(spec)?), cache: WordCache::default() })
+    }
+
+    /// Build from the parts a GGUF file carries: byte-level token strings in
+    /// id order, merges as `"left right"` strings in rank order, the special
+    /// tokens and the pre-tokeniser pattern.
+    pub(crate) fn from_parts(
+        vocab: Vec<String>,
+        merges: &[String],
+        added_tokens: Vec<(String, u32)>,
+        pre_tokenizer: Pattern,
+        eos: Option<u32>,
+    ) -> Result<Self> {
+        let ids: HashMap<&str, u32> = vocab.iter().enumerate().map(|(i, t)| (t.as_str(), i as u32)).collect();
+        let merges = merges
+            .iter()
+            .enumerate()
+            .map(|(rank, m)| {
+                let (l, r) = m.split_once(' ').ok_or_else(|| format_err(format_args!("merge {rank} '{m}': expected 'left right'")))?;
+                let err = || format_err(format_args!("merge {rank} '{m}': token missing from the vocabulary"));
+                Ok((*ids.get(l).ok_or_else(err)?, *ids.get(r).ok_or_else(err)?))
+            })
+            .collect::<Result<Vec<Pair>>>()?;
+        let vocab = vocab.into_iter().map(Some).collect();
+        let added_tokens =
+            added_tokens.into_iter().map(|(content, id)| AddedToken { content, id, special: true, normalized: false }).collect();
+        Self::from_spec(Spec { vocab, merges, added_tokens, pre_tokenizer, ignore_merges: false, eos })
     }
 
     /// Whether `json` looks like a HuggingFace `tokenizer.json` (it has a
