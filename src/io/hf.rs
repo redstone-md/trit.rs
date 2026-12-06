@@ -11,7 +11,7 @@ use super::safetensors::SafeTensors;
 use super::TensorSource;
 use crate::image::ImageProcessorConfig;
 use crate::models::names::{EMBED_TOKENS, LM_HEAD, NORM};
-use crate::models::{LayerAttention, LinearAttentionConfig, MoeConfig, TransformerConfig, VisionActivation, VisionConfig};
+use crate::models::{ActivationKind, AttentionOverride, LayerAttention, LinearAttentionConfig, MoeConfig, Routing, TransformerConfig, VisionActivation, VisionConfig};
 use crate::nn::join_path;
 use crate::nn::names::WEIGHT;
 use crate::nn::{Mrope, RopeScaling};
@@ -283,12 +283,14 @@ impl HfModel {
 
 /// Map a HuggingFace `config.json` onto [`TransformerConfig`].
 pub fn config_from_hf(v: &Value, has_lm_head: bool) -> Result<TransformerConfig> {
+    // Multimodal configs (Gemma 4, Qwen-VL) nest the language model in `text_config`.
+    let v = if v["text_config"].is_object() { &v["text_config"] } else { v };
     let req = |k: &str| v[k].as_u64().map(|x| x as usize).ok_or_else(|| TritError::format(format!("config.json: missing '{k}'")));
     let opt = |k: &str| v[k].as_u64().map(|x| x as usize);
     let hidden = req("hidden_size")?;
     let heads = req("num_attention_heads")?;
-    if v["attention_bias"].as_bool() == Some(true) || v["mlp_bias"].as_bool() == Some(true) {
-        bail!(Config, "models with projection biases are not supported");
+    if v["mlp_bias"].as_bool() == Some(true) {
+        bail!(Config, "models with MLP biases are not supported");
     }
     let layer_types = v["layer_types"]
         .as_array()
@@ -309,19 +311,27 @@ pub fn config_from_hf(v: &Value, has_lm_head: bool) -> Result<TransformerConfig>
     let is = |name: &str| {
         model_type.starts_with(&name.to_lowercase()) || architectures.iter().any(|a| a.starts_with(name) && a.ends_with("ForCausalLM"))
     };
+    let gemma4 = is("Gemma4") || model_type.starts_with("gemma4");
+    let glm = model_type.starts_with("glm") || architectures.iter().any(|a| a.starts_with("Glm"));
+    if v["attention_bias"].as_bool() == Some(true) && !glm {
+        bail!(Config, "projection biases are only supported for GLM attention (q/k/v)");
+    }
     // Other sliding-window families (Gemma, Cohere, ...) differ in more than the window.
-    if sliding && !(is("Maple") || is("Qwen2") || is("Qwen3")) {
-        bail!(Config, "sliding-window attention is supported for Maple and Qwen2/Qwen3 models only");
+    if sliding && !(is("Maple") || is("Qwen2") || is("Qwen3") || gemma4) {
+        bail!(Config, "sliding-window attention is supported for Maple, Qwen2/Qwen3 and Gemma 4 models only");
     }
     // HF v5 nests RoPE settings in `rope_parameters`; older configs use `rope_theta` + `rope_scaling`.
     let rope = if v["rope_parameters"].is_object() { &v["rope_parameters"] } else { &v["rope_scaling"] };
-    let theta = v["rope_theta"].as_f64().or(rope["rope_theta"].as_f64());
+    let theta = v["rope_theta"].as_f64().or(rope["rope_theta"].as_f64()).or(rope["sliding_attention"]["rope_theta"].as_f64());
     // BitNet checkpoints were trained with per-token int8 activations; other
     // models only have ternary weights (if any), and per-block scales keep
     // their activation outliers.
     let bitnet = v["quantization_config"]["quant_method"].as_str() == Some("bitnet")
         || architectures.iter().chain([&model_type]).any(|a| a.to_ascii_lowercase().contains("bitnet"))
         || v["input_bits"].as_u64() == Some(8);
+    if gemma4 && v["use_double_wide_mlp"].as_bool() == Some(true) {
+        bail!(Config, "double-wide MLP is not supported");
+    }
     let cfg = TransformerConfig {
         vocab_size: req("vocab_size")?,
         hidden_size: hidden,
@@ -331,9 +341,27 @@ pub fn config_from_hf(v: &Value, has_lm_head: bool) -> Result<TransformerConfig>
         num_kv_heads: opt("num_key_value_heads").unwrap_or(heads),
         head_dim: opt("head_dim").unwrap_or_else(|| TransformerConfig::default_head_dim(hidden, heads)),
         max_seq_len: opt("max_position_embeddings").unwrap_or(2048).min(MAX_IMPORTED_CONTEXT),
+        activation: if v["hidden_activation"].as_str().is_some_and(|a| a.starts_with("gelu")) { ActivationKind::Gelu } else { ActivationKind::Silu },
+        final_logit_softcap: v["final_logit_softcapping"].as_f64().map(|x| x as f32),
+        embedding_scale: gemma4.then(|| (hidden as f32).sqrt()),
+        attention_scale: gemma4.then_some(1.0),
+        sandwich_norms: gemma4,
+        v_norm: gemma4,
+        full_attention: if gemma4 {
+            let full_rope = &rope["full_attention"];
+            Some(AttentionOverride {
+                num_kv_heads: opt("num_global_key_value_heads").unwrap_or(heads),
+                head_dim: opt("global_head_dim").unwrap_or_else(|| TransformerConfig::default_head_dim(hidden, heads)),
+                k_eq_v: v["attention_k_eq_v"].as_bool().unwrap_or(false),
+                rope_theta: full_rope["rope_theta"].as_f64().map(|x| x as f32),
+                rotary_fraction: full_rope["partial_rotary_factor"].as_f64().map(|x| x as f32),
+            })
+        } else {
+            None
+        },
         rope_theta: theta.map_or(TransformerConfig::DEFAULTS.rope_theta, |x| x as f32),
         rope_scaling: rope_scaling_from_hf(rope, v["max_position_embeddings"].as_u64())?,
-        qk_norm: is("Qwen3") || v["use_qk_norm"].as_bool() == Some(true),
+        qk_norm: is("Qwen3") || gemma4 || v["use_qk_norm"].as_bool() == Some(true),
         activation_blocks: !bitnet,
         rotary_fraction: v["partial_rotary_factor"].as_f64().or(rope["partial_rotary_factor"].as_f64()).map_or(1.0, |f| f as f32),
         // trit's window counts the keys before the query (Maple's flash-attention
@@ -427,30 +455,39 @@ fn linear_attention_from_hf(v: &Value) -> Result<LinearAttentionConfig> {
     })
 }
 
-/// Mixture-of-experts settings (Qwen3-MoE / Maple naming), if the model has experts.
+/// Mixture-of-experts settings (Qwen3-MoE / Maple / DeepSeek-GLM naming), if the model has experts.
 fn moe_from_hf(v: &Value) -> Result<Option<MoeConfig>> {
     let Some(num_experts) = v["num_experts"].as_u64().filter(|&n| n > 0) else { return Ok(None) };
-    if v["num_shared_experts"].as_u64().unwrap_or(0) > 0 || v["shared_expert_intermediate_size"].as_u64().unwrap_or(0) > 0 {
-        bail!(Config, "mixture-of-experts models with shared experts are not supported");
-    }
     if v["decoder_sparse_step"].as_u64().unwrap_or(1) != 1 || v["mlp_only_layers"].as_array().is_some_and(|l| !l.is_empty()) {
-        bail!(Config, "mixing dense and expert layers is not supported");
-    }
-    if v["moe_router_enable_expert_bias"].as_bool() == Some(true) {
-        bail!(Config, "expert routing biases are not supported");
+        bail!(Config, "mixing dense and expert layers within the stack is not supported (only dense first layers)");
     }
     let field = |k: &str| v[k].as_u64().map(|x| x as usize).ok_or_else(|| TritError::format(format!("config.json: missing '{k}'")));
+    // DeepSeek/GLM: `n_shared_experts` expert-sized MLPs always on; sigmoid
+    // scoring with the aux-loss-free correction bias.
+    let shared = v["n_shared_experts"].as_u64().unwrap_or(0) as usize * field("moe_intermediate_size")?;
+    let sigmoid = v["scoring_func"].as_str() == Some("sigmoid");
+    if sigmoid && v["moe_router_enable_expert_bias"].as_bool() == Some(false) {
+        bail!(Config, "sigmoid routing without a correction bias is not supported");
+    }
     Ok(Some(MoeConfig {
         num_experts: num_experts as usize,
         experts_per_token: field("num_experts_per_tok")?,
         expert_intermediate_size: field("moe_intermediate_size")?,
         normalize_weights: v["norm_topk_prob"].as_bool().unwrap_or(false),
+        routing: if sigmoid { Routing::Sigmoid } else { Routing::Softmax },
+        dense_layers: v["first_k_dense_replace"].as_u64().map_or(0, |x| x as usize),
+        shared_intermediate_size: shared,
+        routed_scaling_factor: v["routed_scaling_factor"].as_f64().map_or(1.0, |x| x as f32),
     }))
 }
 
 /// RoPE scaling of a HuggingFace `rope_scaling` / `rope_parameters` object.
 fn rope_scaling_from_hf(rope: &Value, max_positions: Option<u64>) -> Result<Option<RopeScaling>> {
     let kind = rope["rope_type"].as_str().or(rope["type"].as_str()).unwrap_or("default");
+    // Gemma 4 nests per-layer-type settings; its sliding layers use plain RoPE.
+    if rope["sliding_attention"].is_object() || matches!(kind, "proportional") {
+        return Ok(None);
+    }
     match kind {
         // M-RoPE (`mrope_section`) is read separately; its frequencies are the default ones.
         "default" | "mrope" => Ok(None),
@@ -524,5 +561,73 @@ mod tests {
         assert_eq!(config_from_hf(&v, true).unwrap().sliding_window, Some(4095));
         v["architectures"] = serde_json::json!(["Gemma3ForCausalLM"]);
         assert!(config_from_hf(&v, true).is_err());
+    }
+}
+
+#[cfg(test)]
+mod arch_tests {
+    use crate::io::hf::config_from_hf;
+    use crate::models::{ActivationKind, LayerAttention, Routing};
+
+    #[test]
+    fn gemma4_config_mapping() {
+        let layer_types: Vec<&str> = (0..60).map(|i| if (i + 1) % 6 == 0 { "full_attention" } else { "sliding_attention" }).collect();
+        let v: serde_json::Value = serde_json::json!({
+            "architectures": ["Gemma4ForConditionalGeneration"],
+            "text_config": {
+            "model_type": "gemma4_text",
+                "hidden_size": 5376, "intermediate_size": 21504, "num_hidden_layers": 60,
+                "num_attention_heads": 32, "num_key_value_heads": 16, "num_global_key_value_heads": 4,
+                "head_dim": 256, "global_head_dim": 512, "vocab_size": 262144,
+                "max_position_embeddings": 262144, "rms_norm_eps": 1e-6,
+                "hidden_activation": "gelu_pytorch_tanh", "final_logit_softcapping": 30.0,
+                "attention_k_eq_v": true, "tie_word_embeddings": true,
+                "sliding_window": 1024, "layer_types": layer_types,
+                "rope_parameters": {
+                    "full_attention": {"partial_rotary_factor": 0.25, "rope_theta": 1000000.0, "rope_type": "proportional"},
+                    "sliding_attention": {"rope_theta": 10000.0, "rope_type": "default"}
+                }
+            }
+        });
+        let c = config_from_hf(&v, false).unwrap();
+        assert_eq!(c.activation, ActivationKind::Gelu);
+        assert_eq!(c.final_logit_softcap, Some(30.0));
+        assert_eq!(c.attention_scale, Some(1.0));
+        assert!(c.sandwich_norms && c.v_norm && c.qk_norm);
+        assert_eq!(c.embedding_scale, Some((5376f32).sqrt()));
+        let o = c.full_attention.expect("hybrid override");
+        assert_eq!((o.num_kv_heads, o.head_dim), (4, 512));
+        assert!(o.k_eq_v);
+        assert_eq!(o.rope_theta, Some(1_000_000.0));
+        assert_eq!(o.rotary_fraction, Some(0.25));
+        assert_eq!(c.rope_theta, 10_000.0);
+        assert_eq!(c.layer_attention(5), LayerAttention::Full);
+        assert_eq!(c.layer_attention(4), LayerAttention::Sliding);
+        assert_eq!(c.layer_kv_dim(5), 4 * 512);
+        assert_eq!(c.layer_kv_dim(4), 16 * 256);
+        assert_eq!(c.sliding_window, Some(1023));
+        c.validate().unwrap();
+    }
+
+    #[test]
+    fn glm_moe_config_mapping() {
+        let v: serde_json::Value = serde_json::json!({
+            "architectures": ["Glm4MoeForCausalLM"], "model_type": "glm4_moe",
+            "hidden_size": 4096, "intermediate_size": 10944, "num_hidden_layers": 46,
+            "num_attention_heads": 96, "num_key_value_heads": 8, "head_dim": 128,
+            "vocab_size": 151552, "max_position_embeddings": 131072,
+            "attention_bias": true, "partial_rotary_factor": 0.5, "rope_theta": 1000000.0,
+            "num_experts": 128, "num_experts_per_tok": 8, "moe_intermediate_size": 1408,
+            "n_shared_experts": 1, "first_k_dense_replace": 1, "scoring_func": "sigmoid",
+            "norm_topk_prob": true, "routed_scaling_factor": 2.5
+        });
+        let c = config_from_hf(&v, true).unwrap();
+        let m = c.moe.expect("moe");
+        assert_eq!(m.routing, Routing::Sigmoid);
+        assert_eq!(m.dense_layers, 1);
+        assert_eq!(m.shared_intermediate_size, 1408);
+        assert_eq!(m.routed_scaling_factor, 2.5);
+        assert_eq!(c.rotary_fraction, 0.5);
+        c.validate().unwrap();
     }
 }

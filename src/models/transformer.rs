@@ -55,6 +55,28 @@ pub mod names {
 
 use names::*;
 
+/// Rotary embeddings of the model: one for most layers and, in hybrids whose
+/// full-attention layers rotate differently (Gemma 4), a second one for them.
+#[derive(Clone, Copy)]
+pub(crate) struct Ropes<'a> {
+    pub base: &'a RotaryEmbedding,
+    pub full: Option<&'a RotaryEmbedding>,
+}
+
+impl<'a> Ropes<'a> {
+    pub fn single(rope: &'a RotaryEmbedding) -> Self {
+        Self { base: rope, full: None }
+    }
+
+    /// The embedding of one layer.
+    pub fn for_layer(&self, span: LayerAttention) -> &'a RotaryEmbedding {
+        match (self.full, span) {
+            (Some(full), LayerAttention::Full) => full,
+            _ => self.base,
+        }
+    }
+}
+
 /// Builds projections for one model, attaching LoRA adapters where configured.
 pub(super) struct LayerFactory<'a> {
     pub(super) cfg: &'a TransformerConfig,
@@ -107,10 +129,13 @@ impl LayerFactory<'_> {
 pub struct Attention {
     q_proj: Box<dyn Projection>,
     k_proj: Box<dyn Projection>,
-    v_proj: Box<dyn Projection>,
+    /// `None` when values reuse the keys (Gemma 4 global layers).
+    v_proj: Option<Box<dyn Projection>>,
     o_proj: Box<dyn Projection>,
     /// Per-head RMSNorm of queries and keys (Qwen3).
     qk_norm: Option<(RMSNorm, RMSNorm)>,
+    /// Unit per-head RMSNorm of values (Gemma 4; constant weight, not a parameter).
+    v_norm: Option<RMSNorm>,
     num_heads: usize,
     num_kv_heads: usize,
     head_dim: usize,
@@ -120,34 +145,73 @@ pub struct Attention {
     rotary: bool,
     /// `q_proj` also produces a sigmoid gate on the attention output.
     output_gate: bool,
+    /// Score scale override (Gemma 4).
+    scale: Option<f32>,
+    /// Projection biases `[out]` of q/k/v (GLM-4.x); absent in most models.
+    biases: Option<(Tensor, Tensor, Option<Tensor>)>,
 }
 
 impl Attention {
     fn build(f: &mut LayerFactory<'_>, path: &str, layer: usize) -> Result<Self> {
         let c = f.cfg;
-        let (h, q, kv) = (c.hidden_size, c.q_dim(), c.kv_dim());
+        let h = c.hidden_size;
+        let (q, kv) = (c.layer_q_dim(layer), c.layer_kv_dim(layer));
+        let head_dim = c.layer_head_dim(layer);
+        let k_eq_v = matches!((&c.full_attention, c.layer_attention(layer)), (Some(o), LayerAttention::Full) if o.k_eq_v);
         Ok(Self {
             q_proj: f.block_projection(&join_path(path, Q_PROJ), h, if c.attn_output_gate { 2 * q } else { q }, false)?,
             k_proj: f.block_projection(&join_path(path, K_PROJ), h, kv, false)?,
-            v_proj: f.block_projection(&join_path(path, V_PROJ), h, kv, false)?,
+            v_proj: if k_eq_v { None } else { Some(f.block_projection(&join_path(path, V_PROJ), h, kv, false)?) },
             o_proj: f.block_projection(&join_path(path, O_PROJ), q, h, true)?,
             qk_norm: if c.qk_norm {
-                Some((f.norm_of(&join_path(path, Q_NORM), c.head_dim)?, f.norm_of(&join_path(path, K_NORM), c.head_dim)?))
+                Some((f.norm_of(&join_path(path, Q_NORM), head_dim)?, f.norm_of(&join_path(path, K_NORM), head_dim)?))
             } else {
                 None
             },
+            v_norm: c.v_norm.then(|| RMSNorm::new(head_dim, c.norm_eps)),
             num_heads: c.num_heads,
-            num_kv_heads: c.num_kv_heads,
-            head_dim: c.head_dim,
+            num_kv_heads: c.layer_kv_heads(layer),
+            head_dim,
             window: (c.layer_attention(layer) == LayerAttention::Sliding).then_some(c.sliding_window).flatten(),
             rotary: !(c.nope_full_attention && c.layer_attention(layer) == LayerAttention::Full),
             output_gate: c.attn_output_gate,
+            scale: c.attention_scale,
+            biases: {
+                let q_width = if c.attn_output_gate { 2 * q } else { q };
+                let qb = f.builder.optional(&join_path(&join_path(path, Q_PROJ), "bias"), &[q_width])?;
+                let kb = f.builder.optional(&join_path(&join_path(path, K_PROJ), "bias"), &[kv])?;
+                let vb = f.builder.optional(&join_path(&join_path(path, V_PROJ), "bias"), &[kv])?;
+                match (qb, kb) {
+                    (Some(qb), Some(kb)) => Some((qb, kb, vb)),
+                    _ => None,
+                }
+            },
         })
     }
 
     /// `x: [B, T, H]` → `[B, T, H]` at rotary `positions`.
     pub fn forward(&self, x: &Tensor, rope: &RotaryEmbedding, positions: &Positions<'_>, cache: Option<&mut LayerCache>) -> Tensor {
-        let [q, k, v] = project_all(x, [&*self.q_proj, &*self.k_proj, &*self.v_proj]);
+        let (q, k, v) = match &self.v_proj {
+            Some(v_proj) => {
+                let [q, k, v] = project_all(x, [&*self.q_proj, &*self.k_proj, &**v_proj]);
+                (q, k, v)
+            }
+            None => {
+                let [q, k] = project_all(x, [&*self.q_proj, &*self.k_proj]);
+                (q, k.clone(), k)
+            }
+        };
+        let (q, k, v) = match &self.biases {
+            Some((qb, kb, vb)) => {
+                let add = |t: &Tensor, b: &Tensor| t.add(&b.reshape(b.shape().clone()));
+                let v = match vb {
+                    Some(vb) if self.v_proj.is_some() => add(&v, vb),
+                    _ => v,
+                };
+                (add(&q, qb), add(&k, kb), v)
+            }
+            None => (q, k, v),
+        };
         // With an output gate every head's slot holds `[query, gate]`.
         let (q, gate) = if self.output_gate {
             let both = F::split_heads(&q, self.num_heads);
@@ -163,9 +227,12 @@ impl Attention {
         if self.rotary {
             (q, k) = (rope.apply_at(&q, positions), rope.apply_at(&k, positions));
         }
-        let v = F::split_heads(&v, self.num_kv_heads);
+        let mut v = F::split_heads(&v, self.num_kv_heads);
+        if let Some(vn) = &self.v_norm {
+            v = vn.forward(&v);
+        }
         let out = match cache {
-            None => F::windowed_attention(&q, &k, &v, true, self.window),
+            None => F::windowed_attention_scaled(&q, &k, &v, true, self.window, self.scale),
             Some(cache) => self.attend_cached(&q, &k, &v, cache),
         };
         let out = F::merge_heads(&out);
@@ -181,6 +248,9 @@ impl Attention {
         cache.append(&k.data(), &v.data(), t);
         let mut shape =
             AttentionShape::contiguous(b, t, cache.len(), self.num_heads, self.num_kv_heads, self.head_dim, true).with_window(self.window);
+        if let Some(scale) = self.scale {
+            shape.scale = scale;
+        }
         shape.kv_batch_stride = cache.batch_stride();
         let mut out = vec![0.0; q.numel()];
         cache.attend(&shape, &q.data(), &mut out);
@@ -193,9 +263,11 @@ impl Module for Attention {
         let mut children = vec![
             (Q_PROJ.into(), self.q_proj.as_ref() as &dyn Module),
             (K_PROJ.into(), self.k_proj.as_ref() as &dyn Module),
-            (V_PROJ.into(), self.v_proj.as_ref() as &dyn Module),
             (O_PROJ.into(), self.o_proj.as_ref() as &dyn Module),
         ];
+        if let Some(v_proj) = &self.v_proj {
+            children.insert(2, (V_PROJ.into(), v_proj.as_ref() as &dyn Module));
+        }
         if let Some((qn, kn)) = &self.qk_norm {
             children.extend([(Q_NORM.into(), qn as &dyn Module), (K_NORM.into(), kn as &dyn Module)]);
         }
@@ -210,6 +282,7 @@ pub struct Mlp {
     up_proj: Box<dyn Projection>,
     down_proj: Box<dyn Projection>,
     clamp: Option<f32>,
+    activation: super::config::ActivationKind,
 }
 
 impl Mlp {
@@ -220,16 +293,22 @@ impl Mlp {
             up_proj: f.block_projection(&join_path(path, UP_PROJ), h, intermediate, false)?,
             down_proj: f.block_projection(&join_path(path, DOWN_PROJ), intermediate, h, true)?,
             clamp: f.cfg.mlp_clamp,
+            activation: f.cfg.activation,
         })
     }
 
-    /// The SwiGLU product `silu(gate) · up` (after clamping) as raw values.
+    /// The gated product `act(gate) · up` (after clamping) as raw values.
     pub(crate) fn activate(clamp: Option<f32>, gate: f32, up: f32) -> f32 {
+        Self::activate_as(super::config::ActivationKind::Silu, clamp, gate, up)
+    }
+
+    /// [`Self::activate`] with the model's activation kind.
+    pub(crate) fn activate_as(kind: super::config::ActivationKind, clamp: Option<f32>, gate: f32, up: f32) -> f32 {
         let (gate, up) = match clamp {
             Some(c) => (gate.min(c), up.clamp(-c, c)),
             None => (gate, up),
         };
-        gate / (1.0 + (-gate).exp()) * up
+        kind.apply(gate, up)
     }
 
     /// The three projections, if all of them are packed with the same input quantisation.
@@ -241,6 +320,10 @@ impl Mlp {
 
     pub(crate) fn clamp(&self) -> Option<f32> {
         self.clamp
+    }
+
+    pub(crate) fn activation(&self) -> super::config::ActivationKind {
+        self.activation
     }
 }
 
@@ -256,10 +339,19 @@ impl Module for Mlp {
 
 impl Forward for Mlp {
     fn forward(&self, x: &Tensor) -> Tensor {
+        use super::config::ActivationKind;
         let [gate, up] = project_all(x, [&*self.gate_proj, &*self.up_proj]);
-        let hidden = match self.clamp {
-            Some(c) => gate.clamp(f32::NEG_INFINITY, c).silu().mul(&up.clamp(-c, c)),
-            None => gate.silu().mul(&up),
+        let gate = match self.clamp {
+            Some(c) => gate.clamp(f32::NEG_INFINITY, c),
+            None => gate,
+        };
+        let up = match self.clamp {
+            Some(c) => up.clamp(-c, c),
+            None => up,
+        };
+        let hidden = match self.activation {
+            ActivationKind::Silu => gate.silu().mul(&up),
+            ActivationKind::Gelu => gate.gelu().mul(&up),
         };
         self.down_proj.forward(&hidden)
     }
@@ -276,6 +368,13 @@ impl Module for FeedForward {
         match self {
             Self::Dense(m) => m.children(),
             Self::Experts(m) => m.children(),
+        }
+    }
+
+    fn own_params(&self) -> Vec<crate::nn::Param> {
+        match self {
+            Self::Dense(m) => m.own_params(),
+            Self::Experts(m) => m.own_params(),
         }
     }
 }
@@ -302,28 +401,48 @@ pub struct Block {
     post_attention_layernorm: RMSNorm,
     mlp: FeedForward,
     dropout: Dropout,
+    /// Attention span of this layer (selects the rotary embedding in hybrids).
+    span: LayerAttention,
+    /// Gemma-style sandwich norms after attention/MLP, before the residual.
+    post_mixer_norm: Option<RMSNorm>,
+    post_mlp_norm: Option<RMSNorm>,
 }
+
+/// Gemma sandwich-norm names (HuggingFace `post_attention_layernorm` /
+/// `post_feedforward_layernorm`); trit's `post_attention_layernorm` field is
+/// the pre-MLP norm, which HuggingFace calls `pre_feedforward_layernorm`.
+pub const POST_MIXER_NORM: &str = "post_attention_layernorm";
+pub const PRE_FFN_NORM: &str = "pre_feedforward_layernorm";
+pub const POST_FFN_NORM: &str = "post_feedforward_layernorm";
 
 impl Block {
     pub(super) fn build(f: &mut LayerFactory<'_>, path: &str, layer: usize) -> Result<Self> {
         let mlp_path = join_path(path, MLP);
+        let sandwich = f.cfg.sandwich_norms;
+        // Gemma checkpoints name the pre-MLP norm `pre_feedforward_layernorm`;
+        // other architectures call it `post_attention_layernorm` (trit's name).
+        let pre_ffn = if sandwich { PRE_FFN_NORM } else { POST_ATTENTION_LAYERNORM };
         Ok(Self {
             input_layernorm: f.norm(&join_path(path, INPUT_LAYERNORM))?,
             mixer: match (f.cfg.layer_attention(layer), f.cfg.linear_attention) {
                 (LayerAttention::Linear, Some(cfg)) => Mixer::Linear(GatedDeltaNet::build(f, &join_path(path, LINEAR_ATTN), cfg)?),
                 _ => Mixer::Attention(Attention::build(f, &join_path(path, SELF_ATTN), layer)?),
             },
-            post_attention_layernorm: f.norm(&join_path(path, POST_ATTENTION_LAYERNORM))?,
+            post_attention_layernorm: f.norm(&join_path(path, pre_ffn))?,
             mlp: match f.cfg.moe {
-                Some(moe) => FeedForward::Experts(MoeMlp::build(f, &mlp_path, &moe)?),
-                None => FeedForward::Dense(Mlp::build(f, &mlp_path, f.cfg.intermediate_size)?),
+                Some(moe) if layer >= moe.dense_layers => FeedForward::Experts(MoeMlp::build(f, &mlp_path, &moe)?),
+                _ => FeedForward::Dense(Mlp::build(f, &mlp_path, f.cfg.intermediate_size)?),
             },
             dropout: Dropout::new(f.cfg.dropout),
+            span: f.cfg.layer_attention(layer),
+            post_mixer_norm: sandwich.then(|| f.norm(&join_path(path, POST_MIXER_NORM))).transpose()?,
+            post_mlp_norm: sandwich.then(|| f.norm(&join_path(path, POST_FFN_NORM))).transpose()?,
         })
     }
 
-    pub fn forward(&self, x: &Tensor, rope: &RotaryEmbedding, positions: &Positions<'_>, cache: Option<&mut LayerState>) -> Tensor {
+    pub fn forward(&self, x: &Tensor, ropes: Ropes<'_>, positions: &Positions<'_>, cache: Option<&mut LayerState>) -> Tensor {
         let normed = self.input_layernorm.forward(x);
+        let rope = ropes.for_layer(self.span);
         let attn = match (&self.mixer, cache) {
             (Mixer::Attention(a), Some(LayerState::Attention(c))) => a.forward(&normed, rope, positions, Some(c)),
             (Mixer::Attention(a), None) => a.forward(&normed, rope, positions, None),
@@ -331,24 +450,40 @@ impl Block {
             (Mixer::Linear(l), None) => l.forward(&normed, None),
             _ => panic!("cache layout does not match the model"),
         };
+        let attn = match &self.post_mixer_norm {
+            Some(norm) => norm.forward(&attn),
+            None => attn,
+        };
         let x = x.add(&self.dropout.forward(&attn));
         let mlp = self.mlp.forward(&self.post_attention_layernorm.forward(&x));
+        let mlp = match &self.post_mlp_norm {
+            Some(norm) => norm.forward(&mlp),
+            None => mlp,
+        };
         x.add(&self.dropout.forward(&mlp))
     }
 }
 
 impl Module for Block {
     fn children(&self) -> Vec<(String, &dyn Module)> {
-        vec![
+        let sandwich = self.post_mixer_norm.is_some();
+        let mut children = vec![
             (INPUT_LAYERNORM.into(), &self.input_layernorm as &dyn Module),
             match &self.mixer {
                 Mixer::Attention(a) => (SELF_ATTN.into(), a as &dyn Module),
                 Mixer::Linear(l) => (LINEAR_ATTN.into(), l as &dyn Module),
             },
-            (POST_ATTENTION_LAYERNORM.into(), &self.post_attention_layernorm),
+            ((if sandwich { PRE_FFN_NORM } else { POST_ATTENTION_LAYERNORM }).into(), &self.post_attention_layernorm as &dyn Module),
             (MLP.into(), &self.mlp),
             (DROPOUT.into(), &self.dropout),
-        ]
+        ];
+        if let Some(norm) = &self.post_mixer_norm {
+            children.push((POST_MIXER_NORM.into(), norm as &dyn Module));
+        }
+        if let Some(norm) = &self.post_mlp_norm {
+            children.push((POST_FFN_NORM.into(), norm as &dyn Module));
+        }
+        children
     }
 }
 
@@ -356,13 +491,13 @@ impl Module for Block {
 pub(super) fn forward_blocks(
     layers: &ModuleList<Block>,
     mut x: Tensor,
-    rope: &RotaryEmbedding,
+    ropes: Ropes<'_>,
     positions: &Positions<'_>,
     mut cache: Option<&mut KvCache>,
 ) -> Tensor {
     let seq = x.size(1);
     for (i, layer) in layers.iter().enumerate() {
-        x = layer.forward(&x, rope, positions, cache.as_deref_mut().map(|c| c.layer_mut(i)));
+        x = layer.forward(&x, ropes, positions, cache.as_deref_mut().map(|c| c.layer_mut(i)));
     }
     if let Some(c) = cache {
         c.advance(seq);
@@ -378,6 +513,8 @@ pub struct Transformer {
     norm: RMSNorm,
     lm_head: Option<Box<dyn Projection>>,
     rope: RotaryEmbedding,
+    /// RoPE of full-attention layers in hybrids (Gemma 4), if different.
+    rope_full: Option<RotaryEmbedding>,
     /// Vision tower of a vision-language model (`visual.*`).
     visual: Option<VisionModel>,
     /// Multi-token prediction head (`mtp.*`).
@@ -403,6 +540,16 @@ impl Transformer {
         let lm_head = if config.tie_embeddings { None } else { Some(f.projection(LM_HEAD, h, v, config.lm_head, INIT_STD)?) };
         let rope = RotaryEmbedding::with_scaling(config.rotary_dim(), config.max_seq_len, config.rope_theta, config.rope_scaling.as_ref())
             .with_mrope(config.mrope.as_ref());
+        let rope_full = if config.heterogeneous_attention() {
+            let full_layer = (0..config.num_layers).find(|&i| config.layer_attention(i) == LayerAttention::Full).expect("checked");
+            let dim = config.layer_rotary_dim(full_layer);
+            (dim != config.rotary_dim() || config.layer_rope_theta(full_layer) != config.rope_theta).then(|| {
+                RotaryEmbedding::with_scaling(dim, config.max_seq_len, config.layer_rope_theta(full_layer), config.rope_scaling.as_ref())
+                    .with_mrope(config.mrope.as_ref())
+            })
+        } else {
+            None
+        };
         let visual = config.vision.clone().map(|v| VisionModel::build(v, &mut *f.builder, VISUAL)).transpose()?;
         let mtp = (config.mtp_layers > 0).then(|| MtpHead::build(&config, &mut *f.builder, MTP)).transpose()?;
         Ok(Self {
@@ -411,6 +558,7 @@ impl Transformer {
             norm,
             lm_head,
             rope,
+            rope_full,
             visual,
             mtp,
             config,
@@ -449,21 +597,38 @@ impl Transformer {
 
     /// Input embeddings `[B, T, H]` of `tokens`.
     pub fn embed(&self, tokens: &Tokens) -> Tensor {
-        self.embed_tokens.forward_ids(&tokens.ids, &tokens.dims())
+        let x = self.embed_tokens.forward_ids(&tokens.ids, &tokens.dims());
+        match self.config.embedding_scale {
+            Some(scale) => x.mul_scalar(scale),
+            None => x,
+        }
     }
 
     /// Final hidden states for input embeddings `x: [B, T, H]` (e.g. token
     /// embeddings with image features in place of image tokens) at rotary
     /// `positions`.
     pub fn forward_embedded(&self, x: Tensor, positions: &Positions<'_>, cache: Option<&mut KvCache>) -> Tensor {
-        self.norm.forward(&forward_blocks(&self.layers, x, &self.rope, positions, cache))
+        let ropes = Ropes { base: &self.rope, full: self.rope_full.as_ref() };
+        self.norm.forward(&forward_blocks(&self.layers, x, ropes, positions, cache))
+    }
+
+    /// The rotary embeddings, for submodules running blocks of their own (MTP).
+    pub(crate) fn ropes(&self) -> Ropes<'_> {
+        Ropes { base: &self.rope, full: self.rope_full.as_ref() }
     }
 
     /// Project hidden states to vocabulary logits.
     pub fn logits(&self, hidden: &Tensor) -> Tensor {
-        match &self.lm_head {
+        let logits = match &self.lm_head {
             Some(head) => head.forward(hidden),
             None => self.embed_tokens.attend(hidden),
+        };
+        match self.config.final_logit_softcap {
+            Some(cap) => {
+                let z = logits.mul_scalar(1.0 / cap).tanh();
+                z.mul_scalar(cap)
+            }
+            None => logits,
         }
     }
 
@@ -496,7 +661,7 @@ impl Transformer {
     /// Without a head.
     pub fn forward_mtp(&self, tokens: &[u32], hidden: &Tensor, start: usize, cache: &mut KvCache) -> Tensor {
         let head = self.mtp.as_ref().expect("a multi-token prediction head");
-        head.forward(&self.embed(&Tokens::single(tokens)), hidden, &self.rope, &Positions::From(start), Some(cache))
+        head.forward(&self.embed(&Tokens::single(tokens)), hidden, self.ropes(), &Positions::From(start), Some(cache))
     }
 
     /// Empty cache of the multi-token prediction head's layers for up to
@@ -582,7 +747,7 @@ mod tests {
     fn tiny_moe() -> TransformerConfig {
         let mut c = TransformerConfig::new(17, 32, 3, 4, 2, 32);
         c.moe =
-            Some(super::super::MoeConfig { num_experts: 6, experts_per_token: 2, expert_intermediate_size: 16, normalize_weights: true });
+            Some(super::super::MoeConfig { num_experts: 6, experts_per_token: 2, expert_intermediate_size: 16, normalize_weights: true, ..super::super::MoeConfig::DEFAULTS });
         (c.layer_types, c.sliding_window) = (vec![LayerAttention::Sliding, LayerAttention::Sliding, LayerAttention::Full], Some(3));
         (c.nope_full_attention, c.rotary_fraction, c.qk_norm, c.mlp_clamp) = (true, 0.5, true, Some(0.05));
         c

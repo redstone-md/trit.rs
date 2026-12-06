@@ -499,11 +499,19 @@ pub fn scaled_dot_product_attention(q: &Tensor, k: &Tensor, v: &Tensor, causal: 
 /// [`scaled_dot_product_attention`] where each query also sees at most the
 /// `window` keys before it (sliding-window attention).
 pub fn windowed_attention(q: &Tensor, k: &Tensor, v: &Tensor, causal: bool, window: Option<usize>) -> Tensor {
+    windowed_attention_scaled(q, k, v, causal, window, None)
+}
+
+/// [`windowed_attention`] with a score scale override (`None`: `1/√head_dim`).
+pub fn windowed_attention_scaled(q: &Tensor, k: &Tensor, v: &Tensor, causal: bool, window: Option<usize>, scale: Option<f32>) -> Tensor {
     assert!(q.ndim() == 4 && k.ndim() == 4 && v.ndim() == 4, "attention expects rank-4 tensors");
     assert_eq!(k.shape(), v.shape(), "keys and values must have the same shape");
     let (b, tq, hq, d) = (q.size(0), q.size(1), q.size(2), q.size(3));
     let (tk, hkv) = (k.size(1), k.size(2));
-    let shape = AttentionShape::contiguous(b, tq, tk, hq, hkv, d, causal).with_window(window);
+    let mut shape = AttentionShape::contiguous(b, tq, tk, hq, hkv, d, causal).with_window(window);
+    if let Some(scale) = scale {
+        shape.scale = scale;
+    }
     let mut out = vec![0.0; q.numel()];
     // Attention weights are only kept when the result is part of a graph.
     let track = will_record([q, k, v]);

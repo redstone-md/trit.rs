@@ -1,4 +1,4 @@
-//! Mixture-of-experts feed-forward layer (Qwen3-MoE, Maple).
+//! Mixture-of-experts feed-forward layer (Qwen3-MoE, Maple, DeepSeek/GLM-style).
 //!
 //! A dense router scores every expert per token; the `k` best experts (softmax
 //! probabilities, optionally renormalised over the chosen ones) are evaluated
@@ -13,7 +13,7 @@ use super::config::MoeConfig;
 use super::transformer::{LayerFactory, Mlp};
 use crate::kernels::softmax::softmax_inplace;
 use crate::kernels::ternary::{matmul_i8_grouped, QuantizedRows};
-use crate::nn::{join_path, Forward, Module, Projection, ProjectionKind};
+use crate::nn::{join_path, Forward, Init, Module, Projection, ProjectionKind};
 use crate::quant::{ActQuant, PackedTernary};
 use crate::tensor::{will_record, Tensor};
 use crate::Result;
@@ -22,13 +22,23 @@ use crate::Result;
 pub const ROUTER: &str = "gate";
 /// Expert list name inside the MLP (HuggingFace `mlp.experts.<i>`).
 pub const EXPERTS: &str = "experts";
+/// Aux-loss-free load balancing bias of sigmoid routers (DeepSeek/GLM
+/// `mlp.gate.e_score_correction_bias`).
+pub const CORRECTION_BIAS: &str = "e_score_correction_bias";
+/// Always-on shared expert (DeepSeek/GLM `mlp.shared_experts`).
+pub const SHARED_EXPERTS: &str = "shared_experts";
 
-/// Routed SwiGLU experts.
+/// Routed experts plus an optional shared one.
 pub struct MoeMlp {
     router: Box<dyn Projection>,
+    /// Load-balancing bias `[num_experts]` of sigmoid routers (not applied to weights).
+    bias: Option<Tensor>,
     experts: Vec<Mlp>,
+    shared: Option<Mlp>,
     top_k: usize,
     normalize: bool,
+    routing: super::config::Routing,
+    scaling: f32,
 }
 
 /// Tokens routed to one expert: their rows in the input and mixing weights.
@@ -42,30 +52,72 @@ impl MoeMlp {
     pub(super) fn build(f: &mut LayerFactory<'_>, path: &str, cfg: &MoeConfig) -> Result<Self> {
         let h = f.cfg.hidden_size;
         let router = f.projection(&join_path(path, ROUTER), h, cfg.num_experts, ProjectionKind::Dense, 0.02)?;
+        let bias = match cfg.routing {
+            super::config::Routing::Sigmoid => {
+                Some(f.builder.tensor(&join_path(&join_path(path, ROUTER), CORRECTION_BIAS), &[cfg.num_experts], Init::Zeros)?)
+            }
+            super::config::Routing::Softmax => None,
+        };
         let experts = (0..cfg.num_experts)
             .map(|e| Mlp::build(f, &join_path(&join_path(path, EXPERTS), &e.to_string()), cfg.expert_intermediate_size))
             .collect::<Result<Vec<_>>>()?;
-        Ok(Self { router, experts, top_k: cfg.experts_per_token, normalize: cfg.normalize_weights })
+        let shared = (cfg.shared_intermediate_size > 0)
+            .then(|| Mlp::build(f, &join_path(path, SHARED_EXPERTS), cfg.shared_intermediate_size))
+            .transpose()?;
+        Ok(Self {
+            router,
+            bias,
+            experts,
+            shared,
+            top_k: cfg.experts_per_token,
+            normalize: cfg.normalize_weights,
+            routing: cfg.routing,
+            scaling: cfg.routed_scaling_factor,
+        })
     }
 
-    /// Route every token: softmax over all experts, keep the `top_k` best.
+    /// Route every token: softmax probabilities, or sigmoid scores ranked
+    /// with the correction bias but weighted without it (DeepSeek/GLM).
     fn route(&self, x: &Tensor) -> Vec<Assignment> {
+        use super::config::Routing;
         let logits = self.router.forward(x).to_vec();
         let mut routes = vec![Assignment::default(); self.experts.len()];
         let mut order: Vec<usize> = (0..self.experts.len()).collect();
+        let bias = self.bias.as_ref().map(|b| b.data());
+        let bias = bias.as_deref();
         for (row, probs) in logits.chunks(self.experts.len()).enumerate() {
             let mut probs = probs.to_vec();
-            softmax_inplace(&mut probs);
-            // Stable descending order, so ties pick the lower index like `torch.topk`.
-            order.sort_by(|&a, &b| probs[b].total_cmp(&probs[a]).then(a.cmp(&b)));
-            let chosen = &order[..self.top_k];
-            let total: f32 = if self.normalize { chosen.iter().map(|&e| probs[e]).sum::<f32>() + 1e-20 } else { 1.0 };
-            for &e in chosen {
-                routes[e].rows.push(row);
-                routes[e].weights.push(probs[e] / total);
+            match self.routing {
+                Routing::Softmax => {
+                    softmax_inplace(&mut probs);
+                    self.pick(&probs, &probs, &mut order, row, &mut routes);
+                }
+                Routing::Sigmoid => {
+                    for p in probs.iter_mut() {
+                        *p = 1.0 / (1.0 + (-*p).exp());
+                    }
+                    let ranked: Vec<f32> = match bias {
+                        Some(b) => probs.iter().zip(b.iter()).map(|(&p, &bias)| p + bias).collect(),
+                        None => probs.clone(),
+                    };
+                    self.pick(&probs, &ranked, &mut order, row, &mut routes);
+                }
             }
         }
         routes
+    }
+
+    /// Keep the `top_k` experts of one token: `weights` are the mixing
+    /// weights, `ranked` the scores they are picked by.
+    fn pick(&self, weights: &[f32], ranked: &[f32], order: &mut [usize], row: usize, routes: &mut [Assignment]) {
+        // Stable descending order, so ties pick the lower index like `torch.topk`.
+        order.sort_by(|&a, &b| ranked[b].total_cmp(&ranked[a]).then(a.cmp(&b)));
+        let chosen = &order[..self.top_k];
+        let total: f32 = if self.normalize { chosen.iter().map(|&e| weights[e]).sum::<f32>() + 1e-20 } else { 1.0 };
+        for &e in chosen {
+            routes[e].rows.push(row);
+            routes[e].weights.push(weights[e] / total * self.scaling);
+        }
     }
 
     /// Rows `rows` of the `[tokens, h]` buffer `x`.
@@ -93,7 +145,8 @@ impl MoeMlp {
             .zip(&packed)
             .map(|((gu, &e), p)| {
                 let clamp = self.experts[e].clamp();
-                let act: Vec<f32> = gu[0].iter().zip(&gu[1]).map(|(&g, &u)| Mlp::activate(clamp, g, u)).collect();
+                let kind = self.experts[e].activation();
+                let act: Vec<f32> = gu[0].iter().zip(&gu[1]).map(|(&g, &u)| Mlp::activate_as(kind, clamp, g, u)).collect();
                 QuantizedRows::quantize_with(&act, p[2].0.cols(), mode)
             })
             .collect();
@@ -106,7 +159,17 @@ impl Module for MoeMlp {
     fn children(&self) -> Vec<(String, &dyn Module)> {
         let mut children = vec![(ROUTER.to_string(), self.router.as_ref() as &dyn Module)];
         children.extend(self.experts.iter().enumerate().map(|(e, m)| (join_path(EXPERTS, &e.to_string()), m as &dyn Module)));
+        if let Some(shared) = &self.shared {
+            children.push((SHARED_EXPERTS.to_string(), shared as &dyn Module));
+        }
         children
+    }
+
+    fn own_params(&self) -> Vec<crate::nn::Param> {
+        match &self.bias {
+            Some(bias) => vec![crate::nn::Param::dense(&join_path(ROUTER, CORRECTION_BIAS), bias)],
+            None => Vec::new(),
+        }
     }
 }
 
@@ -131,6 +194,10 @@ impl Forward for MoeMlp {
             for ((&row, &w), yr) in routes[e].rows.iter().zip(&routes[e].weights).zip(y.chunks(h)) {
                 out[row * h..(row + 1) * h].iter_mut().zip(yr).for_each(|(o, &v)| *o += w * v);
             }
+        }
+        if let Some(shared) = &self.shared {
+            let y = shared.forward(&Tensor::from_vec(xd.clone(), [xd.len() / h, h])).to_vec();
+            out.iter_mut().zip(&y).for_each(|(o, &v)| *o += v);
         }
         Tensor::from_vec(out, x.shape().clone())
     }

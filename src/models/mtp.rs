@@ -51,12 +51,12 @@ impl MtpHead {
         &self,
         embedded: &Tensor,
         hidden: &Tensor,
-        rope: &RotaryEmbedding,
+        ropes: super::transformer::Ropes<'_>,
         positions: &Positions<'_>,
         cache: Option<&mut KvCache>,
     ) -> Tensor {
         let x = Tensor::cat(&[self.pre_fc_norm_embedding.forward(embedded), self.pre_fc_norm_hidden.forward(hidden)], -1);
-        self.norm.forward(&forward_blocks(&self.layers, self.fc.forward(&x), rope, positions, cache))
+        self.norm.forward(&forward_blocks(&self.layers, self.fc.forward(&x), ropes, positions, cache))
     }
 }
 

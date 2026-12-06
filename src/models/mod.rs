@@ -8,7 +8,7 @@ mod mtp;
 mod transformer;
 mod vision;
 
-pub use config::{preset_names, swiglu_hidden, LayerAttention, LinearAttentionConfig, MoeConfig, TransformerConfig, PRESETS};
+pub use config::{ActivationKind, AttentionOverride, Routing, preset_names, swiglu_hidden, LayerAttention, LinearAttentionConfig, MoeConfig, TransformerConfig, PRESETS};
 pub use deltanet::GatedDeltaNet;
 pub use kv_cache::{CacheShape, CacheState, KvCache, LayerCache, LayerState, LinearState, StateLayout};
 pub use moe::MoeMlp;
