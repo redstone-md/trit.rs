@@ -30,6 +30,9 @@ pub const SHARED_EXPERTS: &str = "shared_experts";
 
 /// Routed experts plus an optional shared one.
 pub struct MoeMlp {
+    /// Experts per selection group and how many groups may activate (0: unrestricted).
+    group_size: usize,
+    topk_group: usize,
     router: Box<dyn Projection>,
     /// Load-balancing bias `[num_experts]` of sigmoid routers (not applied to weights).
     bias: Option<Tensor>,
@@ -73,6 +76,8 @@ impl MoeMlp {
             normalize: cfg.normalize_weights,
             routing: cfg.routing,
             scaling: cfg.routed_scaling_factor,
+            group_size: if cfg.n_group > 1 && cfg.topk_group > 0 { cfg.num_experts / cfg.n_group } else { 0 },
+            topk_group: if cfg.n_group > 1 && cfg.topk_group > 0 { cfg.topk_group.min(cfg.n_group) } else { 0 },
         })
     }
 
@@ -112,7 +117,39 @@ impl MoeMlp {
     fn pick(&self, weights: &[f32], ranked: &[f32], order: &mut [usize], row: usize, routes: &mut [Assignment]) {
         // Stable descending order, so ties pick the lower index like `torch.topk`.
         order.sort_by(|&a, &b| ranked[b].total_cmp(&ranked[a]).then(a.cmp(&b)));
-        let chosen = &order[..self.top_k];
+        // Group-limited routing (DeepSeek-V3/GLM-5): only the `topk_group` best
+        // groups may activate, scored by the sum of their two best experts.
+        if self.group_size > 0 {
+            let groups = order.len() / self.group_size;
+            let mut scores = vec![0f32; groups];
+            for (g, gs) in scores.iter_mut().enumerate() {
+                // Groups are index ranges of the experts, not rank positions.
+                let mut best = [0f32; 2];
+                for e in g * self.group_size..(g + 1) * self.group_size {
+                    let r = ranked[e];
+                    if r > best[0] {
+                        best = [r, best[0]];
+                    } else if r > best[1] {
+                        best[1] = r;
+                    }
+                }
+                *gs = best[0] + best[1];
+            }
+            let mut gorder: Vec<usize> = (0..groups).collect();
+            gorder.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]).then(a.cmp(&b)));
+            let mut allowed = vec![false; groups];
+            for &g in &gorder[..self.topk_group] {
+                allowed[g] = true;
+            }
+            let filtered: Vec<usize> = order.iter().copied().filter(|e| allowed[e / self.group_size]).collect();
+            return self.assign(&filtered, weights, row, routes);
+        }
+        let chosen: &[usize] = order;
+        self.assign(chosen, weights, row, routes)
+    }
+
+    fn assign(&self, chosen: &[usize], weights: &[f32], row: usize, routes: &mut [Assignment]) {
+        let chosen = &chosen[..self.top_k];
         let total: f32 = if self.normalize { chosen.iter().map(|&e| weights[e]).sum::<f32>() + 1e-20 } else { 1.0 };
         for &e in chosen {
             routes[e].rows.push(row);

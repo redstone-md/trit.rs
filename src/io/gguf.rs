@@ -383,6 +383,8 @@ impl GgufModel {
                     routing: if sigmoid { Routing::Sigmoid } else { Routing::Softmax },
                     normalize_weights: self.opt_u64("expert_weights_norm").is_some_and(|n| n != 0),
                     routed_scaling_factor: self.opt_f64("expert_weights_scale").map_or(1.0, |x| x as f32),
+                    n_group: self.opt_u64("expert_group_count").unwrap_or(0) as usize,
+                    topk_group: self.opt_u64("expert_group_used_count").unwrap_or(0) as usize,
                 })
             } else {
                 None

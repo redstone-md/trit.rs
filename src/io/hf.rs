@@ -491,6 +491,8 @@ fn moe_from_hf(v: &Value) -> Result<Option<MoeConfig>> {
         dense_layers: v["first_k_dense_replace"].as_u64().map_or(0, |x| x as usize),
         shared_intermediate_size: shared,
         routed_scaling_factor: v["routed_scaling_factor"].as_f64().map_or(1.0, |x| x as f32),
+        n_group: v["n_group"].as_u64().unwrap_or(0) as usize,
+        topk_group: v["topk_group"].as_u64().unwrap_or(0) as usize,
     }))
 }
 

@@ -108,6 +108,9 @@ def attention(x, i):
     out = out.transpose(0, 2, 1, 3).reshape(1, Tcur, NH * HD)
     return out @ W[p + "o_proj.weight"].T
 
+N_GROUP = 1
+TOPK_GROUP = 0
+
 def moe(h, i):
     """h [1,T,H]; sigmoid routing fp32, bias for selection only."""
     p = f"layers.{i}.mlp."
@@ -117,7 +120,17 @@ def moe(h, i):
     ranked = scores + W[p + "gate.e_score_correction_bias"]
     out = np.zeros_like(flat)
     for row in range(flat.shape[0]):
-        sel = np.argsort(-ranked[row], kind="stable")[:TOPK]
+        order = np.argsort(-ranked[row], kind="stable")
+        if N_GROUP > 1:
+            per = NEXP // N_GROUP
+            gscores = []
+            for g in range(N_GROUP):
+                es = sorted((ranked[row][g * per + k] for k in range(per)), reverse=True)
+                gscores.append(es[0] + es[1])
+            gorder = np.argsort(-np.array(gscores), kind="stable")
+            allowed = set(gorder[:TOPK_GROUP].tolist())
+            order = np.array([e for e in order if (e // per) in allowed])
+        sel = order[:TOPK]
         ws = scores[row][sel]
         ws = ws / (ws.sum() + 1e-20) * SCALE                     # normalize then scale
         for j, e in enumerate(sel):
@@ -168,3 +181,28 @@ with open(f"{out_dir}/model.safetensors", "wb") as f:
     f.write(blob)
 np.save(f"{out_dir}/ref_logits.npy", logits[0].astype(np.float32))
 print("fixture written:", out_dir, "| checksum", float(logits.sum()))
+
+
+# ── group-routing variant (DeepSeek-V3/GLM-5): same weights, n_group=2/topk_group=1 ──
+N_GROUP = 2
+TOPK_GROUP = 1
+xg = W["embed_tokens.weight"][tokens][None, :, :].astype(np.float32)
+for i in range(NLAYERS):
+    p = f"layers.{i}."
+    xg = xg + attention(rms_norm(xg, W[p + "input_layernorm.weight"]), i)
+    h = rms_norm(xg, W[p + "post_attention_layernorm.weight"])
+    xg = xg + (swiglu(h, W[p + "mlp.gate_proj.weight"], W[p + "mlp.up_proj.weight"], W[p + "mlp.down_proj.weight"])
+               if i == 0 else moe(h, i))
+xg = rms_norm(xg, W["norm.weight"])
+logits_g = xg @ W["lm_head.weight"].T
+
+gdir = out_dir + "_groups"
+os.makedirs(gdir, exist_ok=True)
+config_g = dict(config)
+config_g["n_group"] = 2
+config_g["topk_group"] = 1
+json.dump(config_g, open(f"{gdir}/config.json", "w"), indent=1)
+import shutil
+shutil.copy(f"{out_dir}/model.safetensors", f"{gdir}/model.safetensors")
+np.save(f"{gdir}/ref_logits.npy", logits_g[0].astype(np.float32))
+print("groups fixture written:", gdir, "| checksum", float(logits_g.sum()))
