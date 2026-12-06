@@ -30,6 +30,8 @@
 pub mod data;
 pub mod dtype;
 pub mod error;
+#[cfg(feature = "gpu")]
+pub mod gpu;
 pub mod image;
 pub mod inference;
 pub mod io;
