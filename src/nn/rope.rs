@@ -128,9 +128,25 @@ impl RotaryEmbedding {
     /// `(2, 3)`, … — unlike the rotate-half layout — as in the rope slice of
     /// MLA (GLM-5, DeepSeek, Kimi).
     pub fn interleaved(head_dim: usize, max_positions: usize, theta: f32) -> Self {
+        Self::interleaved_scaled(head_dim, max_positions, theta, None)
+    }
+
+    /// Interleaved rotation with YaRN-scaled frequencies when `scaling` is
+    /// given. The tables deliberately keep a unit gain: MLA applies the
+    /// attention factor to the softmax scale instead, because in the absorbed
+    /// form the non-rotary dimensions cannot carry any of it.
+    pub fn interleaved_scaled(head_dim: usize, max_positions: usize, theta: f32, scaling: Option<&RopeScaling>) -> Self {
         assert!(head_dim.is_multiple_of(2), "rotary embedding needs an even dimension");
-        let (freqs, _) = RopeScaling::frequencies(None, head_dim, theta);
+        let (freqs, _) = RopeScaling::frequencies(scaling, head_dim, theta);
         Self { tables: Arc::new(RopeTables::from_frequencies(&freqs, max_positions, 1.0)), axes: None }
+    }
+
+    /// Attention gain of the scaling (1.0 without YaRN): multiply softmax scales by its square.
+    pub fn attention_gain(scaling: Option<&RopeScaling>) -> f32 {
+        match scaling {
+            Some(RopeScaling::Yarn { attention_factor, .. }) => *attention_factor,
+            None => 1.0,
+        }
     }
 
     /// Rotate `x: [B, T, H, D]` with interleaved pair layout `(0,1), (2,3), …`.

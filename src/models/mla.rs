@@ -44,9 +44,12 @@ pub const O_PROJ: &str = "o_proj";
 /// the per-head absorption/expansion matvecs, while every other projection is
 /// an ordinary (possibly packed ternary) matmul.
 pub struct Mla {
-    q_a_proj: Box<dyn Projection>,
-    q_a_norm: RMSNorm,
-    q_b_proj: Box<dyn Projection>,
+    /// Query low-rank path (absent entirely when `q_lora_rank == 0`,
+    /// e.g. DeepSeek-V2 projecting queries directly).
+    q_a_proj: Option<Box<dyn Projection>>,
+    q_a_norm: Option<RMSNorm>,
+    q_b_proj: Option<Box<dyn Projection>>,
+    q_proj: Option<Box<dyn Projection>>,
     kv_a_proj: Box<dyn Projection>,
     kv_a_norm: RMSNorm,
     /// `[heads * (nope + v), kv_lora]` dense weight of the joint K/V up-projection.
@@ -56,6 +59,8 @@ pub struct Mla {
     cfg: MlaConfig,
     heads: usize,
     max_positions: usize,
+    /// Squared YaRN attention gain folded into the softmax scale (1.0 without scaling).
+    gain_sq: f32,
 }
 
 impl Mla {
@@ -63,9 +68,16 @@ impl Mla {
         let c = f.cfg;
         let (h, heads) = (c.hidden_size, c.num_heads);
         let q_out = heads * cfg.qk_head_dim();
-        let q_a_proj = f.projection(&join_path(path, Q_A_PROJ), h, cfg.q_lora_rank, crate::nn::ProjectionKind::Dense, 0.02)?;
-        let q_a_norm = f.norm_of(&join_path(path, Q_A_NORM), cfg.q_lora_rank)?;
-        let q_b_proj = f.projection(&join_path(path, Q_B_PROJ), cfg.q_lora_rank, q_out, crate::nn::ProjectionKind::Dense, 0.02)?;
+        let (q_a_proj, q_a_norm, q_b_proj, q_proj) = if cfg.q_lora_rank > 0 {
+            (
+                Some(f.projection(&join_path(path, Q_A_PROJ), h, cfg.q_lora_rank, crate::nn::ProjectionKind::Dense, 0.02)?),
+                Some(f.norm_of(&join_path(path, Q_A_NORM), cfg.q_lora_rank)?),
+                Some(f.projection(&join_path(path, Q_B_PROJ), cfg.q_lora_rank, q_out, crate::nn::ProjectionKind::Dense, 0.02)?),
+                None,
+            )
+        } else {
+            (None, None, None, Some(f.projection(&join_path(path, "q_proj"), h, q_out, crate::nn::ProjectionKind::Dense, 0.02)?))
+        };
         let kv_a_proj = f.projection(&join_path(path, KV_A_PROJ), h, cfg.cache_width(), crate::nn::ProjectionKind::Dense, 0.02)?;
         let kv_a_norm = f.norm_of(&join_path(path, KV_A_NORM), cfg.kv_lora_rank)?;
         let kv_b = f.builder.tensor(
@@ -78,14 +90,19 @@ impl Mla {
             q_a_proj,
             q_a_norm,
             q_b_proj,
+            q_proj,
             kv_a_proj,
             kv_a_norm,
             kv_b,
             o_proj,
-            rope: RotaryEmbedding::interleaved(cfg.qk_rope_head_dim, c.max_seq_len, c.rope_theta),
+            rope: RotaryEmbedding::interleaved_scaled(cfg.qk_rope_head_dim, c.max_seq_len, c.rope_theta, c.rope_scaling.as_ref()),
             cfg: *cfg,
             heads,
             max_positions: c.max_seq_len,
+            gain_sq: {
+                let g = RotaryEmbedding::attention_gain(c.rope_scaling.as_ref());
+                g * g
+            },
         })
     }
 
@@ -101,8 +118,14 @@ impl Mla {
         let heads = self.heads;
 
         // ── queries ─────────────────────────────────────────────────────
-        let q_resid = self.q_a_norm.forward(&self.q_a_proj.forward(x));
-        let q = self.q_b_proj.forward(&q_resid).to_vec(); // [B,T,heads*(nope+rope)]
+        let q = match (&self.q_a_proj, &self.q_proj) {
+            (Some(qa), _) => {
+                let q_resid = self.q_a_norm.as_ref().unwrap().forward(&qa.forward(x));
+                self.q_b_proj.as_ref().unwrap().forward(&q_resid).to_vec()
+            }
+            (None, Some(qp)) => qp.forward(x).to_vec(),
+            _ => unreachable!(),
+        }; // [B,T,heads*(nope+rope)]
 
         // ── compressed keys/values ───────────────────────────────────────
         let compressed = self.kv_a_proj.forward(x).to_vec(); // [B,T,vl+rd]
@@ -167,7 +190,7 @@ impl Mla {
             });
 
         // ── attention over the compressed rows (MQA, one kv head) ───────
-        let scale = 1.0 / (cfg.qk_head_dim() as f32).sqrt();
+        let scale = self.gain_sq / (cfg.qk_head_dim() as f32).sqrt();
         let mut attn = vec![0.0f32; rows * heads * width];
         let (kv_len, kv_src): (usize, std::borrow::Cow<'_, [f32]>) = match &cache {
             Some(_) => (0, std::borrow::Cow::Borrowed(&[][..])), // handled below
@@ -249,14 +272,23 @@ impl Mla {
 
 impl Module for Mla {
     fn children(&self) -> Vec<(String, &dyn Module)> {
-        vec![
-            (Q_A_PROJ.into(), self.q_a_proj.as_ref() as &dyn Module),
-            (Q_A_NORM.into(), &self.q_a_norm as &dyn Module),
-            (Q_B_PROJ.into(), self.q_b_proj.as_ref() as &dyn Module),
+        let mut v: Vec<(String, &dyn Module)> = Vec::new();
+        if let (Some(qa), Some(qn), Some(qb)) = (&self.q_a_proj, &self.q_a_norm, &self.q_b_proj) {
+            v.extend([
+                (Q_A_PROJ.into(), qa.as_ref() as &dyn Module),
+                (Q_A_NORM.into(), qn as &dyn Module),
+                (Q_B_PROJ.into(), qb.as_ref() as &dyn Module),
+            ]);
+        }
+        if let Some(qp) = &self.q_proj {
+            v.push(("q_proj".into(), qp.as_ref() as &dyn Module));
+        }
+        v.extend([
             (KV_A_PROJ.into(), self.kv_a_proj.as_ref() as &dyn Module),
             (KV_A_NORM.into(), &self.kv_a_norm as &dyn Module),
             (O_PROJ.into(), self.o_proj.as_ref() as &dyn Module),
-        ]
+        ]);
+        v
     }
 
     fn own_params(&self) -> Vec<crate::nn::Param> {
