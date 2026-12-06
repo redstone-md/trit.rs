@@ -588,6 +588,8 @@ fn glm_shaped_moe_tiny_forward() {
         dense_layers: 1,
         shared_intermediate_size: 16,
         routed_scaling_factor: 2.5,
+        n_group: 0,
+        topk_group: 0,
     });
     cfg.validate().expect("valid");
     let model = Transformer::new(cfg).expect("build");
