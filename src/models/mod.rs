@@ -10,8 +10,8 @@ mod transformer;
 mod vision;
 
 pub use config::{
-    preset_names, swiglu_hidden, ActivationKind, AttentionOverride, LayerAttention, LinearAttentionConfig, MlaConfig, MoeConfig, Routing,
-    TransformerConfig, PRESETS,
+    preset_names, swiglu_hidden, ActivationKind, AttentionOverride, IndexerConfig, LayerAttention, LinearAttentionConfig, MlaConfig,
+    MoeConfig, Routing, TransformerConfig, PRESETS,
 };
 pub use deltanet::GatedDeltaNet;
 pub use kv_cache::{CacheShape, CacheState, KvCache, LayerCache, LayerState, LinearState, StateLayout};

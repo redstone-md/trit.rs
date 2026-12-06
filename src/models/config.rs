@@ -236,6 +236,19 @@ impl MlaConfig {
     }
 }
 
+/// DeepSeek Sparse Attention indexer of GLM-5/DeepSeek-V3.2: a small per-layer
+/// network scoring every cached position against the current queries, so that
+/// the (much more expensive) MLA attention runs over the top-k positions only.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct IndexerConfig {
+    /// Indexer heads (`index_n_heads`, 32 at GLM-5).
+    pub heads: usize,
+    /// Width of every indexer head and of the single shared key (`index_head_dim`, 128).
+    pub head_dim: usize,
+    /// Positions selected per query (`index_topk`, 2048); longer caches are sparse.
+    pub topk: usize,
+}
+
 /// Routing function of mixture-of-experts layers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -310,6 +323,9 @@ pub struct TransformerConfig {
     /// Multi-head latent attention on every layer (GLM-5, DeepSeek, Kimi).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mla: Option<MlaConfig>,
+    /// DSA indexer of MLA layers (GLM-5/DeepSeek-V3.2); absent: full attention.
+    #[serde(default)]
+    pub indexer: Option<IndexerConfig>,
     /// Multiply input embeddings by this (Gemma scales by `sqrt(hidden)`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embedding_scale: Option<f32>,
@@ -395,6 +411,7 @@ impl TransformerConfig {
         activation: ActivationKind::Silu,
         full_attention: None,
         mla: None,
+        indexer: None,
         embedding_scale: None,
         final_logit_softcap: None,
         attention_scale: None,
@@ -458,6 +475,13 @@ impl TransformerConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
+        if self.indexer.is_some() {
+            match &self.mla {
+                Some(m) if m.q_lora_rank > 0 => {}
+                Some(_) => bail!(Config, "the DSA indexer scores queries from the low-rank latent: q_lora_rank must be positive"),
+                None => bail!(Config, "the DSA indexer requires MLA attention"),
+            }
+        }
         if self.vocab_size == 0 || self.hidden_size == 0 || self.num_layers == 0 {
             bail!(Config, "vocab_size, hidden_size and num_layers must be positive");
         }

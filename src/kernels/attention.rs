@@ -196,6 +196,46 @@ thread_local! {
     static SCRATCH: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// Attention of queries over explicitly selected positions (DeepSeek Sparse
+/// Attention): query row `r` attends only to `indices[r]`, which the caller
+/// has already causality-filtered — no causal or window logic applies here.
+/// `indices.len()` must be `batch · q_len`; indexing, grouping and scaling are
+/// otherwise exactly [`forward`]'s.
+pub fn forward_indexed<K: KvBuffer + ?Sized>(s: &AttentionShape, q: &[f32], k: &K, v: &K, indices: &[&[u32]], out: &mut [f32]) {
+    let (hq, d) = (s.q_heads, s.head_dim);
+    assert_eq!(q.len(), s.q_numel());
+    assert_eq!(out.len(), s.q_numel());
+    assert_eq!(indices.len(), s.batch * s.q_len);
+    let g = s.group();
+    // One task per query row and kv head, as in [`forward`]: the heads of the
+    // group share the index list, so their reads of every selected row overlap
+    // in cache.
+    pool::for_each_chunk(out, g * d, |u, out_row| {
+        let (r, kvh) = (u / s.kv_heads, u % s.kv_heads);
+        let b = r / s.q_len;
+        let idx = indices[r];
+        let qbase = (r * hq + kvh * g) * d;
+        SCRATCH.with_borrow_mut(|p| {
+            p.resize(g * idx.len(), 0.0);
+            let p = &mut p[..];
+            for (hh, p) in p.chunks_mut(idx.len()).enumerate() {
+                let qv = &q[qbase + hh * d..qbase + (hh + 1) * d];
+                for (j, &pos) in idx.iter().enumerate() {
+                    p[j] = s.scale * k.dot(qv, s.kv_at(b, pos as usize, kvh));
+                }
+                softmax_inplace(p);
+            }
+            out_row.fill(0.0);
+            for (j, &pos) in idx.iter().enumerate() {
+                let at = s.kv_at(b, pos as usize, kvh);
+                for hh in 0..g {
+                    v.axpy(p[hh * idx.len() + j], at, &mut out_row[hh * d..(hh + 1) * d]);
+                }
+            }
+        });
+    });
+}
+
 /// Gradients `(dq, dk, dv)` for contiguous keys/values.
 pub fn backward(s: &AttentionShape, q: &[f32], k: &[f32], v: &[f32], probs: &[f32], dout: &[f32]) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
     let (hq, hkv, d, tk, tq) = (s.q_heads, s.kv_heads, s.head_dim, s.kv_len, s.q_len);
