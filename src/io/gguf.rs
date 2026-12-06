@@ -282,8 +282,12 @@ impl GgufModel {
             if cols % bs != 0 {
                 return Err(self.file.error(format!("tensor '{name}' ({ty}) has {cols} columns, not a multiple of block size {bs}")));
             }
-            let end = self.data_start + t.offset + rows * (cols / bs) * ts;
-            if end > self.file.len() {
+            let end = (cols / bs)
+                .checked_mul(ts)
+                .and_then(|x| x.checked_mul(rows))
+                .and_then(|x| x.checked_add(t.offset))
+                .and_then(|x| x.checked_add(self.data_start));
+            if end.is_none_or(|x| x > self.file.len()) {
                 return Err(self.file.error(format!("tensor '{name}' is out of bounds")));
             }
         }

@@ -100,8 +100,12 @@ impl TritFile {
         let header: Header = serde_json::from_slice(&map[header_range.clone()])?;
         let data_start = header_range.end.next_multiple_of(ALIGN);
         for (name, r) in &header.tensors {
-            if data_start + (r.offset + r.nbytes) as usize > file.len() {
-                return Err(file.error(format!("tensor '{name}' is out of bounds")));
+            // Checked arithmetic throughout: a hostile header can carry offsets
+            // and sizes whose sums wrap usize in release builds.
+            let end = r.offset.checked_add(r.nbytes).and_then(|x| usize::try_from(x).ok()).and_then(|x| x.checked_add(data_start));
+            match end {
+                Some(end) if end <= file.len() => {}
+                _ => return Err(file.error(format!("tensor '{name}' is out of bounds"))),
             }
         }
         let trit = Self { file, header, data_start };
