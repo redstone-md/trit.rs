@@ -244,22 +244,6 @@ fn isolate<'a>(pieces: Vec<&'a str>, m: Matcher) -> Vec<&'a str> {
     out
 }
 
-fn one_of(c: CharClass) -> Matcher {
-    // a plain function pointer is Copy, unlike a capturing closure
-    fn sel(c: CharClass) -> Matcher {
-        // monomorphise the predicate into a static dispatch table entry
-        match std::ptr::fn_addr_eq(c, is_newline as CharClass) {
-            true => |s: &str| {
-                let c0 = s.chars().next()?;
-                is_newline(c0).then_some(c0.len_utf8())
-            },
-            false => unreachable!("one_of is only used through the named wrappers below"),
-        }
-    }
-    let _ = sel;
-    unreachable!("use the named wrappers")
-}
-
 fn one_newline(s: &str) -> Option<usize> {
     let c = s.chars().next()?;
     is_newline(c).then_some(c.len_utf8())

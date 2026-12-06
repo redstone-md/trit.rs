@@ -64,10 +64,6 @@ pub(crate) struct Ropes<'a> {
 }
 
 impl<'a> Ropes<'a> {
-    pub fn single(rope: &'a RotaryEmbedding) -> Self {
-        Self { base: rope, full: None }
-    }
-
     /// The embedding of one layer.
     pub fn for_layer(&self, span: LayerAttention) -> &'a RotaryEmbedding {
         match (self.full, span) {
@@ -310,10 +306,6 @@ impl Mlp {
     }
 
     /// The gated product `act(gate) · up` (after clamping) as raw values.
-    pub(crate) fn activate(clamp: Option<f32>, gate: f32, up: f32) -> f32 {
-        Self::activate_as(super::config::ActivationKind::Silu, clamp, gate, up)
-    }
-
     /// [`Self::activate`] with the model's activation kind.
     pub(crate) fn activate_as(kind: super::config::ActivationKind, clamp: Option<f32>, gate: f32, up: f32) -> f32 {
         let (gate, up) = match clamp {
@@ -464,7 +456,7 @@ impl Block {
         })
     }
 
-    pub fn forward(&self, x: &Tensor, ropes: Ropes<'_>, positions: &Positions<'_>, cache: Option<&mut LayerState>) -> Tensor {
+    pub(crate) fn forward(&self, x: &Tensor, ropes: Ropes<'_>, positions: &Positions<'_>, cache: Option<&mut LayerState>) -> Tensor {
         let normed = self.input_layernorm.forward(x);
         let rope = ropes.for_layer(self.span);
         let attn = match (&self.mixer, cache) {

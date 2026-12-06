@@ -13,7 +13,7 @@ use super::config::TransformerConfig;
 use super::kv_cache::KvCache;
 use super::transformer::names::{FC, LAYERS, NORM, PRE_FC_NORM_EMBEDDING, PRE_FC_NORM_HIDDEN};
 use super::transformer::{forward_blocks, Block, LayerFactory, INIT_STD};
-use crate::nn::{join_path, Forward, Module, ModuleList, ParamBuilder, Positions, Projection, ProjectionKind, RMSNorm, RotaryEmbedding};
+use crate::nn::{join_path, Forward, Module, ModuleList, ParamBuilder, Positions, Projection, ProjectionKind, RMSNorm};
 use crate::tensor::Tensor;
 use crate::Result;
 
