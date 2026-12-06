@@ -6,6 +6,7 @@
 //! is written once for every format.
 
 pub mod checkpoint;
+pub mod gguf;
 pub mod hf;
 mod mlx;
 pub mod mtp;
@@ -16,6 +17,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 pub use checkpoint::Checkpoint;
+pub use gguf::GgufModel;
 pub use hf::HfModel;
 pub use mtp::MtpSidecar;
 pub use trit_file::{export_trit, ExportOptions, ExportSummary, TritFile, BLOCK_SCALES_SUFFIX, MIN_VERSION, VERSION};
@@ -212,6 +214,8 @@ pub enum ModelFormat {
     Checkpoint,
     /// HuggingFace directory (`config.json` + `*.safetensors`).
     HuggingFace,
+    /// llama.cpp GGUF file.
+    Gguf,
 }
 
 impl ModelFormat {
@@ -226,7 +230,13 @@ impl ModelFormat {
         }
         let mut magic = [0u8; 4];
         std::io::Read::read_exact(&mut std::fs::File::open(path)?, &mut magic)?;
-        Ok(if &magic == trit_file::MAGIC { Self::Trit } else { Self::Checkpoint })
+        Ok(if &magic == trit_file::MAGIC {
+            Self::Trit
+        } else if magic == gguf::MAGIC {
+            Self::Gguf
+        } else {
+            Self::Checkpoint
+        })
     }
 }
 
@@ -283,6 +293,13 @@ pub fn load_model(path: impl AsRef<Path>, opts: &LoadOptions) -> Result<LoadedMo
             let ckpt = Checkpoint::open(path)?;
             let model = build(&ckpt, with_lora(ckpt.config().clone()), TernaryMode::Latent)?;
             Ok(LoadedModel { model, tokenizer: ckpt.tokenizer()?, format, step: ckpt.step() })
+        }
+
+        ModelFormat::Gguf => {
+            let gguf = GgufModel::open(path)?;
+            let mode = if opts.latent { TernaryMode::Latent } else { TernaryMode::Pack };
+            let model = build(&gguf, with_lora(gguf.config().clone()), mode)?;
+            Ok(LoadedModel { model, tokenizer: None, format, step: 0 })
         }
         ModelFormat::HuggingFace => {
             let hf = HfModel::open(path)?;
