@@ -351,6 +351,16 @@ impl QuantizedRows {
         &self.values[t * self.stride..(t + 1) * self.stride]
     }
 
+    /// Dequantisation scales of every block of token `t` (`scale_stride` values).
+    pub fn scales_of(&self, t: usize) -> &[f32] {
+        &self.scales[t * self.scale_stride..(t + 1) * self.scale_stride]
+    }
+
+    /// `scale · Σ q` offsets of every block of token `t`, laid out like the scales.
+    pub fn offsets_of(&self, t: usize) -> &[f32] {
+        &self.offsets[t * self.scale_stride..(t + 1) * self.scale_stride]
+    }
+
     /// Block-scaled operands of token `t` for the [`planar2`] tile kernels.
     fn scaled_token(&self, t: usize) -> ScaledToken<'_> {
         let scales = t * self.scale_stride..(t + 1) * self.scale_stride;
