@@ -355,6 +355,7 @@ pub fn config_from_hf(v: &Value, has_lm_head: bool) -> Result<TransformerConfig>
         sandwich_norms: gemma4,
         layer_scalar: gemma4,
         v_norm: gemma4,
+        indexer_types: v["indexer_types"].as_array().map(|types| types.iter().map(|t| t.as_str() != Some("shared")).collect()),
         indexer: v["index_topk"].as_u64().map(|topk| crate::models::IndexerConfig {
             heads: v["index_n_heads"].as_u64().expect("index_n_heads") as usize,
             head_dim: v["index_head_dim"].as_u64().expect("index_head_dim") as usize,

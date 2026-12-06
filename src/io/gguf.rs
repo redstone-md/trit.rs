@@ -24,7 +24,8 @@ enum MetaValue {
     U64(u64),
     I64(i64),
     F64(f64),
-    Bool,
+    #[allow(dead_code)]
+    Bool(bool),
     Str(String),
     Array(Vec<MetaValue>),
 }
@@ -113,10 +114,7 @@ impl<'a> Cursor<'a> {
             4 => MetaValue::U64(self.u32()? as u64),
             5 => MetaValue::I64(self.u32()? as i32 as i64),
             6 => MetaValue::F64(self.f32()? as f64),
-            7 => {
-                self.u8()?;
-                MetaValue::Bool
-            }
+            7 => MetaValue::Bool(self.u8()? != 0),
             8 => MetaValue::Str(self.string()?),
             9 => {
                 let item_ty = self.u32()?;
@@ -308,6 +306,21 @@ impl GgufModel {
         self.meta(suffix).and_then(MetaValue::as_f64)
     }
 
+    /// A bool array metadata entry (`indexer.types` of GLM-5.2/5.3 GGUF).
+    fn opt_bools(&self, suffix: &str) -> Option<Vec<bool>> {
+        match self.meta(suffix)? {
+            MetaValue::Array(items) => items
+                .iter()
+                .map(|v| match v {
+                    MetaValue::Bool(b) => Some(*b),
+                    MetaValue::U64(x) => Some(*x != 0),
+                    _ => None,
+                })
+                .collect(),
+            _ => None,
+        }
+    }
+
     fn read_config(&self) -> Result<TransformerConfig> {
         const MLA_ARCHS: &[&str] = &["deepseek2", "deepseek32", "glm4moe"];
         if !matches!(
@@ -371,6 +384,7 @@ impl GgufModel {
             } else {
                 None
             },
+            indexer_types: self.opt_bools("attention.indexer.types"),
             indexer: self.opt_u64("attention.indexer.top_k").map(|topk| crate::models::IndexerConfig {
                 heads: self.opt_u64("attention.indexer.head_count").expect("indexer head count") as usize,
                 head_dim: self.opt_u64("attention.indexer.key_length").expect("indexer key length") as usize,

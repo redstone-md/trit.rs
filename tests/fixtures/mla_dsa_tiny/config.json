@@ -20,6 +20,10 @@
  "index_n_heads": 4,
  "index_head_dim": 16,
  "index_topk": 3,
+ "indexer_types": [
+  "full",
+  "shared"
+ ],
  "tie_word_embeddings": false,
  "attention_bias": false
 }

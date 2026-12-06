@@ -436,7 +436,7 @@ impl Block {
             input_layernorm: f.norm(&join_path(path, INPUT_LAYERNORM))?,
             mixer: match (f.cfg.layer_attention(layer), f.cfg.linear_attention, f.cfg.mla) {
                 (LayerAttention::Linear, Some(cfg), _) => Mixer::Linear(GatedDeltaNet::build(f, &join_path(path, LINEAR_ATTN), cfg)?),
-                (_, _, Some(mla)) => Mixer::Mla(super::mla::Mla::build(f, &join_path(path, SELF_ATTN), &mla)?),
+                (_, _, Some(mla)) => Mixer::Mla(super::mla::Mla::build(f, &join_path(path, SELF_ATTN), &mla, layer)?),
                 _ => Mixer::Attention(Attention::build(f, &join_path(path, SELF_ATTN), layer)?),
             },
             post_attention_layernorm: f.norm(&join_path(path, pre_ffn))?,
@@ -452,7 +452,14 @@ impl Block {
         })
     }
 
-    pub(crate) fn forward(&self, x: &Tensor, ropes: Ropes<'_>, positions: &Positions<'_>, cache: Option<&mut LayerState>) -> Tensor {
+    pub(crate) fn forward(
+        &self,
+        x: &Tensor,
+        ropes: Ropes<'_>,
+        positions: &Positions<'_>,
+        cache: Option<&mut LayerState>,
+        link: &mut Option<Vec<Vec<u32>>>,
+    ) -> Tensor {
         let normed = self.input_layernorm.forward(x);
         let rope = ropes.for_layer(self.span);
         let attn = match (&self.mixer, cache) {
@@ -460,8 +467,8 @@ impl Block {
             (Mixer::Attention(a), None) => a.forward(&normed, rope, positions, None),
             (Mixer::Linear(l), Some(LayerState::Linear(s))) => l.forward(&normed, Some(s)),
             (Mixer::Linear(l), None) => l.forward(&normed, None),
-            (Mixer::Mla(m), Some(LayerState::Attention(c))) => m.forward(&normed, positions, Some(c)),
-            (Mixer::Mla(m), None) => m.forward(&normed, positions, None),
+            (Mixer::Mla(m), Some(LayerState::Attention(c))) => m.forward(&normed, positions, Some(c), link),
+            (Mixer::Mla(m), None) => m.forward(&normed, positions, None, link),
             _ => panic!("cache layout does not match the model"),
         };
         let attn = match &self.post_mixer_norm {
@@ -522,8 +529,11 @@ pub(super) fn forward_blocks(
     mut cache: Option<&mut KvCache>,
 ) -> Tensor {
     let seq = x.size(1);
+    // DSA indices computed by the most recent full-indexer layer, reused by
+    // the shared-indexer layers after it (GLM-5.2/5.3).
+    let mut link = None;
     for (i, layer) in layers.iter().enumerate() {
-        x = layer.forward(&x, ropes, positions, cache.as_deref_mut().map(|c| c.layer_mut(i)));
+        x = layer.forward(&x, ropes, positions, cache.as_deref_mut().map(|c| c.layer_mut(i)), &mut link);
     }
     if let Some(c) = cache {
         c.advance(seq);

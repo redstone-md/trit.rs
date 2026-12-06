@@ -56,6 +56,9 @@ pub struct Mla {
     kv_b: Tensor,
     o_proj: Box<dyn Projection>,
     indexer: Option<Indexer>,
+    /// GLM-5.2/5.3 shared-indexer layer: no own indexer, reuses the indices
+    /// threaded from the most recent full-indexer layer.
+    shared_indexer: bool,
     rope: RotaryEmbedding,
     cfg: MlaConfig,
     heads: usize,
@@ -204,7 +207,7 @@ fn dsa_select(ikeys: &[f32], kv_len: usize, iq: &[f32], iw: &[f32], t: usize, he
 }
 
 impl Mla {
-    pub(super) fn build(f: &mut LayerFactory<'_>, path: &str, cfg: &MlaConfig) -> Result<Self> {
+    pub(super) fn build(f: &mut LayerFactory<'_>, path: &str, cfg: &MlaConfig, layer: usize) -> Result<Self> {
         let c = f.cfg;
         let (h, heads) = (c.hidden_size, c.num_heads);
         let q_out = heads * cfg.qk_head_dim();
@@ -226,9 +229,11 @@ impl Mla {
             Init::Normal { mean: 0.0, std: 0.02 },
         )?;
         let o_proj = f.block_projection(&join_path(path, O_PROJ), heads * cfg.v_head_dim, h, true)?;
+        // Shared-indexer layers (GLM-5.2/5.3) carry no indexer weights at all —
+        // they reuse the indices threaded from the last full-indexer layer.
         let indexer = match f.cfg.indexer {
-            Some(icfg) => Some(Indexer::build(f, path, icfg)?),
-            None => None,
+            Some(icfg) if f.cfg.indexer_full(layer) => Some(Indexer::build(f, path, icfg)?),
+            _ => None,
         };
         Ok(Self {
             q_a_proj,
@@ -239,6 +244,7 @@ impl Mla {
             kv_a_norm,
             kv_b,
             o_proj,
+            shared_indexer: f.cfg.indexer.is_some() && indexer.is_none(),
             indexer,
             rope: RotaryEmbedding::interleaved_scaled(cfg.qk_rope_head_dim, c.max_seq_len, c.rope_theta, c.rope_scaling.as_ref()),
             cfg: *cfg,
@@ -251,7 +257,15 @@ impl Mla {
     }
 
     /// `x: [B, T, H]` → `[B, T, H]`, attending over `cache` when given.
-    pub fn forward(&self, x: &Tensor, positions: &Positions<'_>, cache: Option<&mut LayerCache>) -> Tensor {
+    /// `link` threads the DSA top-k indices between the layers of one forward
+    /// pass: full-indexer layers overwrite it, shared-indexer layers read it.
+    pub fn forward(
+        &self,
+        x: &Tensor,
+        positions: &Positions<'_>,
+        cache: Option<&mut LayerCache>,
+        link: &mut Option<Vec<Vec<u32>>>,
+    ) -> Tensor {
         let start = match positions {
             Positions::From(start) => *start,
             Positions::Grid(_) => panic!("MLA does not support grid positions"),
@@ -349,6 +363,33 @@ impl Mla {
         let kv_src = std::borrow::Cow::Borrowed(&rows_kv[..]);
         match cache {
             None => {
+                // Without a cache every position is a new row; full-indexer
+                // layers score them directly, shared layers reuse the link.
+                let lists = match (&indexer_rows, self.shared_indexer) {
+                    (Some((ikeys, iq, iw)), _) => {
+                        let idx = self.indexer.as_ref().unwrap();
+                        let (ih, idim) = (idx.cfg.heads, idx.cfg.head_dim);
+                        let mut all = Vec::new();
+                        for batch in 0..b {
+                            let keys = &ikeys[batch * t * idim..(batch + 1) * t * idim];
+                            let bt = batch * t;
+                            all.extend(dsa_select(
+                                keys,
+                                t,
+                                &iq[bt * ih * idim..(bt + t) * ih * idim],
+                                &iw[bt * ih..(bt + t) * ih],
+                                t,
+                                ih,
+                                idim,
+                                idx.cfg.topk,
+                            ));
+                        }
+                        *link = Some(all.clone());
+                        Some(all)
+                    }
+                    (None, true) => Some(link.clone().expect("shared-indexer layer before any full-indexer layer")),
+                    _ => None,
+                };
                 for batch in 0..b {
                     let shape = AttentionShape {
                         batch: 1,
@@ -364,21 +405,9 @@ impl Mla {
                     };
                     let q_off = batch * t * heads * width;
                     let k_off = batch * t * width;
-                    match &indexer_rows {
-                        Some((ikeys, iq, iw)) => {
-                            let idx = self.indexer.as_ref().unwrap();
-                            let bt = batch * t;
-                            let idx = dsa_select(
-                                ikeys,
-                                t,
-                                &iq[bt * idx.cfg.heads * idx.cfg.head_dim..(bt + t) * idx.cfg.heads * idx.cfg.head_dim],
-                                &iw[bt * idx.cfg.heads..(bt + t) * idx.cfg.heads],
-                                t,
-                                idx.cfg.heads,
-                                idx.cfg.head_dim,
-                                idx.cfg.topk,
-                            );
-                            let refs: Vec<&[u32]> = idx.iter().map(Vec::as_slice).collect();
+                    match &lists {
+                        Some(lists) => {
+                            let refs: Vec<&[u32]> = lists[batch * t..(batch + 1) * t].iter().map(Vec::as_slice).collect();
                             attention::forward_indexed(
                                 &shape,
                                 &queries[q_off..q_off + t * heads * width],
@@ -405,6 +434,32 @@ impl Mla {
                     cache.append_indexer(ikeys, t);
                 }
                 let kv_len = cache.len();
+                // Full-indexer layers score the fresh cache and publish the
+                // indices; shared layers reuse the last published selection.
+                let lists = match (&indexer_rows, self.shared_indexer) {
+                    (Some((_, iq, iw)), _) => {
+                        let idx = self.indexer.as_ref().unwrap();
+                        let (ih, idim) = (idx.cfg.heads, idx.cfg.head_dim);
+                        let mut all = Vec::new();
+                        for batch in 0..b {
+                            let bt = batch * t;
+                            all.extend(dsa_select(
+                                cache.indexer_keys(batch),
+                                kv_len,
+                                &iq[bt * ih * idim..(bt + t) * ih * idim],
+                                &iw[bt * ih..(bt + t) * ih],
+                                t,
+                                ih,
+                                idim,
+                                idx.cfg.topk,
+                            ));
+                        }
+                        *link = Some(all.clone());
+                        Some(all)
+                    }
+                    (None, true) => Some(link.clone().expect("shared-indexer layer before any full-indexer layer")),
+                    _ => None,
+                };
                 for batch in 0..b {
                     let shape = AttentionShape {
                         batch: 1,
@@ -419,22 +474,9 @@ impl Mla {
                         window: None,
                     };
                     let q_off = batch * t * heads * width;
-                    match &indexer_rows {
-                        Some((_, iq, iw)) => {
-                            let idx = self.indexer.as_ref().unwrap();
-                            let (ih, idim) = (idx.cfg.heads, idx.cfg.head_dim);
-                            let bt = batch * t;
-                            let lists = dsa_select(
-                                cache.indexer_keys(batch),
-                                kv_len,
-                                &iq[bt * ih * idim..(bt + t) * ih * idim],
-                                &iw[bt * ih..(bt + t) * ih],
-                                t,
-                                ih,
-                                idim,
-                                idx.cfg.topk,
-                            );
-                            let refs: Vec<&[u32]> = lists.iter().map(Vec::as_slice).collect();
+                    match &lists {
+                        Some(lists) => {
+                            let refs: Vec<&[u32]> = lists[batch * t..(batch + 1) * t].iter().map(Vec::as_slice).collect();
                             cache.attend_indexed(
                                 &shape,
                                 &queries[q_off..q_off + t * heads * width],

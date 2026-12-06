@@ -76,13 +76,18 @@ for i in range(NLAYERS):
     W[p + "mlp.up_proj.weight"] = rnd((INTER, H))
     W[p + "mlp.down_proj.weight"] = rnd((H, INTER))
 W["norm.weight"] = 1.0 + rnd((H,), 0.1)
+# shared-indexer layers carry no indexer weights (GLM-5.2/5.3 checkpoint layout)
+for name in ["wq_b.weight", "wk.weight", "k_norm.weight", "k_norm.bias", "weights_proj.weight"]:
+    del W["layers.1.self_attn.indexer." + name]
 W = {k: v.astype(np.float32) for k, v in W.items()}
 
 tokens = np.array([1, 5, 9, 2, 7, 3], dtype=np.int64)
 T = len(tokens)
 pos = np.arange(T)
 
-def dsa_attention(x, i):
+SHARED = [False, True]   # layer 1 reuses layer 0's selection (GLM-5.2 style)
+
+def dsa_attention(x, i, shared_idx):
     """Expanded MLA + DSA reference, exactly per the HF spec."""
     p = f"layers.{i}.self_attn."
     Tcur = x.shape[1]
@@ -95,29 +100,32 @@ def dsa_attention(x, i):
     k_rot = rope_interleaved(k_rot.reshape(Tcur, 1, RD), pos, THETA)
     q_rot = rope_interleaved(q_rot.reshape(Tcur, NH, RD), pos, THETA)
 
-    # ── indexer ─────────────────────────────────────────────────────────
-    iq = (q_resid @ W[p + "indexer.wq_b.weight"].T).reshape(Tcur, IH, ID)  # [T,IH,ID]
-    ik = layer_norm(x[0] @ W[p + "indexer.wk.weight"].T, W[p + "indexer.k_norm.weight"], W[p + "indexer.k_norm.bias"])  # [T,ID]
-    # rope FIRST RD dims, interleaved
-    iq_rot = rope_interleaved(iq[..., :RD].copy(), pos, THETA)
-    ik_rot = rope_interleaved(ik[:, None, :RD].copy(), pos, THETA)[:, 0, :]
-    iq = np.concatenate([iq_rot, iq[..., RD:]], axis=-1)
-    ik = np.concatenate([ik_rot, ik[:, RD:]], axis=-1)
-    w = (x[0] @ W[p + "indexer.weights_proj.weight"].T) / np.sqrt(IH)      # [T,IH]
-    # per-query causal top-k
-    selected = []
-    for s in range(Tcur):
-        scores = np.zeros(s + 1, dtype=np.float32)
-        for t in range(s + 1):
-            acc = 0.0
-            for h in range(IH):
-                raw = float(iq[s, h] @ ik[t]) / np.sqrt(ID)
-                acc += w[s, h] * max(raw, 0.0)
-            scores[t] = acc
-        k = min(TOPK, s + 1)
-        # by descending score, ties ascending position; output ascending
-        order = sorted(range(s + 1), key=lambda t: (-scores[t], t))[:k]
-        selected.append(sorted(order))
+    # ── indexer: computed on full-indexer layers, reused on shared ─────
+    if SHARED[i]:
+        selected = shared_idx
+    else:
+        iq = (q_resid @ W[p + "indexer.wq_b.weight"].T).reshape(Tcur, IH, ID)  # [T,IH,ID]
+        ik = layer_norm(x[0] @ W[p + "indexer.wk.weight"].T, W[p + "indexer.k_norm.weight"], W[p + "indexer.k_norm.bias"])  # [T,ID]
+        # rope FIRST RD dims, interleaved
+        iq_rot = rope_interleaved(iq[..., :RD].copy(), pos, THETA)
+        ik_rot = rope_interleaved(ik[:, None, :RD].copy(), pos, THETA)[:, 0, :]
+        iq = np.concatenate([iq_rot, iq[..., RD:]], axis=-1)
+        ik = np.concatenate([ik_rot, ik[:, RD:]], axis=-1)
+        w = (x[0] @ W[p + "indexer.weights_proj.weight"].T) / np.sqrt(IH)      # [T,IH]
+        # per-query causal top-k
+        selected = []
+        for s in range(Tcur):
+            scores = np.zeros(s + 1, dtype=np.float32)
+            for t in range(s + 1):
+                acc = 0.0
+                for h in range(IH):
+                    raw = float(iq[s, h] @ ik[t]) / np.sqrt(ID)
+                    acc += w[s, h] * max(raw, 0.0)
+                scores[t] = acc
+            k = min(TOPK, s + 1)
+            # by descending score, ties ascending position; output ascending
+            order = sorted(range(s + 1), key=lambda t: (-scores[t], t))[:k]
+            selected.append(sorted(order))
 
     # ── expanded attention over the selected positions only ─────────────
     kvb = (c_kv @ W[p + "kv_b_proj.weight"].T).reshape(1, Tcur, NH, NOPE + VD)
@@ -135,15 +143,18 @@ def dsa_attention(x, i):
             probs = np.exp(sc - sc.max())
             probs /= probs.sum()
             out[s, h, :] = probs @ v[0, :, h, :]
-    return out.reshape(1, Tcur, NH * VD) @ W[p + "o_proj.weight"].T
+    return out.reshape(1, Tcur, NH * VD) @ W[p + "o_proj.weight"].T, selected
 
 def swiglu(h, gw, uw, dw):
     return (silu(h @ gw.T) * (h @ uw.T)) @ dw.T
 
 xx = W["embed_tokens.weight"][tokens][None, :, :].astype(np.float32)
+shared_idx = None
 for i in range(NLAYERS):
     p = f"layers.{i}."
-    xx = xx + dsa_attention(rms_norm(xx, W[p + "input_layernorm.weight"]), i)
+    attn_out, sel = dsa_attention(rms_norm(xx, W[p + "input_layernorm.weight"]), i, shared_idx)
+    shared_idx = sel
+    xx = xx + attn_out
     h = rms_norm(xx, W[p + "post_attention_layernorm.weight"])
     xx = xx + swiglu(h, W[p + "mlp.gate_proj.weight"], W[p + "mlp.up_proj.weight"], W[p + "mlp.down_proj.weight"])
 xx = rms_norm(xx, W["norm.weight"])
@@ -160,6 +171,7 @@ config = {
     "q_lora_rank": QLORA, "kv_lora_rank": KVLORA,
     "qk_nope_head_dim": NOPE, "qk_rope_head_dim": RD, "v_head_dim": VD,
     "index_n_heads": IH, "index_head_dim": ID, "index_topk": TOPK,
+    "indexer_types": ["full", "shared"],
     "tie_word_embeddings": False, "attention_bias": False,
 }
 json.dump(config, open(f"{out_dir}/config.json", "w"), indent=1)

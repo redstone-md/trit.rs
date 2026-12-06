@@ -505,7 +505,7 @@ impl KvCache {
                     capacity,
                     config.layer_kv_dim(i),
                     dtype,
-                    config.indexer.map_or(0, |idx| idx.head_dim),
+                    config.indexer.map_or(0, |idx| if config.indexer_full(i) { idx.head_dim } else { 0 }),
                 )),
                 _ => LayerState::Attention(LayerCache::new(batch, capacity, config.layer_kv_dim(i), dtype)),
             })
