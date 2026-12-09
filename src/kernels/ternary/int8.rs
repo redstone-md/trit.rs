@@ -86,7 +86,7 @@ pub(super) fn matmul_i8_grouped_with(isa: Isa, pairs: &[(&QuantizedRows, &Packed
     let mut outs: Vec<Vec<f32>> = pairs.iter().map(|(x, w)| vec![0.0; w.rows() * x.tokens()]).collect();
     let mut tasks = Vec::new();
     for (p, ((x, w), out)) in pairs.iter().zip(outs.iter_mut()).enumerate() {
-        let (tokens, per_task) = (x.tokens(), rows_per_task(w.cols(), x.tokens()));
+        let (tokens, per_task) = (x.tokens(), rows_per_task(w.rows(), w.cols(), x.tokens()));
         if tokens == 0 {
             continue;
         }

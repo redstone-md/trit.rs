@@ -39,13 +39,23 @@ pub fn par_sum_by(src: &[f32], f: impl Fn(f32) -> f32 + Sync) -> f32 {
 
 /// Minimum output rows per task in row-parallel matrix kernels.
 const MIN_ROWS_PER_TASK: usize = 8;
-/// Minimum multiply-accumulates per task. Memory-bound GEMV balances best with
-/// many small tasks claimed dynamically, but each must outweigh claiming it.
+/// Minimum multiply-accumulates per task, so that claiming a task never
+/// outweighs its work.
 const MIN_TASK_MACS: usize = 1 << 14;
+/// Multiply-accumulates a task aims for. Claiming a task is an atomic
+/// increment on a cache line every thread contends for, and each task sets up
+/// its operands: at the minimum size a batch-1 GEMV of 2048 columns spent as
+/// much time on that as on its eight rows.
+const TASK_MACS: usize = 1 << 17;
+/// Tasks per thread kept at least, so that dynamic claiming still balances
+/// uneven progress (and wide batches, whose rows are costly, keep small tasks).
+const TASKS_PER_THREAD: usize = 8;
 
 /// Rows of a `rows × cols` matrix applied to `tokens` inputs handled per task.
-pub(crate) fn rows_per_task(cols: usize, tokens: usize) -> usize {
-    MIN_TASK_MACS.div_ceil((cols * tokens).max(1)).max(MIN_ROWS_PER_TASK)
+pub(crate) fn rows_per_task(rows: usize, cols: usize, tokens: usize) -> usize {
+    let macs_per_row = (cols * tokens).max(1);
+    let balanced = rows.div_ceil(rayon::current_num_threads() * TASKS_PER_THREAD);
+    TASK_MACS.div_ceil(macs_per_row).min(balanced).max(MIN_TASK_MACS.div_ceil(macs_per_row)).max(MIN_ROWS_PER_TASK)
 }
 
 /// Evaluate `f(state, j, out_column)` for every row `j` of a `rows × cols`
@@ -81,7 +91,7 @@ pub fn for_each_output_run<S>(
     if rows == 0 || tokens == 0 {
         return;
     }
-    let per_task = rows_per_task(cols, tokens);
+    let per_task = rows_per_task(rows, cols, tokens);
     let run = |yt: &mut [f32]| pool::for_each_chunk(yt, per_task * tokens, |k, block| f(&mut init(), k * per_task, block));
     if tokens == 1 {
         run(y);
