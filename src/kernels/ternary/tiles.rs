@@ -1,0 +1,130 @@
+//! Operands and outputs of the [`planar2`] tile kernels for one activation
+//! batch and one matrix.
+
+use std::ops::Range;
+
+use super::quantized::blockwise;
+use super::{Isa, QuantizedRows};
+use crate::dtype::{Half, HALF_BYTES};
+use crate::kernels::planar2::{self, ScaledToken};
+use crate::quant::{PackedTernary, PLANAR_BLOCK, PLANAR_BLOCK_BYTES};
+
+/// Activation bytes of a batch that stay in L1D (48 KiB on recent x86, 64 KiB
+/// on the Cortex-A76) next to the streamed weights; larger batches go through
+/// the rows in column chunks (see [`Planar2Tiles::chunks`]).
+const L1_ACTIVATIONS: usize = 40 << 10;
+
+/// Operands of the [`planar2`] tile kernels for one activation batch and one
+/// matrix, shared by all parallel tasks.
+pub(super) struct Planar2Tiles<'a> {
+    x: &'a QuantizedRows,
+    w: &'a PackedTernary,
+    /// `(first token, tokens)` of every tile.
+    tiles: Vec<(usize, usize)>,
+    /// Column ranges (in blocks) visited one after the other: the whole row
+    /// when the activations of every token fit in L1, so that the weights
+    /// stream row by row; else [`planar2::chunks`], each chunk through all
+    /// rows of a task while its activations are in L1. Either way gives the
+    /// same sums.
+    chunks: Vec<Range<usize>>,
+    /// Operands of every token, per chunk.
+    tokens: TileTokens<'a>,
+}
+
+/// Per-token operands of [`Planar2Tiles`] for either scaling mode.
+enum TileTokens<'a> {
+    /// Padded levels (one scale per token and matrix).
+    Levels(Vec<Vec<&'a [i8]>>),
+    /// Block-scaled operands.
+    Scaled(Vec<Vec<ScaledToken<'a>>>),
+}
+
+/// Per-task scratch of [`Planar2Tiles::outputs`].
+#[derive(Default)]
+pub(super) struct TileScratch {
+    /// Integer sums of every output (`Levels`).
+    sums: Vec<i32>,
+    /// Partial sums of every output (`Scaled`).
+    partials: Vec<planar2::Partial>,
+    /// Weight scales of the current row, zero padded to [`SCALE_PAD`].
+    ///
+    /// [`SCALE_PAD`]: planar2::SCALE_PAD
+    w_scales: Vec<f32>,
+}
+
+impl<'a> Planar2Tiles<'a> {
+    pub(super) fn new(x: &'a QuantizedRows, w: &'a PackedTernary) -> Self {
+        let blocks = w.blocks();
+        let chunks: Vec<Range<usize>> =
+            if x.tokens() * x.stride <= L1_ACTIVATIONS { std::iter::once(0..blocks).collect() } else { planar2::chunks(blocks).collect() };
+        let tokens = if blockwise(x, w) {
+            TileTokens::Scaled(chunks.iter().map(|c| (0..x.tokens()).map(|t| x.scaled_token(t).from_block(c.start)).collect()).collect())
+        } else {
+            TileTokens::Levels(
+                chunks.iter().map(|c| (0..x.tokens()).map(|t| &x.padded_row(t)[c.start * PLANAR_BLOCK..]).collect()).collect(),
+            )
+        };
+        Self { x, w, tiles: planar2::tiles(x.tokens()).collect(), chunks, tokens }
+    }
+
+    /// Scratch for one task.
+    pub(super) fn scratch(&self) -> TileScratch {
+        let mut scratch = TileScratch::default();
+        if let TileTokens::Scaled(_) = self.tokens {
+            // The tensor scale; rows with block scales overwrite it.
+            scratch.w_scales.resize(self.x.scale_stride, 0.0);
+            scratch.w_scales[..self.w.blocks()].fill(self.w.scale());
+        }
+        scratch
+    }
+
+    /// Outputs of rows `first..` for every token (one `tokens`-long column
+    /// per row), in tiles of tokens that share each unpacked block of a row:
+    /// `y[j, t] = Σ_b s_x(t, b) · s_w(j, b) · Σ_{i ∈ b} q[t, i] · W[j, i]`.
+    pub(super) fn outputs(&self, isa: Isa, first: usize, out: &mut [f32], scratch: &mut TileScratch) {
+        let (x, w, tokens) = (self.x, self.w, self.x.tokens());
+        let row = |r: usize, blocks: &Range<usize>| &w.row(first + r)[blocks.start * PLANAR_BLOCK_BYTES..blocks.end * PLANAR_BLOCK_BYTES];
+        match &self.tokens {
+            TileTokens::Levels(operands) => {
+                let sums = &mut scratch.sums;
+                sums.clear();
+                sums.resize(out.len(), 0);
+                for (blocks, xs) in self.chunks.iter().zip(operands) {
+                    for (r, acc) in sums.chunks_mut(tokens).enumerate() {
+                        let row = row(r, blocks);
+                        for &(t, n) in &self.tiles {
+                            planar2::sums(isa, row, &xs[t..t + n], &mut acc[t..t + n]);
+                        }
+                    }
+                }
+                for (col, acc) in out.chunks_mut(tokens).zip(sums.chunks(tokens)) {
+                    for (t, (y, &sum)) in col.iter_mut().zip(acc).enumerate() {
+                        *y = (sum - x.sums[t]) as f32 * x.scale(t, 0) * w.scale();
+                    }
+                }
+            }
+            TileTokens::Scaled(operands) => {
+                let (partials, w_scales) = (&mut scratch.partials, &mut scratch.w_scales);
+                partials.clear();
+                partials.resize(out.len(), planar2::Partial::default());
+                for (blocks, xs) in self.chunks.iter().zip(operands) {
+                    for (r, acc) in partials.chunks_mut(tokens).enumerate() {
+                        if let Some(raw) = w.row_block_scales(first + r) {
+                            crate::kernels::half::scale(
+                                Half::F16,
+                                w.scale(),
+                                &raw[blocks.start * HALF_BYTES..],
+                                &mut w_scales[blocks.clone()],
+                            );
+                        }
+                        let row = row(r, blocks);
+                        for &(t, n) in &self.tiles {
+                            planar2::scaled(isa, row, &w_scales[blocks.start..], &xs[t..t + n], &mut acc[t..t + n]);
+                        }
+                    }
+                }
+                out.iter_mut().zip(partials.iter()).for_each(|(y, p)| *y = planar2::finish(p));
+            }
+        }
+    }
+}

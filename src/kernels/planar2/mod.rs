@@ -1,0 +1,195 @@
+//! Tile kernels of the int8 × [`TernaryLayout::Planar2`] product: one packed
+//! weight row against a tile of up to [`MAX_TILE`] tokens.
+//!
+//! Every 32-byte block (128 weights) is unpacked into four vectors of codes
+//! `w + 1 ∈ {0, 1, 2}` once and multiplied with the activations of every
+//! token of the tile while the codes stay in registers, so a batch of a few
+//! tokens (speculative verification, prefill chunks) costs little more than
+//! one token in unpacking and weight traffic. A single token is a tile of one.
+//!
+//! Every row reads the activations of all its tokens again, so they must
+//! stay in L1D. A batch too large for it (four tokens of the 17408 columns of
+//! a 27B MLP down projection take 68 KiB) goes through the rows in column
+//! [`chunks`] instead, which needs no change of arithmetic: [`sums`] adds to
+//! its integer outputs, and [`scaled`] carries its vector accumulators across
+//! calls as [`Partial`] sums, reduced once by [`finish`]. A token therefore
+//! gets the same result whatever batch it is in.
+//!
+//! Two forms cover both scaling modes:
+//!
+//! * [`sums`] — `Σ code · x` over the whole row for every token, for one scale
+//!   per token and matrix (the caller subtracts `Σ x` and scales);
+//! * [`scaled`] — `Σ_b s_w(b) · (s_x(t, b) · Σ_{i ∈ b} code · x − o(t, b))`
+//!   with weight and activation scales per 128-element block, where the
+//!   activation offset `o = s_x · Σ_{i ∈ b} x` removes the `+1` of the codes.
+//!
+//! The per-block scale work is vectorised over groups of blocks: one multiply
+//! of the weight and activation scale vectors and one fused offset
+//! subtraction per group and token. NEON then gathers the sums of four blocks
+//! into one vector with pairwise adds (one convert and one multiply-add per
+//! four blocks, as the Cortex-A76 converts on one pipe only); AVX2 converts
+//! the lanes of every block and adds them with a broadcast scale.
+//!
+//! [`TernaryLayout::Planar2`]: crate::quant::TernaryLayout::Planar2
+
+mod scalar;
+#[cfg(test)]
+mod tests;
+#[cfg(target_arch = "x86_64")]
+mod x86;
+
+use std::ops::Range;
+
+use super::ternary::Isa;
+use crate::quant::{PLANAR_BLOCK, PLANAR_BLOCK_BYTES};
+use scalar::{scaled_scalar, sums_scalar};
+#[cfg(target_arch = "x86_64")]
+use x86::{avx2, vnni};
+
+/// Most tokens per tile: four keep every accumulator of the NEON and AVX2
+/// kernels in registers (larger tiles spill and cost more per token).
+pub const MAX_TILE: usize = 4;
+/// Per-block scale arrays ([`ScaledToken`], weight scales) are padded with
+/// zeros to a multiple of this many blocks, so kernels load whole vectors.
+pub const SCALE_PAD: usize = 8;
+
+/// Blocks (128 columns) per column chunk: the activations of four tokens over
+/// one chunk take 24 KiB, half of a 48 KiB L1D. A multiple of [`SCALE_PAD`]
+/// and of the block groups of every kernel, so that a chunk boundary never
+/// splits a group.
+pub const CHUNK_BLOCKS: usize = 48;
+const _: () = assert!(CHUNK_BLOCKS.is_multiple_of(SCALE_PAD));
+
+/// Column chunks of a row of `blocks` blocks, as block ranges.
+pub fn chunks(blocks: usize) -> impl Iterator<Item = Range<usize>> {
+    (0..blocks).step_by(CHUNK_BLOCKS).map(move |b| b..blocks.min(b + CHUNK_BLOCKS))
+}
+
+/// Vector lanes of a token's running [`scaled`] sum (lanes a kernel does not
+/// use stay zero); start from zeros and reduce with [`finish`].
+pub type Partial = [f32; 8];
+
+/// The sum of a [`Partial`].
+pub fn finish(partial: &Partial) -> f32 {
+    partial.iter().sum()
+}
+
+/// Block-scaled operands of one token of a tile.
+#[derive(Clone, Copy, Debug)]
+pub struct ScaledToken<'a> {
+    /// Int8 levels, zero padded to whole blocks.
+    pub x: &'a [i8],
+    /// Activation scale of every block, padded to [`SCALE_PAD`].
+    pub scales: &'a [f32],
+    /// `scale · Σ x` of every block, padded likewise.
+    pub offsets: &'a [f32],
+}
+
+impl<'a> ScaledToken<'a> {
+    /// The operands from block `first` on (a multiple of [`SCALE_PAD`]).
+    pub fn from_block(self, first: usize) -> Self {
+        debug_assert_eq!(first % SCALE_PAD, 0, "chunks start at whole scale vectors");
+        Self { x: &self.x[first * PLANAR_BLOCK..], scales: &self.scales[first..], offsets: &self.offsets[first..] }
+    }
+}
+
+/// Split `tokens` into tiles of at most [`MAX_TILE`] tokens of near-equal
+/// size; yields `(first token, tokens in the tile)`.
+pub fn tiles(tokens: usize) -> impl Iterator<Item = (usize, usize)> {
+    let count = tokens.div_ceil(MAX_TILE).max(1);
+    let (base, extra) = (tokens / count, tokens % count);
+    (0..count).scan(0, move |first, i| {
+        let n = base + usize::from(i < extra);
+        let tile = (*first, n);
+        *first += n;
+        Some(tile)
+    })
+}
+
+/// Call `$f::<T>(args)` with the run-time tile size `$n` as a constant `T`.
+macro_rules! with_tile {
+    ($n:expr, $f:ident($($arg:expr),*)) => {
+        match $n {
+            1 => $f::<1>($($arg),*),
+            2 => $f::<2>($($arg),*),
+            3 => $f::<3>($($arg),*),
+            4 => $f::<4>($($arg),*),
+            n => panic!("tile of {n} tokens (at most {MAX_TILE})"),
+        }
+    };
+}
+
+/// Blocks of a packed row, checking that every activation row covers them.
+fn blocks_of(row: &[u8], xs: impl Iterator<Item = usize>) -> usize {
+    assert_eq!(row.len() % PLANAR_BLOCK_BYTES, 0, "Planar2 rows hold whole blocks");
+    let blocks = row.len() / PLANAR_BLOCK_BYTES;
+    for len in xs {
+        assert!(len >= blocks * PLANAR_BLOCK, "activation row must be padded to whole blocks");
+    }
+    blocks
+}
+
+/// Panic unless this CPU can run `isa`: the kernels below execute its
+/// instructions, and calling them on a CPU without them is undefined.
+#[inline]
+fn check(isa: Isa) {
+    assert!(isa.supported(), "{isa:?} is not supported by this CPU");
+}
+
+/// `out[t] += Σ_i code(row, i) · x[t][i]` for a tile of `x.len()` tokens.
+pub fn sums(isa: Isa, row: &[u8], x: &[&[i8]], out: &mut [i32]) {
+    check(isa);
+    assert_eq!(x.len(), out.len(), "one output per token");
+    blocks_of(row, x.iter().map(|x| x.len()));
+    fn run<const T: usize>(isa: Isa, row: &[u8], x: &[&[i8]], out: &mut [i32]) {
+        let x: &[&[i8]; T] = x.try_into().expect("tile size");
+        let sums = match isa {
+            Isa::Scalar => sums_scalar(row, x),
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: `check` found AVX2; operand lengths were checked.
+            Isa::Avx2 => unsafe { avx2::sums(row, x) },
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: `check` found AVX-VNNI; operand lengths were checked.
+            Isa::AvxVnni => unsafe { vnni::sums(row, x) },
+            #[cfg(target_arch = "aarch64")]
+            // SAFETY: NEON is baseline; operand lengths were checked.
+            Isa::Neon => unsafe { super::neon::mull::sums(row, x) },
+            #[cfg(target_arch = "aarch64")]
+            // SAFETY: `check` found `dotprod`; operand lengths were checked.
+            Isa::NeonDot => unsafe { super::neon::dotprod::sums(row, x) },
+        };
+        out.iter_mut().zip(sums).for_each(|(o, s)| *o += s);
+    }
+    with_tile!(x.len(), run(isa, row, x, out))
+}
+
+/// Add `Σ_b w_scales[b] · (s_x(t, b) · Σ_{i ∈ b} code · x[t][i] − o(t, b))`
+/// to the running sums `acc[t]` of a tile of `x.len()` tokens; `w_scales` is
+/// padded to [`SCALE_PAD`]. A row gives the same partial sums in one call as
+/// in calls over its [`chunks`] with the same `isa`.
+pub fn scaled(isa: Isa, row: &[u8], w_scales: &[f32], x: &[ScaledToken], acc: &mut [Partial]) {
+    check(isa);
+    assert_eq!(x.len(), acc.len(), "one output per token");
+    let padded = blocks_of(row, x.iter().map(|t| t.x.len())).next_multiple_of(SCALE_PAD);
+    assert!(w_scales.len() >= padded, "weight scales must be padded to {SCALE_PAD} blocks");
+    assert!(x.iter().all(|t| t.scales.len() >= padded && t.offsets.len() >= padded), "activation scales must be padded");
+    fn run<const T: usize>(isa: Isa, row: &[u8], w_scales: &[f32], x: &[ScaledToken], acc: &mut [Partial]) {
+        let (x, acc): (&[ScaledToken; T], &mut [Partial; T]) = (x.try_into().expect("tile size"), acc.try_into().expect("tile size"));
+        match isa {
+            Isa::Scalar => scaled_scalar(row, w_scales, x, acc),
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: `check` found AVX2 and FMA; operand lengths were checked.
+            Isa::Avx2 => unsafe { avx2::scaled(row, w_scales, x, acc) },
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: `check` found AVX-VNNI; operand lengths were checked.
+            Isa::AvxVnni => unsafe { vnni::scaled(row, w_scales, x, acc) },
+            #[cfg(target_arch = "aarch64")]
+            // SAFETY: NEON is baseline; operand lengths were checked.
+            Isa::Neon => unsafe { super::neon::mull::scaled(row, w_scales, x, acc) },
+            #[cfg(target_arch = "aarch64")]
+            // SAFETY: `check` found `dotprod`; operand lengths were checked.
+            Isa::NeonDot => unsafe { super::neon::dotprod::scaled(row, w_scales, x, acc) },
+        }
+    }
+    with_tile!(x.len(), run(isa, row, w_scales, x, acc))
+}

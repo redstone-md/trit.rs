@@ -1,0 +1,131 @@
+//! AVX2 and AVX-VNNI implementations of the `Planar2` tile kernels.
+
+use super::{Partial, ScaledToken};
+use crate::quant::{PLANAR_BLOCK, PLANAR_BLOCK_BYTES};
+
+/// AVX2 tiles: `vpmaddubsw` multiplies the unsigned codes with the signed
+/// activations (pair sums stay far below `i16` saturation), `vpmaddwd`
+/// widens; with AVX-VNNI `vpdpbusd` does both in one instruction.
+#[cfg(target_arch = "x86_64")]
+macro_rules! avx2_tiles {
+    ($module:ident, $features:literal, $block_sum:ident) => {
+        pub(super) mod $module {
+            use std::arch::x86_64::*;
+
+            use super::*;
+
+            /// Blocks sharing one vector of scales.
+            const GROUP: usize = 8;
+
+            /// Per-token `i32` lanes summing to `Σ code · x` of the block at `bytes`.
+            #[inline]
+            #[target_feature(enable = $features)]
+            unsafe fn block<const T: usize>(bytes: *const u8, x: &[*const i8; T], blk: usize) -> [__m256i; T] {
+                let packed = _mm256_loadu_si256(bytes as *const __m256i);
+                let mask = _mm256_set1_epi8(0b11);
+                let codes = [
+                    _mm256_and_si256(packed, mask),
+                    _mm256_and_si256(_mm256_srli_epi16::<2>(packed), mask),
+                    _mm256_and_si256(_mm256_srli_epi16::<4>(packed), mask),
+                    _mm256_and_si256(_mm256_srli_epi16::<6>(packed), mask),
+                ];
+                let mut out = [_mm256_setzero_si256(); T];
+                for (o, &x) in out.iter_mut().zip(x) {
+                    let xb = x.add(blk * PLANAR_BLOCK) as *const __m256i;
+                    let xs = [
+                        _mm256_loadu_si256(xb),
+                        _mm256_loadu_si256(xb.add(1)),
+                        _mm256_loadu_si256(xb.add(2)),
+                        _mm256_loadu_si256(xb.add(3)),
+                    ];
+                    *o = super::$block_sum(&codes, &xs);
+                }
+                out
+            }
+
+            /// Horizontal sum of eight `i32` lanes.
+            #[inline]
+            #[target_feature(enable = $features)]
+            unsafe fn hsum_epi32(v: __m256i) -> i32 {
+                let s = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
+                let s = _mm_add_epi32(s, _mm_shuffle_epi32::<0b01_00_11_10>(s));
+                _mm_cvtsi128_si32(_mm_add_epi32(s, _mm_shuffle_epi32::<0b10_11_00_01>(s)))
+            }
+
+            #[target_feature(enable = $features)]
+            pub(in super::super) unsafe fn sums<const T: usize>(row: &[u8], x: &[&[i8]; T]) -> [i32; T] {
+                let ptrs = x.map(|x| x.as_ptr());
+                let mut acc = [_mm256_setzero_si256(); T];
+                for blk in 0..row.len() / PLANAR_BLOCK_BYTES {
+                    let sums = block(row.as_ptr().add(blk * PLANAR_BLOCK_BYTES), &ptrs, blk);
+                    for (a, s) in acc.iter_mut().zip(sums) {
+                        *a = _mm256_add_epi32(*a, s);
+                    }
+                }
+                let mut out = [0; T];
+                for (o, a) in out.iter_mut().zip(acc) {
+                    *o = hsum_epi32(a);
+                }
+                out
+            }
+
+            #[target_feature(enable = $features)]
+            pub(in super::super) unsafe fn scaled<const T: usize>(
+                row: &[u8],
+                w_scales: &[f32],
+                x: &[ScaledToken; T],
+                partials: &mut [Partial; T],
+            ) {
+                let blocks = row.len() / PLANAR_BLOCK_BYTES;
+                let ptrs = x.map(|t| t.x.as_ptr());
+                let mut total: [__m256; T] = std::array::from_fn(|t| _mm256_loadu_ps(partials[t].as_ptr()));
+                // `s_w · s_x` of every block of the group, for broadcasting.
+                let mut combined = [[0.0f32; GROUP]; T];
+                for first in (0..blocks).step_by(GROUP) {
+                    let sw = _mm256_loadu_ps(w_scales.as_ptr().add(first));
+                    for ((c, y), t) in combined.iter_mut().zip(&mut total).zip(x) {
+                        _mm256_storeu_ps(c.as_mut_ptr(), _mm256_mul_ps(sw, _mm256_loadu_ps(t.scales.as_ptr().add(first))));
+                        *y = _mm256_fnmadd_ps(sw, _mm256_loadu_ps(t.offsets.as_ptr().add(first)), *y);
+                    }
+                    for blk in first..blocks.min(first + GROUP) {
+                        let sums = block(row.as_ptr().add(blk * PLANAR_BLOCK_BYTES), &ptrs, blk);
+                        for ((y, s), c) in total.iter_mut().zip(sums).zip(&combined) {
+                            *y = _mm256_fmadd_ps(_mm256_cvtepi32_ps(s), _mm256_set1_ps(c[blk - first]), *y);
+                        }
+                    }
+                }
+                for (p, y) in partials.iter_mut().zip(total) {
+                    _mm256_storeu_ps(p.as_mut_ptr(), y);
+                }
+            }
+        }
+    };
+}
+
+/// `i32` lanes of `Σ codes · x` over one block (`vpmaddubsw` + `vpmaddwd`).
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn maddubs_block(codes: &[std::arch::x86_64::__m256i; 4], x: &[std::arch::x86_64::__m256i; 4]) -> std::arch::x86_64::__m256i {
+    use std::arch::x86_64::*;
+    let s01 = _mm256_add_epi16(_mm256_maddubs_epi16(codes[0], x[0]), _mm256_maddubs_epi16(codes[1], x[1]));
+    let s23 = _mm256_add_epi16(_mm256_maddubs_epi16(codes[2], x[2]), _mm256_maddubs_epi16(codes[3], x[3]));
+    _mm256_madd_epi16(_mm256_add_epi16(s01, s23), _mm256_set1_epi16(1))
+}
+
+/// `i32` lanes of `Σ codes · x` over one block (`vpdpbusd`, two chains).
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2,avxvnni")]
+unsafe fn dpbusd_block(codes: &[std::arch::x86_64::__m256i; 4], x: &[std::arch::x86_64::__m256i; 4]) -> std::arch::x86_64::__m256i {
+    use std::arch::x86_64::*;
+    let zero = _mm256_setzero_si256();
+    let a = _mm256_dpbusd_avx_epi32(_mm256_dpbusd_avx_epi32(zero, codes[0], x[0]), codes[1], x[1]);
+    let b = _mm256_dpbusd_avx_epi32(_mm256_dpbusd_avx_epi32(zero, codes[2], x[2]), codes[3], x[3]);
+    _mm256_add_epi32(a, b)
+}
+
+#[cfg(target_arch = "x86_64")]
+avx2_tiles!(avx2, "avx2,fma", maddubs_block);
+#[cfg(target_arch = "x86_64")]
+avx2_tiles!(vnni, "avx2,fma,avxvnni", dpbusd_block);

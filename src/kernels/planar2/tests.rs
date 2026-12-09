@@ -1,0 +1,163 @@
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
+
+use super::*;
+
+/// Random codes (never the unused `0b11`) for `blocks` blocks.
+fn random_row(rng: &mut StdRng, blocks: usize) -> Vec<u8> {
+    (0..blocks * PLANAR_BLOCK_BYTES).map(|_| (0..4).map(|g| rng.gen_range(0..3u8) << (2 * g)).sum()).collect()
+}
+
+fn random_levels(rng: &mut StdRng, len: usize) -> Vec<i8> {
+    (0..len).map(|_| rng.gen_range(-127..=127)).collect()
+}
+
+/// Code of weight `i` of a packed row.
+fn code(row: &[u8], i: usize) -> i32 {
+    let (blk, r) = (i / PLANAR_BLOCK, i % PLANAR_BLOCK);
+    ((row[blk * PLANAR_BLOCK_BYTES + r % PLANAR_BLOCK_BYTES] >> (2 * (r / PLANAR_BLOCK_BYTES))) & 0b11) as i32
+}
+
+/// `Σ code · x` of block `blk`, straight from the layout definition.
+fn block_dot(row: &[u8], x: &[i8], blk: usize) -> i32 {
+    (blk * PLANAR_BLOCK..(blk + 1) * PLANAR_BLOCK).map(|i| code(row, i) * x[i] as i32).sum()
+}
+
+/// Every implementation this CPU can run.
+fn isas() -> Vec<Isa> {
+    Isa::available()
+}
+
+#[test]
+fn tiles_split_tokens_evenly() {
+    for tokens in 0..40 {
+        let tiles: Vec<_> = tiles(tokens).collect();
+        assert_eq!(tiles.iter().map(|t| t.1).sum::<usize>(), tokens);
+        assert!(tiles.iter().all(|&(_, n)| n <= MAX_TILE && n + 1 >= tiles[0].1));
+        assert!(tiles.windows(2).all(|w| w[0].0 + w[0].1 == w[1].0));
+    }
+}
+
+#[test]
+fn sums_match_layout_definition_exactly() {
+    let mut rng = StdRng::seed_from_u64(7);
+    for isa in isas() {
+        for blocks in [1, 2, 3, 5, 9, 17] {
+            let row = random_row(&mut rng, blocks);
+            for tokens in 1..=MAX_TILE {
+                // Rows longer than the weights (padding) must be ignored.
+                let xs: Vec<Vec<i8>> = (0..tokens).map(|_| random_levels(&mut rng, (blocks + 1) * PLANAR_BLOCK)).collect();
+                let refs: Vec<&[i8]> = xs.iter().map(|x| x.as_slice()).collect();
+                let mut got = vec![0; tokens];
+                sums(isa, &row, &refs, &mut got);
+                let want: Vec<i32> = xs.iter().map(|x| (0..blocks).map(|b| block_dot(&row, x, b)).sum()).collect();
+                assert_eq!(got, want, "{isa:?}, {blocks} blocks, {tokens} tokens");
+            }
+        }
+    }
+}
+
+#[test]
+fn extreme_levels_do_not_saturate() {
+    let row = vec![0b10_10_10_10u8; 4 * PLANAR_BLOCK_BYTES];
+    for isa in isas() {
+        for level in [127i8, -127, -128] {
+            let x = vec![level; 4 * PLANAR_BLOCK];
+            let mut got = [0];
+            sums(isa, &row, &[&x], &mut got);
+            assert_eq!(got[0], 2 * level as i32 * 4 * PLANAR_BLOCK as i32, "{isa:?}");
+        }
+    }
+}
+
+/// Block-scaled operands with power-of-two scales, so that every product
+/// and partial sum is exact in `f32` whatever the summation order.
+struct Scaled {
+    x: Vec<i8>,
+    scales: Vec<f32>,
+    offsets: Vec<f32>,
+}
+
+fn power_of_two(rng: &mut StdRng) -> f32 {
+    2.0f32.powi(rng.gen_range(-1..=1))
+}
+
+/// Weight scales of `blocks` blocks, zero padded.
+fn weight_scales(rng: &mut StdRng, blocks: usize, scale: impl Fn(&mut StdRng) -> f32) -> Vec<f32> {
+    let mut w_scales = vec![0.0; blocks.next_multiple_of(SCALE_PAD)];
+    w_scales[..blocks].iter_mut().for_each(|s| *s = scale(rng));
+    w_scales
+}
+
+impl Scaled {
+    fn random(rng: &mut StdRng, blocks: usize, scale: impl Fn(&mut StdRng) -> f32) -> Self {
+        let x = random_levels(rng, blocks * PLANAR_BLOCK);
+        let padded = blocks.next_multiple_of(SCALE_PAD);
+        let mut scales = vec![0.0; padded];
+        let mut offsets = vec![0.0; padded];
+        for b in 0..blocks {
+            scales[b] = scale(rng);
+            offsets[b] = scales[b] * x[b * PLANAR_BLOCK..(b + 1) * PLANAR_BLOCK].iter().map(|&v| v as f32).sum::<f32>();
+        }
+        Self { x, scales, offsets }
+    }
+
+    fn token(&self) -> ScaledToken<'_> {
+        ScaledToken { x: &self.x, scales: &self.scales, offsets: &self.offsets }
+    }
+}
+
+#[test]
+fn scaled_matches_layout_definition_exactly() {
+    let mut rng = StdRng::seed_from_u64(8);
+    for isa in isas() {
+        for blocks in [1, 4, 7, 8, 9, 16, 21] {
+            let row = random_row(&mut rng, blocks);
+            let w_scales = weight_scales(&mut rng, blocks, power_of_two);
+            for tokens in 1..=MAX_TILE {
+                let ops: Vec<Scaled> = (0..tokens).map(|_| Scaled::random(&mut rng, blocks, power_of_two)).collect();
+                let x: Vec<ScaledToken> = ops.iter().map(Scaled::token).collect();
+                let mut partials = vec![[0.0; 8]; tokens];
+                scaled(isa, &row, &w_scales, &x, &mut partials);
+                let got: Vec<f32> = partials.iter().map(finish).collect();
+                let want: Vec<f32> = ops
+                    .iter()
+                    .map(|o| {
+                        (0..blocks)
+                            .map(|b| {
+                                let sum: i32 = o.x[b * PLANAR_BLOCK..(b + 1) * PLANAR_BLOCK].iter().map(|&v| v as i32).sum();
+                                w_scales[b] * o.scales[b] * (block_dot(&row, &o.x, b) - sum) as f32
+                            })
+                            .sum()
+                    })
+                    .collect();
+                assert_eq!(got, want, "{isa:?}, {blocks} blocks, {tokens} tokens");
+            }
+        }
+    }
+}
+
+#[test]
+fn chunked_rows_give_the_same_partial_sums() {
+    let mut rng = StdRng::seed_from_u64(9);
+    let scale = |rng: &mut StdRng| rng.gen_range(0.01..2.0f32);
+    for isa in isas() {
+        for blocks in [CHUNK_BLOCKS + 1, 2 * CHUNK_BLOCKS, 136] {
+            let row = random_row(&mut rng, blocks);
+            let w_scales = weight_scales(&mut rng, blocks, scale);
+            for tokens in 1..=MAX_TILE {
+                let ops: Vec<Scaled> = (0..tokens).map(|_| Scaled::random(&mut rng, blocks, scale)).collect();
+                let x: Vec<ScaledToken> = ops.iter().map(Scaled::token).collect();
+                let mut whole = vec![[0.0; 8]; tokens];
+                scaled(isa, &row, &w_scales, &x, &mut whole);
+                let mut chunked = vec![[0.0; 8]; tokens];
+                for c in chunks(blocks) {
+                    let x: Vec<ScaledToken> = x.iter().map(|t| t.from_block(c.start)).collect();
+                    let bytes = &row[c.start * PLANAR_BLOCK_BYTES..c.end * PLANAR_BLOCK_BYTES];
+                    scaled(isa, bytes, &w_scales[c.start..], &x, &mut chunked);
+                }
+                assert_eq!(whole, chunked, "{isa:?}, {blocks} blocks, {tokens} tokens");
+            }
+        }
+    }
+}
