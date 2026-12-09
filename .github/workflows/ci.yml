@@ -2,13 +2,36 @@ name: CI
 
 on:
   push:
-    branches: [main, master, release/*]
+    branches: [main, release/*]
   pull_request:
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  rules:
+    name: project rules
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: file size limit
+        run: scripts/check-rules.sh files
+      - name: branch name
+        if: github.event_name == 'pull_request'
+        run: scripts/check-rules.sh branch "${{ github.head_ref }}"
+      - name: commit messages and authorship
+        run: |
+          if [ "${{ github.event_name }}" = pull_request ]; then
+            range="${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}"
+          elif [ "${{ github.event.before }}" != 0000000000000000000000000000000000000000 ]; then
+            range="${{ github.event.before }}..${{ github.sha }}"
+          else
+            range="${{ github.sha }}"
+          fi
+          scripts/check-rules.sh commits "$range"
+
   test:
     name: test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
