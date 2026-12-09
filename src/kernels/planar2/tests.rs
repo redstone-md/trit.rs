@@ -199,3 +199,38 @@ fn row_runs_equal_the_per_row_path_bit_for_bit() {
         }
     }
 }
+
+#[test]
+fn tile_runs_equal_one_call_per_row() {
+    let mut rng = StdRng::seed_from_u64(11);
+    let scale = |rng: &mut StdRng| rng.gen_range(0.01..2.0f32);
+    let (n, blocks, chunk) = (3, 24, 8..16);
+    let stride = blocks * PLANAR_BLOCK_BYTES;
+    let rows: Vec<u8> = (0..n).flat_map(|_| random_row(&mut rng, blocks)).collect();
+    let scales: Vec<f32> = (0..n).flat_map(|_| weight_scales(&mut rng, blocks, scale)).collect();
+    let scale_stride = scales.len() / n;
+    for isa in isas() {
+        for tokens in 1..=MAX_TILE {
+            let ops: Vec<Scaled> = (0..tokens).map(|_| Scaled::random(&mut rng, blocks, scale)).collect();
+            let x: Vec<ScaledToken> = ops.iter().map(|o| o.token().from_block(chunk.start)).collect();
+            let run = TileRows {
+                bytes: &rows[chunk.start * PLANAR_BLOCK_BYTES..],
+                rows: n,
+                stride,
+                len: chunk.len() * PLANAR_BLOCK_BYTES,
+                scales: &scales[chunk.start..],
+                scale_stride,
+            };
+            let acc_stride = tokens + 1;
+            let mut got = vec![[0.0; 8]; n * acc_stride];
+            scaled_tile(isa, run, &x, &mut got, acc_stride);
+            for r in 0..n {
+                let mut want = vec![[0.0; 8]; tokens];
+                let row = &rows[r * stride..][chunk.start * PLANAR_BLOCK_BYTES..chunk.end * PLANAR_BLOCK_BYTES];
+                scaled(isa, row, &scales[r * scale_stride + chunk.start..], &x, &mut want);
+                assert_eq!(got[r * acc_stride..][..tokens], want[..], "{isa:?}, row {r}, {tokens} tokens");
+                assert_eq!(got[r * acc_stride + tokens], [0.0; 8], "{isa:?}: outside the tile");
+            }
+        }
+    }
+}

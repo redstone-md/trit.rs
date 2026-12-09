@@ -1,6 +1,6 @@
 //! AVX2 and AVX-VNNI implementations of the `Planar2` tile kernels.
 
-use super::{Partial, ScaledToken};
+use super::{Partial, ScaledToken, TileRows};
 use crate::quant::{PLANAR_BLOCK, PLANAR_BLOCK_BYTES};
 
 /// AVX2 tiles: `vpmaddubsw` multiplies the unsigned codes with the signed
@@ -74,13 +74,24 @@ macro_rules! avx2_tiles {
                 out
             }
 
+            /// [`scaled`] of every row of `w`, row `r` adding to
+            /// `acc[r * acc_stride..]`.
             #[target_feature(enable = $features)]
-            pub(in super::super) unsafe fn scaled<const T: usize>(
-                row: &[u8],
-                w_scales: &[f32],
+            pub(in super::super) unsafe fn scaled_tile<const T: usize>(
+                w: TileRows<'_>,
                 x: &[ScaledToken; T],
-                partials: &mut [Partial; T],
+                acc: &mut [Partial],
+                acc_stride: usize,
             ) {
+                for r in 0..w.rows {
+                    let acc = &mut *(acc.as_mut_ptr().add(r * acc_stride) as *mut [Partial; T]);
+                    scaled(w.row(r), w.scales(r), x, acc);
+                }
+            }
+
+            #[inline]
+            #[target_feature(enable = $features)]
+            unsafe fn scaled<const T: usize>(row: &[u8], w_scales: &[f32], x: &[ScaledToken; T], partials: &mut [Partial; T]) {
                 let blocks = row.len() / PLANAR_BLOCK_BYTES;
                 let ptrs = x.map(|t| t.x.as_ptr());
                 let mut total: [__m256; T] = std::array::from_fn(|t| _mm256_loadu_ps(partials[t].as_ptr()));
@@ -177,16 +188,19 @@ unsafe fn maddubs_block(codes: &[std::arch::x86_64::__m256i; 4], x: &[std::arch:
     _mm256_madd_epi16(_mm256_add_epi16(s01, s23), _mm256_set1_epi16(1))
 }
 
-/// `i32` lanes of `Σ codes · x` over one block (`vpdpbusd`, two chains).
+/// `i32` lanes of `Σ codes · x` over one block (`vpdpbusd`).
 #[cfg(target_arch = "x86_64")]
 #[inline]
 #[target_feature(enable = "avx2,avxvnni")]
 unsafe fn dpbusd_block(codes: &[std::arch::x86_64::__m256i; 4], x: &[std::arch::x86_64::__m256i; 4]) -> std::arch::x86_64::__m256i {
     use std::arch::x86_64::*;
-    let zero = _mm256_setzero_si256();
-    let a = _mm256_dpbusd_avx_epi32(_mm256_dpbusd_avx_epi32(zero, codes[0], x[0]), codes[1], x[1]);
-    let b = _mm256_dpbusd_avx_epi32(_mm256_dpbusd_avx_epi32(zero, codes[2], x[2]), codes[3], x[3]);
-    _mm256_add_epi32(a, b)
+    // One accumulation chain: the tiles keep several chains in flight, and
+    // a chain needs no zeroing or merging of partial sums.
+    let mut acc = _mm256_setzero_si256();
+    for (c, x) in codes.iter().zip(x) {
+        acc = _mm256_dpbusd_avx_epi32(acc, *c, *x);
+    }
+    acc
 }
 
 #[cfg(target_arch = "x86_64")]

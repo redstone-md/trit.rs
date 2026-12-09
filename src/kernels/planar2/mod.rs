@@ -7,10 +7,10 @@
 //! tokens (speculative verification, prefill chunks) costs little more than
 //! one token in unpacking and weight traffic. A single token is a tile of one.
 //!
-//! Every row reads the activations of all its tokens again, so they must
-//! stay in L1D. A batch too large for it (four tokens of the 17408 columns of
-//! a 27B MLP down projection take 68 KiB) goes through the rows in column
-//! [`chunks`] instead, which needs no change of arithmetic: [`sums`] adds to
+//! A tile goes through a run of rows in one call ([`scaled_tile`]), reading
+//! its activations again for every row, so they must stay in L1D. A tile too
+//! wide for it (four tokens of the 17408 columns of a 27B MLP down projection
+//! take 68 KiB) goes through the rows in column [`chunks`] instead, which needs no change of arithmetic: [`sums`] adds to
 //! its integer outputs, and [`scaled`] carries its vector accumulators across
 //! calls as [`Partial`] sums, reduced once by [`finish`]. A token therefore
 //! gets the same result whatever batch it is in.
@@ -168,30 +168,72 @@ pub fn sums(isa: Isa, row: &[u8], x: &[&[i8]], out: &mut [i32]) {
 /// padded to [`SCALE_PAD`]. A row gives the same partial sums in one call as
 /// in calls over its [`chunks`] with the same `isa`.
 pub fn scaled(isa: Isa, row: &[u8], w_scales: &[f32], x: &[ScaledToken], acc: &mut [Partial]) {
-    check(isa);
-    assert_eq!(x.len(), acc.len(), "one output per token");
-    let padded = blocks_of(row, x.iter().map(|t| t.x.len())).next_multiple_of(SCALE_PAD);
-    assert!(w_scales.len() >= padded, "weight scales must be padded to {SCALE_PAD} blocks");
-    assert!(x.iter().all(|t| t.scales.len() >= padded && t.offsets.len() >= padded), "activation scales must be padded");
-    fn run<const T: usize>(isa: Isa, row: &[u8], w_scales: &[f32], x: &[ScaledToken], acc: &mut [Partial]) {
-        let (x, acc): (&[ScaledToken; T], &mut [Partial; T]) = (x.try_into().expect("tile size"), acc.try_into().expect("tile size"));
-        match isa {
-            Isa::Scalar => scaled_scalar(row, w_scales, x, acc),
-            #[cfg(target_arch = "x86_64")]
-            // SAFETY: `check` found AVX2 and FMA; operand lengths were checked.
-            Isa::Avx2 => unsafe { avx2::scaled(row, w_scales, x, acc) },
-            #[cfg(target_arch = "x86_64")]
-            // SAFETY: `check` found AVX-VNNI; operand lengths were checked.
-            Isa::AvxVnni => unsafe { vnni::scaled(row, w_scales, x, acc) },
-            #[cfg(target_arch = "aarch64")]
-            // SAFETY: NEON is baseline; operand lengths were checked.
-            Isa::Neon => unsafe { super::neon::mull::scaled(row, w_scales, x, acc) },
-            #[cfg(target_arch = "aarch64")]
-            // SAFETY: `check` found `dotprod`; operand lengths were checked.
-            Isa::NeonDot => unsafe { super::neon::dotprod::scaled(row, w_scales, x, acc) },
+    let rows = TileRows { bytes: row, rows: 1, stride: row.len(), len: row.len(), scales: w_scales, scale_stride: 0 };
+    scaled_tile(isa, rows, x, acc, x.len());
+}
+
+/// Rows of [`scaled_tile`]: row `r` is `bytes[r * stride..][..len]` and its
+/// weight scales (padded to [`SCALE_PAD`]) start at `scales[r * scale_stride..]`.
+#[derive(Clone, Copy, Debug)]
+pub struct TileRows<'a> {
+    pub bytes: &'a [u8],
+    pub rows: usize,
+    pub stride: usize,
+    pub len: usize,
+    pub scales: &'a [f32],
+    pub scale_stride: usize,
+}
+
+impl TileRows<'_> {
+    fn row(&self, r: usize) -> &[u8] {
+        &self.bytes[r * self.stride..][..self.len]
+    }
+
+    fn scales(&self, r: usize) -> &[f32] {
+        &self.scales[r * self.scale_stride..]
+    }
+
+    /// `kernel(row, scales, tile outputs)` of every row.
+    fn each<const T: usize>(&self, acc: &mut [Partial], stride: usize, mut kernel: impl FnMut(&[u8], &[f32], &mut [Partial; T])) {
+        for r in 0..self.rows {
+            kernel(self.row(r), self.scales(r), (&mut acc[r * stride..][..T]).try_into().expect("tile size"));
         }
     }
-    with_tile!(x.len(), run(isa, row, w_scales, x, acc))
+}
+
+/// [`scaled`] of every row of `w` against one tile, adding row `r` to
+/// `acc[r * acc_stride..][..x.len()]`: one call for a tile and a run of rows,
+/// with the same sums as a call per row.
+pub fn scaled_tile(isa: Isa, w: TileRows, x: &[ScaledToken], acc: &mut [Partial], acc_stride: usize) {
+    check(isa);
+    if w.rows == 0 {
+        return;
+    }
+    let last = w.rows - 1;
+    assert!(w.len <= w.stride || w.rows == 1, "rows must not overlap");
+    let padded = blocks_of(w.row(last), x.iter().map(|t| t.x.len())).next_multiple_of(SCALE_PAD);
+    assert!(w.scales(last).len() >= padded, "weight scales must be padded to {SCALE_PAD} blocks");
+    assert!(x.iter().all(|t| t.scales.len() >= padded && t.offsets.len() >= padded), "activation scales must be padded");
+    assert!(acc.len() >= last * acc_stride + x.len(), "one output per row and token");
+    fn run<const T: usize>(isa: Isa, w: TileRows, x: &[ScaledToken], acc: &mut [Partial], acc_stride: usize) {
+        let x: &[ScaledToken; T] = x.try_into().expect("tile size");
+        match isa {
+            Isa::Scalar => w.each(acc, acc_stride, |row, s, acc| scaled_scalar(row, s, x, acc)),
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: `check` found AVX2 and FMA; operand lengths were checked.
+            Isa::Avx2 => unsafe { avx2::scaled_tile(w, x, acc, acc_stride) },
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: `check` found AVX-VNNI; operand lengths were checked.
+            Isa::AvxVnni => unsafe { vnni::scaled_tile(w, x, acc, acc_stride) },
+            #[cfg(target_arch = "aarch64")]
+            // SAFETY: NEON is baseline; operand lengths were checked.
+            Isa::Neon => w.each(acc, acc_stride, |row, s, acc| unsafe { super::neon::mull::scaled(row, s, x, acc) }),
+            #[cfg(target_arch = "aarch64")]
+            // SAFETY: `check` found `dotprod`; operand lengths were checked.
+            Isa::NeonDot => w.each(acc, acc_stride, |row, s, acc| unsafe { super::neon::dotprod::scaled(row, s, x, acc) }),
+        }
+    }
+    with_tile!(x.len(), run(isa, w, x, acc, acc_stride))
 }
 
 /// Block-scale source of [`scaled_rows`]: one `f16` scale per block of every

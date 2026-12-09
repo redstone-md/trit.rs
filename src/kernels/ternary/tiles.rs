@@ -5,12 +5,12 @@ use std::ops::Range;
 
 use super::quantized::blockwise;
 use super::{Isa, QuantizedRows};
-use crate::dtype::{Half, HALF_BYTES};
+use crate::dtype::Half;
 use crate::kernels::planar2::{self, ScaledToken};
 use crate::quant::{PackedTernary, PLANAR_BLOCK, PLANAR_BLOCK_BYTES};
 
-/// Activation bytes of a batch that stay in L1D (48 KiB on recent x86, 64 KiB
-/// on the Cortex-A76) next to the streamed weights; larger batches go through
+/// Activation bytes of a tile that stay in L1D (48 KiB on recent x86, 64 KiB
+/// on the Cortex-A76) next to the streamed weights; wider tiles go through
 /// the rows in column chunks (see [`Planar2Tiles::chunks`]).
 const L1_ACTIVATIONS: usize = 40 << 10;
 
@@ -22,10 +22,10 @@ pub(super) struct Planar2Tiles<'a> {
     /// `(first token, tokens)` of every tile.
     tiles: Vec<(usize, usize)>,
     /// Column ranges (in blocks) visited one after the other: the whole row
-    /// when the activations of every token fit in L1, so that the weights
-    /// stream row by row; else [`planar2::chunks`], each chunk through all
-    /// rows of a task while its activations are in L1. Either way gives the
-    /// same sums.
+    /// when the activations of a tile fit in L1, so that the weights stream
+    /// row by row; else [`planar2::chunks`], each tile going through all rows
+    /// of a task over one chunk while its activations are in L1. Either way
+    /// gives the same sums.
     chunks: Vec<Range<usize>>,
     /// Operands of every token, per chunk.
     tokens: TileTokens<'a>,
@@ -46,7 +46,8 @@ pub(super) struct TileScratch {
     sums: Vec<i32>,
     /// Partial sums of every output (`Scaled`).
     partials: Vec<planar2::Partial>,
-    /// Weight scales of the current row, zero padded to [`SCALE_PAD`].
+    /// Weight scales of every row of the task, each zero padded to
+    /// [`SCALE_PAD`].
     ///
     /// [`SCALE_PAD`]: planar2::SCALE_PAD
     w_scales: Vec<f32>,
@@ -55,8 +56,11 @@ pub(super) struct TileScratch {
 impl<'a> Planar2Tiles<'a> {
     pub(super) fn new(x: &'a QuantizedRows, w: &'a PackedTernary) -> Self {
         let blocks = w.blocks();
-        let chunks: Vec<Range<usize>> =
-            if x.tokens() * x.stride <= L1_ACTIVATIONS { std::iter::once(0..blocks).collect() } else { planar2::chunks(blocks).collect() };
+        let chunks: Vec<Range<usize>> = if x.tokens().min(planar2::MAX_TILE) * x.stride <= L1_ACTIVATIONS {
+            std::iter::once(0..blocks).collect()
+        } else {
+            planar2::chunks(blocks).collect()
+        };
         let tokens = if blockwise(x, w) {
             TileTokens::Scaled(chunks.iter().map(|c| (0..x.tokens()).map(|t| x.scaled_token(t).from_block(c.start)).collect()).collect())
         } else {
@@ -90,10 +94,9 @@ impl<'a> Planar2Tiles<'a> {
                 sums.clear();
                 sums.resize(out.len(), 0);
                 for (blocks, xs) in self.chunks.iter().zip(operands) {
-                    for (r, acc) in sums.chunks_mut(tokens).enumerate() {
-                        let row = row(r, blocks);
-                        for &(t, n) in &self.tiles {
-                            planar2::sums(isa, row, &xs[t..t + n], &mut acc[t..t + n]);
+                    for &(t, n) in &self.tiles {
+                        for (r, acc) in sums.chunks_mut(tokens).enumerate() {
+                            planar2::sums(isa, row(r, blocks), &xs[t..t + n], &mut acc[t..t + n]);
                         }
                     }
                 }
@@ -118,20 +121,35 @@ impl<'a> Planar2Tiles<'a> {
                 let (partials, w_scales) = (&mut scratch.partials, &mut scratch.w_scales);
                 partials.clear();
                 partials.resize(out.len(), planar2::Partial::default());
+                // Weight scales of every row (`stride` apart), else the
+                // tensor scale of the first row's slot for all of them.
+                let rows = out.len() / tokens;
+                let stride = self.x.scale_stride;
+                let stride = if w.row_block_scales(first).is_some() {
+                    w_scales.resize(rows * stride, 0.0);
+                    for (r, scales) in w_scales.chunks_mut(stride).take(rows).enumerate() {
+                        let raw = w.row_block_scales(first + r).expect("every row has block scales");
+                        crate::kernels::half::scale(Half::F16, w.scale(), raw, &mut scales[..w.blocks()]);
+                    }
+                    stride
+                } else {
+                    0
+                };
+                // Tiles outside rows: a tile's activations over one chunk stay
+                // in L1 while the rows of the task stream past them.
+                let run = w.row_run(first, rows);
+                let row_bytes = run.len() / rows;
                 for (blocks, xs) in self.chunks.iter().zip(operands) {
-                    for (r, acc) in partials.chunks_mut(tokens).enumerate() {
-                        if let Some(raw) = w.row_block_scales(first + r) {
-                            crate::kernels::half::scale(
-                                Half::F16,
-                                w.scale(),
-                                &raw[blocks.start * HALF_BYTES..],
-                                &mut w_scales[blocks.clone()],
-                            );
-                        }
-                        let row = row(r, blocks);
-                        for &(t, n) in &self.tiles {
-                            planar2::scaled(isa, row, &w_scales[blocks.start..], &xs[t..t + n], &mut acc[t..t + n]);
-                        }
+                    let tile_rows = planar2::TileRows {
+                        bytes: &run[blocks.start * PLANAR_BLOCK_BYTES..],
+                        rows,
+                        stride: row_bytes,
+                        len: blocks.len() * PLANAR_BLOCK_BYTES,
+                        scales: &w_scales[blocks.start..],
+                        scale_stride: stride,
+                    };
+                    for &(t, n) in &self.tiles {
+                        planar2::scaled_tile(isa, tile_rows, &xs[t..t + n], &mut partials[t..], tokens);
                     }
                 }
                 out.iter_mut().zip(partials.iter()).for_each(|(y, p)| *y = planar2::finish(p));
