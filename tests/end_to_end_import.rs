@@ -255,8 +255,9 @@ fn mtp_sidecar_import_and_export() {
             m.forward_mtp(&PROBE[1..], &hidden.narrow(1, 0, PROBE.len() - 1), 0, &mut m.new_mtp_cache(16, DType::F32).unwrap())
         })
     };
-    // 4-bit weights are exact; their 8-bit copies nearly so.
-    assert!(probe(&attached).allclose(&probe(&source), 2e-2, 2e-2));
+    // 4-bit weights are exact; their 8-bit copies nearly so, as are the
+    // 8-bit activations the integer q8 kernels use (about 1% here).
+    assert!(probe(&attached).allclose(&probe(&source), 4e-2, 4e-2));
 
     let path = dir.file("mtp.trit");
     export_trit(&path, &attached, None, &lossless()).unwrap();
