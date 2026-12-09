@@ -16,6 +16,11 @@ macro_rules! avx2_tiles {
 
             /// Blocks sharing one vector of scales.
             const GROUP: usize = 8;
+            /// Distance of the software prefetch in [`scaled_rows`]: two rows
+            /// of a 4096-wide matrix ahead. A thread claims runs of rows that
+            /// are not adjacent in memory, and the hardware prefetchers (weak
+            /// or disabled on many virtual machines) restart on each.
+            const PREFETCH_BYTES: usize = 1024;
 
             /// Per-token `i32` lanes summing to `Σ code · x` of the block at `bytes`.
             #[inline]
@@ -120,8 +125,16 @@ macro_rules! avx2_tiles {
                 let ptrs = x.map(|t| t.x.as_ptr());
                 let tensor_v = _mm256_set1_ps(tensor);
                 let mut combined = [[0.0f32; GROUP]; T];
+                let end = rows.as_ptr_range().end;
                 for (r, outs) in out.chunks_exact_mut(T).enumerate() {
                     let row = rows.as_ptr().add(r * row_bytes);
+                    // Prefetch the weights PREFETCH_BYTES ahead, within the run.
+                    let ahead = row.wrapping_add(PREFETCH_BYTES);
+                    let mut line = 0;
+                    while line < row_bytes && ahead.wrapping_add(line) < end {
+                        _mm_prefetch::<_MM_HINT_T0>(ahead.add(line) as *const i8);
+                        line += 64;
+                    }
                     let mut total = [_mm256_setzero_ps(); T];
                     for first in (0..blocks).step_by(GROUP) {
                         let sw = match raw {
