@@ -1,0 +1,198 @@
+use super::*;
+use crate::models::kv_cache::LayerState;
+use crate::nn::{LoraConfig, ParamKind};
+use crate::tensor::no_grad;
+
+fn tiny() -> TransformerConfig {
+    let mut c = TransformerConfig::new(17, 16, 2, 4, 2, 32);
+    c.intermediate_size = 24;
+    c
+}
+
+/// Maple-like: experts, sliding window and NoPE layers, partial RoPE, clamp.
+fn tiny_moe() -> TransformerConfig {
+    let mut c = TransformerConfig::new(17, 32, 3, 4, 2, 32);
+    c.moe = Some(super::super::MoeConfig {
+        num_experts: 6,
+        experts_per_token: 2,
+        expert_intermediate_size: 16,
+        normalize_weights: true,
+        ..super::super::MoeConfig::DEFAULTS
+    });
+    (c.layer_types, c.sliding_window) = (vec![LayerAttention::Sliding, LayerAttention::Sliding, LayerAttention::Full], Some(3));
+    (c.nope_full_attention, c.rotary_fraction, c.qk_norm, c.mlp_clamp) = (true, 0.5, true, Some(0.05));
+    c
+}
+
+/// Qwen3.5-like hybrid: Gated DeltaNet layers, gated full attention.
+fn tiny_hybrid() -> TransformerConfig {
+    let mut c = TransformerConfig::new(17, 32, 4, 4, 2, 32);
+    c.head_dim = 16;
+    c.layer_types = vec![LayerAttention::Linear, LayerAttention::Linear, LayerAttention::Full, LayerAttention::Linear];
+    c.linear_attention =
+        Some(super::super::LinearAttentionConfig { key_heads: 2, value_heads: 4, key_dim: 8, value_dim: 6, conv_kernel: 4 });
+    (c.attn_output_gate, c.qk_norm, c.rotary_fraction) = (true, true, 0.5);
+    c
+}
+
+#[test]
+fn hybrid_cache_matches_full_forward_and_rewinds_to_checkpoints() {
+    crate::rng::manual_seed(17);
+    let m = Transformer::new(tiny_hybrid()).unwrap();
+    let ids = [1u32, 5, 9, 3, 7, 2, 11, 4, 6];
+    no_grad(|| {
+        let full = m.forward(&Tokens::single(&ids), None);
+        let mut cache = m.new_cache(1, 16, DType::F32).unwrap();
+        let first = m.forward(&Tokens::single(&ids[..5]), Some(&mut cache));
+        assert!(first.allclose(&full.narrow(1, 0, 5), 1e-4, 1e-4));
+        cache.checkpoint();
+        for (i, &t) in ids[5..].iter().enumerate() {
+            let step = m.forward(&Tokens::single(&[t]), Some(&mut cache));
+            assert!(step.allclose(&full.narrow(1, 5 + i, 1), 1e-4, 1e-4), "position {}", 5 + i);
+        }
+        // Recurrent state can only go back to the checkpoint (5), not to 7.
+        assert_eq!(cache.truncate(7), 5);
+        let again = m.forward(&Tokens::single(&ids[5..]), Some(&mut cache));
+        assert!(again.allclose(&full.narrow(1, 5, 4), 1e-4, 1e-4));
+        // Before the checkpoint everything restarts.
+        assert_eq!(cache.truncate(3), 0);
+        assert!(cache.is_empty());
+    });
+}
+
+/// Recurrent states (convolution history and every head's matrix) of a cache.
+fn linear_states(cache: &mut KvCache, cfg: &TransformerConfig) -> Vec<Vec<f32>> {
+    let heads = cfg.linear_attention.unwrap().value_heads;
+    (0..cfg.num_layers)
+        .filter_map(|i| match cache.layer_mut(i) {
+            LayerState::Linear(s) => Some(s.conv.iter().chain((0..heads).flat_map(|h| s.recurrent(0, h))).copied().collect()),
+            LayerState::Attention(_) => None,
+        })
+        .collect()
+}
+
+#[test]
+fn hybrid_speculation_rewinds_exactly() {
+    crate::rng::manual_seed(19);
+    let cfg = tiny_hybrid();
+    let m = Transformer::new(cfg.clone()).unwrap();
+    let (prefix, guesses, next) = ([1u32, 5, 9, 3, 7], [2u32, 11, 4, 6, 8, 13], 10u32);
+    no_grad(|| {
+        for keep in 0..=guesses.len() {
+            let mut fresh = m.new_cache(1, 32, DType::F32).unwrap();
+            m.forward(&Tokens::single(&prefix), Some(&mut fresh));
+            if keep > 0 {
+                m.forward(&Tokens::single(&guesses[..keep]), Some(&mut fresh));
+            }
+            let want = linear_states(&mut fresh, &cfg);
+            let want_next = m.forward(&Tokens::single(&[next]), Some(&mut fresh));
+            // One pass over all guesses (verification) or one pass per guess (drafting).
+            for per_token in [false, true] {
+                let mut cache = m.new_cache(1, 32, DType::F32).unwrap();
+                m.forward(&Tokens::single(&prefix), Some(&mut cache));
+                cache.checkpoint();
+                // A rewound speculation leaves the state of a fresh run, every time.
+                for _ in 0..2 {
+                    cache.speculate();
+                    if per_token {
+                        for &t in &guesses {
+                            m.forward(&Tokens::single(&[t]), Some(&mut cache));
+                        }
+                    } else {
+                        m.forward(&Tokens::single(&guesses), Some(&mut cache));
+                    }
+                    assert_eq!(cache.truncate(prefix.len() + keep), prefix.len() + keep);
+                    assert_eq!(linear_states(&mut cache, &cfg), want, "keep {keep}, per token {per_token}");
+                    if keep < guesses.len() {
+                        assert_eq!(cache.truncate(prefix.len()), prefix.len(), "back to the checkpoint");
+                    }
+                    if keep > 0 && keep < guesses.len() {
+                        m.forward(&Tokens::single(&guesses[..keep]), Some(&mut cache));
+                    }
+                }
+                let got = m.forward(&Tokens::single(&[next]), Some(&mut cache));
+                assert_eq!(got.to_vec(), want_next.to_vec(), "keep {keep}, per token {per_token}");
+            }
+        }
+    });
+}
+
+#[test]
+fn moe_cache_matches_full_forward() {
+    crate::rng::manual_seed(13);
+    let m = Transformer::new(tiny_moe()).unwrap();
+    let ids = [1u32, 5, 9, 3, 7, 2, 11, 4];
+    no_grad(|| {
+        let full = m.forward(&Tokens::single(&ids), None);
+        let mut cache = m.new_cache(1, 16, DType::F32).unwrap();
+        let first = m.forward(&Tokens::single(&ids[..5]), Some(&mut cache));
+        assert!(first.allclose(&full.narrow(1, 0, 5), 1e-4, 1e-4));
+        for (i, &t) in ids[5..].iter().enumerate() {
+            let step = m.forward(&Tokens::single(&[t]), Some(&mut cache));
+            assert!(step.allclose(&full.narrow(1, 5 + i, 1), 1e-4, 1e-4), "position {}", 5 + i);
+        }
+    });
+    let names: Vec<String> = m.named_parameters().into_iter().map(|(n, _)| n).collect();
+    assert!(names.contains(&"layers.0.mlp.gate.weight".to_string()));
+    assert!(names.contains(&"layers.2.mlp.experts.5.down_proj.weight".to_string()));
+}
+
+#[test]
+fn parameter_names_follow_llama_layout() {
+    let m = Transformer::new(tiny()).unwrap();
+    let params = m.named_params();
+    let names: Vec<&str> = params.iter().map(|p| p.name.as_str()).collect();
+    assert!(names.contains(&"embed_tokens.weight"));
+    assert!(names.contains(&"layers.1.self_attn.k_proj.weight"));
+    assert!(names.contains(&"layers.0.mlp.down_proj.weight"));
+    assert!(names.contains(&"norm.weight"));
+    let ternary = params.iter().filter(|p| p.kind == ParamKind::Ternary).count();
+    assert_eq!(ternary, 2 * 7);
+    assert_eq!(m.num_parameters(), m.config().num_params());
+}
+
+#[test]
+fn kv_cache_matches_full_forward() {
+    crate::rng::manual_seed(3);
+    let m = Transformer::new(tiny()).unwrap();
+    let ids = [1u32, 5, 9, 3, 7, 2];
+    no_grad(|| {
+        let full = m.forward(&Tokens::single(&ids), None);
+        for (dtype, tol) in [(DType::F32, 1e-4), (DType::F16, 1e-2), (DType::BF16, 5e-2)] {
+            let mut cache = m.new_cache(1, 16, dtype).unwrap();
+            let first = m.forward(&Tokens::single(&ids[..4]), Some(&mut cache));
+            assert!(first.allclose(&full.narrow(1, 0, 4), tol, tol), "{dtype}");
+            for (i, &t) in ids[4..].iter().enumerate() {
+                let step = m.forward(&Tokens::single(&[t]), Some(&mut cache));
+                assert!(step.allclose(&full.narrow(1, 4 + i, 1), tol, tol), "{dtype}");
+            }
+            assert_eq!(cache.len(), 6);
+        }
+        assert!(m.new_cache(1, 16, DType::Ternary2).is_err());
+    });
+}
+
+#[test]
+fn loss_backward_reaches_all_params() {
+    let m = Transformer::new(tiny()).unwrap();
+    let batch = Batch::from_windows(&[vec![1, 2, 3, 4, 5], vec![6, 7, 8, 9, 10]]);
+    let loss = m.loss(&batch);
+    assert!((loss.item() - (17f32).ln()).abs() < 0.5);
+    loss.backward();
+    for (name, p) in m.named_parameters() {
+        assert!(p.grad().is_some(), "{name} has no gradient");
+    }
+}
+
+#[test]
+fn lora_config_wraps_targets_and_untied_head() {
+    let mut c = tiny();
+    c.tie_embeddings = false;
+    c.lora = Some(LoraConfig { rank: 2, alpha: 4.0, targets: vec!["q_proj".into(), "v_proj".into()] });
+    let m = Transformer::new(c).unwrap();
+    let names = m.parameter_names();
+    assert!(names.contains(&"layers.0.self_attn.q_proj.lora_a".to_string()));
+    assert!(names.contains(&"layers.0.self_attn.q_proj.weight".to_string()));
+    assert!(!names.contains(&"layers.0.self_attn.k_proj.lora_a".to_string()));
+    assert!(names.contains(&"lm_head.weight".to_string()));
+}

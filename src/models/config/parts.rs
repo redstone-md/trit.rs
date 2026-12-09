@@ -1,0 +1,204 @@
+//! Sections of a [`super::TransformerConfig`]: attention variants, mixture
+//! of experts and activations.
+
+use serde::{Deserialize, Serialize};
+
+use super::{default_one, default_true, is_one, is_zero};
+
+/// Mixture-of-experts feed-forward layers (Qwen3-MoE, Maple): a router picks
+/// `experts_per_token` of `num_experts` SwiGLU experts per token.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct MoeConfig {
+    pub num_experts: usize,
+    pub experts_per_token: usize,
+    /// Hidden size of every expert.
+    pub expert_intermediate_size: usize,
+    /// Rescale the selected routing weights to sum to one.
+    #[serde(default = "default_true")]
+    pub normalize_weights: bool,
+    /// Routing function (softmax or sigmoid with bias correction).
+    #[serde(default)]
+    pub routing: Routing,
+    /// The first layers use the dense MLP instead of experts
+    /// (`first_k_dense_replace` of DeepSeek/GLM checkpoints).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub dense_layers: usize,
+    /// Hidden size of the always-on shared expert added to the routed output
+    /// (0: none; DeepSeek/GLM share one or more expert-sized MLPs).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub shared_intermediate_size: usize,
+    /// Multiply the (normalised) routing weights by this (DeepSeek/GLM 2.5).
+    #[serde(default = "default_one", skip_serializing_if = "is_one")]
+    pub routed_scaling_factor: f32,
+    /// Expert groups of group-limited routing (DeepSeek-V3/GLM-5 `n_group`;
+    /// 0 or 1: no group restriction). Experts are selected only inside the
+    /// `topk_group` best groups, scored by the sum of their top-2 experts.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub n_group: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub topk_group: usize,
+}
+
+impl MoeConfig {
+    /// Defaults of the routing fields (dimensions are zero).
+    pub const DEFAULTS: Self = Self {
+        num_experts: 0,
+        experts_per_token: 0,
+        expert_intermediate_size: 0,
+        normalize_weights: true,
+        n_group: 0,
+        topk_group: 0,
+        routing: Routing::Softmax,
+        dense_layers: 0,
+        shared_intermediate_size: 0,
+        routed_scaling_factor: 1.0,
+    };
+}
+
+/// Attention span of one layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LayerAttention {
+    /// Every previous position.
+    #[default]
+    Full,
+    /// Only the last `sliding_window` positions.
+    Sliding,
+    /// Gated DeltaNet linear attention (Qwen3.5 / Qwen3-Next hybrids): a
+    /// fixed-size recurrent state instead of a KV cache.
+    Linear,
+}
+
+/// Gated DeltaNet layers of hybrid models.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinearAttentionConfig {
+    pub key_heads: usize,
+    pub value_heads: usize,
+    pub key_dim: usize,
+    pub value_dim: usize,
+    /// Width of the causal depthwise convolution over `q`, `k` and `v`.
+    pub conv_kernel: usize,
+}
+
+impl LinearAttentionConfig {
+    pub fn key_size(&self) -> usize {
+        self.key_heads * self.key_dim
+    }
+
+    pub fn value_size(&self) -> usize {
+        self.value_heads * self.value_dim
+    }
+
+    /// Channels of the convolution: queries, keys and values.
+    pub fn conv_dim(&self) -> usize {
+        2 * self.key_size() + self.value_size()
+    }
+
+    /// `f32` values of one sequence's state: convolution history and the
+    /// `key_dim × value_dim` matrix of every value head.
+    pub fn state_len(&self) -> usize {
+        self.conv_dim() * (self.conv_kernel - 1) + self.value_heads * self.key_dim * self.value_dim
+    }
+}
+
+/// Hidden activation of the feed-forward layers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ActivationKind {
+    /// `silu(gate) · up` (Llama, Qwen, most models).
+    #[default]
+    Silu,
+    /// `gelu_tanh(gate) · up` (Gemma).
+    Gelu,
+}
+
+impl ActivationKind {
+    /// `act(gate) · up` of one hidden unit.
+    pub fn apply(&self, gate: f32, up: f32) -> f32 {
+        match self {
+            Self::Silu => gate / (1.0 + (-gate).exp()) * up,
+            Self::Gelu => {
+                let inner = gate + 0.044_715 * gate * gate * gate;
+                0.5 * gate * (1.0 + (0.797_884_560_802_865_4 * inner).tanh()) * up
+            }
+        }
+    }
+}
+
+/// Attention geometry of full-attention layers when it differs from the
+/// model's other layers (Gemma 4 hybrids, whose sliding-window layers carry
+/// the default geometry).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct AttentionOverride {
+    pub num_kv_heads: usize,
+    pub head_dim: usize,
+    /// Values reuse the keys (`v_proj` absent, Gemma 4 global layers).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub k_eq_v: bool,
+    /// RoPE base frequency of these layers, if different.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rope_theta: Option<f32>,
+    /// Fraction of every head's dimensions rotated by RoPE on these layers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotary_fraction: Option<f32>,
+    /// Gemma 4 "proportional" frequencies: the rotated slots use the spectrum
+    /// of the full head width and the rest is zero-frequency passthrough,
+    /// rather than a contiguous partial rotary block.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rope_proportional: bool,
+}
+
+/// Multi-head latent attention (DeepSeek-V2/V3, GLM-5, Kimi, GLM-4.7-Flash):
+/// keys and values share a compressed latent cache of `kv_lora_rank + qk_rope_head_dim`
+/// elements per token instead of per-head K/V.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct MlaConfig {
+    /// Query low-rank dimension (`q_lora_rank`); 0: direct query projection.
+    pub q_lora_rank: usize,
+    /// Key/value latent dimension (`kv_lora_rank`).
+    pub kv_lora_rank: usize,
+    /// Non-positional part of every query/key head (`qk_nope_head_dim`).
+    pub qk_nope_head_dim: usize,
+    /// Rotary part of every query/key head (`qk_rope_head_dim`), interleaved layout.
+    pub qk_rope_head_dim: usize,
+    /// Value head width (`v_head_dim`).
+    pub v_head_dim: usize,
+}
+
+impl MlaConfig {
+    /// Cache elements per token: latent plus the shared rope key.
+    pub fn cache_width(&self) -> usize {
+        self.kv_lora_rank + self.qk_rope_head_dim
+    }
+
+    /// Width of every query/key head.
+    pub fn qk_head_dim(&self) -> usize {
+        self.qk_nope_head_dim + self.qk_rope_head_dim
+    }
+}
+
+/// DeepSeek Sparse Attention indexer of GLM-5/DeepSeek-V3.2: a small per-layer
+/// network scoring every cached position against the current queries, so that
+/// the (much more expensive) MLA attention runs over the top-k positions only.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct IndexerConfig {
+    /// Indexer heads (`index_n_heads`, 32 at GLM-5).
+    pub heads: usize,
+    /// Width of every indexer head and of the single shared key (`index_head_dim`, 128).
+    pub head_dim: usize,
+    /// Positions selected per query (`index_topk`, 2048); longer caches are sparse.
+    pub topk: usize,
+}
+
+/// Routing function of mixture-of-experts layers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Routing {
+    /// Softmax probabilities over all experts (Qwen3-MoE).
+    #[default]
+    Softmax,
+    /// Independent sigmoid scores (DeepSeek-V3, GLM-4.5+): tokens are picked
+    /// by `sigmoid(logit) + bias` but weighted by the plain sigmoid, with the
+    /// bias balancing the load at training time (inference only reads it).
+    Sigmoid,
+}

@@ -1,0 +1,315 @@
+//! Llama-style decoder-only transformer with ternary projections.
+//!
+//! Parameter names mirror HuggingFace Llama checkpoints (without the `model.`
+//! prefix), so converted weights map one-to-one.
+
+mod attention;
+mod block;
+mod factory;
+mod mlp;
+#[cfg(test)]
+mod tests;
+
+pub use attention::Attention;
+pub(super) use block::forward_blocks;
+pub use block::Block;
+pub(super) use factory::LayerFactory;
+pub use mlp::{FeedForward, Mlp};
+
+use super::config::{LayerAttention, TransformerConfig};
+use super::kv_cache::KvCache;
+use super::mtp::MtpHead;
+use super::vision::{names::VISUAL, VisionModel};
+use crate::data::{Batch, Tokens};
+use crate::dtype::DType;
+use crate::nn::functional as F;
+use crate::nn::join_path;
+use crate::nn::names::WEIGHT;
+use crate::nn::{Embedding, Forward, Init, InitBuilder, Module, ModuleList, ParamBuilder, Positions, Projection, RMSNorm, RotaryEmbedding};
+use crate::tensor::Tensor;
+use crate::Result;
+
+pub(super) const INIT_STD: f32 = 0.02;
+
+/// Attribute names of the architecture. They are used both to build parameter
+/// paths and to report children, and match HuggingFace Llama checkpoints.
+pub mod names {
+    pub const Q_PROJ: &str = "q_proj";
+    pub const K_PROJ: &str = "k_proj";
+    pub const V_PROJ: &str = "v_proj";
+    pub const O_PROJ: &str = "o_proj";
+    pub const Q_NORM: &str = "q_norm";
+    pub const K_NORM: &str = "k_norm";
+    pub const GATE_PROJ: &str = "gate_proj";
+    pub const UP_PROJ: &str = "up_proj";
+    pub const DOWN_PROJ: &str = "down_proj";
+    pub const INPUT_LAYERNORM: &str = "input_layernorm";
+    pub const SELF_ATTN: &str = "self_attn";
+    pub const LINEAR_ATTN: &str = "linear_attn";
+    pub const POST_ATTENTION_LAYERNORM: &str = "post_attention_layernorm";
+    pub const MLP: &str = "mlp";
+    pub const DROPOUT: &str = "dropout";
+    pub const EMBED_TOKENS: &str = "embed_tokens";
+    pub const LAYERS: &str = "layers";
+    pub const NORM: &str = "norm";
+    pub const LM_HEAD: &str = "lm_head";
+    /// Multi-token prediction head and its parts.
+    pub const MTP: &str = "mtp";
+    pub const FC: &str = "fc";
+    pub const PRE_FC_NORM_EMBEDDING: &str = "pre_fc_norm_embedding";
+    pub const PRE_FC_NORM_HIDDEN: &str = "pre_fc_norm_hidden";
+}
+
+use names::*;
+
+/// Rotary embeddings of the model: one for most layers and, in hybrids whose
+/// full-attention layers rotate differently (Gemma 4), a second one for them.
+#[derive(Clone, Copy)]
+pub(crate) struct Ropes<'a> {
+    pub base: &'a RotaryEmbedding,
+    pub full: Option<&'a RotaryEmbedding>,
+}
+
+impl<'a> Ropes<'a> {
+    /// The embedding of one layer.
+    pub fn for_layer(&self, span: LayerAttention) -> &'a RotaryEmbedding {
+        match (self.full, span) {
+            (Some(full), LayerAttention::Full) => full,
+            _ => self.base,
+        }
+    }
+}
+
+/// Complete language model.
+pub struct Transformer {
+    config: TransformerConfig,
+    embed_tokens: Embedding,
+    layers: ModuleList<Block>,
+    norm: RMSNorm,
+    lm_head: Option<Box<dyn Projection>>,
+    rope: RotaryEmbedding,
+    /// RoPE of full-attention layers in hybrids (Gemma 4), if different.
+    rope_full: Option<RotaryEmbedding>,
+    /// Vision tower of a vision-language model (`visual.*`).
+    visual: Option<VisionModel>,
+    /// Multi-token prediction head (`mtp.*`).
+    mtp: Option<MtpHead>,
+}
+
+impl Transformer {
+    /// Freshly initialised model.
+    pub fn new(config: TransformerConfig) -> Result<Self> {
+        Self::build(config, &mut InitBuilder)
+    }
+
+    /// Construct the architecture, taking every parameter from `builder`.
+    pub fn build(config: TransformerConfig, builder: &mut dyn ParamBuilder) -> Result<Self> {
+        config.validate()?;
+        let (v, h) = (config.vocab_size, config.hidden_size);
+        let mut f = LayerFactory { cfg: &config, builder };
+        let embed = f.builder.matrix(&join_path(EMBED_TOKENS, WEIGHT), [v, h], Init::Normal { mean: 0.0, std: INIT_STD })?;
+        let layers =
+            (0..config.num_layers).map(|i| Block::build(&mut f, &join_path(LAYERS, &i.to_string()), i)).collect::<Result<Vec<_>>>()?;
+        let norm = f.norm(NORM)?;
+        let embed_rotation = f.rotation(EMBED_TOKENS, h)?;
+        let lm_head = if config.tie_embeddings { None } else { Some(f.projection(LM_HEAD, h, v, config.lm_head, INIT_STD)?) };
+        let rope = RotaryEmbedding::with_scaling(config.rotary_dim(), config.max_seq_len, config.rope_theta, config.rope_scaling.as_ref())
+            .with_mrope(config.mrope.as_ref());
+        let rope_full = if config.heterogeneous_attention() {
+            let full_layer = (0..config.num_layers).find(|&i| config.layer_attention(i) == LayerAttention::Full).expect("checked");
+            let o = config.full_attention.as_ref().expect("heterogeneous");
+            let theta = config.layer_rope_theta(full_layer);
+            let dim = config.layer_rotary_dim(full_layer);
+            let differs = o.rope_proportional || dim != config.rotary_dim() || theta != config.rope_theta;
+            differs.then(|| {
+                let rope = if o.rope_proportional {
+                    // Proportional frequencies span the whole head width; the
+                    // fraction only decides how many leading slots rotate.
+                    RotaryEmbedding::proportional(o.head_dim, config.max_seq_len, theta, o.rotary_fraction.unwrap_or(1.0))
+                } else {
+                    RotaryEmbedding::with_scaling(dim, config.max_seq_len, theta, config.rope_scaling.as_ref())
+                };
+                rope.with_mrope(config.mrope.as_ref())
+            })
+        } else {
+            None
+        };
+        let visual = config.vision.clone().map(|v| VisionModel::build(v, &mut *f.builder, VISUAL)).transpose()?;
+        let mtp = (config.mtp_layers > 0).then(|| MtpHead::build(&config, &mut *f.builder, MTP)).transpose()?;
+        Ok(Self {
+            embed_tokens: Embedding::from_matrix(embed).with_act_quant(config.act_quant()).with_rotation(embed_rotation),
+            layers: ModuleList(layers),
+            norm,
+            lm_head,
+            rope,
+            rope_full,
+            visual,
+            mtp,
+            config,
+        })
+    }
+
+    /// Attach a multi-token prediction head of `layers` decoder layers taken
+    /// from `builder` (e.g. one distributed separately from the model).
+    pub fn with_mtp(mut self, layers: usize, builder: &mut dyn ParamBuilder) -> Result<Self> {
+        self.config.mtp_layers = layers;
+        self.config.validate()?;
+        self.mtp = Some(MtpHead::build(&self.config, builder, MTP)?);
+        Ok(self)
+    }
+
+    pub fn config(&self) -> &TransformerConfig {
+        &self.config
+    }
+
+    /// The vision tower, if the model has one.
+    pub fn vision(&self) -> Option<&VisionModel> {
+        self.visual.as_ref()
+    }
+
+    /// Final hidden states `[B, T, H]` (after the last norm).
+    pub fn forward_hidden(&self, tokens: &Tokens, cache: Option<&mut KvCache>) -> Tensor {
+        let start = cache.as_ref().map_or(0, |c| c.next_position());
+        assert!(
+            start + tokens.seq <= self.config.max_seq_len,
+            "sequence of {} tokens exceeds max_seq_len {}",
+            start + tokens.seq,
+            self.config.max_seq_len
+        );
+        self.forward_embedded(self.embed(tokens), &Positions::From(start), cache)
+    }
+
+    /// Input embeddings `[B, T, H]` of `tokens`.
+    pub fn embed(&self, tokens: &Tokens) -> Tensor {
+        let x = self.embed_tokens.forward_ids(&tokens.ids, &tokens.dims());
+        match self.config.embedding_scale {
+            Some(scale) => x.mul_scalar(scale),
+            None => x,
+        }
+    }
+
+    /// Final hidden states for input embeddings `x: [B, T, H]` (e.g. token
+    /// embeddings with image features in place of image tokens) at rotary
+    /// `positions`.
+    pub fn forward_embedded(&self, x: Tensor, positions: &Positions<'_>, cache: Option<&mut KvCache>) -> Tensor {
+        self.norm.forward(&forward_blocks(&self.layers, x, self.ropes(), positions, cache))
+    }
+
+    /// The rotary embeddings, for submodules running blocks of their own (MTP).
+    pub(crate) fn ropes(&self) -> Ropes<'_> {
+        Ropes { base: &self.rope, full: self.rope_full.as_ref() }
+    }
+
+    /// Project hidden states to vocabulary logits.
+    pub fn logits(&self, hidden: &Tensor) -> Tensor {
+        let logits = match &self.lm_head {
+            Some(head) => head.forward(hidden),
+            None => self.embed_tokens.attend(hidden),
+        };
+        match self.config.final_logit_softcap {
+            Some(cap) => {
+                let z = logits.mul_scalar(1.0 / cap).tanh();
+                z.mul_scalar(cap)
+            }
+            None => logits,
+        }
+    }
+
+    /// Logits `[B, T, V]`.
+    pub fn forward(&self, tokens: &Tokens, cache: Option<&mut KvCache>) -> Tensor {
+        self.logits(&self.forward_hidden(tokens, cache))
+    }
+
+    /// Logits `[B, n, V]` of the last `n` positions of final hidden states
+    /// `[B, T, H]` only (the vocabulary head, the largest single matrix,
+    /// runs for no other position).
+    pub fn last_logits(&self, hidden: &Tensor, n: usize) -> Tensor {
+        let t = hidden.size(1);
+        assert!(n <= t, "logits of {n} positions requested from {t}");
+        self.logits(&hidden.narrow(1, t - n, n))
+    }
+
+    /// The multi-token prediction head, if the model has one.
+    pub fn mtp(&self) -> Option<&MtpHead> {
+        self.mtp.as_ref()
+    }
+
+    /// Output hidden states `[1, T, H]` of the multi-token prediction head
+    /// for final hidden states `hidden` (`[1, T, H]`, of consecutive
+    /// positions from `start`) paired with the `tokens` that follow them:
+    /// the [`Transformer::logits`] of a row predict the token after its
+    /// pair's. `cache` comes from [`Transformer::new_mtp_cache`].
+    ///
+    /// # Panics
+    /// Without a head.
+    pub fn forward_mtp(&self, tokens: &[u32], hidden: &Tensor, start: usize, cache: &mut KvCache) -> Tensor {
+        let head = self.mtp.as_ref().expect("a multi-token prediction head");
+        head.forward(&self.embed(&Tokens::single(tokens)), hidden, self.ropes(), &Positions::From(start), Some(cache))
+    }
+
+    /// Empty cache of the multi-token prediction head's layers for up to
+    /// `capacity` pairs, stored as `dtype`.
+    pub fn new_mtp_cache(&self, capacity: usize, dtype: DType) -> Result<KvCache> {
+        KvCache::new(&self.config.mtp_config(), 1, capacity, dtype)
+    }
+
+    /// Mean next-token cross-entropy of a batch.
+    pub fn loss(&self, batch: &Batch) -> Tensor {
+        let logits = self.forward(&batch.inputs, None);
+        let v = self.config.vocab_size;
+        F::cross_entropy(&logits.reshape([batch.num_tokens(), v]), &batch.targets.ids, None)
+    }
+
+    /// Empty KV cache for `batch` sequences of up to `capacity` tokens, stored as `dtype`.
+    pub fn new_cache(&self, batch: usize, capacity: usize, dtype: DType) -> Result<KvCache> {
+        KvCache::new(&self.config, batch, capacity.min(self.config.max_seq_len), dtype)
+    }
+
+    /// A hash of the configuration and of samples of every weight (its
+    /// size and a few bytes at its start, middle and end): two models with
+    /// the same fingerprint compute the same cache. Cheap even for a model
+    /// mapped from disk, it tells apart different checkpoints and
+    /// quantizations of one architecture (caches saved to disk are only
+    /// loaded into the model that wrote them).
+    pub fn fingerprint(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        /// Elements hashed at each end and in the middle of a weight.
+        const SAMPLE: usize = 64;
+        let windows = |len: usize| [0, len / 2, len.saturating_sub(SAMPLE)].map(|at| at..(at + SAMPLE).min(len));
+        let mut h = crate::storage::Fnv64::default();
+        serde_json::to_string(&self.config).expect("configs serialize").hash(&mut h);
+        for (name, buffer) in self.named_buffers() {
+            for data in buffer.data() {
+                (&name, data.len()).hash(&mut h);
+                for w in windows(data.len()) {
+                    data[w].hash(&mut h);
+                }
+            }
+        }
+        for (name, tensor) in self.named_parameters() {
+            let data = tensor.data();
+            (&name, data.len()).hash(&mut h);
+            for w in windows(data.len()) {
+                data[w].iter().for_each(|v| v.to_bits().hash(&mut h));
+            }
+        }
+        h.finish()
+    }
+}
+
+impl Module for Transformer {
+    fn children(&self) -> Vec<(String, &dyn Module)> {
+        let mut c: Vec<(String, &dyn Module)> =
+            vec![(EMBED_TOKENS.into(), &self.embed_tokens), (LAYERS.into(), &self.layers), (NORM.into(), &self.norm)];
+        if let Some(head) = &self.lm_head {
+            c.push((LM_HEAD.into(), head.as_ref() as &dyn Module));
+        }
+        if let Some(visual) = &self.visual {
+            c.push((VISUAL.into(), visual));
+        }
+        if let Some(mtp) = &self.mtp {
+            c.push((MTP.into(), mtp));
+        }
+        c
+    }
+}

@@ -1,0 +1,165 @@
+//! Pre-norm decoder block and the loop running a stack of them.
+
+use super::attention::Attention;
+use super::factory::LayerFactory;
+use super::mlp::{FeedForward, Mlp};
+use super::names::*;
+use super::Ropes;
+use crate::models::config::LayerAttention;
+use crate::models::deltanet::GatedDeltaNet;
+use crate::models::kv_cache::{KvCache, LayerState};
+use crate::models::mla::Mla;
+use crate::models::moe::MoeMlp;
+use crate::nn::join_path;
+use crate::nn::{Dropout, Forward, Init, Module, ModuleList, Positions, RMSNorm};
+use crate::tensor::Tensor;
+use crate::Result;
+
+/// Token mixer of a block: softmax attention, Gated DeltaNet or MLA.
+pub enum Mixer {
+    Attention(Attention),
+    Linear(GatedDeltaNet),
+    Mla(Mla),
+}
+
+/// Pre-norm transformer block.
+pub struct Block {
+    input_layernorm: RMSNorm,
+    mixer: Mixer,
+    post_attention_layernorm: RMSNorm,
+    mlp: FeedForward,
+    dropout: Dropout,
+    /// Attention span of this layer (selects the rotary embedding in hybrids).
+    span: LayerAttention,
+    /// Gemma-style sandwich norms after attention/MLP, before the residual.
+    post_mixer_norm: Option<RMSNorm>,
+    post_mlp_norm: Option<RMSNorm>,
+    /// Trained scalar the whole residual stream is multiplied by at the end of
+    /// the layer (Gemma 4 `layer_scalar`); absent in other architectures.
+    layer_scalar: Option<Tensor>,
+}
+
+/// Gemma sandwich-norm names (HuggingFace `post_attention_layernorm` /
+/// `post_feedforward_layernorm`); trit's `post_attention_layernorm` field is
+/// the pre-MLP norm, which HuggingFace calls `pre_feedforward_layernorm`.
+pub const POST_MIXER_NORM: &str = "post_attention_layernorm";
+/// Trained per-layer residual scalar of Gemma 4 (a unitless `[1]` tensor).
+pub const LAYER_SCALAR: &str = "layer_scalar";
+pub const PRE_FFN_NORM: &str = "pre_feedforward_layernorm";
+pub const POST_FFN_NORM: &str = "post_feedforward_layernorm";
+
+impl Block {
+    pub(in crate::models) fn build(f: &mut LayerFactory<'_>, path: &str, layer: usize) -> Result<Self> {
+        let mlp_path = join_path(path, MLP);
+        let sandwich = f.cfg.sandwich_norms;
+        // Gemma checkpoints name the pre-MLP norm `pre_feedforward_layernorm`;
+        // other architectures call it `post_attention_layernorm` (trit's name).
+        let pre_ffn = if sandwich { PRE_FFN_NORM } else { POST_ATTENTION_LAYERNORM };
+        Ok(Self {
+            input_layernorm: f.norm(&join_path(path, INPUT_LAYERNORM))?,
+            mixer: match (f.cfg.layer_attention(layer), f.cfg.linear_attention, f.cfg.mla) {
+                (LayerAttention::Linear, Some(cfg), _) => Mixer::Linear(GatedDeltaNet::build(f, &join_path(path, LINEAR_ATTN), cfg)?),
+                (_, _, Some(mla)) => Mixer::Mla(Mla::build(f, &join_path(path, SELF_ATTN), &mla, layer)?),
+                _ => Mixer::Attention(Attention::build(f, &join_path(path, SELF_ATTN), layer)?),
+            },
+            post_attention_layernorm: f.norm(&join_path(path, pre_ffn))?,
+            mlp: match f.cfg.moe {
+                Some(moe) if layer >= moe.dense_layers => FeedForward::Experts(MoeMlp::build(f, &mlp_path, &moe)?),
+                _ => FeedForward::Dense(Mlp::build(f, &mlp_path, f.cfg.intermediate_size)?),
+            },
+            dropout: Dropout::new(f.cfg.dropout),
+            span: f.cfg.layer_attention(layer),
+            post_mixer_norm: sandwich.then(|| f.norm(&join_path(path, POST_MIXER_NORM))).transpose()?,
+            post_mlp_norm: sandwich.then(|| f.norm(&join_path(path, POST_FFN_NORM))).transpose()?,
+            layer_scalar: f.cfg.layer_scalar.then(|| f.builder.tensor(&join_path(path, LAYER_SCALAR), &[1], Init::Ones)).transpose()?,
+        })
+    }
+
+    pub(crate) fn forward(
+        &self,
+        x: &Tensor,
+        ropes: Ropes<'_>,
+        positions: &Positions<'_>,
+        cache: Option<&mut LayerState>,
+        link: &mut Option<Vec<Vec<u32>>>,
+    ) -> Tensor {
+        let normed = self.input_layernorm.forward(x);
+        let rope = ropes.for_layer(self.span);
+        let attn = match (&self.mixer, cache) {
+            (Mixer::Attention(a), Some(LayerState::Attention(c))) => a.forward(&normed, rope, positions, Some(c)),
+            (Mixer::Attention(a), None) => a.forward(&normed, rope, positions, None),
+            (Mixer::Linear(l), Some(LayerState::Linear(s))) => l.forward(&normed, Some(s)),
+            (Mixer::Linear(l), None) => l.forward(&normed, None),
+            (Mixer::Mla(m), Some(LayerState::Attention(c))) => m.forward(&normed, positions, Some(c), link),
+            (Mixer::Mla(m), None) => m.forward(&normed, positions, None, link),
+            _ => panic!("cache layout does not match the model"),
+        };
+        let attn = match &self.post_mixer_norm {
+            Some(norm) => norm.forward(&attn),
+            None => attn,
+        };
+        let x = x.add(&self.dropout.forward(&attn));
+        let mlp = self.mlp.forward(&self.post_attention_layernorm.forward(&x));
+        let mlp = match &self.post_mlp_norm {
+            Some(norm) => norm.forward(&mlp),
+            None => mlp,
+        };
+        let out = x.add(&self.dropout.forward(&mlp));
+        match &self.layer_scalar {
+            Some(scalar) => out.mul(scalar),
+            None => out,
+        }
+    }
+}
+
+impl Module for Block {
+    fn children(&self) -> Vec<(String, &dyn Module)> {
+        let sandwich = self.post_mixer_norm.is_some();
+        let mut children = vec![
+            (INPUT_LAYERNORM.into(), &self.input_layernorm as &dyn Module),
+            match &self.mixer {
+                Mixer::Attention(a) => (SELF_ATTN.into(), a as &dyn Module),
+                Mixer::Linear(l) => (LINEAR_ATTN.into(), l as &dyn Module),
+                Mixer::Mla(m) => (SELF_ATTN.into(), m as &dyn Module),
+            },
+            ((if sandwich { PRE_FFN_NORM } else { POST_ATTENTION_LAYERNORM }).into(), &self.post_attention_layernorm as &dyn Module),
+            (MLP.into(), &self.mlp),
+            (DROPOUT.into(), &self.dropout),
+        ];
+        if let Some(norm) = &self.post_mixer_norm {
+            children.push((POST_MIXER_NORM.into(), norm as &dyn Module));
+        }
+        if let Some(norm) = &self.post_mlp_norm {
+            children.push((POST_FFN_NORM.into(), norm as &dyn Module));
+        }
+        children
+    }
+
+    fn own_params(&self) -> Vec<crate::nn::Param> {
+        match &self.layer_scalar {
+            Some(scalar) => vec![crate::nn::Param::dense(LAYER_SCALAR, scalar)],
+            None => Vec::new(),
+        }
+    }
+}
+
+/// Run `x` through `layers` (and their caches), recording the new positions in `cache`.
+pub(in crate::models) fn forward_blocks(
+    layers: &ModuleList<Block>,
+    mut x: Tensor,
+    ropes: Ropes<'_>,
+    positions: &Positions<'_>,
+    mut cache: Option<&mut KvCache>,
+) -> Tensor {
+    let seq = x.size(1);
+    // DSA indices computed by the most recent full-indexer layer, reused by
+    // the shared-indexer layers after it (GLM-5.2/5.3).
+    let mut link = None;
+    for (i, layer) in layers.iter().enumerate() {
+        x = layer.forward(&x, ropes, positions, cache.as_deref_mut().map(|c| c.layer_mut(i)), &mut link);
+    }
+    if let Some(c) = cache {
+        c.advance(seq);
+    }
+    x
+}

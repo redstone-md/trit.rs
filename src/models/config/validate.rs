@@ -1,0 +1,101 @@
+//! Consistency checks of a [`TransformerConfig`].
+
+use super::{LayerAttention, TransformerConfig};
+use crate::{bail, Result};
+
+impl TransformerConfig {
+    pub fn validate(&self) -> Result<()> {
+        if self.indexer.is_some() {
+            match &self.mla {
+                Some(m) if m.q_lora_rank > 0 => {}
+                Some(_) => bail!(Config, "the DSA indexer scores queries from the low-rank latent: q_lora_rank must be positive"),
+                None => bail!(Config, "the DSA indexer requires MLA attention"),
+            }
+        }
+        if self.vocab_size == 0 || self.hidden_size == 0 || self.num_layers == 0 {
+            bail!(Config, "vocab_size, hidden_size and num_layers must be positive");
+        }
+        if self.num_heads == 0 || self.num_kv_heads == 0 || !self.num_heads.is_multiple_of(self.num_kv_heads) {
+            bail!(Config, "num_heads ({}) must be a positive multiple of num_kv_heads ({})", self.num_heads, self.num_kv_heads);
+        }
+        if self.head_dim == 0 || !self.head_dim.is_multiple_of(2) {
+            bail!(Config, "head_dim ({}) must be positive and even for RoPE", self.head_dim);
+        }
+        if !(self.rotary_fraction > 0.0 && self.rotary_fraction <= 1.0) || self.rotary_dim() == 0 {
+            bail!(Config, "rotary_fraction {} must leave a positive even rotary dimension", self.rotary_fraction);
+        }
+        if !self.layer_types.is_empty() && self.layer_types.len() != self.num_layers {
+            bail!(Config, "{} layer types for {} layers", self.layer_types.len(), self.num_layers);
+        }
+        if self.layer_types.contains(&LayerAttention::Sliding) && self.sliding_window.is_none() {
+            bail!(Config, "sliding-window layers need sliding_window");
+        }
+        if self.layer_types.contains(&LayerAttention::Linear) {
+            match &self.linear_attention {
+                Some(l)
+                    if l.key_heads > 0
+                        && l.value_heads.is_multiple_of(l.key_heads)
+                        && l.key_dim > 0
+                        && l.value_dim > 0
+                        && l.conv_kernel > 0 => {}
+                _ => bail!(Config, "linear-attention layers need a valid linear_attention section"),
+            }
+        }
+        if let Some(m) = &self.moe {
+            if m.num_experts == 0 || m.experts_per_token == 0 || m.experts_per_token > m.num_experts || m.expert_intermediate_size == 0 {
+                bail!(
+                    Config,
+                    "invalid mixture of experts: {} of {} experts, size {}",
+                    m.experts_per_token,
+                    m.num_experts,
+                    m.expert_intermediate_size
+                );
+            }
+            if m.dense_layers >= self.num_layers {
+                bail!(Config, "moe.dense_layers ({}) must be below num_layers ({})", m.dense_layers, self.num_layers);
+            }
+        }
+        if let Some(o) = &self.full_attention {
+            if o.num_kv_heads == 0 || !self.num_heads.is_multiple_of(o.num_kv_heads) {
+                bail!(Config, "full_attention: num_heads ({}) must be a multiple of num_kv_heads ({})", self.num_heads, o.num_kv_heads);
+            }
+            if o.head_dim == 0 || !o.head_dim.is_multiple_of(2) {
+                bail!(Config, "full_attention head_dim ({}) must be positive and even", o.head_dim);
+            }
+            if !self.layer_types.contains(&LayerAttention::Full) && !self.layer_types.is_empty() {
+                bail!(Config, "full_attention override without full-attention layers");
+            }
+            if let Some(f) = o.rotary_fraction {
+                if !(f > 0.0 && f <= 1.0) || ((o.head_dim as f32 * f) as usize) & !1 == 0 {
+                    bail!(Config, "full_attention rotary_fraction {f} leaves no rotary dimensions");
+                }
+            }
+        }
+        if self.attention_scale.is_some_and(|x| !(x > 0.0 && x.is_finite())) {
+            bail!(Config, "attention_scale must be positive");
+        }
+        if self.final_logit_softcap.is_some_and(|x| !(x > 0.0 && x.is_finite())) {
+            bail!(Config, "final_logit_softcap must be positive");
+        }
+        if !(0.0..1.0).contains(&self.dropout) {
+            bail!(Config, "dropout {} must be in [0, 1)", self.dropout);
+        }
+        if let Some(l) = &self.lora {
+            if l.rank == 0 {
+                bail!(Config, "LoRA rank must be positive");
+            }
+        }
+        if let Some(v) = &self.vision {
+            v.validate()?;
+            if v.out_hidden_size != self.hidden_size {
+                bail!(Config, "vision tower output {} does not match the hidden size {}", v.out_hidden_size, self.hidden_size);
+            }
+        }
+        if let Some(m) = &self.mrope {
+            if m.section.iter().sum::<usize>() > self.rotary_dim() / 2 {
+                bail!(Config, "M-RoPE sections {:?} exceed the {} rotary frequencies", m.section, self.rotary_dim() / 2);
+            }
+        }
+        Ok(())
+    }
+}

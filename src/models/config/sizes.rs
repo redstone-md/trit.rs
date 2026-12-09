@@ -1,0 +1,180 @@
+//! Per-layer geometry, parameter counts and memory estimates of a [`TransformerConfig`].
+
+use super::{LayerAttention, TransformerConfig};
+use crate::dtype::DType;
+use crate::models::vision::VisionConfig;
+use crate::nn::ProjectionKind;
+use crate::quant::TernaryLayout;
+
+impl TransformerConfig {
+    /// `[out, in]` shapes of the ternary projections of one block: q, k, v, o,
+    /// then gate, up, down of the MLP or of every expert.
+    pub fn projection_shapes(&self) -> Vec<(usize, usize)> {
+        self.layer_projection_shapes(0)
+    }
+
+    /// [`Self::projection_shapes`] of layer `i` (heterogeneous hybrids differ).
+    pub fn layer_projection_shapes(&self, i: usize) -> Vec<(usize, usize)> {
+        let h = self.hidden_size;
+        let (q, kv) = (self.layer_q_dim(i), self.layer_kv_dim(i));
+        let (f, mlps) = self.moe.map_or((self.intermediate_size, 1), |m| (m.expert_intermediate_size, m.num_experts));
+        let q_out = if self.attn_output_gate { 2 * q } else { q };
+        let k_eq_v = matches!((&self.full_attention, self.layer_attention(i)), (Some(o), LayerAttention::Full) if o.k_eq_v);
+        let mut shapes = vec![(q_out, h), (kv, h)];
+        if !k_eq_v {
+            shapes.push((kv, h));
+        }
+        shapes.push((h, q));
+        for _ in 0..mlps {
+            shapes.extend([(f, h), (f, h), (h, f)]);
+        }
+        if self.moe.is_some_and(|m| m.shared_intermediate_size > 0) {
+            let sf = self.moe.expect("checked").shared_intermediate_size;
+            shapes.extend([(sf, h), (sf, h), (h, sf)]);
+        }
+        shapes
+    }
+
+    /// Attention span of layer `i`.
+    pub fn layer_attention(&self, i: usize) -> LayerAttention {
+        self.layer_types.get(i).copied().unwrap_or_default()
+    }
+
+    /// Head width of layer `i` (overridden on full-attention layers of hybrids).
+    pub fn layer_head_dim(&self, i: usize) -> usize {
+        match (&self.full_attention, self.layer_attention(i)) {
+            (Some(o), LayerAttention::Full) => o.head_dim,
+            _ => self.head_dim,
+        }
+    }
+
+    /// KV head count of layer `i`.
+    pub fn layer_kv_heads(&self, i: usize) -> usize {
+        match (&self.full_attention, self.layer_attention(i)) {
+            (Some(o), LayerAttention::Full) => o.num_kv_heads,
+            _ => self.num_kv_heads,
+        }
+    }
+
+    /// `kv_heads × head_dim` of layer `i` (the width of its K and V projections each).
+    pub fn layer_kv_dim(&self, i: usize) -> usize {
+        match self.mla {
+            // MLA cache rows are the compressed latent plus the shared rotary key.
+            Some(mla) if self.layer_attention(i) != LayerAttention::Linear => mla.cache_width(),
+            _ => self.layer_kv_heads(i) * self.layer_head_dim(i),
+        }
+    }
+
+    /// Query width of layer `i`.
+    pub fn layer_q_dim(&self, i: usize) -> usize {
+        self.num_heads * self.layer_head_dim(i)
+    }
+
+    /// Rotary dimensions of layer `i`'s heads.
+    pub fn layer_rotary_dim(&self, i: usize) -> usize {
+        let (dim, fraction) = match (&self.full_attention, self.layer_attention(i)) {
+            (Some(o), LayerAttention::Full) => (o.head_dim, o.rotary_fraction.unwrap_or(self.rotary_fraction)),
+            _ => (self.head_dim, self.rotary_fraction),
+        };
+        ((dim as f32 * fraction) as usize) & !1
+    }
+
+    /// RoPE base frequency of layer `i`.
+    pub fn layer_rope_theta(&self, i: usize) -> f32 {
+        match (&self.full_attention, self.layer_attention(i)) {
+            (Some(o), LayerAttention::Full) => o.rope_theta.unwrap_or(self.rope_theta),
+            _ => self.rope_theta,
+        }
+    }
+
+    /// Whether attention layers come in more than one shape.
+    pub fn heterogeneous_attention(&self) -> bool {
+        self.full_attention.is_some()
+            && self.layer_types.iter().any(|t| *t == LayerAttention::Full)
+            && self.layer_types.iter().any(|t| *t != LayerAttention::Full)
+    }
+
+    /// Dimensions of every head rotated by RoPE.
+    pub fn rotary_dim(&self) -> usize {
+        ((self.head_dim as f32 * self.rotary_fraction) as usize) & !1
+    }
+
+    /// Projection parameters of one block.
+    pub fn block_projection_params(&self) -> usize {
+        self.layer_projection_shapes(0).iter().map(|(r, c)| r * c).sum()
+    }
+
+    /// Parameters of one transformer block (projections, router, norms).
+    pub fn block_params(&self) -> usize {
+        self.layer_block_params(0)
+    }
+
+    /// [`Self::block_params`] of layer `i`.
+    pub fn layer_block_params(&self, i: usize) -> usize {
+        let router = self.moe.map_or(0, |m| if i < m.dense_layers { 0 } else { m.num_experts * self.hidden_size });
+        let qk_norm = if self.qk_norm { 2 * self.layer_head_dim(i) } else { 0 };
+        let norms = if self.sandwich_norms { 4 } else { 2 } * self.hidden_size;
+        self.layer_projection_shapes(i).iter().map(|(r, c)| r * c).sum::<usize>() + router + qk_norm + norms
+    }
+
+    /// Parameters stored as ternary weights.
+    pub fn ternary_params(&self) -> usize {
+        if self.projection == ProjectionKind::Ternary {
+            (0..self.num_layers).map(|i| self.layer_projection_shapes(i).iter().map(|(r, c)| r * c).sum::<usize>()).sum()
+        } else {
+            0
+        }
+    }
+
+    /// Total parameter count (excluding LoRA adapters), vision tower and
+    /// multi-token prediction head included.
+    pub fn num_params(&self) -> usize {
+        let emb = self.vocab_size * self.hidden_size;
+        let head = if self.tie_embeddings { 0 } else { emb };
+        let vision = self.vision.as_ref().map_or(0, VisionConfig::num_params);
+        let blocks: usize = (0..self.num_layers).map(|i| self.layer_block_params(i)).sum();
+        emb + head + blocks + self.hidden_size + vision + self.mtp_params()
+    }
+
+    /// Parameters of the multi-token prediction head: input projection,
+    /// three norms and its layers.
+    fn mtp_params(&self) -> usize {
+        let h = self.hidden_size;
+        if self.mtp_layers == 0 {
+            0
+        } else {
+            2 * h * h + 3 * h + self.mtp_layers * self.block_params()
+        }
+    }
+
+    /// Bytes of a KV cache for `batch × seq` tokens stored as `dtype`,
+    /// including the recurrent states of linear-attention layers, as many
+    /// checkpoint copies of them as `checkpoints` (see
+    /// [`crate::models::KvCache::set_max_checkpoints`]) and the spare slots
+    /// used by speculative decoding.
+    ///
+    /// # Panics
+    /// If `dtype` is not a float type (see [`crate::models::KvCache::check_dtype`]).
+    pub fn kv_cache_bytes(&self, batch: usize, seq: usize, dtype: DType, checkpoints: usize) -> u64 {
+        let element = dtype.float_size().expect("KV cache dtype is a float type");
+        let linear = (0..self.num_layers).filter(|&i| self.layer_attention(i) == LayerAttention::Linear).count();
+        let state = self.linear_attention.map_or(0, |l| l.state_len()) * crate::dtype::F32_BYTES;
+        let copies = 2 + checkpoints;
+        let attn_kv: usize =
+            (0..self.num_layers).filter(|&i| self.layer_attention(i) != LayerAttention::Linear).map(|i| self.layer_kv_dim(i)).sum();
+        (2 * attn_kv * batch * seq * element + copies * linear * batch * state) as u64
+    }
+
+    /// Bytes of packed inference weights: ternary projections in the compute
+    /// layout, everything else at `dense_bytes` per element.
+    pub fn packed_bytes(&self, dense_bytes: usize) -> u64 {
+        let ternary = if self.projection == ProjectionKind::Ternary {
+            (0..self.num_layers)
+                .map(|i| self.layer_projection_shapes(i).iter().map(|&(r, c)| TernaryLayout::COMPUTE.packed_len(r, c)).sum::<usize>())
+                .sum()
+        } else {
+            0
+        };
+        (ternary + (self.num_params() - self.ternary_params()) * dense_bytes) as u64
+    }
+}
