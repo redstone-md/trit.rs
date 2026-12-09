@@ -63,10 +63,11 @@ pub fn rms_norm(x: &Tensor, weight: &Tensor, eps: f32) -> Tensor {
     let mut inv_rms = vec![0.0; rows];
     {
         let (xd, wd) = (x.data(), weight.data());
-        out.par_chunks_mut(h).zip(inv_rms.par_iter_mut()).zip(xd.par_chunks(h)).for_each(|((o, inv), xr)| {
-            *inv = 1.0 / (xr.iter().map(|v| v * v).sum::<f32>() / h as f32 + eps).sqrt();
+        crate::kernels::pool::for_each_chunk_pair(&mut out, h, &mut inv_rms, 1, |r, o, inv| {
+            let xr = &xd[r * h..(r + 1) * h];
+            inv[0] = 1.0 / (xr.iter().map(|v| v * v).sum::<f32>() / h as f32 + eps).sqrt();
             for i in 0..h {
-                o[i] = xr[i] * *inv * wd[i];
+                o[i] = xr[i] * inv[0] * wd[i];
             }
         });
     }

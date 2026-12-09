@@ -43,7 +43,7 @@ impl RopeTables {
     pub fn rotate(&self, data: &mut [f32], seq: usize, heads: usize, d: usize, start: usize, inverse: bool) {
         assert!(2 * self.half <= d, "rotary table of {} dims for heads of {d}", 2 * self.half);
         assert!(start + seq <= self.max_positions, "position {} exceeds rotary table of {}", start + seq, self.max_positions);
-        data.par_chunks_mut(heads * d).enumerate().for_each(|(r, row)| {
+        crate::kernels::pool::for_each_chunk(data, heads * d, |r, row| {
             let pos = start + r % seq;
             let (c, s) = (&self.cos[pos * self.half..(pos + 1) * self.half], &self.sin[pos * self.half..(pos + 1) * self.half]);
             for head in row.chunks_mut(d) {

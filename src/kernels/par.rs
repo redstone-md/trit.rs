@@ -10,22 +10,57 @@ pub const PAR_ELEMS: usize = 1 << 15;
 /// Elements per parallel task in reductions.
 const SUM_CHUNK: usize = 4096;
 
-/// `src.map(f)`, in parallel for large inputs.
-pub fn par_map(src: &[f32], f: impl Fn(f32) -> f32 + Sync) -> Vec<f32> {
-    if src.len() >= PAR_ELEMS {
-        src.par_iter().map(|&x| f(x)).collect()
-    } else {
-        src.iter().map(|&x| f(x)).collect()
+/// [`transpose`] of a `[rows, cols]` matrix, in parallel for large inputs
+/// (each task writes a run of whole output rows).
+pub fn par_transpose(src: &[f32], rows: usize, cols: usize) -> Vec<f32> {
+    if src.len() < PAR_ELEMS {
+        return transpose(src, rows, cols);
     }
+    let mut out = vec![0.0; rows * cols];
+    let per_task = cols.div_ceil(rayon::current_num_threads() * 4);
+    pool::for_each_chunk(&mut out, per_task * rows, |k, block| {
+        let first = k * per_task;
+        let n = block.len() / rows;
+        for (r, src) in src.chunks_exact(cols).enumerate() {
+            for (c, &v) in src[first..first + n].iter().enumerate() {
+                block[c * rows + r] = v;
+            }
+        }
+    });
+    out
 }
 
-/// `zip(a, b).map(f)`, in parallel for large inputs.
-pub fn par_zip_map(a: &[f32], b: &[f32], f: impl Fn(f32, f32) -> f32 + Sync) -> Vec<f32> {
-    if a.len() >= PAR_ELEMS {
-        a.par_iter().zip(b.par_iter()).map(|(&x, &y)| f(x, y)).collect()
-    } else {
-        a.iter().zip(b).map(|(&x, &y)| f(x, y)).collect()
+/// Elements per task of [`par_map`] and [`par_zip_map`] for `len` elements.
+fn map_chunk(len: usize) -> usize {
+    len.div_ceil(rayon::current_num_threads() * 4).max(SUM_CHUNK)
+}
+
+/// `src.map(f)`, in parallel (on the [`pool`], whose spinning workers would
+/// otherwise compete with rayon's) for large inputs.
+pub fn par_map(src: &[f32], f: impl Fn(f32) -> f32 + Sync) -> Vec<f32> {
+    if src.len() < PAR_ELEMS {
+        return src.iter().map(|&x| f(x)).collect();
     }
+    let mut out = vec![0.0; src.len()];
+    let chunk = map_chunk(src.len());
+    pool::for_each_chunk(&mut out, chunk, |k, out| {
+        out.iter_mut().zip(&src[k * chunk..]).for_each(|(y, &x)| *y = f(x));
+    });
+    out
+}
+
+/// `zip(a, b).map(f)`, in parallel for large inputs (as [`par_map`]).
+pub fn par_zip_map(a: &[f32], b: &[f32], f: impl Fn(f32, f32) -> f32 + Sync) -> Vec<f32> {
+    let len = a.len().min(b.len());
+    if len < PAR_ELEMS {
+        return a.iter().zip(b).map(|(&x, &y)| f(x, y)).collect();
+    }
+    let mut out = vec![0.0; len];
+    let chunk = map_chunk(len);
+    pool::for_each_chunk(&mut out, chunk, |k, out| {
+        out.iter_mut().zip(&a[k * chunk..]).zip(&b[k * chunk..]).for_each(|((y, &x), &z)| *y = f(x, z));
+    });
+    out
 }
 
 /// `Σ f(x)`, in parallel for large inputs.
@@ -98,6 +133,19 @@ pub fn for_each_output_run<S>(
     } else {
         let mut yt = vec![0.0; rows * tokens];
         run(&mut yt);
-        y.copy_from_slice(&transpose(&yt, rows, tokens));
+        y.copy_from_slice(&par_transpose(&yt, rows, tokens));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn par_transpose_matches_transpose() {
+        for (rows, cols) in [(3, 5), (2048, 17), (1000, 64), (64, 1000)] {
+            let src: Vec<f32> = (0..rows * cols).map(|i| i as f32).collect();
+            assert_eq!(par_transpose(&src, rows, cols), transpose(&src, rows, cols), "{rows} × {cols}");
+        }
     }
 }

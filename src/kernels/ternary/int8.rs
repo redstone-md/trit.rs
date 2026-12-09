@@ -5,8 +5,7 @@ use std::sync::Mutex;
 use super::quantized::blockwise;
 use super::tiles::Planar2Tiles;
 use super::{dot_i8, isa, Isa, QuantizedRows};
-use crate::kernels::gemm::transpose;
-use crate::kernels::par::{for_each_output, for_each_output_run, rows_per_task};
+use crate::kernels::par::{for_each_output, for_each_output_run, par_transpose, rows_per_task};
 use crate::kernels::pool;
 use crate::quant::{PackedTernary, TernaryLayout, PLANAR_BLOCK};
 
@@ -101,5 +100,5 @@ pub(super) fn matmul_i8_grouped_with(isa: Isa, pairs: &[(&QuantizedRows, &Packed
         tiles[*p].outputs(isa, *first, &mut chunk, &mut tiles[*p].scratch());
     });
     drop(tasks);
-    outs.into_iter().zip(pairs).map(|(yt, (x, w))| if x.tokens() > 1 { transpose(&yt, w.rows(), x.tokens()) } else { yt }).collect()
+    outs.into_iter().zip(pairs).map(|(yt, (x, w))| if x.tokens() > 1 { par_transpose(&yt, w.rows(), x.tokens()) } else { yt }).collect()
 }
