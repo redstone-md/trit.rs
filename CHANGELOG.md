@@ -56,6 +56,23 @@ All notable changes to this project are documented here. The format follows
 - DeepSeek YaRN mscale parsing (softmax scale × mscale²).
 - `topk_method = "noaux_tc"` implies sigmoid routing (GLM-4.7/5).
 - DeepSeek-style `n_routed_experts` config alias.
+- Ternary GGUF tensors (`tq1_0`/`tq2_0`) are imported with their exact block
+  scales; the absmean re-quantisation shrank every block by its own sparsity
+  (Ternary-Bonsai-1.7B TQ2_0: perplexity 946 → 75.62, llama.cpp 75.60 on the
+  same text).
+- GGUF tokenizers use the pre-tokeniser of their family (Qwen2, Qwen3.5,
+  Llama 3, GPT-2, DeepSeek) instead of GPT-2 for all of them.
+- A GGUF without projection biases no longer resolves `*.bias` to the weight
+  matrix of the same name.
+- MSRV raised to 1.91 (`str::floor_char_boundary`).
+
+### Changed
+
+- Every source file is at most 500 lines: large modules became directory
+  modules with unchanged public paths.
+- The tree is `clippy -D warnings` clean with and without `--features gpu`;
+  CI enforces fmt, clippy, the file-size limit, branch names and Conventional
+  Commits (see `CONTRIBUTING.md`).
 
 ## [0.2.0]
 
