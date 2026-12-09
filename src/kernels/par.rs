@@ -2,33 +2,14 @@
 
 use rayon::prelude::*;
 
-use super::gemm::transpose;
+use std::marker::PhantomData;
+
 use super::pool;
 
 /// Element count above which element-wise loops run in parallel.
 pub const PAR_ELEMS: usize = 1 << 15;
 /// Elements per parallel task in reductions.
 const SUM_CHUNK: usize = 4096;
-
-/// [`transpose`] of a `[rows, cols]` matrix, in parallel for large inputs
-/// (each task writes a run of whole output rows).
-pub fn par_transpose(src: &[f32], rows: usize, cols: usize) -> Vec<f32> {
-    if src.len() < PAR_ELEMS {
-        return transpose(src, rows, cols);
-    }
-    let mut out = vec![0.0; rows * cols];
-    let per_task = cols.div_ceil(rayon::current_num_threads() * 4);
-    pool::for_each_chunk(&mut out, per_task * rows, |k, block| {
-        let first = k * per_task;
-        let n = block.len() / rows;
-        for (r, src) in src.chunks_exact(cols).enumerate() {
-            for (c, &v) in src[first..first + n].iter().enumerate() {
-                block[c * rows + r] = v;
-            }
-        }
-    });
-    out
-}
 
 /// Elements per task of [`par_map`] and [`par_zip_map`] for `len` elements.
 fn map_chunk(len: usize) -> usize {
@@ -127,25 +108,54 @@ pub fn for_each_output_run<S>(
         return;
     }
     let per_task = rows_per_task(rows, cols, tokens);
-    let run = |yt: &mut [f32]| pool::for_each_chunk(yt, per_task * tokens, |k, block| f(&mut init(), k * per_task, block));
-    if tokens == 1 {
-        run(y);
-    } else {
-        let mut yt = vec![0.0; rows * tokens];
-        run(&mut yt);
-        y.copy_from_slice(&par_transpose(&yt, rows, tokens));
-    }
+    let out = RowRuns::new(y, rows, tokens);
+    pool::run(rows.div_ceil(per_task), |k| {
+        let first = k * per_task;
+        // SAFETY: task `k` alone writes rows `first..first + per_task`.
+        unsafe { out.fill(first, per_task.min(rows - first), |block| f(&mut init(), first, block)) }
+    });
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// A `[tokens, rows]` output that parallel tasks fill by disjoint runs of
+/// rows, each computed as one `tokens`-long column per row and transposed
+/// into place while it is still in cache.
+pub(crate) struct RowRuns<'a> {
+    ptr: *mut f32,
+    rows: usize,
+    tokens: usize,
+    _out: PhantomData<&'a mut [f32]>,
+}
 
-    #[test]
-    fn par_transpose_matches_transpose() {
-        for (rows, cols) in [(3, 5), (2048, 17), (1000, 64), (64, 1000)] {
-            let src: Vec<f32> = (0..rows * cols).map(|i| i as f32).collect();
-            assert_eq!(par_transpose(&src, rows, cols), transpose(&src, rows, cols), "{rows} × {cols}");
+// SAFETY: tasks write disjoint rows (see `fill`); `f32` is `Send`.
+unsafe impl Send for RowRuns<'_> {}
+unsafe impl Sync for RowRuns<'_> {}
+
+impl<'a> RowRuns<'a> {
+    pub(crate) fn new(y: &'a mut [f32], rows: usize, tokens: usize) -> Self {
+        assert_eq!(y.len(), rows * tokens, "output buffer has wrong size");
+        Self { ptr: y.as_mut_ptr(), rows, tokens, _out: PhantomData }
+    }
+
+    /// Rows `first..first + n`, computed by `f` into `[n, tokens]` columns
+    /// (in place for a single token).
+    ///
+    /// # Safety
+    ///
+    /// No other call may write any of these rows at the same time.
+    pub(crate) unsafe fn fill(&self, first: usize, n: usize, f: impl FnOnce(&mut [f32])) {
+        assert!(first + n <= self.rows, "rows out of range");
+        if self.tokens == 1 {
+            // SAFETY: rows `first..first + n` are in bounds and, by the
+            // caller's guarantee, written by this call alone.
+            return f(unsafe { std::slice::from_raw_parts_mut(self.ptr.add(first), n) });
+        }
+        let mut block = vec![0.0; n * self.tokens];
+        f(&mut block);
+        for t in 0..self.tokens {
+            for (r, &v) in block[t..].iter().step_by(self.tokens).enumerate() {
+                // SAFETY: as above, element `(t, first + r)` of the output.
+                unsafe { *self.ptr.add(t * self.rows + first + r) = v };
+            }
         }
     }
 }
