@@ -271,6 +271,20 @@ impl Pattern {
             .map(|(_, p)| p)
     }
 
+    /// The pattern of a GGUF `tokenizer.ggml.pre` name, if supported. Names
+    /// follow llama.cpp's `llama-vocab.cpp`; only those whose regex one of the
+    /// patterns implements exactly are accepted.
+    pub fn from_gguf_pre(pre: &str) -> Option<Self> {
+        Some(match pre {
+            "gpt2" | "gpt-2" | "phi-2" => Self::Gpt2,
+            "qwen2" | "deepseek-r1-qwen" => Self::Qwen2,
+            "qwen35" => Self::Qwen35,
+            "llama3" | "llama-v3" | "llama-bpe" | "falcon3" | "dbrx" | "smaug-bpe" => Self::Llama3,
+            "deepseek-llm" | "deepseek-v3" | "deepseek-v2" => Self::DeepSeek,
+            _ => return None,
+        })
+    }
+
     /// Byte length of the match at the start of a non-empty `s`.
     fn match_len(self, s: &str) -> usize {
         let m = match self {
@@ -432,6 +446,16 @@ mod tests {
     fn regex_detection() {
         assert_eq!(Pattern::from_regex(QWEN2_REGEX), Some(Pattern::Qwen2));
         assert_eq!(Pattern::from_regex(r"\s+"), None);
+    }
+
+    #[test]
+    fn gguf_pre_names() {
+        assert_eq!(Pattern::from_gguf_pre("qwen2"), Some(Pattern::Qwen2));
+        assert_eq!(Pattern::from_gguf_pre("llama-bpe"), Some(Pattern::Llama3));
+        assert_eq!(Pattern::from_gguf_pre("gpt-2"), Some(Pattern::Gpt2));
+        assert_eq!(Pattern::from_gguf_pre("bloom"), None);
+        // Qwen keeps a blank line in one piece; GPT-2 splits it.
+        assert_eq!(split(Pattern::Qwen2, "a\n\nb"), ["a", "\n\n", "b"]);
     }
 
     #[test]

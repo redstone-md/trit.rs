@@ -144,12 +144,8 @@ impl GgufModel {
             .map(|(i, t)| (t.clone(), i as u32))
             .collect();
         let pre = gmeta("tokenizer.ggml.pre").and_then(MetaValue::as_str).unwrap_or("gpt2");
-        let pattern = match pre {
-            // The DeepSeek chain (newline isolation, unicode-class splits,
-            // contractions) — identical to what the HF tokenizer.json encodes.
-            "deepseek-llm" | "deepseek-v3" | "deepseek-v2" => crate::tokenizer::Pattern::DeepSeek,
-            "gpt2" | "llama-bpe" | "qwen2" | "refact" | "dbrx" | "jina-v2-en" | "bloom" => crate::tokenizer::Pattern::Gpt2,
-            other => bail!(Config, "GGUF tokenizer pre-tokeniser '{other}' is not supported; pass --tokenizer"),
+        let Some(pattern) = crate::tokenizer::Pattern::from_gguf_pre(pre) else {
+            bail!(Config, "GGUF tokenizer pre-tokeniser '{pre}' is not supported; pass --tokenizer");
         };
         let eos = gmeta("tokenizer.ggml.eos_token_id").and_then(MetaValue::as_u64).map(|x| x as u32);
         Ok(Some(AnyTokenizer::Hf(crate::tokenizer::HfBpeTokenizer::from_parts(tokens, &merges, added, pattern, eos)?)))
