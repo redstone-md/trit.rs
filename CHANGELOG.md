@@ -49,6 +49,23 @@ All notable changes to this project are documented here. The format follows
   25 seconds on a 6-core CPU.
 - MIT and Apache-2.0 license texts, CI workflow (tests + aarch64 cross-build).
 
+### Performance
+
+Measured against llama.cpp (commit d264076, `llama-bench`) on Bonsai-1.7B
+TQ2_0, 4-vCPU Xeon @ 2.30 GHz with AVX-VNNI, best of 5 interleaved runs;
+perplexity matches llama.cpp (75.62 vs 75.60).
+
+- **Decode is 1.3–1.6× faster than llama.cpp** (1 thread 13.3 vs 8.2 tok/s,
+  2 threads 22.6 vs 15.6, 4 threads 36.5 vs 28.8): integer (AVX2/AVX-VNNI) q8
+  dot products, ternary GGUF token tables packed as 2-bit weights (436 MiB of
+  weights against llama.cpp's 590 MiB), work-sized parallel tasks, a run
+  kernel per task of rows, and software prefetch of the weight stream.
+- **Prefill** wins on 1 thread (32.6 vs 29.5 tok/s, 128 tokens) and is on par
+  on 2 threads: tiles go through a task's rows while their activations stay
+  in L1, matmul outputs are transposed inside each task, and element-wise
+  work and activation quantisation run on the spinning pool instead of rayon.
+  On 4 threads it is still ~10% behind.
+
 ### Fixed
 
 - GGUF K-quant/ternary dequantization of rows wider than one superblock.
