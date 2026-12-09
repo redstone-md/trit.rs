@@ -150,23 +150,23 @@ impl SafeTensors {
     /// `F8_E4M3` tensor scaled by its blockwise inverse-scale companion.
     fn fp8_tensor(&self, name: &str, re: &RawEntry) -> Result<Tensor> {
         let [rows, cols] = re.shape.as_slice() else {
-            return Err(self.file.error(&format!("fp8 tensor '{name}' is not a matrix")));
+            return Err(self.file.error(format!("fp8 tensor '{name}' is not a matrix")));
         };
         let (rows, cols) = (*rows, *cols);
         let scale_name = format!("{name}_scale_inv");
-        let se = self.entries.get(&scale_name).ok_or_else(|| self.file.error(&format!("fp8 tensor '{name}' has no '{scale_name}'")))?;
+        let se = self.entries.get(&scale_name).ok_or_else(|| self.file.error(format!("fp8 tensor '{name}' has no '{scale_name}'")))?;
         let scales = se.dtype.decode_f32(&self.file.bytes()[self.range(se)])?;
         let [sr, sc] = se.shape.as_slice() else {
-            return Err(self.file.error(&format!("fp8 scale '{scale_name}' is not a matrix")));
+            return Err(self.file.error(format!("fp8 scale '{scale_name}' is not a matrix")));
         };
         let (sr, sc) = (*sr, *sc);
         if rows % sr != 0 || cols % sc != 0 || sr == 0 || sc == 0 {
-            return Err(self.file.error(&format!("fp8 scale '{scale_name}' grid {sr}x{sc} does not divide {rows}x{cols}")));
+            return Err(self.file.error(format!("fp8 scale '{scale_name}' grid {sr}x{sc} does not divide {rows}x{cols}")));
         }
         let (br, bc) = (rows / sr, cols / sc);
         let codes = &self.file.bytes()[self.data_start + re.start..self.data_start + re.end];
         if codes.len() != rows * cols {
-            return Err(self.file.error(&format!("fp8 tensor '{name}': {} bytes for {rows}x{cols}", codes.len())));
+            return Err(self.file.error(format!("fp8 tensor '{name}': {} bytes for {rows}x{cols}", codes.len())));
         }
         let mut out = vec![0.0f32; rows * cols];
         for r in 0..rows {

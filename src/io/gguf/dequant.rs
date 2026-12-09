@@ -129,15 +129,15 @@ fn dequantize_q2_k(row: &[u8], out: &mut [f32]) -> Result<()> {
             let sc = scales[is];
             is += 1;
             let (dl, ml) = (d * (sc & 0xF) as f32, min * (sc >> 4) as f32);
-            for l in 0..16 {
-                out[pos] = dl * ((q[l] >> shift) & 3) as f32 - ml;
+            for &v in &q[..16] {
+                out[pos] = dl * ((v >> shift) & 3) as f32 - ml;
                 pos += 1;
             }
             let sc = scales[is];
             is += 1;
             let (dl, ml) = (d * (sc & 0xF) as f32, min * (sc >> 4) as f32);
-            for l in 0..16 {
-                out[pos] = dl * ((q[l + 16] >> shift) & 3) as f32 - ml;
+            for &v in &q[16..32] {
+                out[pos] = dl * ((v >> shift) & 3) as f32 - ml;
                 pos += 1;
             }
             shift += 2;
@@ -234,7 +234,7 @@ fn dequantize_q6_k(row: &[u8], out: &mut [f32]) -> Result<()> {
         let sc = &scales[half * 8..half * 8 + 8];
         for l in 0..32 {
             let is = l / 16;
-            let q1 = ((ql[l] & 0xF) | (((qh[l] >> 0) & 3) << 4)) as i8 as i32 - 32;
+            let q1 = ((ql[l] & 0xF) | ((qh[l] & 3) << 4)) as i8 as i32 - 32;
             let q2 = ((ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4)) as i8 as i32 - 32;
             let q3 = ((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) as i8 as i32 - 32;
             let q4 = ((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) as i8 as i32 - 32;
@@ -273,25 +273,25 @@ fn dequantize_tq1(row: &[u8], out: &mut [f32]) -> Result<()> {
     let pow3 = [1u8, 3, 9, 27, 81, 243];
     let qs = &row[..48];
     let mut pos = 0;
-    for n in 0..5 {
+    for &p in &pow3[..5] {
         for &q0 in &qs[..32] {
-            let q = q0.wrapping_mul(pow3[n]);
+            let q = q0.wrapping_mul(p);
             let xi = ((q as u16 * 3) >> 8) as i32;
             out[pos] = (xi - 1) as f32 * d;
             pos += 1;
         }
     }
-    for n in 0..5 {
+    for &p in &pow3[..5] {
         for &q0 in &qs[32..48] {
-            let q = q0.wrapping_mul(pow3[n]);
+            let q = q0.wrapping_mul(p);
             let xi = ((q as u16 * 3) >> 8) as i32;
             out[pos] = (xi - 1) as f32 * d;
             pos += 1;
         }
     }
-    for n in 0..4 {
+    for &p in &pow3[..4] {
         for &q0 in &row[48..52] {
-            let q = q0.wrapping_mul(pow3[n]);
+            let q = q0.wrapping_mul(p);
             let xi = ((q as u16 * 3) >> 8) as i32;
             out[pos] = (xi - 1) as f32 * d;
             pos += 1;

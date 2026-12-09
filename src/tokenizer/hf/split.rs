@@ -316,7 +316,7 @@ type Matcher = fn(&str) -> Option<usize>;
 
 /// Isolate every match of `m` inside each piece: matches become pieces of
 /// their own, the spans between them stay for the next pre-tokenizer.
-fn isolate<'a>(pieces: Vec<&'a str>, m: Matcher) -> Vec<&'a str> {
+fn isolate(pieces: Vec<&str>, m: Matcher) -> Vec<&str> {
     let mut out = Vec::new();
     for piece in pieces {
         let (mut pos, mut span) = (0, 0);

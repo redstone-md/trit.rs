@@ -45,7 +45,7 @@ fn parses_minimal_llama_gguf() {
     b.extend_from_slice(&100u64.to_le_bytes());
     b.extend_from_slice(&1u32.to_le_bytes());
     b.extend_from_slice(&0u64.to_le_bytes());
-    b.resize((b.len() + 31) / 32 * 32, 0);
+    b.resize(b.len().div_ceil(32) * 32, 0);
     b.write_all(&vec![0u8; 64 * 100 * 2]).unwrap();
     std::fs::write(&path, b).unwrap();
 
@@ -88,7 +88,7 @@ fn deepseek2_mla_moe_mapping_and_expert_slicing() {
     let rope_dim = 4u64;
     let hidden = 32u64;
     let embd_len = (32 * 50 * 4) as u64;
-    let kva_len = (hidden * (kv_lora + rope_dim) * 4) as u64;
+    let kva_len = hidden * (kv_lora + rope_dim) * 4;
     let exps_len = (32 * 8 * 4 * 4) as u64;
     b.extend_from_slice(&3u64.to_le_bytes()); // tensor count
     let nkvs = 18u64;
@@ -119,7 +119,7 @@ fn deepseek2_mla_moe_mapping_and_expert_slicing() {
     tensor_header(&mut b, "token_embd.weight", &[hidden, 50], 0, 0);
     tensor_header(&mut b, "blk.0.attn_kv_a_mqa.weight", &[hidden, kv_lora + rope_dim], 0, embd_len);
     tensor_header(&mut b, "blk.1.ffn_gate_exps.weight", &[hidden, 8, 4], 0, embd_len + kva_len);
-    b.resize((b.len() + 31) / 32 * 32, 0);
+    b.resize(b.len().div_ceil(32) * 32, 0);
 
     // data: embeddings zeros; kv_a zeros; fused experts: expert e filled with value e+1
     let mut data = vec![0u8; (embd_len + kva_len) as usize];

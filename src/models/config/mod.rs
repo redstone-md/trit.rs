@@ -291,7 +291,7 @@ impl TransformerConfig {
     /// Whether layer `i` computes its own DSA indices (vs reusing the last
     /// computing layer's). Without an indexer types list every layer does.
     pub fn indexer_full(&self, i: usize) -> bool {
-        self.indexer_types.as_ref().map_or(true, |types| types.get(i).copied().unwrap_or(true))
+        self.indexer_types.as_ref().is_none_or(|types| types.get(i).copied().unwrap_or(true))
     }
 
     /// The layers of the multi-token prediction head as a model of their

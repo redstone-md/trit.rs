@@ -90,7 +90,7 @@ impl TransformerConfig {
     /// Whether attention layers come in more than one shape.
     pub fn heterogeneous_attention(&self) -> bool {
         self.full_attention.is_some()
-            && self.layer_types.iter().any(|t| *t == LayerAttention::Full)
+            && self.layer_types.contains(&LayerAttention::Full)
             && self.layer_types.iter().any(|t| *t != LayerAttention::Full)
     }
 

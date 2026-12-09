@@ -75,6 +75,7 @@ impl Indexer {
 
 /// Rotary of the first `rd` dimensions of every row/head, in place — the DSA
 /// indexer keeps its rotary slice FIRST (the main attention keeps it last).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn rope_indexer_slice(
     data: &mut [f32],
     rows: usize,
@@ -119,6 +120,7 @@ fn topk_positions(scores: &[f32], k: usize) -> Vec<u32> {
 /// truncated to the `topk` best. `ikeys` are the cached rows `[kv_len, dim]`;
 /// `iq`/`iw` the batch's rotated queries `[t, heads·dim]` and scaled combining
 /// weights `[t, heads]`.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn dsa_select(
     ikeys: &[f32],
     kv_len: usize,

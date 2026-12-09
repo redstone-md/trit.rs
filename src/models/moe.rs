@@ -119,14 +119,12 @@ impl MoeMlp {
         order.sort_by(|&a, &b| ranked[b].total_cmp(&ranked[a]).then(a.cmp(&b)));
         // Group-limited routing (DeepSeek-V3/GLM-5): only the `topk_group` best
         // groups may activate, scored by the sum of their two best experts.
-        if self.group_size > 0 {
-            let groups = order.len() / self.group_size;
+        if let Some(groups) = order.len().checked_div(self.group_size) {
             let mut scores = vec![0f32; groups];
             for (g, gs) in scores.iter_mut().enumerate() {
                 // Groups are index ranges of the experts, not rank positions.
                 let mut best = [0f32; 2];
-                for e in g * self.group_size..(g + 1) * self.group_size {
-                    let r = ranked[e];
+                for &r in &ranked[g * self.group_size..(g + 1) * self.group_size] {
                     if r > best[0] {
                         best = [r, best[0]];
                     } else if r > best[1] {

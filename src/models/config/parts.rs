@@ -119,7 +119,7 @@ impl ActivationKind {
             Self::Silu => gate / (1.0 + (-gate).exp()) * up,
             Self::Gelu => {
                 let inner = gate + 0.044_715 * gate * gate * gate;
-                0.5 * gate * (1.0 + (0.797_884_560_802_865_4 * inner).tanh()) * up
+                0.5 * gate * (1.0 + (0.797_884_6 * inner).tanh()) * up
             }
         }
     }

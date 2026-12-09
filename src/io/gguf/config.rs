@@ -71,7 +71,7 @@ impl GgufModel {
                     .opt_u64("rope.scaling.original_context_length")
                     .ok_or_else(|| self.file.error("YaRN scaling needs rope.scaling.original_context_length"))?;
                 let factor = self.meta("rope.scaling.factor").and_then(MetaValue::as_f64).map(|f| f as f32).unwrap_or(1.0);
-                let RopeScaling::Yarn { mut attention_factor, .. } = RopeScaling::yarn(factor, original as usize);
+                let RopeScaling::Yarn { mut attention_factor, .. } = RopeScaling::yarn(factor, original);
                 // llama.cpp stores the multiplier already scaled by 0.1, so the
                 // DeepSeek attention factor is multiplier·ln(factor)+1 directly.
                 let mscale = |m: f32| if factor <= 1.0 { 1.0 } else { m * factor.ln() + 1.0 };
@@ -84,7 +84,7 @@ impl GgufModel {
                 }
                 Some(RopeScaling::Yarn {
                     factor,
-                    original_max_positions: original as usize,
+                    original_max_positions: original,
                     beta_fast: self.meta("rope.scaling.beta_fast").and_then(MetaValue::as_f64).map(|f| f as f32).unwrap_or(32.0),
                     beta_slow: self.meta("rope.scaling.beta_slow").and_then(MetaValue::as_f64).map(|f| f as f32).unwrap_or(1.0),
                     attention_factor,
@@ -135,9 +135,9 @@ impl GgufModel {
             },
             indexer_types: self.opt_bools("attention.indexer.types"),
             indexer: self.opt_u64("attention.indexer.top_k").map(|topk| crate::models::IndexerConfig {
-                heads: self.opt_u64("attention.indexer.head_count").expect("indexer head count") as usize,
-                head_dim: self.opt_u64("attention.indexer.key_length").expect("indexer key length") as usize,
-                topk: topk as usize,
+                heads: self.opt_u64("attention.indexer.head_count").expect("indexer head count"),
+                head_dim: self.opt_u64("attention.indexer.key_length").expect("indexer key length"),
+                topk,
             }),
             moe: if moe_arch {
                 use crate::models::{MoeConfig, Routing};
@@ -154,8 +154,8 @@ impl GgufModel {
                     routing: if sigmoid { Routing::Sigmoid } else { Routing::Softmax },
                     normalize_weights: self.opt_u64("expert_weights_norm").is_some_and(|n| n != 0),
                     routed_scaling_factor: self.opt_f64("expert_weights_scale").map_or(1.0, |x| x as f32),
-                    n_group: self.opt_u64("expert_group_count").unwrap_or(0) as usize,
-                    topk_group: self.opt_u64("expert_group_used_count").unwrap_or(0) as usize,
+                    n_group: self.opt_u64("expert_group_count").unwrap_or(0),
+                    topk_group: self.opt_u64("expert_group_used_count").unwrap_or(0),
                 })
             } else {
                 None

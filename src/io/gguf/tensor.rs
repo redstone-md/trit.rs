@@ -30,7 +30,7 @@ impl TensorInfo {
     /// Bytes of one row of `cols` values in this tensor's encoding.
     pub(super) fn encoded_row_bytes(&self, cols: usize) -> Result<usize> {
         let (bs, ts, _) = type_spec(self.ty).ok_or_else(|| TritError::format(format!("unknown GGUF type {}", self.ty)))?;
-        if cols % bs != 0 {
+        if !cols.is_multiple_of(bs) {
             bail!(Format, "GGUF tensor width {cols} is not a multiple of block size {bs}");
         }
         Ok(cols / bs * ts)
