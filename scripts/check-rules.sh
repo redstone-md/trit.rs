@@ -10,7 +10,7 @@ set -euo pipefail
 
 MAX_LINES=${MAX_LINES:-500}
 TYPES='feat|fix|perf|refactor|docs|test|ci|chore|build|style|revert'
-SUBJECT_RE="^($TYPES)(\([a-z0-9][a-z0-9._/-]*\))?!?: [^ ].{0,99}$"
+SUBJECT_RE="^($TYPES)(\([a-z0-9][a-z0-9._/,-]*\))?!?: [^ ].{0,99}$"
 BRANCH_RE="^(main|release/v[0-9]+(\.[0-9]+)*|($TYPES)/[a-z0-9][a-z0-9._-]*)$"
 FORBIDDEN_RE='co-authored-by|generated (with|by)|claude|chatgpt|copilot|openai codex|ai[- ]generated|anthropic\.com|noreply@anthropic'
 AUTHOR_EMAIL=${AUTHOR_EMAIL:-39628283+Rxflex@users.noreply.github.com}

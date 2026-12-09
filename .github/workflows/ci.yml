@@ -49,12 +49,12 @@ jobs:
         run: cargo check --all-targets
       - name: test
         run: cargo test --release
-      - name: clippy
-        run: cargo clippy --all-targets -- -D warnings
-        continue-on-error: true
       - name: fmt
         run: cargo fmt --check
-        continue-on-error: true
+      - name: clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: clippy (gpu feature)
+        run: cargo clippy --all-targets --features gpu -- -D warnings
 
   cross:
     name: aarch64 cross-compile
