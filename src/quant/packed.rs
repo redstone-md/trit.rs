@@ -135,6 +135,21 @@ impl PackedTernary {
         packed.with_block_scales(ByteStorage::owned(bytes)).map(Some)
     }
 
+    /// Rows produced by `row(r, out)`, packed losslessly when every group is
+    /// already ternary ([`PackedTernary::from_ternary_group_rows`]: models
+    /// stored ternary, such as `tq1_0`/`tq2_0` GGUF tensors) and otherwise with
+    /// one absmean scale per group ([`PackedTernary::quantize_grouped_rows`]).
+    ///
+    /// Absmean must not be used on ternary data: a `{-m, 0, +m}` group with a
+    /// fraction `p` of non-zeros has absmean `p·m`, so every block would be
+    /// scaled down by its own sparsity.
+    pub fn from_group_rows(rows: usize, cols: usize, layout: TernaryLayout, row: impl Fn(usize, &mut [f32]) + Sync) -> Result<Self> {
+        match Self::from_ternary_group_rows(rows, cols, layout, &row)? {
+            Some(packed) => Ok(packed),
+            None => Self::quantize_grouped_rows(rows, cols, layout, row),
+        }
+    }
+
     /// Quantise dense row-major weights with one absmean scale per
     /// [`SCALE_BLOCK`]-column group of every row. This is the accurate import
     /// path for weights that were not trained ternary: a single tensor scale is
@@ -372,6 +387,22 @@ mod tests {
         let mut bad = w.clone();
         bad[1] = 0.3;
         assert!(PackedTernary::from_ternary_groups(&bad, rows, cols, TernaryLayout::Planar2).unwrap().is_none());
+    }
+
+    #[test]
+    fn group_rows_keep_ternary_magnitudes() {
+        // Same magnitude, different sparsity per group: absmean would give each
+        // group a different (wrong) scale.
+        let (rows, cols) = (2, 256);
+        let w: Vec<f32> = (0..rows * cols).map(|i| if i % (1 + (i % cols) / SCALE_BLOCK * 3) == 0 { 0.25 } else { 0.0 }).collect();
+        let row = |r: usize, out: &mut [f32]| out.copy_from_slice(&w[r * cols..(r + 1) * cols]);
+        assert_eq!(PackedTernary::from_group_rows(rows, cols, TernaryLayout::Planar2, row).unwrap().to_f32(), w);
+        assert_ne!(PackedTernary::quantize_grouped_rows(rows, cols, TernaryLayout::Planar2, row).unwrap().to_f32(), w);
+
+        let dense: Vec<f32> = (0..rows * cols).map(|i| (i as f32 * 0.37).sin()).collect();
+        let row = |r: usize, out: &mut [f32]| out.copy_from_slice(&dense[r * cols..(r + 1) * cols]);
+        let grouped = PackedTernary::quantize_grouped_rows(rows, cols, TernaryLayout::Planar2, row).unwrap();
+        assert_eq!(PackedTernary::from_group_rows(rows, cols, TernaryLayout::Planar2, row).unwrap().to_f32(), grouped.to_f32());
     }
 
     #[test]

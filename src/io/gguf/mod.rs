@@ -331,7 +331,6 @@ impl TensorSource for GgufModel {
         }
         let (t, _) = self.locate(name)?;
         let (rows, cols) = t.matrix_shape().ok()?;
-        (rows > 1)
-            .then(|| PackedTernary::quantize_grouped_rows(rows, cols, TernaryLayout::COMPUTE, |r, out| self.dequantize_row(&t, r, out)))
+        (rows > 1).then(|| PackedTernary::from_group_rows(rows, cols, TernaryLayout::COMPUTE, |r, out| self.dequantize_row(&t, r, out)))
     }
 }
