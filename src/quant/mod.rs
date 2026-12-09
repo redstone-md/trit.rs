@@ -185,10 +185,13 @@ pub fn fake_quantize_row_i8(x: &[f32], out: &mut [f32]) {
     absmax_quantize_row(x, out, |q, s| q * s);
 }
 
-/// Relative spread of non-zero magnitudes tolerated in a ternary group:
-/// exported ternary models occasionally hold two adjacent `f16` values for
-/// one scale.
-pub const GROUP_TOLERANCE: f32 = 0.01;
+/// Relative spread of non-zero magnitudes tolerated in a ternary group.
+/// Exported ternary models occasionally hold two adjacent `f16` values for
+/// one scale, and k-quant GGUF files round the 8-bit scale of every 16-value
+/// sub-block: a ternary q6_K token table (Ternary-Bonsai) spreads by 1/127
+/// typically and up to 4% where a sub-block scale is small. Non-ternary
+/// weights spread by orders of magnitude, so they never pass.
+pub const GROUP_TOLERANCE: f32 = 0.05;
 
 /// The ternary levels and scale of a group whose values are `{-m, 0, +m}`
 /// (non-zero magnitudes within [`GROUP_TOLERANCE`] of each other; `m` is
@@ -237,6 +240,10 @@ mod tests {
         assert_eq!(ternary_group(&[0.5, 0.25, 0.0, 0.5], &mut levels), None);
         let m = ternary_group(&[0.5, -0.502, 0.0, 0.5], &mut levels).unwrap();
         assert!((m - 0.5007).abs() < 1e-3 && levels == [1, -1, 0, 1]);
+        // Rounded k-quant sub-block scales (4% apart) are one magnitude;
+        // a 10% spread is not ternary.
+        assert!(ternary_group(&[0.25, -0.26, 0.0, 0.25], &mut levels).is_some());
+        assert_eq!(ternary_group(&[0.25, -0.275, 0.0, 0.25], &mut levels), None);
         assert_eq!(ActQuant::new(true, true), ActQuant::Block);
         assert_eq!(ActQuant::Token.group(300), 300);
     }

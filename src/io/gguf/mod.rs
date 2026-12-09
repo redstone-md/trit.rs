@@ -322,11 +322,22 @@ impl TensorSource for GgufModel {
     fn packed(&self, name: &str) -> Option<Result<PackedTernary>> {
         let projection =
             name.contains(".self_attn.") && name.ends_with("_proj.weight") || name.contains(".mlp.") && name.ends_with("_proj.weight");
-        if !projection {
+        // Token tables pack only when every group is ternary (a ternary-trained
+        // model's table stored as q6_K/q8_0): the 2-bit head then reads an
+        // eighth of the bytes of an f16 one per decoded token. Others stay dense.
+        let table = matches!(name, "embed_tokens.weight" | "lm_head.weight");
+        if !projection && !table {
             return None;
         }
         let (t, _) = self.locate(name)?;
         let (rows, cols) = t.matrix_shape().ok()?;
-        (rows > 1).then(|| PackedTernary::from_group_rows(rows, cols, TernaryLayout::COMPUTE, |r, out| self.dequantize_row(&t, r, out)))
+        if rows <= 1 {
+            return None;
+        }
+        let row = |r: usize, out: &mut [f32]| self.dequantize_row(&t, r, out);
+        if projection {
+            return Some(PackedTernary::from_group_rows(rows, cols, TernaryLayout::COMPUTE, row));
+        }
+        PackedTernary::from_ternary_group_rows(rows, cols, TernaryLayout::COMPUTE, row).transpose()
     }
 }
