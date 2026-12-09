@@ -1,0 +1,153 @@
+use super::super::grammar::Constraint;
+use super::super::ReasoningSplitter;
+use super::*;
+use serde_json::json;
+
+fn tool(name: &str, parameters: Value) -> Tool {
+    Tool { name: name.into(), parameters, rendered: String::new() }
+}
+
+fn tools() -> Vec<Tool> {
+    vec![
+        tool("get_weather", json!({ "type": "object", "properties": { "city": { "type": "string" } }, "required": ["city"] })),
+        tool("now", json!({ "type": "object", "properties": {} })),
+    ]
+}
+
+fn constraint(choice: ToolChoice, parallel: bool, format: ResponseFormat, reasoning: bool) -> ReplyConstraint {
+    let stops = vec!["<|im_end|>".to_string()];
+    ReplyConstraint::new(ReplySpec::new(&tools(), &choice, parallel, &format, reasoning, stops).unwrap().unwrap())
+}
+
+/// Whether `text` is accepted and may end there.
+fn accepts(c: &ReplyConstraint, text: &str) -> bool {
+    let mut c = c.clone();
+    let ok = c.allows(text.as_bytes());
+    c.advance(text.as_bytes());
+    ok && c.can_end()
+}
+
+const CALL: &str = "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>";
+
+#[test]
+fn auto_tools_allow_text_and_valid_calls() {
+    let c = constraint(ToolChoice::Auto, true, ResponseFormat::Text, false);
+    assert!(accepts(&c, "Just text < and <tool and <tool_ca."));
+    assert!(accepts(&c, &format!("Let me check.\n{CALL}\n{CALL}")));
+    assert!(!c.allows(b"<tool_call>\n{\"name\": \"rm_rf\""));
+    assert!(!c.allows(b"<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {}}"));
+    assert!(!accepts(&c, "<tool_call>\n{\"name\": \"now\", \"arguments\": {}}"), "the call must be closed");
+    // A stop string cannot end the reply inside a call.
+    assert!(!c.allows(b"<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"<|im_end|>"));
+    assert!(c.allows(b"Done.<|im_end|>"));
+    let single = constraint(ToolChoice::Auto, false, ResponseFormat::Text, false);
+    assert!(accepts(&single, CALL) && !single.allows(format!("{CALL}\n<tool_call>").as_bytes()));
+    assert!(accepts(&single, &format!("{CALL}\n")) && !single.allows(format!("{CALL}\nMore.").as_bytes()));
+    let none =
+        ReplyConstraint::new(ReplySpec::new(&tools(), &ToolChoice::None, true, &ResponseFormat::Text, false, vec![]).unwrap().unwrap());
+    assert!(accepts(&none, "<tool_ca") && !none.allows(b"<tool_call>"));
+}
+
+#[test]
+fn required_and_named_calls() {
+    let c = constraint(ToolChoice::Required, true, ResponseFormat::Text, false);
+    assert!(!c.can_end() && !c.allows(b"Sure") && c.allows(b"\n<tool"));
+    assert!(accepts(&c, &format!("{CALL}\n{CALL}")));
+    assert!(!c.allows(format!("{CALL}\nDone").as_bytes()));
+    let spec = ReplySpec::new(&tools(), &ToolChoice::Function("now".into()), true, &ResponseFormat::Text, false, vec![]).unwrap().unwrap();
+    assert_eq!(spec.prefill(), "<tool_call>\n{\"name\": \"now\", \"arguments\": ");
+    let mut named = ReplyConstraint::new(spec);
+    named.advance(b"<tool_call>\n{\"name\": \"now\", \"arguments\": ");
+    assert!(named.allows(b"{}}\n</tool_call>") && !named.allows(b"[]"));
+    assert_eq!(named.completion().unwrap(), b"{}}\n</tool_call>");
+    // With reasoning the tag is not pre-filled but forced after it.
+    let think = constraint(ToolChoice::Required, true, ResponseFormat::Text, true);
+    assert!(think.allows(b"I should call it.</think>\n\n<tool_call>") && !think.allows(b"x</think>\n\nNo."));
+    assert_eq!(
+        String::from_utf8(think.completion().unwrap()).unwrap(),
+        "</think><tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"\"}}\n</tool_call>"
+    );
+}
+
+#[test]
+fn json_replies() {
+    let c = constraint(ToolChoice::None, true, ResponseFormat::Json { schema: None }, false);
+    assert!(accepts(&c, " {\"a\": [1, 2]}\n") && !c.allows(b"Here") && !c.allows(b"[1]"));
+    assert!(accepts(&c, "{} \n") && !c.allows(b"{} x"));
+    let mut open = c.clone();
+    open.advance(b"{\"a\": \"x");
+    assert_eq!(open.completion().unwrap(), b"\"}");
+    let schema = json!({ "type": "object", "properties": { "n": { "type": "integer" } }, "required": ["n"] });
+    let typed = constraint(ToolChoice::None, true, ResponseFormat::Json { schema: Some(schema) }, true);
+    assert!(accepts(&typed, "Thinking.</think>\n{\"n\": 3}") && !typed.allows(b"</think>{\"n\": \"3\""));
+    // JSON or a tool call.
+    let either = constraint(ToolChoice::Auto, true, ResponseFormat::Json { schema: None }, false);
+    assert!(accepts(&either, CALL) && accepts(&either, "{}"));
+}
+
+fn parse(text: &str, reasoning: bool) -> ParsedReply {
+    let splitter = if reasoning { ReasoningSplitter::opened() } else { ReasoningSplitter::new(false) };
+    ParsedReply::parse(ReplyParser::new(splitter, true), text)
+}
+
+fn calls(reply: &ParsedReply) -> Vec<(&str, &str)> {
+    reply.calls.iter().map(|(_, n, a)| (n.as_str(), a.as_str())).collect()
+}
+
+#[test]
+fn parses_calls_out_of_replies() {
+    let r = parse(&format!("Let me check.\n{CALL}\n<tool_call>\n{{\"name\": \"now\", \"arguments\": {{}}}}\n</tool_call>"), false);
+    assert_eq!(r.content, "Let me check.");
+    assert_eq!(calls(&r), [("get_weather", r#"{"city": "Paris"}"#), ("now", "{}")]);
+    assert!(r.calls.iter().all(|(id, _, _)| id.starts_with("call_") && id.len() == 29));
+    assert_ne!(r.calls[0].0, r.calls[1].0);
+
+    // Reasoning first; no closing tag at the end; compact JSON without whitespace.
+    let r = parse("Weather needed.\n</think>\n\n<tool_call>{\"name\":\"now\",\"arguments\":{\"a\":{\"b\":1}}}", true);
+    assert_eq!((r.reasoning.as_str(), r.content.as_str()), ("Weather needed.", ""));
+    assert_eq!(calls(&r), [("now", r#"{"a":{"b":1}}"#)]);
+
+    // Other key orders and string arguments are parsed as a whole.
+    let r = parse("<tool_call>{\"arguments\": {\"x\": 1.0}, \"name\": \"f\"}</tool_call> after", false);
+    assert_eq!((calls(&r), r.content.as_str()), (vec![("f", r#"{"x": 1.0}"#)], "after"));
+    let r = parse("<tool_call>{\"name\": \"f\", \"arguments\": \"{\\\"x\\\":1}\"}</tool_call>", false);
+    assert_eq!(calls(&r), [("f", r#"{"x":1}"#)]);
+    // What is not a call stays text.
+    let r = parse("a <tool_call>oops</tool_call> b", false);
+    assert_eq!((r.content.as_str(), r.calls.len()), ("a<tool_call>oops</tool_call>b", 0));
+    let r = parse("  plain text\n", false);
+    assert_eq!((r.content.as_str(), r.calls.len()), ("  plain text\n", 0));
+}
+
+#[test]
+fn streaming_matches_whole_parse() {
+    let texts = [
+        format!("Checking now.\n\n{CALL}\n{CALL}\n"),
+        "<tool_call>\n{\"name\": \"f\", \"arguments\": {\"a\": {\"b\": [1, 2]} , \"c\": \"}\"} }\n</tool_call>".to_string(),
+        "Ok </tool <tool_call x".to_string(),
+        "<tool_call>{\"name\": \"é\", \"arguments\": {\"t\": \"ü\"}}".to_string(),
+    ];
+    for text in &texts {
+        let whole = parse(text, false);
+        for step in 1..=7 {
+            let mut parser = ReplyParser::new(ReasoningSplitter::new(false), true);
+            let chars: Vec<char> = text.chars().collect();
+            let mut events: Vec<ReplyEvent> = chars.chunks(step).flat_map(|c| parser.push(&c.iter().collect::<String>())).collect();
+            events.extend(parser.finish());
+            assert!(!events.iter().any(|e| matches!(e, ReplyEvent::Text(t) if t.contains('<') && t.contains("tool_call>"))));
+            let mut streamed = ParsedReply::default();
+            for e in events {
+                match e {
+                    ReplyEvent::Reasoning(r) => streamed.reasoning.push_str(&r),
+                    ReplyEvent::Text(t) => streamed.content.push_str(&t),
+                    ReplyEvent::CallStart { id, name, index } => {
+                        assert_eq!(index, streamed.calls.len());
+                        streamed.calls.push((id, name, String::new()));
+                    }
+                    ReplyEvent::CallArguments { index, text } => streamed.calls[index].2.push_str(&text),
+                }
+            }
+            assert_eq!((&streamed.content, calls(&streamed)), (&whole.content, calls(&whole)), "{text:?} in pieces of {step}");
+        }
+    }
+}

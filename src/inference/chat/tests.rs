@@ -1,0 +1,118 @@
+use super::template::split_reasoning;
+use super::*;
+
+fn conversation() -> Vec<ChatMessage> {
+    vec![
+        ChatMessage::new(Role::System, "Be brief."),
+        ChatMessage::new(Role::User, "hi"),
+        ChatMessage::new(Role::Assistant, "Hello!"),
+        ChatMessage::new(Role::User, "next"),
+    ]
+}
+
+#[test]
+fn chatml_turns() {
+    let t = ChatTemplate::ChatMl { think: Thinking::Skip };
+    let first = t.turn("Be brief.", true, false, "hi");
+    assert_eq!(
+        first,
+        "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+    );
+    assert!(t.turn("Be brief.", false, true, "next").starts_with("<|im_end|>\n<|im_start|>user\nnext"));
+    let plain = ChatTemplate::Plain { user: "User: ".into(), assistant: "Assistant:".into() };
+    assert_eq!(plain.turn("", true, false, "hi"), "User: hi\nAssistant:");
+    assert_eq!(plain.stop_strings(), ["\nUser:"]);
+}
+
+#[test]
+fn render_matches_turns() {
+    let mut msgs = conversation();
+    for think in [Thinking::Unsupported, Thinking::Skip, Thinking::Open] {
+        let t = ChatTemplate::ChatMl { think };
+        assert_eq!(t.render(&msgs[..2]), t.turn("Be brief.", true, false, "hi"));
+        // With reasoning, the generated reply continues the opened `<think>` block.
+        let reply = if think == Thinking::Open { "Hmm.\n</think>\n\nHello!" } else { "Hello!" };
+        msgs[2].reasoning = (think == Thinking::Open).then(|| "Hmm.".to_string());
+        let replayed = t.turn("Be brief.", true, false, "hi") + reply + &t.turn("Be brief.", false, true, "next");
+        assert_eq!(t.render(&msgs), replayed, "{think:?}");
+    }
+    msgs[2].reasoning = None;
+    let plain = ChatTemplate::Plain { user: "User: ".into(), assistant: "Assistant:".into() };
+    assert_eq!(plain.render(&msgs[..2]), plain.turn("Be brief.", true, false, "hi"));
+    assert_eq!(plain.render(&msgs), "Be brief.\nUser: hi\nAssistant:Hello!\nUser: next\nAssistant:");
+}
+
+#[test]
+fn render_tool_results_and_empty_system() {
+    let t = ChatTemplate::ChatMl { think: Thinking::Unsupported };
+    let msgs = [ChatMessage::new(Role::System, ""), ChatMessage::new(Role::Tool, "42"), ChatMessage::new(Role::Tool, "7")];
+    assert_eq!(
+        t.render(&msgs),
+        "<|im_start|>user\n<tool_response>\n42\n</tool_response>\n<tool_response>\n7\n</tool_response><|im_end|>\n<|im_start|>assistant\n"
+    );
+    assert_eq!(Role::parse("developer"), Some(Role::System));
+    assert_eq!(Role::parse("robot"), None);
+}
+
+#[test]
+fn render_tools_and_calls() {
+    let tools = [r#"{"type": "function", "function": {"name": "f"}}"#.to_string()];
+    let mut call = ChatMessage::new(Role::Assistant, "");
+    call.tool_calls =
+        vec![ToolCall { name: "f".into(), arguments: "{}".into() }, ToolCall { name: "f".into(), arguments: r#"{"a": 1}"#.into() }];
+    let msgs = [ChatMessage::new(Role::User, "go"), call, ChatMessage::new(Role::Tool, "ok")];
+    let t = ChatTemplate::ChatMl { think: Thinking::Skip };
+    let text = t.render_with_tools(&msgs, &tools);
+    let expected = concat!(
+        "<|im_start|>system\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\n",
+        "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
+        r#"{"type": "function", "function": {"name": "f"}}"#,
+        "\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n",
+        "<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call><|im_end|>\n",
+        "<|im_start|>user\ngo<|im_end|>\n",
+        // Qwen3 lays out no reasoning block for an earlier assistant turn.
+        "<|im_start|>assistant\n<tool_call>\n{\"name\": \"f\", \"arguments\": {}}\n</tool_call>\n",
+        "<tool_call>\n{\"name\": \"f\", \"arguments\": {\"a\": 1}}\n</tool_call><|im_end|>\n",
+        "<|im_start|>user\n<tool_response>\nok\n</tool_response><|im_end|>\n",
+        "<|im_start|>assistant\n<think>\n\n</think>\n\n",
+    );
+    assert_eq!(text, expected);
+    // A reasoning block in the content is taken apart.
+    let mut m = ChatMessage::new(Role::Assistant, "<think>\nwhy\n</think>\n\nanswer");
+    let open = ChatTemplate::ChatMl { think: Thinking::Open };
+    assert_eq!(split_reasoning(&m), ("why".to_string(), "answer".to_string()));
+    m.tool_calls = vec![ToolCall { name: "f".into(), arguments: "{}".into() }];
+    let text = open.render_with_tools(&[m], &tools);
+    assert!(text.ends_with("<|im_start|>assistant\n<think>\nwhy\n</think>\n\nanswer\n<tool_call>\n{\"name\": \"f\", \"arguments\": {}}\n</tool_call><|im_end|>\n<|im_start|>assistant\n<think>\n"), "{text}");
+}
+
+#[test]
+fn reasoning_split_whole_and_streamed() {
+    let text = "<think>\nLet me see.\n</think>\n\nThe answer is 4.";
+    let expected = ReplyParts { reasoning: "Let me see.".into(), content: "The answer is 4.".into() };
+    assert_eq!(ReasoningSplitter::split(true, text), expected);
+    // Any split into pieces, including inside tags, gives the same result.
+    for step in 1..=4 {
+        let mut s = ReasoningSplitter::new(true);
+        let mut parts = ReplyParts::default();
+        let chars: Vec<char> = text.chars().collect();
+        for piece in chars.chunks(step) {
+            parts.extend(s.push(&piece.iter().collect::<String>()));
+        }
+        parts.extend(s.finish());
+        assert_eq!(parts, expected, "pieces of {step}");
+    }
+}
+
+#[test]
+fn reasoning_split_edge_cases() {
+    assert_eq!(ReasoningSplitter::split(true, "Plain answer"), ReplyParts { reasoning: "".into(), content: "Plain answer".into() });
+    assert_eq!(ReasoningSplitter::split(true, "<think>cut off"), ReplyParts { reasoning: "cut off".into(), content: "".into() });
+    assert_eq!(ReasoningSplitter::split(true, "<thi"), ReplyParts { reasoning: "".into(), content: "<thi".into() });
+    assert_eq!(ReasoningSplitter::split(false, "<think>x</think>y").content, "<think>x</think>y");
+    let mut s = ReasoningSplitter::new(true);
+    assert!(s.push("<think>ab</thi").reasoning == "ab");
+    assert_eq!(s.push("nk>c").content, "c");
+    assert_eq!(partial_suffix("ab</th", THINK_CLOSE), 4);
+    assert_eq!(partial_suffix("x", THINK_CLOSE), 0);
+}
