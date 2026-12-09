@@ -1,0 +1,287 @@
+//! Import of HuggingFace Llama-family checkpoints (Llama, Mistral, BitNet
+//! b1.58 reproductions, ...): `config.json` plus one or more safetensors shards.
+
+mod config;
+#[cfg(test)]
+mod tests;
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use serde_json::Value;
+
+use super::mlx::{MlxMatrix, MlxQuant};
+use super::safetensors::SafeTensors;
+use super::TensorSource;
+use crate::models::names::{EMBED_TOKENS, LM_HEAD, NORM};
+use crate::models::TransformerConfig;
+use crate::nn::join_path;
+use crate::nn::names::WEIGHT;
+use crate::quant::{HalfMatrix, PackedTernary, TernaryLayout};
+use crate::tensor::Tensor;
+use crate::tokenizer::{AnyTokenizer, HfBpeTokenizer};
+use crate::{bail, Result, TritError};
+
+pub use config::config_from_hf;
+use config::vision_from_hf;
+
+/// File holding the model hyper-parameters.
+pub const CONFIG_FILE: &str = "config.json";
+pub const GENERATION_CONFIG_FILE: &str = "generation_config.json";
+pub const TOKENIZER_FILE: &str = "tokenizer.json";
+/// Image preprocessing settings of vision-language models.
+pub const PREPROCESSOR_CONFIG_FILE: &str = "preprocessor_config.json";
+/// Prefix of decoder tensors in HuggingFace checkpoints.
+const MODEL_PREFIX: &str = "model.";
+
+/// Longest context for which rotary tables are precomputed on import.
+const MAX_IMPORTED_CONTEXT: usize = 32768;
+
+/// A HuggingFace model directory.
+pub struct HfModel {
+    dir: PathBuf,
+    shards: Vec<SafeTensors>,
+    index: HashMap<String, usize>,
+    config: TransformerConfig,
+    /// Prefix of decoder tensors (`model.`, or `model.language_model.` and
+    /// `language_model.model.` in multimodal checkpoints).
+    model_prefix: String,
+    /// Prefix of the output head (`` or `language_model.`).
+    head_prefix: String,
+    /// The checkpoint stores RMSNorm weights as offsets from one (`x · (1 + w)`,
+    /// Qwen3.5 / Qwen3-Next); they are converted on load.
+    norm_offset: bool,
+    /// MLX affine quantisation of the checkpoint (`quantization` in its config).
+    mlx: Option<MlxQuant>,
+    /// Per-module MLX settings overriding `mlx`, by checkpoint name without `.weight`.
+    mlx_overrides: HashMap<String, MlxQuant>,
+}
+
+/// Prefixes of the vision tower in checkpoints: `transformers` (Qwen3.5, Qwen3-VL), older exports and mlx-vlm packs.
+const VISION_PREFIXES: [&str; 3] = ["model.visual.", "visual.", "vision_tower."];
+/// trit name of the vision tower's patch embedding (a `Conv3d` kernel in checkpoints).
+const PATCH_EMBED: &str = "visual.patch_embed.proj.weight";
+
+/// Decoder prefixes tried in order, with the matching output-head prefix.
+const PREFIXES: [(&str, &str); 3] = [("model.", ""), ("model.language_model.", ""), ("language_model.model.", "language_model.")];
+
+/// Norms stored as offsets from one in zero-centred checkpoints (the gated
+/// norm inside linear attention is a plain RMSNorm).
+fn is_zero_centred_norm(name: &str) -> bool {
+    name == join_path(NORM, WEIGHT)
+        || ["input_layernorm.weight", "post_attention_layernorm.weight", "q_norm.weight", "k_norm.weight"].iter().any(|s| name.ends_with(s))
+}
+
+impl HfModel {
+    pub fn open(dir: impl AsRef<Path>) -> Result<Self> {
+        let dir = dir.as_ref().to_path_buf();
+        let raw: Value = serde_json::from_str(&std::fs::read_to_string(dir.join(CONFIG_FILE))?)?;
+        let mut paths: Vec<PathBuf> = std::fs::read_dir(&dir)?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|e| e == "safetensors"))
+            .collect();
+        paths.sort();
+        if paths.is_empty() {
+            return Err(TritError::format_at(&dir, "no .safetensors files"));
+        }
+        let shards = paths.iter().map(SafeTensors::open).collect::<Result<Vec<_>>>()?;
+        let index = shards
+            .iter()
+            .enumerate()
+            .flat_map(|(i, s)| s.names().chain(s.raw_names()).map(move |n| (n.to_string(), i)))
+            .collect::<HashMap<_, _>>();
+        let has = |n: &str| index.contains_key(n) || index.keys().any(|k| k.starts_with(n) && k[n.len()..].starts_with('.'));
+        let (model_prefix, head_prefix) = PREFIXES
+            .iter()
+            .find(|(m, _)| has(&format!("{m}{EMBED_TOKENS}")) || has(&format!("{m}word_embeddings")))
+            .copied()
+            .unwrap_or(PREFIXES[0]);
+        let has_lm_head = has(&format!("{head_prefix}{LM_HEAD}"));
+        // Multimodal checkpoints nest the language model's settings.
+        let text = if raw["text_config"].is_object() { &raw["text_config"] } else { &raw };
+        let mut config = config_from_hf(text, has_lm_head)?;
+        // Vision-language checkpoints: the tower is imported when its weights are there.
+        if let Some(prefix) = VISION_PREFIXES.iter().find(|p| has(&format!("{p}patch_embed"))) {
+            config.vision = vision_from_hf(&raw, &dir)?;
+            if config.vision.is_none() {
+                eprintln!("warning: ignoring the vision tower ({prefix}*): config.json has no vision_config");
+            }
+            config.validate()?;
+        }
+        // Folded PrismML packs rotate the inputs of listed weights (signs stored
+        // next to them); the block size comes from the pack's Hadamard manifest.
+        if let Some(file) = raw["hadamard_config"].as_str() {
+            let manifest: Value = serde_json::from_str(&std::fs::read_to_string(dir.join(file))?)?;
+            if manifest["prism.hadamard.transform"].as_str() != Some("normalized-sylvester-walsh-hadamard")
+                || manifest["prism.hadamard.axis"].as_str() != Some("input-last-dimension")
+            {
+                bail!(Config, "unsupported Hadamard manifest {file}");
+            }
+            config.hadamard_block = manifest["prism.hadamard.block_size"].as_u64().map(|b| b as usize);
+        }
+        let model_type = text["model_type"].as_str().unwrap_or_default();
+        let q = &raw["quantization"];
+        let mlx = MlxQuant::parse(q)?;
+        let mlx_overrides = match q.as_object() {
+            Some(entries) if mlx.is_some() => entries
+                .iter()
+                .filter(|(_, v)| v.is_object())
+                .map(|(name, v)| Ok((name.clone(), MlxQuant::parse(v)?.unwrap_or(mlx.expect("checked above")))))
+                .collect::<Result<_>>()?,
+            _ => HashMap::new(),
+        };
+        let norm_offset = (model_type.starts_with("qwen3_5") || model_type.starts_with("qwen3_next")) && !Self::mlx_layout(&shards, mlx);
+        Ok(Self {
+            dir,
+            shards,
+            index,
+            config,
+            model_prefix: model_prefix.into(),
+            head_prefix: head_prefix.into(),
+            norm_offset,
+            mlx,
+            mlx_overrides,
+        })
+    }
+
+    /// Whether the weights went through mlx-lm's conversion, which already
+    /// stores zero-centred norms as `1 + w`: quantised, or with depthwise
+    /// convolutions in MLX's `[channels, kernel, 1]` layout (HF: `[channels, 1, kernel]`).
+    fn mlx_layout(shards: &[SafeTensors], mlx: Option<MlxQuant>) -> bool {
+        mlx.is_some()
+            || shards.iter().any(|s| {
+                s.names()
+                    .find(|n| n.ends_with("conv1d.weight"))
+                    .and_then(|n| s.shape(n))
+                    .is_some_and(|shape| shape.len() == 3 && shape[2] == 1 && shape[1] > 1)
+            })
+    }
+
+    pub fn config(&self) -> &TransformerConfig {
+        &self.config
+    }
+
+    pub fn num_shards(&self) -> usize {
+        self.shards.len()
+    }
+
+    /// Shard and HuggingFace name holding the trit parameter `name`.
+    fn locate(&self, name: &str) -> Option<(&SafeTensors, String)> {
+        let find = |hf: String| self.index.get(&hf).map(|&shard| (&self.shards[shard], hf));
+        if let Some(rest) = name.strip_prefix("visual.") {
+            return VISION_PREFIXES.iter().find_map(|p| find(format!("{p}{rest}")));
+        }
+        // Some architectures (Maple) call the token embedding `word_embeddings`.
+        let aliases = [self.full_name(name), self.full_name(&name.replacen(EMBED_TOKENS, "word_embeddings", 1))];
+        aliases.into_iter().find_map(find)
+    }
+
+    /// The patch embedding's `Conv3d` kernel as an `[out, channels · temporal · patch · patch]`
+    /// matrix: PyTorch stores `[out, c, t, h, w]`, mlx-vlm `[out, t, h, w, c]`.
+    fn patch_embedding(&self, t: Tensor) -> Result<Tensor> {
+        let d = t.dims().to_vec();
+        match d[..] {
+            [_, _] => Ok(t),
+            [o, 3, kt, kh, kw] => Ok(t.reshape([o, 3 * kt * kh * kw])),
+            [o, kt, kh, kw, 3] => Ok(t.permute(&[0, 4, 1, 2, 3]).reshape([o, 3 * kt * kh * kw])),
+            _ => bail!(Shape, "'{PATCH_EMBED}': unexpected Conv3d kernel shape {d:?}"),
+        }
+    }
+
+    /// The MLX-quantised matrix stored for `name` (`<base>.weight` with
+    /// `<base>.scales` and `<base>.biases`), if any.
+    fn mlx_matrix(&self, name: &str) -> Option<Result<MlxMatrix>> {
+        let (shard, hf) = self.locate(name)?;
+        let raw = shard.raw(&hf)?;
+        let base = hf.strip_suffix(".weight")?;
+        let q = self.mlx_overrides.get(base).copied().or(self.mlx)?;
+        Some(MlxMatrix::new(base, raw, q, |side| self.locate_raw(side)))
+    }
+
+    /// A float tensor by its full checkpoint name.
+    fn locate_raw(&self, hf: &str) -> Option<Result<Tensor>> {
+        self.index.get(hf).map(|&shard| self.shards[shard].tensor(hf))
+    }
+
+    /// Checkpoint name of a trit parameter for this directory's prefixes.
+    fn full_name(&self, name: &str) -> String {
+        if name.starts_with(LM_HEAD) {
+            format!("{}{name}", self.head_prefix)
+        } else {
+            format!("{}{name}", self.model_prefix)
+        }
+    }
+
+    /// HuggingFace tensor name of a trit parameter: decoder tensors live
+    /// under `model.`, the output head at the top level.
+    pub fn hf_name(name: &str) -> String {
+        if name.starts_with(LM_HEAD) {
+            name.to_string()
+        } else {
+            format!("{MODEL_PREFIX}{name}")
+        }
+    }
+}
+
+impl TensorSource for HfModel {
+    fn describe(&self) -> String {
+        format!("HuggingFace model at {}", self.dir.display())
+    }
+
+    fn dense(&self, name: &str) -> Option<Result<Tensor>> {
+        if let Some(m) = self.mlx_matrix(name) {
+            return Some(m.and_then(|m| m.to_tensor()));
+        }
+        let (shard, hf) = self.locate(name)?;
+        let t = shard.tensor(&hf);
+        if name == PATCH_EMBED {
+            return Some(t.and_then(|t| self.patch_embedding(t)));
+        }
+        Some(if self.norm_offset && is_zero_centred_norm(name) { t.map(|t| t.add_scalar(1.0)) } else { t })
+    }
+
+    fn half(&self, name: &str) -> Option<Result<HalfMatrix>> {
+        let (shard, hf) = self.locate(name)?;
+        shard.half(&hf)
+    }
+
+    /// MLX-quantised matrices that are ternary in 128-column groups (codes
+    /// 0..=2 with `bias = -scale`, as PrismML's ternary Bonsai) pack losslessly.
+    fn packed(&self, name: &str) -> Option<Result<PackedTernary>> {
+        let m = match self.mlx_matrix(name)? {
+            Ok(m) => m,
+            Err(e) => return Some(Err(e)),
+        };
+        match PackedTernary::from_ternary_group_rows(m.rows(), m.cols(), TernaryLayout::COMPUTE, |r, out| m.row(r, out)) {
+            Ok(Some(p)) => Some(Ok(p)),
+            // Not ternary: the caller falls back to the dequantised tensor.
+            Ok(None) => None,
+            Err(e) => Some(Err(e)),
+        }
+    }
+}
+
+impl HfModel {
+    /// The directory's `tokenizer.json`, if any, ending text at the model's
+    /// end-of-sequence token (`generation_config.json`, else `config.json`;
+    /// the first of a list).
+    pub fn tokenizer(&self) -> Result<Option<AnyTokenizer>> {
+        let path = self.dir.join(TOKENIZER_FILE);
+        if !path.exists() {
+            return Ok(None);
+        }
+        let tok = HfBpeTokenizer::from_tokenizer_json(&std::fs::read_to_string(&path)?)?;
+        let read = |file: &str| -> Option<Value> { serde_json::from_str(&std::fs::read_to_string(self.dir.join(file)).ok()?).ok() };
+        let eos = [GENERATION_CONFIG_FILE, CONFIG_FILE].iter().filter_map(|f| read(f)).find_map(|v| {
+            let e = &v["eos_token_id"];
+            e.as_u64().or_else(|| e.as_array()?.first()?.as_u64()).map(|id| id as u32)
+        });
+        Ok(Some(
+            match eos {
+                Some(id) => tok.with_eos(Some(id)),
+                None => tok,
+            }
+            .into(),
+        ))
+    }
+}

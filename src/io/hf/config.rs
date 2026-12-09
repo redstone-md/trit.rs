@@ -1,0 +1,277 @@
+//! Mapping of HuggingFace `config.json` files onto [`TransformerConfig`].
+
+use std::path::Path;
+
+use serde_json::Value;
+
+use super::{MAX_IMPORTED_CONTEXT, PREPROCESSOR_CONFIG_FILE};
+use crate::image::ImageProcessorConfig;
+use crate::models::{
+    ActivationKind, AttentionOverride, LayerAttention, LinearAttentionConfig, MoeConfig, Routing, TransformerConfig, VisionActivation,
+    VisionConfig,
+};
+use crate::nn::{Mrope, RopeScaling};
+use crate::{bail, Result, TritError};
+
+/// Map a HuggingFace `config.json` onto [`TransformerConfig`].
+pub fn config_from_hf(v: &Value, has_lm_head: bool) -> Result<TransformerConfig> {
+    // Multimodal configs (Gemma 4, Qwen-VL) nest the language model in `text_config`.
+    let v = if v["text_config"].is_object() { &v["text_config"] } else { v };
+    let req = |k: &str| v[k].as_u64().map(|x| x as usize).ok_or_else(|| TritError::format(format!("config.json: missing '{k}'")));
+    let opt = |k: &str| v[k].as_u64().map(|x| x as usize);
+    let hidden = req("hidden_size")?;
+    let heads = req("num_attention_heads")?;
+    if v["mlp_bias"].as_bool() == Some(true) {
+        bail!(Config, "models with MLP biases are not supported");
+    }
+    let layer_types = v["layer_types"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|t| match t {
+            "full_attention" => Ok(LayerAttention::Full),
+            "sliding_attention" => Ok(LayerAttention::Sliding),
+            "linear_attention" if v["linear_num_key_heads"].is_u64() => Ok(LayerAttention::Linear),
+            other => Err(TritError::config(format!("layers of type '{other}' are not supported"))),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let sliding = layer_types.contains(&LayerAttention::Sliding);
+    let linear = layer_types.contains(&LayerAttention::Linear);
+    let architectures: Vec<&str> = v["architectures"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    let model_type = v["model_type"].as_str().unwrap_or_default();
+    let is = |name: &str| {
+        model_type.starts_with(&name.to_lowercase()) || architectures.iter().any(|a| a.starts_with(name) && a.ends_with("ForCausalLM"))
+    };
+    let gemma4 = is("Gemma4") || model_type.starts_with("gemma4");
+    let glm = model_type.starts_with("glm") || architectures.iter().any(|a| a.starts_with("Glm"));
+    if v["attention_bias"].as_bool() == Some(true) && !glm {
+        bail!(Config, "projection biases are only supported for GLM attention (q/k/v)");
+    }
+    // Other sliding-window families (Gemma, Cohere, ...) differ in more than the window.
+    if sliding && !(is("Maple") || is("Qwen2") || is("Qwen3") || gemma4) {
+        bail!(Config, "sliding-window attention is supported for Maple, Qwen2/Qwen3 and Gemma 4 models only");
+    }
+    // HF v5 nests RoPE settings in `rope_parameters`; older configs use `rope_theta` + `rope_scaling`.
+    let rope = if v["rope_parameters"].is_object() { &v["rope_parameters"] } else { &v["rope_scaling"] };
+    let theta = v["rope_theta"].as_f64().or(rope["rope_theta"].as_f64()).or(rope["sliding_attention"]["rope_theta"].as_f64());
+    // BitNet checkpoints were trained with per-token int8 activations; other
+    // models only have ternary weights (if any), and per-block scales keep
+    // their activation outliers.
+    let bitnet = v["quantization_config"]["quant_method"].as_str() == Some("bitnet")
+        || architectures.iter().chain([&model_type]).any(|a| a.to_ascii_lowercase().contains("bitnet"))
+        || v["input_bits"].as_u64() == Some(8);
+    if gemma4 && v["use_double_wide_mlp"].as_bool() == Some(true) {
+        bail!(Config, "double-wide MLP is not supported");
+    }
+    let cfg = TransformerConfig {
+        vocab_size: req("vocab_size")?,
+        hidden_size: hidden,
+        intermediate_size: req("intermediate_size")?,
+        num_layers: req("num_hidden_layers")?,
+        num_heads: heads,
+        num_kv_heads: opt("num_key_value_heads").unwrap_or(heads),
+        head_dim: opt("head_dim").unwrap_or_else(|| TransformerConfig::default_head_dim(hidden, heads)),
+        max_seq_len: opt("max_position_embeddings").unwrap_or(2048).min(MAX_IMPORTED_CONTEXT),
+        activation: if v["hidden_activation"].as_str().is_some_and(|a| a.starts_with("gelu")) {
+            ActivationKind::Gelu
+        } else {
+            ActivationKind::Silu
+        },
+        final_logit_softcap: v["final_logit_softcapping"].as_f64().map(|x| x as f32),
+        embedding_scale: gemma4.then(|| (hidden as f32).sqrt()),
+        attention_scale: gemma4.then_some(1.0),
+        sandwich_norms: gemma4,
+        layer_scalar: gemma4,
+        v_norm: gemma4,
+        indexer_types: v["indexer_types"].as_array().map(|types| types.iter().map(|t| t.as_str() != Some("shared")).collect()),
+        indexer: v["index_topk"].as_u64().map(|topk| crate::models::IndexerConfig {
+            heads: v["index_n_heads"].as_u64().expect("index_n_heads") as usize,
+            head_dim: v["index_head_dim"].as_u64().expect("index_head_dim") as usize,
+            topk: topk as usize,
+        }),
+        mla: v["kv_lora_rank"].as_u64().filter(|&r| r > 0).map(|kv| crate::models::MlaConfig {
+            q_lora_rank: v["q_lora_rank"].as_u64().unwrap_or(0) as usize,
+            kv_lora_rank: kv as usize,
+            qk_nope_head_dim: v["qk_nope_head_dim"].as_u64().expect("qk_nope_head_dim") as usize,
+            qk_rope_head_dim: v["qk_rope_head_dim"].as_u64().expect("qk_rope_head_dim") as usize,
+            v_head_dim: v["v_head_dim"].as_u64().expect("v_head_dim") as usize,
+        }),
+        full_attention: if gemma4 {
+            let full_rope = &rope["full_attention"];
+            Some(AttentionOverride {
+                num_kv_heads: opt("num_global_key_value_heads").unwrap_or(heads),
+                head_dim: opt("global_head_dim").unwrap_or_else(|| TransformerConfig::default_head_dim(hidden, heads)),
+                k_eq_v: v["attention_k_eq_v"].as_bool().unwrap_or(false),
+                rope_theta: full_rope["rope_theta"].as_f64().map(|x| x as f32),
+                rotary_fraction: full_rope["partial_rotary_factor"].as_f64().map(|x| x as f32),
+                rope_proportional: full_rope["rope_type"].as_str() == Some("proportional"),
+            })
+        } else {
+            None
+        },
+        rope_theta: theta.map_or(TransformerConfig::DEFAULTS.rope_theta, |x| x as f32),
+        rope_scaling: rope_scaling_from_hf(rope, v["max_position_embeddings"].as_u64())?,
+        qk_norm: is("Qwen3") || gemma4 || v["use_qk_norm"].as_bool() == Some(true),
+        activation_blocks: !bitnet,
+        rotary_fraction: v["partial_rotary_factor"].as_f64().or(rope["partial_rotary_factor"].as_f64()).map_or(1.0, |f| f as f32),
+        // trit's window counts the keys before the query (Maple's flash-attention
+        // `window_size = (w, 0)`); HuggingFace's mask includes the query in `w`.
+        sliding_window: if sliding {
+            Some(if is("Maple") { req("sliding_window")? } else { req("sliding_window")?.saturating_sub(1) })
+        } else {
+            None
+        },
+        layer_types: if sliding || linear { layer_types } else { Vec::new() },
+        mrope: rope["mrope_section"]
+            .as_array()
+            .map(|s| -> Result<Mrope> {
+                let section: Vec<usize> = s.iter().filter_map(Value::as_u64).map(|x| x as usize).collect();
+                let section =
+                    section.try_into().map_err(|_| TritError::config(format!("config.json: mrope_section {s:?} must hold 3 sizes")))?;
+                Ok(Mrope { section, interleaved: rope["mrope_interleaved"].as_bool().unwrap_or(false) })
+            })
+            .transpose()?,
+        linear_attention: if linear { Some(linear_attention_from_hf(v)?) } else { None },
+        attn_output_gate: v["attn_output_gate"].as_bool() == Some(true),
+        nope_full_attention: v["nope_on_global_attention"].as_bool() == Some(true),
+        // Maple's experts clamp their gate and up projections to ±7 (fixed in its modelling code).
+        mlp_clamp: is("Maple").then_some(7.0),
+        moe: moe_from_hf(v)?,
+        norm_eps: v["rms_norm_eps"].as_f64().map_or(TransformerConfig::DEFAULTS.norm_eps, |x| x as f32),
+        // A checkpoint without an output head can only be used with tied embeddings.
+        tie_embeddings: !has_lm_head || v["tie_word_embeddings"].as_bool().unwrap_or(false),
+        ..TransformerConfig::DEFAULTS
+    };
+    cfg.validate()?;
+    Ok(cfg)
+}
+
+/// The vision tower of a vision-language `config.json` (`vision_config` and
+/// the image token ids at the top level) with the image preprocessing of
+/// the directory's `preprocessor_config.json` (Qwen3.5's when missing, as in
+/// the MLX packs of Ternary-Bonsai 2.5).
+pub(super) fn vision_from_hf(raw: &Value, dir: &Path) -> Result<Option<VisionConfig>> {
+    let v = &raw["vision_config"];
+    if !v.is_object() {
+        return Ok(None);
+    }
+    let field = |k: &str| v[k].as_u64().map(|x| x as usize).ok_or_else(|| TritError::format(format!("vision_config: missing '{k}'")));
+    let token = |k: &str| raw[k].as_u64().map(|x| x as u32).ok_or_else(|| TritError::format(format!("config.json: missing '{k}'")));
+    if v["deepstack_visual_indexes"].as_array().is_some_and(|d| !d.is_empty()) {
+        bail!(Config, "vision towers with deepstack mergers are not supported");
+    }
+    let act = v["hidden_act"].as_str().unwrap_or("gelu_pytorch_tanh");
+    let hidden_act =
+        VisionActivation::from_hf(act).ok_or_else(|| TritError::config(format!("vision activation '{act}' is not supported")))?;
+    let preprocessing = match std::fs::read_to_string(dir.join(PREPROCESSOR_CONFIG_FILE)) {
+        Ok(text) => ImageProcessorConfig::from_hf(&serde_json::from_str(&text)?),
+        Err(_) => ImageProcessorConfig::default(),
+    };
+    let rope = &v["rope_parameters"];
+    let config = VisionConfig {
+        depth: field("depth")?,
+        hidden_size: field("hidden_size")?,
+        intermediate_size: field("intermediate_size")?,
+        num_heads: field("num_heads")?,
+        in_channels: v["in_channels"].as_u64().map_or(3, |x| x as usize),
+        patch_size: field("patch_size")?,
+        temporal_patch_size: v["temporal_patch_size"].as_u64().map_or(2, |x| x as usize),
+        spatial_merge_size: v["spatial_merge_size"].as_u64().map_or(2, |x| x as usize),
+        out_hidden_size: field("out_hidden_size")?,
+        num_position_embeddings: field("num_position_embeddings")?,
+        hidden_act,
+        rope_theta: rope["rope_theta"].as_f64().map_or(10_000.0, |t| t as f32),
+        image_token_id: token("image_token_id")?,
+        vision_start_token_id: token("vision_start_token_id")?,
+        vision_end_token_id: token("vision_end_token_id")?,
+        preprocessing,
+    };
+    config.validate()?;
+    Ok(Some(config))
+}
+
+/// Gated DeltaNet shape (Qwen3.5 / Qwen3-Next naming).
+fn linear_attention_from_hf(v: &Value) -> Result<LinearAttentionConfig> {
+    let field = |k: &str| v[k].as_u64().map(|x| x as usize).ok_or_else(|| TritError::format(format!("config.json: missing '{k}'")));
+    if v["hidden_act"].as_str().is_some_and(|a| a != "silu") {
+        bail!(Config, "linear attention with activation '{}' is not supported", v["hidden_act"]);
+    }
+    Ok(LinearAttentionConfig {
+        key_heads: field("linear_num_key_heads")?,
+        value_heads: field("linear_num_value_heads")?,
+        key_dim: field("linear_key_head_dim")?,
+        value_dim: field("linear_value_head_dim")?,
+        conv_kernel: field("linear_conv_kernel_dim")?,
+    })
+}
+
+/// Mixture-of-experts settings (Qwen3-MoE / Maple / DeepSeek-GLM naming), if the model has experts.
+fn moe_from_hf(v: &Value) -> Result<Option<MoeConfig>> {
+    // DeepSeek/GLM-5 name the routed experts `n_routed_experts`; Qwen/GLM-4.x use `num_experts`.
+    let count = v["num_experts"].as_u64().or(v["n_routed_experts"].as_u64());
+    let Some(num_experts) = count.filter(|&n| n > 0) else { return Ok(None) };
+    if v["decoder_sparse_step"].as_u64().unwrap_or(1) != 1 || v["mlp_only_layers"].as_array().is_some_and(|l| !l.is_empty()) {
+        bail!(Config, "mixing dense and expert layers within the stack is not supported (only dense first layers)");
+    }
+    let field = |k: &str| v[k].as_u64().map(|x| x as usize).ok_or_else(|| TritError::format(format!("config.json: missing '{k}'")));
+    // DeepSeek/GLM: `n_shared_experts` expert-sized MLPs always on; sigmoid
+    // scoring with the aux-loss-free correction bias.
+    let shared = v["n_shared_experts"].as_u64().unwrap_or(0) as usize * field("moe_intermediate_size")?;
+    // DeepSeek-V3 writes scoring_func explicitly; GLM-4.7/5 imply the same
+    // aux-loss-free sigmoid routing through `topk_method = "noaux_tc"`.
+    let sigmoid = v["scoring_func"].as_str() == Some("sigmoid") || v["topk_method"].as_str() == Some("noaux_tc");
+    if sigmoid && v["moe_router_enable_expert_bias"].as_bool() == Some(false) {
+        bail!(Config, "sigmoid routing without a correction bias is not supported");
+    }
+    Ok(Some(MoeConfig {
+        num_experts: num_experts as usize,
+        experts_per_token: field("num_experts_per_tok")?,
+        expert_intermediate_size: field("moe_intermediate_size")?,
+        normalize_weights: v["norm_topk_prob"].as_bool().unwrap_or(false),
+        routing: if sigmoid { Routing::Sigmoid } else { Routing::Softmax },
+        dense_layers: v["first_k_dense_replace"].as_u64().map_or(0, |x| x as usize),
+        shared_intermediate_size: shared,
+        routed_scaling_factor: v["routed_scaling_factor"].as_f64().map_or(1.0, |x| x as f32),
+        n_group: v["n_group"].as_u64().unwrap_or(0) as usize,
+        topk_group: v["topk_group"].as_u64().unwrap_or(0) as usize,
+    }))
+}
+
+/// RoPE scaling of a HuggingFace `rope_scaling` / `rope_parameters` object.
+fn rope_scaling_from_hf(rope: &Value, max_positions: Option<u64>) -> Result<Option<RopeScaling>> {
+    let kind = rope["rope_type"].as_str().or(rope["type"].as_str()).unwrap_or("default");
+    // Gemma 4 nests per-layer-type settings; its sliding layers use plain RoPE.
+    if rope["sliding_attention"].is_object() || matches!(kind, "proportional") {
+        return Ok(None);
+    }
+    match kind {
+        // M-RoPE (`mrope_section`) is read separately; its frequencies are the default ones.
+        "default" | "mrope" => Ok(None),
+        "yarn" => {
+            let original = rope["original_max_position_embeddings"]
+                .as_u64()
+                .ok_or_else(|| TritError::format("config.json: YaRN needs 'original_max_position_embeddings'"))?;
+            let factor =
+                rope["factor"].as_f64().map(|f| f as f32).or_else(|| max_positions.map(|m| m as f32 / original as f32)).unwrap_or(1.0);
+            let RopeScaling::Yarn { mut attention_factor, .. } = RopeScaling::yarn(factor, original as usize);
+            let mscale = |m: f64| if factor <= 1.0 { 1.0 } else { 0.1 * m as f32 * factor.ln() + 1.0 };
+            if let Some(a) = rope["attention_factor"].as_f64() {
+                attention_factor = a as f32;
+            } else if let Some(all) = rope["mscale_all_dim"].as_f64().filter(|&m| m != 0.0) {
+                // DeepSeek/Kimi mscale: the softmax scale is multiplied by
+                // mscale², and rope tables carry one mscale each for q and k.
+                attention_factor = mscale(all);
+            }
+            Ok(Some(RopeScaling::Yarn {
+                factor,
+                original_max_positions: original as usize,
+                beta_fast: rope["beta_fast"].as_f64().map_or(32.0, |b| b as f32),
+                beta_slow: rope["beta_slow"].as_f64().map_or(1.0, |b| b as f32),
+                attention_factor,
+                truncate: rope["truncate"].as_bool().unwrap_or(true),
+            }))
+        }
+        other => bail!(Config, "RoPE scaling '{other}' is not supported"),
+    }
+}

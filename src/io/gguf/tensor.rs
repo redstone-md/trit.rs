@@ -1,0 +1,82 @@
+//! GGUF tensor descriptors and the table of supported encodings.
+
+use crate::{bail, Result, TritError};
+
+#[derive(Debug, Clone)]
+pub(super) struct TensorInfo {
+    /// GGML dimensions (`ne[0]` is contiguous); matrices are exposed reversed.
+    pub(super) dims: Vec<usize>,
+    pub(super) ty: u32,
+    pub(super) offset: usize,
+}
+
+impl TensorInfo {
+    pub(super) fn matrix_shape(&self) -> Result<(usize, usize)> {
+        match self.dims[..] {
+            [cols] => Ok((1, cols)),
+            [cols, rows] => Ok((rows, cols)),
+            ref d => bail!(Format, "GGUF tensors with shape {d:?} are not supported for language-model weights"),
+        }
+    }
+
+    /// `(experts, rows per expert, columns)` of a fused expert tensor (`ffn_*_exps`).
+    pub(super) fn expert_shape(&self) -> Result<(usize, usize, usize)> {
+        match self.dims[..] {
+            [cols, rows, experts] => Ok((experts, rows, cols)),
+            ref d => bail!(Format, "GGUF expert tensor shape {d:?} is not [cols, rows, experts]"),
+        }
+    }
+
+    /// Bytes of one row of `cols` values in this tensor's encoding.
+    pub(super) fn encoded_row_bytes(&self, cols: usize) -> Result<usize> {
+        let (bs, ts, _) = type_spec(self.ty).ok_or_else(|| TritError::format(format!("unknown GGUF type {}", self.ty)))?;
+        if cols % bs != 0 {
+            bail!(Format, "GGUF tensor width {cols} is not a multiple of block size {bs}");
+        }
+        Ok(cols / bs * ts)
+    }
+
+    /// A view restricted to expert `e` of a fused `ffn_*_exps` tensor: the
+    /// experts are contiguous, so the slice is the same encoding starting at
+    /// a row-aligned offset with the third dimension collapsed.
+    pub(super) fn expert_view(&self, e: usize) -> Result<Self> {
+        let (experts, rows, cols) = self.expert_shape()?;
+        if e >= experts {
+            bail!(Format, "expert {e} of {experts} is out of range");
+        }
+        let stride = rows * self.encoded_row_bytes(cols)?;
+        Ok(Self { dims: vec![cols, rows], ty: self.ty, offset: self.offset + e * stride })
+    }
+}
+
+/// `(values per block, bytes per block, mnemonic)` of a GGUF tensor type.
+pub(super) fn type_spec(ty: u32) -> Option<(usize, usize, &'static str)> {
+    Some(match ty {
+        0 => (1, 4, "f32"),
+        1 => (1, 2, "f16"),
+        2 => (32, 18, "q4_0"),
+        3 => (32, 20, "q4_1"),
+        6 => (32, 22, "q5_0"),
+        7 => (32, 24, "q5_1"),
+        8 => (32, 34, "q8_0"),
+        9 => (32, 36, "q8_1"),
+        20 => (32, 18, "iq4_nl"),
+        10 => (256, 84, "q2_k"),
+        11 => (256, 110, "q3_k"),
+        12 => (256, 144, "q4_k"),
+        13 => (256, 176, "q5_k"),
+        14 => (256, 210, "q6_k"),
+        30 => (1, 2, "bf16"),
+        34 => (256, 54, "tq1_0"),
+        35 => (256, 66, "tq2_0"),
+        _ => return None,
+    })
+}
+
+pub(super) fn type_supported(ty: u32) -> bool {
+    type_spec(ty).is_some()
+}
+
+pub(super) fn type_name(ty: u32) -> &'static str {
+    type_spec(ty).map(|(_, _, n)| n).unwrap_or("unknown")
+}

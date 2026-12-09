@@ -1,0 +1,62 @@
+use super::*;
+use crate::dtype::Half;
+
+fn put_f16(out: &mut [u8], x: f32) {
+    out[..2].copy_from_slice(&Half::F16.encode(x).to_le_bytes());
+}
+
+/// IQ4_NL: fp16 scale times the fixed nonlinear table, low nibble first
+/// half / high nibble second half, verified against the ggml reference
+/// layout (`y[j] = d·kvalues[qs[j]&0xf]`, `y[j+16] = d·kvalues[qs[j]>>4]`).
+#[test]
+fn dequantize_iq4nl_matches_reference_layout() {
+    const KVALUES: [f32; 16] = [-127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0, 1.0, 13.0, 25.0, 38.0, 53.0, 69.0, 89.0, 113.0];
+    let mut row = vec![0u8; 18];
+    // scale 0.5 in fp16
+    row[0..2].copy_from_slice(&crate::dtype::Half::F16.encode(0.5).to_le_bytes());
+    for j in 0..16 {
+        row[2 + j] = (j as u8) | ((15 - j as u8) << 4);
+    }
+    let mut out = vec![0.0f32; 32];
+    dequantize_row(20, &row, &mut out).expect("iq4nl dequantizes");
+    for j in 0..16 {
+        assert_eq!(out[j], 0.5 * KVALUES[j], "low nibble position {j}");
+        assert_eq!(out[j + 16], 0.5 * KVALUES[15 - j], "high nibble position {j}");
+    }
+}
+
+#[test]
+fn dequantize_q4_0_matches_reference_layout() {
+    let mut row = vec![0u8; 18];
+    put_f16(&mut row, 0.5);
+    for j in 0..16 {
+        row[2 + j] = 15;
+    }
+    let mut out = [0.0; 32];
+    dequantize_row(2, &row, &mut out).unwrap();
+    assert_eq!(&out[..16], &[3.5; 16]);
+    assert_eq!(&out[16..], &[-4.0; 16]);
+}
+
+#[test]
+fn dequantize_q8_0_matches_reference_layout() {
+    let mut row = vec![0u8; 34];
+    put_f16(&mut row, 0.25);
+    row[2..].copy_from_slice(&(0..32).map(|i| i as i8).map(|x| x as u8).collect::<Vec<_>>());
+    let mut out = [0.0; 32];
+    dequantize_row(8, &row, &mut out).unwrap();
+    for (i, v) in out.iter().enumerate() {
+        assert_eq!(*v, i as f32 * 0.25);
+    }
+}
+
+#[test]
+fn dequantize_tq2_preserves_ternary_codes() {
+    let mut row = vec![0u8; 66];
+    put_f16(&mut row[64..], 1.0);
+    // Every 2-bit lane is 10 (+1): the first output of each shift group is +1.
+    row[..64].fill(0b1010_1010);
+    let mut out = [0.0; 256];
+    dequantize_row(35, &row, &mut out).unwrap();
+    assert!(out.iter().all(|&x| x == 1.0));
+}

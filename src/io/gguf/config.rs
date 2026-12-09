@@ -1,0 +1,168 @@
+//! Typed metadata accessors and the architecture-to-config mapping.
+
+use super::meta::MetaValue;
+use super::{GgufModel, MAX_IMPORTED_CONTEXT};
+use crate::models::TransformerConfig;
+use crate::nn::RopeScaling;
+use crate::{bail, Result};
+
+impl GgufModel {
+    pub(super) fn meta(&self, suffix: &str) -> Option<&MetaValue> {
+        self.metadata.get(&format!("{}.{suffix}", self.arch))
+    }
+
+    pub(super) fn need_u64(&self, suffix: &str) -> Result<usize> {
+        self.meta(suffix)
+            .and_then(MetaValue::as_u64)
+            .map(|x| x as usize)
+            .ok_or_else(|| self.file.error(format!("missing metadata {}.{suffix}", self.arch)))
+    }
+
+    pub(super) fn opt_u64(&self, suffix: &str) -> Option<usize> {
+        self.meta(suffix).and_then(MetaValue::as_u64).map(|x| x as usize)
+    }
+
+    pub(super) fn opt_f64(&self, suffix: &str) -> Option<f64> {
+        self.meta(suffix).and_then(MetaValue::as_f64)
+    }
+
+    /// A bool array metadata entry (`indexer.types` of GLM-5.2/5.3 GGUF).
+    pub(super) fn opt_bools(&self, suffix: &str) -> Option<Vec<bool>> {
+        match self.meta(suffix)? {
+            MetaValue::Array(items) => items
+                .iter()
+                .map(|v| match v {
+                    MetaValue::Bool(b) => Some(*b),
+                    MetaValue::U64(x) => Some(*x != 0),
+                    _ => None,
+                })
+                .collect(),
+            _ => None,
+        }
+    }
+
+    pub(super) fn read_config(&self) -> Result<TransformerConfig> {
+        const MLA_ARCHS: &[&str] = &["deepseek2", "deepseek32", "glm4moe"];
+        if !matches!(
+            self.arch.as_str(),
+            "llama" | "mistral" | "qwen2" | "qwen3" | "bitnet" | "glm4" | "glm4moe" | "deepseek2" | "deepseek32"
+        ) {
+            bail!(Config, "GGUF architecture '{}' is not supported yet (supported: llama, mistral, qwen2, qwen3, bitnet, glm4, glm4moe, deepseek2, deepseek32)", self.arch);
+        }
+        let moe_arch = self.opt_u64("expert_count").is_some_and(|n| n > 0);
+        let mla_arch = MLA_ARCHS.contains(&self.arch.as_str());
+        let hidden = self.need_u64("embedding_length")?;
+        let heads = self.need_u64("attention.head_count")?;
+        let kv_heads = self.opt_u64("attention.head_count_kv").unwrap_or(heads);
+        let head_dim = self
+            .opt_u64("attention.key_length")
+            .or_else(|| (self.arch == "llama" || self.arch == "mistral").then(|| self.opt_u64("rope.dimension_count")).flatten())
+            .unwrap_or_else(|| TransformerConfig::default_head_dim(hidden, heads));
+        let vocab = self
+            .opt_u64("vocab_size")
+            .or_else(|| self.tensors.get("token_embd.weight").and_then(|t| t.matrix_shape().ok()).map(|(rows, _)| rows))
+            .ok_or_else(|| self.file.error("missing vocabulary size"))?;
+        let rope_scaling = match self.meta("rope.scaling.type").and_then(MetaValue::as_str) {
+            None | Some("none" | "default") => None,
+            // llama.cpp writes YaRN as scaling factor + original context length,
+            // with attention_factor / beta_fast / beta_slow when non-default.
+            Some("yarn") => {
+                let original = self
+                    .opt_u64("rope.scaling.original_context_length")
+                    .ok_or_else(|| self.file.error("YaRN scaling needs rope.scaling.original_context_length"))?;
+                let factor = self.meta("rope.scaling.factor").and_then(MetaValue::as_f64).map(|f| f as f32).unwrap_or(1.0);
+                let RopeScaling::Yarn { mut attention_factor, .. } = RopeScaling::yarn(factor, original as usize);
+                // llama.cpp stores the multiplier already scaled by 0.1, so the
+                // DeepSeek attention factor is multiplier·ln(factor)+1 directly.
+                let mscale = |m: f32| if factor <= 1.0 { 1.0 } else { m * factor.ln() + 1.0 };
+                if let Some(a) = self.meta("rope.scaling.attn_factor").and_then(MetaValue::as_f64).map(|f| f as f32) {
+                    attention_factor = a;
+                } else if let Some(log) =
+                    self.meta("rope.scaling.yarn_log_multiplier").and_then(MetaValue::as_f64).map(|f| f as f32).filter(|&m| m != 0.0)
+                {
+                    attention_factor = mscale(log);
+                }
+                Some(RopeScaling::Yarn {
+                    factor,
+                    original_max_positions: original as usize,
+                    beta_fast: self.meta("rope.scaling.beta_fast").and_then(MetaValue::as_f64).map(|f| f as f32).unwrap_or(32.0),
+                    beta_slow: self.meta("rope.scaling.beta_slow").and_then(MetaValue::as_f64).map(|f| f as f32).unwrap_or(1.0),
+                    attention_factor,
+                    truncate: true,
+                })
+            }
+            Some(other) => bail!(Config, "GGUF RoPE scaling '{other}' is not supported"),
+        };
+        let rope_dim = self.opt_u64("rope.dimension_count").unwrap_or(head_dim);
+        let cfg = TransformerConfig {
+            vocab_size: vocab,
+            hidden_size: hidden,
+            intermediate_size: self.need_u64("feed_forward_length")?,
+            num_layers: self.need_u64("block_count")?,
+            num_heads: heads,
+            num_kv_heads: kv_heads,
+            head_dim,
+            max_seq_len: self.need_u64("context_length")?.min(MAX_IMPORTED_CONTEXT),
+            rope_theta: self.opt_f64("rope.freq_base").map_or(TransformerConfig::DEFAULTS.rope_theta, |x| x as f32),
+            norm_eps: self.opt_f64("attention.layer_norm_rms_epsilon").map_or(TransformerConfig::DEFAULTS.norm_eps, |x| x as f32),
+            qk_norm: self.arch == "qwen3",
+            activation_blocks: self.arch != "bitnet",
+            rotary_fraction: (rope_dim as f32 / head_dim.max(1) as f32).min(1.0),
+            rope_scaling,
+            tie_embeddings: !self.tensors.contains_key("output.weight"),
+            mla: if mla_arch {
+                let kv_lora = self.need_u64("attention.kv_lora_rank")?;
+                // The rotary share of the compressed projection is what remains
+                // after the latent rows: derivable from the tensor shape itself,
+                // which never lies about what the writer stored.
+                let rope_dim = self
+                    .tensors
+                    .get("blk.0.attn_kv_a_mqa.weight")
+                    .and_then(|t| t.matrix_shape().ok())
+                    .map(|(rows, _)| rows - kv_lora)
+                    .or_else(|| self.opt_u64("attention.rope_head_dim"))
+                    .ok_or_else(|| self.file.error("missing MLA rotary head width"))?;
+                let key_length = self.need_u64("attention.key_length")?;
+                Some(crate::models::MlaConfig {
+                    q_lora_rank: self.opt_u64("attention.q_lora_rank").unwrap_or(0),
+                    kv_lora_rank: kv_lora,
+                    qk_nope_head_dim: key_length - rope_dim,
+                    qk_rope_head_dim: rope_dim,
+                    v_head_dim: self.opt_u64("attention.value_length").unwrap_or(key_length - rope_dim),
+                })
+            } else {
+                None
+            },
+            indexer_types: self.opt_bools("attention.indexer.types"),
+            indexer: self.opt_u64("attention.indexer.top_k").map(|topk| crate::models::IndexerConfig {
+                heads: self.opt_u64("attention.indexer.head_count").expect("indexer head count") as usize,
+                head_dim: self.opt_u64("attention.indexer.key_length").expect("indexer key length") as usize,
+                topk: topk as usize,
+            }),
+            moe: if moe_arch {
+                use crate::models::{MoeConfig, Routing};
+                let sigmoid = self.opt_u64("expert_gating_func").is_some_and(|g| g == 2);
+                let shared = self.opt_u64("expert_shared_feed_forward_length").unwrap_or_else(|| {
+                    self.opt_u64("expert_shared_count").unwrap_or(0) * self.opt_u64("expert_feed_forward_length").unwrap_or(0)
+                });
+                Some(MoeConfig {
+                    num_experts: self.need_u64("expert_count")?,
+                    experts_per_token: self.need_u64("expert_used_count")?,
+                    expert_intermediate_size: self.need_u64("expert_feed_forward_length")?,
+                    dense_layers: self.opt_u64("leading_dense_block_count").unwrap_or(0),
+                    shared_intermediate_size: shared,
+                    routing: if sigmoid { Routing::Sigmoid } else { Routing::Softmax },
+                    normalize_weights: self.opt_u64("expert_weights_norm").is_some_and(|n| n != 0),
+                    routed_scaling_factor: self.opt_f64("expert_weights_scale").map_or(1.0, |x| x as f32),
+                    n_group: self.opt_u64("expert_group_count").unwrap_or(0) as usize,
+                    topk_group: self.opt_u64("expert_group_used_count").unwrap_or(0) as usize,
+                })
+            } else {
+                None
+            },
+            ..TransformerConfig::DEFAULTS
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+}

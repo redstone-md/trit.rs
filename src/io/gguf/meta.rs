@@ -1,0 +1,117 @@
+//! GGUF metadata values and the little-endian header cursor.
+
+use crate::{bail, Result, TritError};
+
+#[derive(Debug, Clone)]
+pub(super) enum MetaValue {
+    U64(u64),
+    I64(i64),
+    F64(f64),
+    #[allow(dead_code)]
+    Bool(bool),
+    Str(String),
+    Array(Vec<MetaValue>),
+}
+
+impl MetaValue {
+    pub(super) fn as_u64(&self) -> Option<u64> {
+        match self {
+            Self::U64(x) => Some(*x),
+            Self::I64(x) if *x >= 0 => Some(*x as u64),
+            Self::Array(a) => a.first().and_then(Self::as_u64),
+            _ => None,
+        }
+    }
+
+    pub(super) fn as_f64(&self) -> Option<f64> {
+        match self {
+            Self::U64(x) => Some(*x as f64),
+            Self::I64(x) => Some(*x as f64),
+            Self::F64(x) => Some(*x),
+            Self::Array(a) => a.first().and_then(Self::as_f64),
+            _ => None,
+        }
+    }
+
+    pub(super) fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+}
+
+pub(super) struct Cursor<'a> {
+    bytes: &'a [u8],
+    pub(super) pos: usize,
+}
+
+impl<'a> Cursor<'a> {
+    pub(super) fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+
+    pub(super) fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+        let end = self.pos.checked_add(n).ok_or_else(|| TritError::format("GGUF offset overflow"))?;
+        let out = self.bytes.get(self.pos..end).ok_or_else(|| TritError::format("truncated GGUF file"))?;
+        self.pos = end;
+        Ok(out)
+    }
+
+    pub(super) fn u8(&mut self) -> Result<u8> {
+        Ok(self.take(1)?[0])
+    }
+
+    pub(super) fn u16(&mut self) -> Result<u16> {
+        Ok(u16::from_le_bytes(self.take(2)?.try_into().expect("2 bytes")))
+    }
+
+    pub(super) fn u32(&mut self) -> Result<u32> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().expect("4 bytes")))
+    }
+
+    pub(super) fn u64(&mut self) -> Result<u64> {
+        Ok(u64::from_le_bytes(self.take(8)?.try_into().expect("8 bytes")))
+    }
+
+    pub(super) fn f32(&mut self) -> Result<f32> {
+        Ok(f32::from_bits(self.u32()?))
+    }
+
+    pub(super) fn f64(&mut self) -> Result<f64> {
+        Ok(f64::from_bits(self.u64()?))
+    }
+
+    pub(super) fn string(&mut self) -> Result<String> {
+        let len = self.u64()? as usize;
+        let bytes = self.take(len)?;
+        String::from_utf8(bytes.to_vec()).map_err(|e| TritError::format(format!("invalid UTF-8 string in GGUF: {e}")))
+    }
+
+    pub(super) fn value(&mut self, ty: u32) -> Result<MetaValue> {
+        Ok(match ty {
+            0 => MetaValue::U64(self.u8()? as u64),
+            1 => MetaValue::I64(self.u8()? as i8 as i64),
+            2 => MetaValue::U64(self.u16()? as u64),
+            3 => MetaValue::I64(self.u16()? as i16 as i64),
+            4 => MetaValue::U64(self.u32()? as u64),
+            5 => MetaValue::I64(self.u32()? as i32 as i64),
+            6 => MetaValue::F64(self.f32()? as f64),
+            7 => MetaValue::Bool(self.u8()? != 0),
+            8 => MetaValue::Str(self.string()?),
+            9 => {
+                let item_ty = self.u32()?;
+                let len = self.u64()? as usize;
+                let mut items = Vec::with_capacity(len.min(1024));
+                for _ in 0..len {
+                    items.push(self.value(item_ty)?);
+                }
+                MetaValue::Array(items)
+            }
+            10 => MetaValue::U64(self.u64()?),
+            11 => MetaValue::I64(self.u64()? as i64),
+            12 => MetaValue::F64(self.f64()?),
+            other => bail!(Format, "unsupported GGUF metadata type {other}"),
+        })
+    }
+}
