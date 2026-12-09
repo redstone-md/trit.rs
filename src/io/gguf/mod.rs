@@ -240,15 +240,18 @@ impl GgufModel {
 
     fn locate(&self, name: &str) -> Option<(std::borrow::Cow<'_, TensorInfo>, Option<usize>)> {
         let (gg, expert) = self.locate_name(name)?;
-        // The correction bias is `exp_probs_b.bias` in llama.cpp conversions,
-        // but some writers store vectors with the `.weight` suffix instead.
-        let alt;
-        let gg = match self.tensors.get(&gg) {
-            Some(_) => gg,
-            None => {
-                alt = if gg.ends_with(".bias") { gg.replace(".bias", ".weight") } else { gg.replace(".weight", ".bias") };
-                alt
+        // The MoE correction bias is `exp_probs_b.bias` in llama.cpp
+        // conversions, but some writers store it with the `.weight` suffix.
+        // Only that vector may swap suffixes: for any other name a missing
+        // `.bias` would otherwise resolve to the projection matrix itself.
+        let gg = if !self.tensors.contains_key(&gg) && gg.contains(".exp_probs_b.") {
+            if gg.ends_with(".bias") {
+                gg.replace(".bias", ".weight")
+            } else {
+                gg.replace(".weight", ".bias")
             }
+        } else {
+            gg
         };
         let t = self.tensors.get(&gg)?;
         match expert {

@@ -1,6 +1,6 @@
 use std::io::Write;
 
-use trit::io::{GgufModel, ModelFormat};
+use trit::io::{GgufModel, ModelFormat, TensorSource};
 
 fn s(out: &mut Vec<u8>, v: &str) {
     out.extend_from_slice(&(v.len() as u64).to_le_bytes());
@@ -17,15 +17,13 @@ fn kv_str(out: &mut Vec<u8>, k: &str, v: &str) {
     s(out, v);
 }
 
-#[test]
-fn parses_minimal_llama_gguf() {
-    let dir = std::env::temp_dir().join(format!("trit-gguf-test-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("tiny.gguf");
+/// A two-layer llama GGUF with an f16 embedding table and, optionally, an f32
+/// `blk.0.attn_q.weight` — no bias tensors.
+fn write_minimal_llama(path: &std::path::Path, with_q: bool) {
     let mut b = Vec::new();
     b.extend_from_slice(b"GGUF");
     b.extend_from_slice(&3u32.to_le_bytes());
-    b.extend_from_slice(&1u64.to_le_bytes());
+    b.extend_from_slice(&(1 + with_q as u64).to_le_bytes());
     b.extend_from_slice(&8u64.to_le_bytes());
     kv_str(&mut b, "general.architecture", "llama");
     for (k, v) in [
@@ -39,21 +37,46 @@ fn parses_minimal_llama_gguf() {
     ] {
         kv_u32(&mut b, k, v as u32);
     }
-    s(&mut b, "token_embd.weight");
-    b.extend_from_slice(&2u32.to_le_bytes());
-    b.extend_from_slice(&64u64.to_le_bytes());
-    b.extend_from_slice(&100u64.to_le_bytes());
-    b.extend_from_slice(&1u32.to_le_bytes());
-    b.extend_from_slice(&0u64.to_le_bytes());
+    let embd_len = 64 * 100 * 2;
+    tensor_header(&mut b, "token_embd.weight", &[64, 100], 1, 0);
+    if with_q {
+        tensor_header(&mut b, "blk.0.attn_q.weight", &[64, 64], 0, embd_len);
+    }
     b.resize(b.len().div_ceil(32) * 32, 0);
-    b.write_all(&vec![0u8; 64 * 100 * 2]).unwrap();
-    std::fs::write(&path, b).unwrap();
+    b.write_all(&vec![0u8; embd_len as usize + if with_q { 64 * 64 * 4 } else { 0 }]).unwrap();
+    std::fs::write(path, b).unwrap();
+}
+
+fn temp_dir(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("trit-gguf-{tag}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn parses_minimal_llama_gguf() {
+    let dir = temp_dir("minimal");
+    let path = dir.join("tiny.gguf");
+    write_minimal_llama(&path, false);
 
     assert_eq!(ModelFormat::detect(&path).unwrap(), ModelFormat::Gguf);
     let gguf = GgufModel::open(&path).unwrap();
     let c = gguf.config();
     assert_eq!((c.hidden_size, c.num_layers, c.num_heads, c.num_kv_heads, c.vocab_size), (64, 2, 4, 2, 100));
     assert!(c.tie_embeddings);
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn missing_bias_does_not_resolve_to_the_weight_matrix() {
+    let dir = temp_dir("bias");
+    let path = dir.join("tiny-q.gguf");
+    write_minimal_llama(&path, true);
+
+    let gguf = GgufModel::open(&path).unwrap();
+    let q = gguf.dense("layers.0.self_attn.q_proj.weight").expect("q_proj present").unwrap();
+    assert_eq!(q.shape().dims(), &[64, 64]);
+    assert!(gguf.dense("layers.0.self_attn.q_proj.bias").is_none());
     std::fs::remove_dir_all(dir).ok();
 }
 
