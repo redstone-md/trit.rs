@@ -1,9 +1,8 @@
 //! Int8 activations laid out for the ternary kernels.
 
-use rayon::prelude::*;
-
 use crate::kernels::par::PAR_ELEMS;
 use crate::kernels::planar2::{ScaledToken, SCALE_PAD};
+use crate::kernels::pool;
 use crate::quant::{quantize_row_i8, ActQuant, PackedTernary, TernaryLayout, PLANAR_BLOCK};
 
 /// Activations quantised to int8, padded to whole `Planar2` blocks, with one
@@ -45,27 +44,27 @@ impl QuantizedRows {
         let mut values = vec![0i8; tokens * stride];
         let mut scales = vec![0.0f32; tokens * scale_stride];
         let mut offsets = vec![0.0f32; tokens * scale_stride];
-        // One token: levels, then the scale and offset of every block; returns `Σ q`.
-        let token = |((t, q), (s, o)): ((usize, &mut [i8]), BlockScales)| -> i32 {
+        let mut sums = vec![0i32; tokens];
+        // Both passes run per token, on the pool for large batches.
+        let par = x.len() >= PAR_ELEMS;
+        // Levels and the scale of every block.
+        each_token(par, &mut values, stride, &mut scales, scale_stride, |t, q, s| {
             let row = &x[t * width..(t + 1) * width];
-            let group_scales: Vec<f32> =
-                row.chunks(group).zip(q[..width].chunks_mut(group)).map(|(part, out)| quantize_row_i8(part, out)).collect();
-            let mut sum = 0;
-            for (b, ((s, o), block)) in s.iter_mut().zip(o).zip(q.chunks(PLANAR_BLOCK)).enumerate() {
-                let block_sum: i32 = block.iter().map(|&v| v as i32).sum();
-                *s = group_scales[b * PLANAR_BLOCK / group];
-                *o = *s * block_sum as f32;
-                sum += block_sum;
+            for (b, (part, out)) in row.chunks(group).zip(q[..width].chunks_mut(group)).enumerate() {
+                let scale = quantize_row_i8(part, out);
+                let blocks = b * group / PLANAR_BLOCK..((b + 1) * group).div_ceil(PLANAR_BLOCK);
+                s[blocks].fill(scale);
             }
-            sum
-        };
-        let sums = if x.len() >= PAR_ELEMS {
-            let blocks = scales.par_chunks_mut(scale_stride).zip(offsets.par_chunks_mut(scale_stride));
-            values.par_chunks_mut(stride).enumerate().zip(blocks).map(token).collect()
-        } else {
-            let blocks = scales.chunks_mut(scale_stride).zip(offsets.chunks_mut(scale_stride));
-            values.chunks_mut(stride).enumerate().zip(blocks).map(token).collect()
-        };
+        });
+        // `s · Σ q` of every block, and `Σ q` of the token.
+        each_token(par, &mut offsets, scale_stride, &mut sums, 1, |t, o, sum| {
+            let (q, s) = (&values[t * stride..(t + 1) * stride], &scales[t * scale_stride..]);
+            for ((o, &s), block) in o.iter_mut().zip(s).zip(q.chunks(PLANAR_BLOCK)) {
+                let block_sum: i32 = block.iter().map(|&v| v as i32).sum();
+                *o = s * block_sum as f32;
+                sum[0] += block_sum;
+            }
+        });
         Self { values, scales, offsets, sums, width, stride, scale_stride, mode }
     }
 
@@ -113,9 +112,17 @@ impl QuantizedRows {
 }
 
 /// Scales and offsets of the blocks of one token (see [`QuantizedRows`]).
-type BlockScales<'a> = (&'a mut [f32], &'a mut [f32]);
-
 /// Whether `x · Wᵀ` needs per-block scales (else one scale per token and matrix).
 pub(super) fn blockwise(x: &QuantizedRows, w: &PackedTernary) -> bool {
     x.mode == ActQuant::Block || w.block_scales().is_some()
+}
+
+/// `f(t, a_t, b_t)` for every token `t` of two per-token buffers (`ca` and
+/// `cb` elements per token), on the pool when `par`.
+fn each_token<A: Send, B: Send>(par: bool, a: &mut [A], ca: usize, b: &mut [B], cb: usize, f: impl Fn(usize, &mut [A], &mut [B]) + Sync) {
+    if par {
+        pool::for_each_chunk_pair(a, ca, b, cb, f);
+    } else {
+        a.chunks_mut(ca.max(1)).zip(b.chunks_mut(cb.max(1))).enumerate().for_each(|(t, (a, b))| f(t, a, b));
+    }
 }
