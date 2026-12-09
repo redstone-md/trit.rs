@@ -161,3 +161,41 @@ fn chunked_rows_give_the_same_partial_sums() {
         }
     }
 }
+
+#[test]
+fn row_runs_equal_the_per_row_path_bit_for_bit() {
+    use crate::dtype::Half;
+    let mut rng = StdRng::seed_from_u64(10);
+    let scale = |rng: &mut StdRng| rng.gen_range(0.01..2.0f32);
+    for isa in isas() {
+        for (blocks, with_blocks) in [(8, true), (16, true), (24, true), (5, false), (16, false)] {
+            let n = 3;
+            let rows: Vec<u8> = (0..n).flat_map(|_| random_row(&mut rng, blocks)).collect();
+            let raw: Vec<u8> = (0..n * blocks).flat_map(|_| Half::F16.encode(scale(&mut rng)).to_le_bytes()).collect();
+            let tensor = scale(&mut rng);
+            let row_scales = RowScales { blocks: with_blocks.then_some(raw.as_slice()), tensor };
+            let row_bytes = blocks * PLANAR_BLOCK_BYTES;
+            for tokens in 1..=MAX_TILE {
+                let ops: Vec<Scaled> = (0..tokens).map(|_| Scaled::random(&mut rng, blocks, scale)).collect();
+                let x: Vec<ScaledToken> = ops.iter().map(Scaled::token).collect();
+                let mut got = vec![0.0; n * tokens];
+                if !scaled_rows(isa, &rows, row_bytes, row_scales, &x, &mut got) {
+                    continue;
+                }
+                let mut want = Vec::new();
+                for r in 0..n {
+                    let mut w_scales = vec![0.0; blocks.next_multiple_of(SCALE_PAD)];
+                    if with_blocks {
+                        crate::kernels::half::scale(Half::F16, tensor, &raw[r * blocks * 2..], &mut w_scales[..blocks]);
+                    } else {
+                        w_scales[..blocks].fill(tensor);
+                    }
+                    let mut partials = vec![[0.0; 8]; tokens];
+                    scaled(isa, &rows[r * row_bytes..(r + 1) * row_bytes], &w_scales, &x, &mut partials);
+                    want.extend(partials.iter().map(finish));
+                }
+                assert_eq!(got, want, "{isa:?}, {blocks} blocks (block scales: {with_blocks}), {tokens} tokens");
+            }
+        }
+    }
+}

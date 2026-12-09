@@ -8,7 +8,7 @@ use crate::quant::{PLANAR_BLOCK, PLANAR_BLOCK_BYTES};
 /// widens; with AVX-VNNI `vpdpbusd` does both in one instruction.
 #[cfg(target_arch = "x86_64")]
 macro_rules! avx2_tiles {
-    ($module:ident, $features:literal, $block_sum:ident) => {
+    ($module:ident, $features:literal, $features_f16c:literal, $block_sum:ident) => {
         pub(super) mod $module {
             use std::arch::x86_64::*;
 
@@ -98,6 +98,57 @@ macro_rules! avx2_tiles {
                     _mm256_storeu_ps(p.as_mut_ptr(), y);
                 }
             }
+
+            /// [`scaled`] and [`finish`](super::super::finish) of a run of
+            /// consecutive rows (`row_bytes` each) in one call, converting each
+            /// row's `f16` block scales (`raw`, else the `tensor` scale alone)
+            /// in registers: the arithmetic of a row is the same, operation for
+            /// operation, so a token gets the same output either way.
+            /// `out[r * T + t]` receives row `r`, token `t`.
+            ///
+            /// With `raw`, every row must have a whole number of [`GROUP`]s.
+            #[target_feature(enable = $features_f16c)]
+            pub(in super::super) unsafe fn scaled_rows<const T: usize>(
+                rows: &[u8],
+                row_bytes: usize,
+                raw: Option<&[u8]>,
+                tensor: f32,
+                x: &[ScaledToken; T],
+                out: &mut [f32],
+            ) {
+                let blocks = row_bytes / PLANAR_BLOCK_BYTES;
+                let ptrs = x.map(|t| t.x.as_ptr());
+                let tensor_v = _mm256_set1_ps(tensor);
+                let mut combined = [[0.0f32; GROUP]; T];
+                for (r, outs) in out.chunks_exact_mut(T).enumerate() {
+                    let row = rows.as_ptr().add(r * row_bytes);
+                    let mut total = [_mm256_setzero_ps(); T];
+                    for first in (0..blocks).step_by(GROUP) {
+                        let sw = match raw {
+                            Some(raw) => _mm256_mul_ps(
+                                tensor_v,
+                                _mm256_cvtph_ps(_mm_loadu_si128(raw.as_ptr().add((r * blocks + first) * 2) as *const __m128i)),
+                            ),
+                            None => tensor_v,
+                        };
+                        for ((c, y), t) in combined.iter_mut().zip(&mut total).zip(x) {
+                            _mm256_storeu_ps(c.as_mut_ptr(), _mm256_mul_ps(sw, _mm256_loadu_ps(t.scales.as_ptr().add(first))));
+                            *y = _mm256_fnmadd_ps(sw, _mm256_loadu_ps(t.offsets.as_ptr().add(first)), *y);
+                        }
+                        for blk in first..blocks.min(first + GROUP) {
+                            let sums = block(row.add(blk * PLANAR_BLOCK_BYTES), &ptrs, blk);
+                            for ((y, s), c) in total.iter_mut().zip(sums).zip(&combined) {
+                                *y = _mm256_fmadd_ps(_mm256_cvtepi32_ps(s), _mm256_set1_ps(c[blk - first]), *y);
+                            }
+                        }
+                    }
+                    for (o, y) in outs.iter_mut().zip(total) {
+                        let mut lanes = [0.0f32; 8];
+                        _mm256_storeu_ps(lanes.as_mut_ptr(), y);
+                        *o = super::super::finish(&lanes);
+                    }
+                }
+            }
         }
     };
 }
@@ -126,6 +177,6 @@ unsafe fn dpbusd_block(codes: &[std::arch::x86_64::__m256i; 4], x: &[std::arch::
 }
 
 #[cfg(target_arch = "x86_64")]
-avx2_tiles!(avx2, "avx2,fma", maddubs_block);
+avx2_tiles!(avx2, "avx2,fma", "avx2,fma,f16c", maddubs_block);
 #[cfg(target_arch = "x86_64")]
-avx2_tiles!(vnni, "avx2,fma,avxvnni", dpbusd_block);
+avx2_tiles!(vnni, "avx2,fma,avxvnni", "avx2,fma,f16c,avxvnni", dpbusd_block);

@@ -104,6 +104,17 @@ impl<'a> Planar2Tiles<'a> {
                 }
             }
             TileTokens::Scaled(operands) => {
+                // One pass over whole rows for one tile: the run kernel, which
+                // keeps every per-row step in registers (batch-1 decoding).
+                if let ([blocks], [(0, n)]) = (self.chunks.as_slice(), self.tiles.as_slice()) {
+                    let rows = out.len() / tokens;
+                    let scales = planar2::RowScales { blocks: w.block_scale_run(first, rows), tensor: w.scale() };
+                    let row_bytes = w.row_run(0, 1).len();
+                    debug_assert_eq!(blocks.len(), w.blocks());
+                    if planar2::scaled_rows(isa, w.row_run(first, rows), row_bytes, scales, &operands[0][..*n], out) {
+                        return;
+                    }
+                }
                 let (partials, w_scales) = (&mut scratch.partials, &mut scratch.w_scales);
                 partials.clear();
                 partials.resize(out.len(), planar2::Partial::default());

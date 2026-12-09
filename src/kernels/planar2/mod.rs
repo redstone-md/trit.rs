@@ -193,3 +193,56 @@ pub fn scaled(isa: Isa, row: &[u8], w_scales: &[f32], x: &[ScaledToken], acc: &m
     }
     with_tile!(x.len(), run(isa, row, w_scales, x, acc))
 }
+
+/// Block-scale source of [`scaled_rows`]: one `f16` scale per block of every
+/// row (little-endian, rows after each other) times the tensor scale, or the
+/// tensor scale alone.
+#[derive(Clone, Copy, Debug)]
+pub struct RowScales<'a> {
+    pub blocks: Option<&'a [u8]>,
+    pub tensor: f32,
+}
+
+/// [`scaled`] then [`finish`] for each of the consecutive `rows` (each
+/// `row_bytes` long), writing `out[r * x.len() + t]`, in one call that keeps
+/// every per-row step in registers. The outputs equal those of the per-row
+/// path bit for bit. Returns `false`, leaving `out` alone, where `isa` has no
+/// such kernel (it then needs F16C, and rows of whole [`SCALE_PAD`] groups
+/// when they have block scales).
+pub fn scaled_rows(isa: Isa, rows: &[u8], row_bytes: usize, scales: RowScales, x: &[ScaledToken], out: &mut [f32]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let blocks = row_bytes / PLANAR_BLOCK_BYTES;
+        let usable = matches!(isa, Isa::Avx2 | Isa::AvxVnni)
+            && crate::kernels::half::has_simd()
+            && (scales.blocks.is_none() || blocks.is_multiple_of(SCALE_PAD));
+        if !usable {
+            return false;
+        }
+        check(isa);
+        assert_eq!(row_bytes % PLANAR_BLOCK_BYTES, 0, "Planar2 rows hold whole blocks");
+        let n = rows.len() / row_bytes.max(1);
+        assert_eq!(out.len(), n * x.len(), "one output per row and token");
+        assert!(scales.blocks.is_none_or(|b| b.len() >= n * blocks * crate::dtype::HALF_BYTES), "block scales of every row");
+        let padded = blocks.next_multiple_of(SCALE_PAD);
+        assert!(x.iter().all(|t| t.x.len() >= blocks * PLANAR_BLOCK && t.scales.len() >= padded && t.offsets.len() >= padded));
+        fn run<const T: usize>(isa: Isa, rows: &[u8], row_bytes: usize, scales: RowScales, x: &[ScaledToken], out: &mut [f32]) {
+            let x: &[ScaledToken; T] = x.try_into().expect("tile size");
+            // SAFETY: `check` found the instruction set and `usable` F16C;
+            // operand lengths were checked above.
+            unsafe {
+                match isa {
+                    Isa::AvxVnni => vnni::scaled_rows(rows, row_bytes, scales.blocks, scales.tensor, x, out),
+                    _ => avx2::scaled_rows(rows, row_bytes, scales.blocks, scales.tensor, x, out),
+                }
+            }
+        }
+        with_tile!(x.len(), run(isa, rows, row_bytes, scales, x, out));
+        true
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (isa, rows, row_bytes, scales, x, out);
+        false
+    }
+}

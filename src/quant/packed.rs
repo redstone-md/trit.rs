@@ -297,6 +297,18 @@ impl PackedTernary {
         &self.data[row * rb..(row + 1) * rb]
     }
 
+    /// Bytes of rows `first..first + n`, one after the other.
+    pub fn row_run(&self, first: usize, n: usize) -> &[u8] {
+        let rb = self.layout.row_bytes(self.cols);
+        &self.data[first * rb..(first + n) * rb]
+    }
+
+    /// Block scales of rows `first..first + n`, one after the other, if any.
+    pub fn block_scale_run(&self, first: usize, n: usize) -> Option<&[u8]> {
+        let per_row = self.blocks() * HALF_BYTES;
+        self.block_scales.as_ref().map(|s| &s[first * per_row..(first + n) * per_row])
+    }
+
     /// Weight at `(row, col)`.
     pub fn get(&self, row: usize, col: usize) -> Ternary {
         self.layout.get(self.row(row), col)
