@@ -8,7 +8,7 @@
 use rayon::prelude::*;
 
 use crate::dtype::{Half, HALF_BYTES};
-use crate::quant::{check_size, ACT_QMAX};
+use crate::quant::{alloc_len, check_size, matrix_len, ACT_QMAX};
 use crate::storage::ByteStorage;
 use crate::Result;
 
@@ -40,10 +40,13 @@ impl Q8Matrix {
 
     /// Quantise rows produced by `row(r, out)`, so the matrix never exists in
     /// `f32` all at once.
+    ///
+    /// # Panics
+    /// If its size overflows `usize`.
     pub fn quantize_rows(rows: usize, cols: usize, row: impl Fn(usize, &mut [f32]) + Sync) -> Self {
         let blocks = Self::blocks_of(cols);
-        let mut codes = vec![0u8; rows * cols];
-        let mut scales = vec![0u8; rows * blocks * HALF_BYTES];
+        let mut codes = vec![0u8; alloc_len(matrix_len("q8", (rows, cols), Some(cols), "code bytes"))];
+        let mut scales = vec![0u8; alloc_len(matrix_len("q8", (rows, cols), Some(blocks * HALF_BYTES), "scale bytes"))];
         codes.par_chunks_mut(cols.max(1)).zip(scales.par_chunks_mut((blocks * HALF_BYTES).max(1))).enumerate().take(rows).for_each_init(
             || vec![0.0f32; cols],
             |values, (r, (codes, scales))| {

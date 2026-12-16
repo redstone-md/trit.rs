@@ -99,9 +99,10 @@ impl TernaryLayout {
         }
     }
 
-    /// Bytes of a packed `[rows, cols]` matrix.
+    /// Bytes of a packed `[rows, cols]` matrix, saturating at `usize::MAX`
+    /// (no such matrix fits in memory) rather than wrapping to a small size.
     pub const fn packed_len(self, rows: usize, cols: usize) -> usize {
-        rows * self.row_bytes(cols)
+        rows.saturating_mul(self.row_bytes(cols))
     }
 
     /// `(byte offset in the row, bit shift)` of column `col`.

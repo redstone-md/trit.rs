@@ -2,7 +2,7 @@
 
 use super::layout::{TernaryLayout, PLANAR_BLOCK};
 use crate::dtype::{Half, HALF_BYTES};
-use crate::quant::{check_size, quantize_absmean, ternary_group, Ternary};
+use crate::quant::{alloc_len, check_size, matrix_len, quantize_absmean, ternary_group, Ternary};
 use rayon::prelude::*;
 
 use crate::storage::ByteStorage;
@@ -30,8 +30,11 @@ pub const SCALE_BLOCK: usize = PLANAR_BLOCK;
 
 impl PackedTernary {
     /// All-zero matrix with scale 1.
+    ///
+    /// # Panics
+    /// If its packed size overflows `usize`.
     pub fn zeros(rows: usize, cols: usize, layout: TernaryLayout) -> Self {
-        let data = vec![layout.zero_byte(); layout.packed_len(rows, cols)];
+        let data = vec![layout.zero_byte(); alloc_len(Self::data_len(rows, cols, layout))];
         Self { data: ByteStorage::owned(data), rows, cols, scale: 1.0, layout, block_scales: None }
     }
 
@@ -53,7 +56,7 @@ impl PackedTernary {
     pub fn from_ternary(values: &[i8], rows: usize, cols: usize, scale: f32, layout: TernaryLayout) -> Result<Self> {
         check_size("ternary", (rows, cols), Some(cols), "values", values.len())?;
         let rb = layout.row_bytes(cols);
-        let mut data = vec![0u8; rows * rb];
+        let mut data = vec![0u8; Self::data_len(rows, cols, layout)?];
         if cols > 0 {
             for (row, out) in values.chunks_exact(cols).zip(data.chunks_exact_mut(rb.max(1))) {
                 layout.encode_row(row, out)?;
@@ -97,8 +100,7 @@ impl PackedTernary {
         row: impl Fn(usize, &mut [f32]) + Sync,
     ) -> Result<Option<Self>> {
         let (rb, blocks) = (layout.row_bytes(cols), Self::blocks_of(cols));
-        let mut data = vec![0u8; rows * rb];
-        let mut scales = vec![0u16; rows * blocks];
+        let (mut data, mut scales) = (vec![0u8; Self::data_len(rows, cols, layout)?], vec![0u16; rows * blocks]);
         let ok = data.par_chunks_mut(rb.max(1)).zip(scales.par_chunks_mut(blocks.max(1))).enumerate().take(rows).try_for_each_init(
             || (vec![0.0f32; cols], vec![0i8; cols]),
             |(values, levels), (r, (out, s))| {
@@ -156,8 +158,7 @@ impl PackedTernary {
     /// so conversion of large matrices streams one row at a time.
     pub fn quantize_grouped_rows(rows: usize, cols: usize, layout: TernaryLayout, row: impl Fn(usize, &mut [f32]) + Sync) -> Result<Self> {
         let (rb, blocks) = (layout.row_bytes(cols), Self::blocks_of(cols));
-        let mut data = vec![0u8; rows * rb];
-        let mut scales = vec![0u16; rows * blocks];
+        let (mut data, mut scales) = (vec![0u8; Self::data_len(rows, cols, layout)?], vec![0u16; rows * blocks]);
         data.par_chunks_mut(rb.max(1)).zip(scales.par_chunks_mut(blocks.max(1))).enumerate().take(rows).try_for_each_init(
             || (vec![0.0f32; cols], vec![0i8; cols]),
             |(values, levels), (r, (out, s))| {
@@ -182,12 +183,15 @@ impl PackedTernary {
 
     /// Attach block scales (`f16`, `[rows, ceil(cols / 128)]`, little-endian).
     pub fn with_block_scales(mut self, scales: ByteStorage) -> Result<Self> {
-        let expected = self.rows * self.blocks() * HALF_BYTES;
-        if scales.len() != expected {
-            bail!(Shape, "block scales of [{}, {}] need {expected} bytes, got {}", self.rows, self.cols, scales.len());
-        }
+        check_size("block scales", self.shape(), Some(self.blocks() * HALF_BYTES), "bytes", scales.len())?;
         self.block_scales = Some(scales);
         Ok(self)
+    }
+
+    /// Bytes of the packed data of a `[rows, cols]` matrix. A row has at least
+    /// as many bytes as scale blocks, so `rows * blocks` fits when this does.
+    fn data_len(rows: usize, cols: usize, layout: TernaryLayout) -> Result<usize> {
+        matrix_len("packed", (rows, cols), Some(layout.row_bytes(cols)), "bytes")
     }
 
     fn blocks_of(cols: usize) -> usize {

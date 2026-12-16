@@ -74,15 +74,27 @@ impl ActQuant {
     }
 }
 
-/// Fail unless `got` items are exactly `rows` rows of `per_row` items (`None`:
-/// a row alone overflows `usize`) of a `[rows, cols]` matrix. The total is
-/// computed without overflow: a wrapped product would let a huge shape claim
-/// a small buffer.
-fn check_size(what: &str, (rows, cols): (usize, usize), per_row: Option<usize>, unit: &str, got: usize) -> Result<()> {
+/// Items in `rows` rows of `per_row` items (`None`: a row alone overflows
+/// `usize`) of a `[rows, cols]` matrix. The total is computed without
+/// overflow: a wrapped product would let a huge shape claim a small buffer.
+fn matrix_len(what: &str, (rows, cols): (usize, usize), per_row: Option<usize>, unit: &str) -> Result<usize> {
     match per_row.and_then(|n| rows.checked_mul(n)) {
-        Some(need) if need == got => Ok(()),
-        Some(need) => bail!(Shape, "{what} [{rows}, {cols}] needs {need} {unit}, got {got}"),
+        Some(len) => Ok(len),
         None => bail!(Shape, "{what} [{rows}, {cols}] has more {unit} than fit in usize"),
+    }
+}
+
+/// A [`matrix_len`] for an infallible constructor, which panics when the size
+/// overflows, as `vec!` does past `isize::MAX` bytes.
+fn alloc_len(len: Result<usize>) -> usize {
+    len.unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// Fail unless `got` items are exactly the [`matrix_len`] of a matrix.
+fn check_size(what: &str, dims: (usize, usize), per_row: Option<usize>, unit: &str, got: usize) -> Result<()> {
+    match matrix_len(what, dims, per_row, unit)? {
+        need if need == got => Ok(()),
+        need => bail!(Shape, "{what} [{}, {}] needs {need} {unit}, got {got}", dims.0, dims.1),
     }
 }
 
@@ -282,8 +294,14 @@ mod tests {
     fn matrices_whose_size_overflows_are_refused() {
         use crate::dtype::DType;
         use crate::storage::ByteStorage;
+        fn overflows<R>(f: impl FnOnce() -> R) -> bool {
+            crate::testing::panic_message(f).is_some_and(|m| m.contains("than fit in usize"))
+        }
         let empty = || ByteStorage::owned(Vec::new());
         let (top, huge) = (1usize << (usize::BITS - 1), 1usize << (usize::BITS / 2));
+        // Packed bytes, block scales and q8 codes and scales of `tall` rows of
+        // `wide` columns all wrap to 0, yet a row of `wide` floats is small.
+        let (tall, wide) = (top >> 9, 1024 * PLANAR_BLOCK);
         // Every size below wraps to 0, the length of the empty buffer.
         assert!(HalfMatrix::from_storage(empty(), top, 1, DType::F16).is_err());
         assert!(Q8Matrix::from_storage(empty(), empty(), top, 2).is_err());
@@ -296,7 +314,12 @@ mod tests {
             assert!(PackedTernary::from_ternary(&[], huge, huge, 1.0, layout).is_err(), "{layout:?}");
             assert!(PackedTernary::from_dense(&[], huge, huge, layout).is_err(), "{layout:?}");
             assert!(PackedTernary::quantize_grouped(&[], huge, huge, layout).is_err(), "{layout:?}");
+            assert!(PackedTernary::from_ternary_group_rows(tall, wide, layout, |_, _| {}).is_err(), "{layout:?}");
+            assert!(PackedTernary::from_group_rows(tall, wide, layout, |_, _| {}).is_err(), "{layout:?}");
+            assert!(overflows(|| PackedTernary::zeros(rows, PLANAR_BLOCK, layout)), "{layout:?}");
+            assert_eq!(layout.packed_len(rows, PLANAR_BLOCK), usize::MAX, "{layout:?}");
         }
+        assert!(overflows(|| Q8Matrix::quantize_rows(tall, wide, |_, _| {})));
         let half = HalfMatrix::from_storage(ByteStorage::owned(vec![0; 12]), 2, 3, DType::BF16).unwrap();
         assert_eq!(half.shape(), (2, 3));
     }
