@@ -22,9 +22,11 @@ fn names<T>(result: Result<T>, path: &std::path::Path) -> String {
 fn missing_and_foreign_files_are_named() {
     let dir = TempDir::new("file-errors");
     let missing = dir.file("missing.trit");
-    assert!(names(load_model(&missing, &LoadOptions::default()), &missing).contains("No such file"));
-    assert!(names(TokenDataset::open(&missing, 8), &missing).contains("No such file"));
-    assert!(names(read_json::<serde_json::Value>(&missing), &missing).contains("No such file"));
+    // The platform's own words for a missing file (they differ on Windows).
+    let not_found = std::fs::read(&missing).unwrap_err().to_string();
+    assert!(names(load_model(&missing, &LoadOptions::default()), &missing).contains(&not_found));
+    assert!(names(TokenDataset::open(&missing, 8), &missing).contains(&not_found));
+    assert!(names(read_json::<serde_json::Value>(&missing), &missing).contains(&not_found));
 
     for (name, bytes) in [("empty.trit", &b""[..]), ("short.gguf", b"GG"), ("text.txt", b"just some text, not a model")] {
         let path = dir.file(name);

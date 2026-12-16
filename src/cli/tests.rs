@@ -115,7 +115,9 @@ fn inputs_are_checked_before_the_model_loads() {
         unreachable!()
     };
     let e = super::run::generate(a).unwrap_err().to_string();
-    assert!(e.contains("missing.txt") && e.contains("No such file"), "{e}");
+    // The platform's own words for a missing file (they differ on Windows).
+    let not_found = std::fs::read(path("missing.txt")).unwrap_err().to_string();
+    assert!(e.contains("missing.txt") && e.contains(&not_found), "{e}");
     let Command::Generate(a) = command(&["generate", "-m", &model, "--draft", &missing]) else { unreachable!() };
     let e = a.speculation.load_with(&a.model).err().unwrap().to_string();
     assert!(e.contains("missing-draft.trit"), "{e}");
