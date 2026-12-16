@@ -8,25 +8,17 @@ mod common;
 use std::path::Path;
 
 use common::cli::{failure, logged, trit, trit_ok};
+use common::models::{export_random, qwen_like_tokenizer, tiny_chat_config};
 use trit::data::{DataLoader, SftDataset, SftEncoder};
 use trit::inference::{ChatTemplate, Thinking};
-use trit::io::{export_trit, load_model, ExportOptions, LoadOptions};
+use trit::io::{load_model, LoadOptions};
 use trit::prelude::*;
-use trit::testing::{qwen_like_tokenizer_json, TempDir};
-use trit::tokenizer::HfBpeTokenizer;
+use trit::testing::TempDir;
 use trit::train::evaluate;
-
-fn tokenizer() -> AnyTokenizer {
-    HfBpeTokenizer::from_tokenizer_json(&qwen_like_tokenizer_json()).unwrap().into()
-}
 
 /// Export a random tiny model with the tokenizer embedded to `path`.
 fn export_tiny(path: &Path, seed: u64) {
-    let tok = tokenizer();
-    manual_seed(seed);
-    let mut cfg = TransformerConfig::preset("tiny", tok.vocab_size()).unwrap();
-    cfg.tie_embeddings = false;
-    export_trit(path, &Transformer::new(cfg).unwrap(), Some(&tok), &ExportOptions::default()).unwrap();
+    export_random(path, tiny_chat_config(), seed);
 }
 
 /// Every reply is decided by the question it answers.
@@ -40,7 +32,7 @@ const DATA: &str = r#"{"messages": [{"role": "user", "content": "color?"}, {"rol
 
 /// The examples of `data`, encoded as `trit finetune` encodes them for the tiny model.
 fn examples(data: &Path) -> SftDataset {
-    let tok = tokenizer();
+    let tok = qwen_like_tokenizer();
     let encoder = SftEncoder::new(&tok, ChatTemplate::ChatMl { think: Thinking::Unsupported });
     SftDataset::open(data, Some(&encoder)).unwrap()
 }

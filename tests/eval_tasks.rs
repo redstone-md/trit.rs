@@ -10,25 +10,18 @@ use std::path::Path;
 
 use serde_json::Value;
 
+use common::models::{export_random, qwen_like_tokenizer};
 use trit::improve::{families::Arith, EvalReport, Evaluation, Metrics, RolloutConfig, RolloutSampler, TaskFamily, TaskSpec};
 use trit::inference::{ChatTemplate, GenerationConfig, Generator, SamplingConfig, Thinking};
-use trit::io::{export_trit, load_model, ExportOptions, LoadOptions};
+use trit::io::{load_model, LoadOptions};
 use trit::prelude::*;
-use trit::testing::{qwen_like_tokenizer_json, TempDir};
-use trit::tokenizer::HfBpeTokenizer;
+use trit::testing::TempDir;
 
 const MAX_NEW: usize = 10;
 
-fn tokenizer() -> AnyTokenizer {
-    HfBpeTokenizer::from_tokenizer_json(&qwen_like_tokenizer_json()).unwrap().into()
-}
-
 /// Export a random `tiny` model with the tokenizer embedded to `path`.
 fn export_tiny(path: &Path) {
-    let tok = tokenizer();
-    manual_seed(42);
-    let model = Transformer::new(TransformerConfig::preset("tiny", tok.vocab_size()).unwrap()).unwrap();
-    export_trit(path, &model, Some(&tok), &ExportOptions::default()).unwrap();
+    export_random(path, TransformerConfig::preset("tiny", qwen_like_tokenizer().vocab_size()).unwrap(), 42);
 }
 
 fn load_tiny(dir: &TempDir) -> Transformer {
@@ -48,7 +41,7 @@ fn template() -> ChatTemplate {
 #[test]
 fn rollouts_are_reproducible_and_independent_of_order_and_sample_count() {
     let dir = TempDir::new("eval-tasks-rollouts");
-    let (model, tok) = (load_tiny(&dir), tokenizer());
+    let (model, tok) = (load_tiny(&dir), qwen_like_tokenizer());
     let tasks = TaskSpec::parse("arith:2x1+3x2").unwrap().tasks(2, 9);
     let mut sampler = RolloutSampler::new(&model, &tok, template(), config(3));
     let first: Vec<_> = tasks.iter().map(|t| sampler.rollouts(&Arith, t).unwrap()).collect();
@@ -77,7 +70,7 @@ fn rollouts_are_reproducible_and_independent_of_order_and_sample_count() {
 #[test]
 fn a_resumed_sample_is_the_one_a_fresh_generator_draws() {
     let dir = TempDir::new("eval-tasks-fresh");
-    let (model, tok) = (load_tiny(&dir), tokenizer());
+    let (model, tok) = (load_tiny(&dir), qwen_like_tokenizer());
     let cfg = config(3);
     let task = Arith.task(4, 1, 0);
     let mut sampler = RolloutSampler::new(&model, &tok, template(), cfg.clone());
@@ -104,7 +97,7 @@ fn a_resumed_sample_is_the_one_a_fresh_generator_draws() {
 #[test]
 fn replies_without_a_token_limit_run_to_the_end_of_the_context() {
     let dir = TempDir::new("eval-tasks-unlimited");
-    let (model, tok) = (load_tiny(&dir), tokenizer());
+    let (model, tok) = (load_tiny(&dir), qwen_like_tokenizer());
     let task = Arith.task(1, 3, 0);
     let answer = |max_new_tokens| {
         let cfg = RolloutConfig { max_new_tokens, ..config(2) };
@@ -124,7 +117,7 @@ fn replies_without_a_token_limit_run_to_the_end_of_the_context() {
 #[test]
 fn evaluation_reports_levels_and_recomputable_verdicts() {
     let dir = TempDir::new("eval-tasks-report");
-    let (model, tok) = (load_tiny(&dir), tokenizer());
+    let (model, tok) = (load_tiny(&dir), qwen_like_tokenizer());
     let eval = Evaluation { specs: vec![TaskSpec::parse("arith:2x1-2x2").unwrap()], tasks_per_level: 3, seed: 2 };
     assert_eq!(eval.len(), 6);
     let mut sampler = RolloutSampler::new(&model, &tok, template(), config(2));
@@ -171,7 +164,7 @@ fn assert_verdicts_recompute(report: &EvalReport, template: &ChatTemplate) {
 #[test]
 fn replies_of_reasoning_templates_are_verified_after_the_reasoning() {
     let dir = TempDir::new("eval-tasks-think");
-    let (model, tok) = (load_tiny(&dir), tokenizer());
+    let (model, tok) = (load_tiny(&dir), qwen_like_tokenizer());
     let eval = Evaluation { specs: vec![TaskSpec::parse("arith:2x1").unwrap()], tasks_per_level: 2, seed: 4 };
     for (think, reply_start) in [(Thinking::Skip, "<think>\n\n</think>\n\n"), (Thinking::Open, "<think>\n")] {
         let template = ChatTemplate::ChatMl { think };

@@ -1,9 +1,13 @@
 //! Tiny models and logit comparisons for the end-to-end suites.
 
+use std::path::Path;
+
 use trit::data::Tokens;
 use trit::dtype::DType;
-use trit::io::ExportOptions;
+use trit::io::{export_trit, ExportOptions};
 use trit::prelude::*;
+use trit::testing::qwen_like_tokenizer_json;
+use trit::tokenizer::HfBpeTokenizer;
 
 pub fn tiny_config(vocab: usize) -> TransformerConfig {
     let mut c = TransformerConfig::new(vocab, 32, 2, 4, 2, 64);
@@ -26,4 +30,23 @@ pub fn assert_same_logits(a: &Transformer, b: &Transformer, tol: f32) {
 /// Export settings that keep dense tensors bit-exact.
 pub fn lossless() -> ExportOptions {
     ExportOptions { dense_dtype: DType::F32, ..Default::default() }
+}
+
+/// The Qwen-like byte-level BPE tokenizer of the fine-tuning tests.
+pub fn qwen_like_tokenizer() -> AnyTokenizer {
+    HfBpeTokenizer::from_tokenizer_json(&qwen_like_tokenizer_json()).unwrap().into()
+}
+
+/// The `tiny` preset for [`qwen_like_tokenizer`], with an untied output head.
+pub fn tiny_chat_config() -> TransformerConfig {
+    let mut cfg = TransformerConfig::preset("tiny", qwen_like_tokenizer().vocab_size()).unwrap();
+    cfg.tie_embeddings = false;
+    cfg
+}
+
+/// Export a random model of `cfg` initialised from `seed`, with
+/// [`qwen_like_tokenizer`] embedded, to `path`.
+pub fn export_random(path: &Path, cfg: TransformerConfig, seed: u64) {
+    manual_seed(seed);
+    export_trit(path, &Transformer::new(cfg).unwrap(), Some(&qwen_like_tokenizer()), &ExportOptions::default()).unwrap();
 }
