@@ -286,4 +286,14 @@ fn base_fingerprint_leaves_out_adapters_and_optional_parts() {
     assert_ne!(with_head.fingerprint(), plain.fingerprint());
     assert_eq!(with_head.base_fingerprint(), plain.base_fingerprint());
     assert_ne!(Transformer::new(tiny()).unwrap().base_fingerprint(), plain.base_fingerprint());
+
+    // So is a vision tower.
+    let vlm = Transformer::new(crate::testing::tiny_vision_config(false)).unwrap();
+    let path = dir.file("vlm.safetensors");
+    Checkpoint::save(&path, &vlm, None, 0, None).unwrap();
+    let text_cfg = TransformerConfig { vision: None, ..vlm.config().clone() };
+    let text = Transformer::build(text_cfg, &mut SourceBuilder::new(&Checkpoint::open(&path).unwrap())).unwrap();
+    assert!(text.vision().is_none());
+    assert_ne!(text.fingerprint(), vlm.fingerprint());
+    assert_eq!(text.base_fingerprint(), vlm.base_fingerprint());
 }
