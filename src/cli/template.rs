@@ -2,7 +2,8 @@
 
 use clap::Args;
 
-use trit::inference::{ChatTemplate, Thinking};
+use trit::improve::{Layout, TemplateKind};
+use trit::inference::ChatTemplate;
 use trit::tokenizer::Tokenizer;
 
 /// Chat template choice.
@@ -13,18 +14,14 @@ pub enum TemplateArg {
     Chatml,
 }
 
-/// Default prefixes of the plain template.
-const USER_PREFIX: &str = "User: ";
-const ASSISTANT_PREFIX: &str = "Assistant:";
-
 /// Prompt layout flags: the template, and the prefixes of the plain one.
 #[derive(Args, Clone)]
 pub struct LayoutArgs {
     /// User prefix of the plain template.
-    #[arg(long, default_value = USER_PREFIX)]
+    #[arg(long, default_value = Layout::USER_PREFIX)]
     pub user_prefix: String,
     /// Assistant prefix of the plain template.
-    #[arg(long, default_value = ASSISTANT_PREFIX)]
+    #[arg(long, default_value = Layout::ASSISTANT_PREFIX)]
     pub assistant_prefix: String,
     /// Prompt layout: ChatML when the tokenizer has its markers, else the
     /// plain user/assistant prefixes.
@@ -33,16 +30,21 @@ pub struct LayoutArgs {
 }
 
 impl LayoutArgs {
-    /// The selected template (`auto` inspects `tokenizer`); in ChatML,
-    /// models whose tokenizer knows `<think>` reason first if `think`, else
-    /// an empty reasoning block is pre-filled.
+    /// The selected layout; in ChatML, models whose tokenizer knows
+    /// `<think>` reason first if `think`, else an empty reasoning block is
+    /// pre-filled.
+    pub fn layout(&self, think: bool) -> Layout {
+        let template = match self.template {
+            TemplateArg::Auto => TemplateKind::Auto,
+            TemplateArg::Plain => TemplateKind::Plain,
+            TemplateArg::Chatml => TemplateKind::Chatml,
+        };
+        Layout { template, user_prefix: self.user_prefix.clone(), assistant_prefix: self.assistant_prefix.clone(), think }
+    }
+
+    /// The selected template (`auto` inspects `tokenizer`; see [`LayoutArgs::layout`]).
     pub fn resolve(&self, tokenizer: &dyn Tokenizer, think: bool) -> ChatTemplate {
-        let plain = ChatTemplate::Plain { user: self.user_prefix.clone(), assistant: self.assistant_prefix.clone() };
-        match self.template {
-            TemplateArg::Auto => ChatTemplate::detect(tokenizer, think, plain),
-            TemplateArg::Plain => plain,
-            TemplateArg::Chatml => ChatTemplate::ChatMl { think: Thinking::detect(tokenizer, think) },
-        }
+        self.layout(think).resolve(tokenizer)
     }
 }
 
@@ -67,7 +69,7 @@ impl TemplateArgs {
     pub fn is_default(&self) -> bool {
         let l = &self.layout;
         let given = (l.user_prefix.as_str(), l.assistant_prefix.as_str(), l.template, self.no_think);
-        given == (USER_PREFIX, ASSISTANT_PREFIX, TemplateArg::Auto, false)
+        given == (Layout::USER_PREFIX, Layout::ASSISTANT_PREFIX, TemplateArg::Auto, false)
     }
 
     /// The selected template (`auto` inspects `tokenizer`), with a note on
