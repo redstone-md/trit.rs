@@ -58,7 +58,9 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: clippy (gpu feature)
         run: cargo clippy --all-targets --features gpu -- -D warnings
+      # lavapipe (Mesa's software Vulkan) is installed from apt on Linux only.
       - name: GPU tests (software Vulkan)
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers
           cargo test --features gpu --test gpu_matvec --test gpu_dispatch
