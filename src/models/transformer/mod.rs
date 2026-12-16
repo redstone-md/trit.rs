@@ -22,7 +22,7 @@ use super::config::{LayerAttention, TransformerConfig};
 use super::kv_cache::KvCache;
 use super::mtp::MtpHead;
 use super::vision::{names::VISUAL, VisionModel};
-use crate::data::{Batch, Tokens};
+use crate::data::{Batch, Tokens, IGNORE_TARGET};
 use crate::dtype::DType;
 use crate::nn::functional as F;
 use crate::nn::join_path;
@@ -280,11 +280,18 @@ impl Transformer {
         KvCache::new(&self.config.mtp_config(), 1, capacity, dtype)
     }
 
-    /// Mean next-token cross-entropy of a batch.
+    /// Mean next-token cross-entropy over the targets of a batch that count
+    /// (all but [`IGNORE_TARGET`]). The vocabulary head, the largest matrix,
+    /// only runs from the first to the last position with such a target, so
+    /// the prompts of fine-tuning examples cost no logits.
     pub fn loss(&self, batch: &Batch) -> Tensor {
-        let logits = self.forward(&batch.inputs, None);
-        let v = self.config.vocab_size;
-        F::cross_entropy(&logits.reshape([batch.num_tokens(), v]), &batch.targets.ids, None)
+        let hidden = self.forward_hidden(&batch.inputs, None);
+        let seq = batch.inputs.seq;
+        let span = batch.supervised_span().unwrap_or(0..seq);
+        let targets = batch.targets.columns(span.clone());
+        let hidden = if span.len() == seq { hidden } else { hidden.narrow(1, span.start, span.len()) };
+        let logits = self.logits(&hidden);
+        F::cross_entropy(&logits.reshape([targets.len(), self.config.vocab_size]), &targets.ids, Some(IGNORE_TARGET))
     }
 
     /// Empty KV cache for `batch` sequences of up to `capacity` tokens, stored as `dtype`.

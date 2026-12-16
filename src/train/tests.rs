@@ -1,6 +1,7 @@
 use super::*;
-use crate::data::TokenDataset;
+use crate::data::{Collate, Example, TokenDataset, Tokens, IGNORE_TARGET};
 use crate::models::TransformerConfig;
+use crate::nn::functional as F;
 use crate::nn::Param;
 use crate::optim::{AdamW, AdamWConfig, ConstantLr, CosineWithWarmup};
 
@@ -10,6 +11,21 @@ fn tiny_model(seed: u64) -> Transformer {
     let mut cfg = TransformerConfig::new(16, 32, 2, 4, 2, 32);
     cfg.intermediate_size = 64;
     Transformer::new(cfg).unwrap()
+}
+
+fn batch_of(examples: &[&Example]) -> Batch {
+    Batch::collate(examples.iter().map(|&e| e.clone()).collect())
+}
+
+/// Gradients of every parameter (zeros where none was computed).
+fn gradients(model: &Transformer) -> Vec<Vec<f32>> {
+    model.named_parameters().iter().map(|(_, p)| p.grad().map_or_else(|| vec![0.0; p.numel()], |g| g.to_vec())).collect()
+}
+
+fn assert_all_close(a: &[Vec<f32>], b: &[Vec<f32>], tol: f32) {
+    for (x, y) in a.iter().zip(b) {
+        crate::testing::assert_close(x, y, tol);
+    }
 }
 
 #[test]
@@ -94,6 +110,51 @@ fn seeded_loss_curve_of_token_windows_is_unchanged() {
     }
     assert_eq!(evals.len(), SEEDED_EVALS.len());
     assert!(evals.iter().zip(SEEDED_EVALS).all(|(&a, b)| close(a, b)), "{evals:?}");
+}
+
+/// `max(x) + ln Σ exp(x - max(x))`.
+fn log_sum_exp(row: &[f32]) -> f32 {
+    let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    max + row.iter().map(|v| (v - max).exp()).sum::<f32>().ln()
+}
+
+#[test]
+fn masked_loss_is_the_mean_over_completion_tokens() {
+    let model = tiny_model(3);
+    let example = Example::new(&[1, 2, 3, 4], &[5, 6, 7]);
+    let loss = model.loss(&batch_of(&[&example])).item();
+    let logits = no_grad(|| model.forward(&Tokens::single(example.inputs()), None)).to_vec();
+    // Positions 3, 4 and 5 read the prompt and predict the completion.
+    let manual =
+        [(3, 5), (4, 6), (5, 7)].iter().map(|&(row, t)| log_sum_exp(&logits[row * 16..][..16]) - logits[row * 16 + t]).sum::<f32>();
+    assert!((loss - manual / 3.0).abs() < 1e-5, "{loss} vs {}", manual / 3.0);
+}
+
+#[test]
+fn prompt_rows_give_no_gradient() {
+    // The cross-entropy leaves ignored rows alone.
+    let x = Tensor::randn([4, 16]).requires_grad_();
+    F::cross_entropy(&x, &[IGNORE_TARGET, 3, IGNORE_TARGET, 5], Some(IGNORE_TARGET)).backward();
+    let grad = x.grad().unwrap().to_vec();
+    let row_is_zero = |r: usize| grad[r * 16..][..16].iter().all(|&g| g == 0.0);
+    assert_eq!((0..4).map(row_is_zero).collect::<Vec<_>>(), [true, false, true, false]);
+
+    // Gradients of the model are those of the completion rows alone.
+    let model = tiny_model(4);
+    let example = Example::new(&[1, 2, 3, 4], &[5, 6, 7]);
+    model.loss(&batch_of(&[&example])).backward();
+    let masked = gradients(&model);
+    model.zero_grad();
+    let logits = model.forward(&Tokens::single(example.inputs()), None);
+    F::cross_entropy(&logits.narrow(1, 3, 3).reshape([3, 16]), &[5, 6, 7], None).backward();
+    assert_all_close(&masked, &gradients(&model), 1e-6);
+
+    // An example that is all prompt teaches nothing.
+    model.zero_grad();
+    let silent = batch_of(&[&Example::new(&[1, 2, 3, 4, 5, 6, 7], &[])]);
+    assert_eq!(model.loss(&silent).item(), 0.0);
+    model.loss(&silent).backward();
+    assert!(gradients(&model).iter().flatten().all(|&g| g == 0.0));
 }
 
 /// One parameter whose gradient is NaN on every batch.

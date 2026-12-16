@@ -1,10 +1,14 @@
 //! Datasets and batching (`torch.utils.data` analogue).
 
+mod example;
 mod position;
 mod tokens;
 
+pub use example::{Example, IGNORE_TARGET, PAD_INPUT};
 pub use position::DataPosition;
 pub use tokens::{write_token_file, TokenDataset};
+
+use std::ops::Range;
 
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
@@ -40,9 +44,21 @@ impl Tokens {
     pub fn is_empty(&self) -> bool {
         self.ids.is_empty()
     }
+
+    /// The positions `span` of every sequence (`[batch, span.len()]`).
+    pub fn columns(&self, span: Range<usize>) -> Tokens {
+        assert!(span.start <= span.end && span.end <= self.seq, "columns {span:?} out of range for {} positions", self.seq);
+        if span.len() == self.seq {
+            return self.clone();
+        }
+        let ids = self.ids.chunks(self.seq).flat_map(|row| &row[span.clone()]).copied().collect();
+        Tokens::new(ids, self.batch, span.len())
+    }
 }
 
 /// Language-modelling sample: inputs and next-token targets of equal shape.
+/// Targets that do not count towards the loss (prompts of fine-tuning
+/// examples, padding) are [`IGNORE_TARGET`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Batch {
     pub inputs: Tokens,
@@ -64,8 +80,43 @@ impl Batch {
         Self { inputs: Tokens::new(inputs, b, seq), targets: Tokens::new(targets, b, seq) }
     }
 
+    /// Stack fine-tuning examples into a batch of shifted pairs whose
+    /// prompt targets are [`IGNORE_TARGET`]. Shorter examples are padded on
+    /// the right ([`PAD_INPUT`] inputs, ignored targets): causal attention
+    /// keeps padding from changing the positions before it.
+    pub fn from_examples(examples: &[Example]) -> Self {
+        let seq = examples.iter().map(|e| e.ids.len().saturating_sub(1)).max().unwrap_or(0);
+        let mut inputs = Vec::with_capacity(examples.len() * seq);
+        let mut targets = Vec::with_capacity(examples.len() * seq);
+        for e in examples {
+            let row_end = inputs.len() + seq;
+            inputs.extend_from_slice(e.inputs());
+            inputs.resize(row_end, PAD_INPUT);
+            targets.extend(e.targets());
+            targets.resize(row_end, IGNORE_TARGET);
+        }
+        let b = examples.len();
+        Self { inputs: Tokens::new(inputs, b, seq), targets: Tokens::new(targets, b, seq) }
+    }
+
+    /// Targets that count towards the loss (all but [`IGNORE_TARGET`]).
     pub fn num_tokens(&self) -> usize {
-        self.targets.len()
+        self.targets.ids.iter().filter(|&&t| t != IGNORE_TARGET).count()
+    }
+
+    /// Positions from the first to the last target that counts, over all
+    /// sequences; `None` if no target counts. Logits are only needed there.
+    pub fn supervised_span(&self) -> Option<Range<usize>> {
+        let counted = |t: &u32| *t != IGNORE_TARGET;
+        let seq = self.targets.seq;
+        if seq == 0 {
+            return None;
+        }
+        self.targets
+            .ids
+            .chunks(seq)
+            .filter_map(|row| Some(row.iter().position(counted)?..row.iter().rposition(counted)? + 1))
+            .reduce(|a, b| a.start.min(b.start)..a.end.max(b.end))
     }
 }
 
@@ -94,6 +145,14 @@ impl Collate<Vec<u32>> for Batch {
 
     fn collate(items: Vec<Vec<u32>>) -> Batch {
         Batch::from_windows(&items)
+    }
+}
+
+impl Collate<Example> for Batch {
+    type Output = Batch;
+
+    fn collate(items: Vec<Example>) -> Batch {
+        Batch::from_examples(&items)
     }
 }
 
