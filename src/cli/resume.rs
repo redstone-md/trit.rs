@@ -1,4 +1,4 @@
-//! Continuing `trit train` runs from their checkpoints.
+//! Continuing `trit train` and `trit finetune` runs from their checkpoints.
 
 use std::path::{Path, PathBuf};
 
@@ -7,7 +7,7 @@ use trit::io::{Checkpoint, SourceBuilder, TrainingState};
 use trit::models::Transformer;
 use trit::nn::{LoraConfig, Module};
 use trit::optim::Optimizer;
-use trit::Result;
+use trit::{bail, Result, TritError};
 
 /// The training progress of a checkpoint, detached from its file (which a
 /// resumed run may overwrite).
@@ -50,6 +50,7 @@ impl Resume {
 /// The model of a `trit train` checkpoint, ready to train: a LoRA fine-tune
 /// keeps its base frozen and trains only its adapters.
 pub fn checkpoint_model(ckpt: &Checkpoint) -> Result<Transformer> {
+    ckpt.check_complete()?;
     let model = Transformer::build(ckpt.config().clone(), &mut SourceBuilder::new(ckpt).trainable(true))?;
     if model.config().lora.is_some() {
         model.freeze_except(&LoraConfig::is_adapter_param);
@@ -58,9 +59,29 @@ pub fn checkpoint_model(ckpt: &Checkpoint) -> Result<Transformer> {
     Ok(model)
 }
 
+/// The LoRA configuration of a fine-tune checkpoint.
+pub fn checkpoint_lora(path: &Path, ckpt: &Checkpoint) -> Result<LoraConfig> {
+    ckpt.config()
+        .lora
+        .clone()
+        .ok_or_else(|| TritError::config(format!("{} has no LoRA adapters; continue it with `trit train --resume`", path.display())))
+}
+
+/// Copy the tensors of a fine-tune checkpoint into `model`: its base model
+/// with the checkpoint's adapters attached.
+pub fn load_adapters(model: &Transformer, path: &Path, ckpt: &Checkpoint) -> Result<()> {
+    let report = model.load_state_dict(&ckpt.model_state()?, false)?;
+    let missing: Vec<&String> = report.missing.iter().filter(|n| LoraConfig::is_adapter_param(n)).collect();
+    if !missing.is_empty() || !report.unexpected.is_empty() {
+        bail!(Config, "{} does not fit this base model: missing {missing:?}, unexpected {:?}", path.display(), report.unexpected);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use trit::io::{export_trit, load_model, ExportOptions, LoadOptions};
     use trit::models::TransformerConfig;
     use trit::testing::TempDir;
 
@@ -86,7 +107,28 @@ mod tests {
         assert!(trainable.iter().all(|(n, _)| LoraConfig::is_adapter_param(n)));
 
         Checkpoint::save(&path, &Transformer::new(config(None)).unwrap(), None, 3, None).unwrap();
-        let model = checkpoint_model(&Checkpoint::open(&path).unwrap()).unwrap();
+        let ckpt = Checkpoint::open(&path).unwrap();
+        let model = checkpoint_model(&ckpt).unwrap();
         assert_eq!(model.trainable_parameters().len(), model.named_parameters().len());
+        assert!(checkpoint_lora(&path, &ckpt).is_err());
+    }
+
+    #[test]
+    fn adapters_resume_only_on_a_matching_base() {
+        let dir = TempDir::new("cli-adapters");
+        let base = dir.file("base.trit");
+        export_trit(&base, &Transformer::new(config(None)).unwrap(), None, &ExportOptions::default()).unwrap();
+        let load = |lora| load_model(&base, &LoadOptions { lora: Some(lora), ..Default::default() }).unwrap().model;
+        let tuned = load(q_lora());
+        tuned.freeze_except(&LoraConfig::is_adapter_param);
+        let path = dir.file("adapters.safetensors");
+        Checkpoint::save(&path, &tuned, None, 3, None).unwrap();
+
+        let ckpt = Checkpoint::open(&path).unwrap();
+        assert!(checkpoint_model(&ckpt).err().expect("adapters alone").to_string().contains("--resume"));
+        assert_eq!(checkpoint_lora(&path, &ckpt).unwrap(), q_lora());
+        load_adapters(&load(q_lora()), &path, &ckpt).unwrap();
+        let other = LoraConfig { targets: vec!["v_proj".into()], ..q_lora() };
+        assert!(load_adapters(&load(other), &path, &ckpt).unwrap_err().to_string().contains("does not fit"));
     }
 }

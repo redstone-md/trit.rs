@@ -349,6 +349,7 @@ pub fn load_model(path: impl AsRef<Path>, opts: &LoadOptions) -> Result<LoadedMo
         }
         ModelFormat::Checkpoint => {
             let ckpt = Checkpoint::open(path)?;
+            ckpt.check_complete()?;
             let model = build(&ckpt, ckpt.config().clone(), TernaryMode::Latent)?;
             Ok(LoadedModel { model, tokenizer: ckpt.tokenizer()?, format, step: ckpt.step() })
         }

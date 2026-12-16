@@ -195,6 +195,11 @@ pub fn info(a: InfoArgs) -> Result<()> {
                     println!("  {name:<48} {}", t.shape());
                 }
             }
+            if c.is_partial() {
+                // Adapters alone build no model to describe.
+                println!("contents: LoRA adapters only (continue with `trit finetune -m <base model> --resume`)");
+                return Ok(());
+            }
             Vec::new()
         }
         ModelFormat::Gguf => {

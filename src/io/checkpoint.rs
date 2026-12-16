@@ -19,6 +19,9 @@ const FORMAT: &str = "trit-checkpoint";
 const MODEL_PREFIX: &str = "model.";
 const OPTIM_PREFIX: &str = "optim.";
 const DATA_KEY: &str = "data";
+/// Metadata marking a checkpoint that holds only the trainable parameters.
+const CONTENTS_KEY: &str = "contents";
+const TRAINABLE_ONLY: &str = "trainable";
 
 /// An opened checkpoint file.
 pub struct Checkpoint {
@@ -42,6 +45,10 @@ impl Checkpoint {
 
     /// Save a model with what its training run needs to continue: optimiser
     /// state, step and the position of the training data.
+    ///
+    /// A model with packed (frozen) weights keeps only its trainable
+    /// parameters, e.g. LoRA adapters: such a checkpoint is
+    /// [partial](Self::is_partial) and continues on top of its base model.
     pub fn save_training(
         path: impl AsRef<Path>,
         model: &Transformer,
@@ -50,11 +57,13 @@ impl Checkpoint {
         data: Option<&DataPosition>,
         tokenizer: Option<&AnyTokenizer>,
     ) -> Result<()> {
-        if !model.named_buffers().is_empty() {
-            bail!(Config, "model has packed weights; save it with `export_trit` instead");
+        let partial = !model.named_buffers().is_empty();
+        let params = if partial { model.trainable_parameters() } else { model.named_parameters() };
+        if params.is_empty() {
+            bail!(Config, "model has packed weights and nothing trainable; save it with `export_trit` instead");
         }
         let mut tensors = Vec::new();
-        for (name, t) in model.named_parameters() {
+        for (name, t) in params {
             tensors.push(RawTensor::from_tensor(format!("{MODEL_PREFIX}{name}"), &t, DType::F32)?);
         }
         if let Some(opt) = optimizer {
@@ -72,6 +81,9 @@ impl Checkpoint {
         }
         if let Some(data) = data {
             meta.insert(DATA_KEY.into(), serde_json::to_string(data)?);
+        }
+        if partial {
+            meta.insert(CONTENTS_KEY.into(), TRAINABLE_ONLY.into());
         }
         safetensors::save(path, &tensors, &meta)
     }
@@ -94,6 +106,24 @@ impl Checkpoint {
 
     pub fn step(&self) -> u64 {
         self.step
+    }
+
+    /// Whether only the trainable parameters of a model with a frozen packed
+    /// base (LoRA adapters) were saved, not a whole model.
+    pub fn is_partial(&self) -> bool {
+        self.file.metadata().get(CONTENTS_KEY).is_some_and(|c| c == TRAINABLE_ONLY)
+    }
+
+    /// Fails for a [partial](Self::is_partial) checkpoint, which needs its base model.
+    pub fn check_complete(&self) -> Result<()> {
+        if self.is_partial() {
+            bail!(
+                Config,
+                "the checkpoint holds only the LoRA adapters of a fine-tune, not a whole model; \
+                 continue it on its base model (`trit finetune -m <base> --resume <checkpoint>`)"
+            );
+        }
+        Ok(())
     }
 
     /// What the checkpoint stores about its training run, read into memory.

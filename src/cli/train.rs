@@ -7,7 +7,7 @@ use clap::Args;
 
 use super::common::{describe, ModelArgs};
 use super::parse::{fraction, non_negative, positive};
-use super::resume::{checkpoint_model, Resume};
+use super::resume::{checkpoint_lora, checkpoint_model, load_adapters, Resume};
 use trit::data::{DataLoader, Dataset, TokenDataset};
 use trit::io::{export_trit, load_tokenizer, Checkpoint, ExportOptions, LoadOptions};
 use trit::memory::{format_bytes, MemoryBudget, TrainingFootprint, TrainingShape};
@@ -121,6 +121,11 @@ pub struct FinetuneArgs {
     /// Projections to adapt (default: attention projections).
     #[arg(long, value_delimiter = ',')]
     pub targets: Option<Vec<String>>,
+    /// Continue a fine-tune of the same base model from its checkpoint
+    /// (adapters, optimizer state, step and data position); its rank, alpha
+    /// and targets replace --rank, --alpha and --targets.
+    #[arg(long)]
+    pub resume: Option<PathBuf>,
     /// Output directory.
     #[arg(short, long, default_value = "runs/lora")]
     pub out: PathBuf,
@@ -167,18 +172,23 @@ pub fn train(a: TrainArgs) -> Result<()> {
 
 pub fn finetune(a: FinetuneArgs) -> Result<()> {
     trit::manual_seed(a.data.seed);
-    let lora = LoraConfig {
-        rank: a.rank,
-        alpha: a.alpha,
-        targets: match &a.targets {
-            Some(t) => t.iter().map(|t| t.trim().to_string()).collect(),
-            None => LoraConfig::default().targets,
+    let ckpt = a.resume.as_ref().map(|path| Checkpoint::open(path).map(|c| (path, c))).transpose()?;
+    let lora = match &ckpt {
+        Some((path, ckpt)) => checkpoint_lora(path, ckpt)?,
+        None => LoraConfig {
+            rank: a.rank,
+            alpha: a.alpha,
+            targets: match &a.targets {
+                Some(t) => t.iter().map(|t| t.trim().to_string()).collect(),
+                None => LoraConfig::default().targets,
+            },
         },
     };
     let (loaded, tokenizer) = a.model.load(&LoadOptions { lora: Some(lora), no_vision: true, ..Default::default() })?;
     let model = loaded.model;
+    let resume = ckpt.map(|(path, ckpt)| load_adapters(&model, path, &ckpt).and_then(|()| Resume::new(path, &ckpt))).transpose()?;
     model.freeze_except(&LoraConfig::is_adapter_param);
-    run_training(&model, tokenizer.as_ref(), &a.data, &a.optim, &a.out, None)
+    run_training(&model, tokenizer.as_ref(), &a.data, &a.optim, &a.out, resume)
 }
 
 /// Shared optimisation loop of `train` and `finetune`.
@@ -248,7 +258,8 @@ fn run_training(
     let mut trainer = Trainer::new(model, Box::new(optimizer), Box::new(scheduler), tc);
     let ckpt_path = out.join("checkpoint.safetensors");
     let trit_path = out.join("model.trit");
-    let can_checkpoint = model.named_buffers().is_empty();
+    // A packed base keeps its trained adapters only (see `Checkpoint::save_training`).
+    let contents = if model.named_buffers().is_empty() { "" } else { ", LoRA adapters only" };
     let mut failure = None;
 
     trainer.fit(&mut train, has_val.then_some(&mut val), |event| match event {
@@ -263,10 +274,8 @@ fn run_training(
         TrainEvent::Eval(e) => println!("eval   {:>6} | loss {:.4} | ppl {:.2}", e.step, e.loss, e.perplexity()),
         TrainEvent::Save { step, optimizer, last, data } => {
             let result = (|| -> Result<()> {
-                if can_checkpoint {
-                    Checkpoint::save_training(&ckpt_path, model, Some(optimizer), step, Some(&data), tokenizer)?;
-                    println!("saved checkpoint {} (step {step})", ckpt_path.display());
-                }
+                Checkpoint::save_training(&ckpt_path, model, Some(optimizer), step, Some(&data), tokenizer)?;
+                println!("saved checkpoint {} (step {step}{contents})", ckpt_path.display());
                 if last {
                     let s = export_trit(&trit_path, model, tokenizer, &ExportOptions::default())?;
                     println!(

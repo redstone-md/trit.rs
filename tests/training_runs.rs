@@ -1,6 +1,6 @@
 //! Training runs: LoRA targets that must exist and trained adapters that
-//! must not be dropped, and checkpoints that continue a run at its step and
-//! data position.
+//! must not be dropped, checkpoints that continue a run at its step and data
+//! position, and adapter-only checkpoints of fine-tunes on packed bases.
 
 mod common;
 
@@ -109,6 +109,36 @@ fn packed_base(dir: &TempDir, seed: u64) -> std::path::PathBuf {
 fn lora_options(rank: usize, targets: &[&str]) -> LoadOptions {
     let lora = LoraConfig { rank, alpha: 8.0, targets: targets.iter().map(|t| t.to_string()).collect() };
     LoadOptions { lora: Some(lora), ..Default::default() }
+}
+
+#[test]
+fn fine_tune_of_packed_base_checkpoints_its_adapters() {
+    let dir = TempDir::new("lora-ckpt");
+    let base = packed_base(&dir, 6);
+    let opts = lora_options(2, &["q_proj", "v_proj"]);
+    let model = load_model(&base, &opts).unwrap().model;
+    model.freeze_except(&LoraConfig::is_adapter_param);
+    let path = dir.file("adapters.safetensors");
+    run(&model, adamw(model.trainable_parameters()), &mut loader(), 4, Some((4, &path)));
+
+    let ckpt = Checkpoint::open(&path).unwrap();
+    assert!(ckpt.is_partial());
+    let state = ckpt.model_state().unwrap();
+    assert_eq!(state.len(), 2 * 2 * 2, "two layers, two projections, A and B");
+    assert!(state.keys().all(|n| LoraConfig::is_adapter_param(n)));
+    let training = ckpt.training_state().unwrap();
+    assert_eq!((training.step, training.optimizer.is_some(), training.data.is_some()), (4, true, true));
+    let err = load_model(&path, &LoadOptions::default()).err().expect("adapters alone are no model").to_string();
+    assert!(err.contains("LoRA adapters"), "{err}");
+
+    // On the same base, the saved adapters reproduce the fine-tuned model.
+    let resumed = load_model(&base, &opts).unwrap().model;
+    resumed.load_state_dict(&state, false).unwrap();
+    assert_same_logits(&resumed, &model, 1e-6);
+
+    // A packed model with nothing to train has nothing to checkpoint.
+    let frozen = load_model(&base, &LoadOptions::default()).unwrap().model;
+    assert!(Checkpoint::save(dir.file("none.safetensors"), &frozen, None, 0, None).is_err());
 }
 
 #[test]
