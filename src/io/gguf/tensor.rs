@@ -39,20 +39,14 @@ impl TensorInfo {
         }
     }
 
-    /// Bytes of the whole tensor, if its encoding is known.
-    pub(super) fn nbytes(&self) -> Option<usize> {
-        let (bs, ts, _) = type_spec(self.ty)?;
-        let (cols, rest) = self.dims.split_first()?;
-        Some(cols / bs * ts * rest.iter().product::<usize>())
-    }
-
-    /// Bytes of one row of `cols` values in this tensor's encoding.
+    /// Bytes of one row of `cols` values in this tensor's encoding (an error,
+    /// never a wrapped size, for a width whose byte count overflows).
     pub(super) fn encoded_row_bytes(&self, cols: usize) -> Result<usize> {
         let (bs, ts, _) = type_spec(self.ty).ok_or_else(|| TritError::format(format!("unknown GGUF type {}", self.ty)))?;
         if !cols.is_multiple_of(bs) {
             bail!(Format, "GGUF tensor width {cols} is not a multiple of block size {bs}");
         }
-        Ok(cols / bs * ts)
+        (cols / bs).checked_mul(ts).ok_or_else(|| TritError::format(format!("GGUF tensor width {cols} overflows its byte size")))
     }
 
     /// Bytes of the whole tensor, every dimension included (`None` for an

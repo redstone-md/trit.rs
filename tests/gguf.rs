@@ -336,6 +336,17 @@ fn out_of_bounds_expert_tensors_are_rejected() {
     assert!(err.contains("unsupported type 99"), "{err}");
 }
 
+/// A width whose byte size overflows (2^62 f32 columns are 2^64 bytes) is out
+/// of bounds, for a vector and a fused expert tensor alike, instead of wrapping
+/// to an empty tensor that passed the check and failed to allocate later.
+#[test]
+fn tensor_sizes_that_overflow_are_rejected() {
+    for (name, dims) in [("output_norm.weight", &[1 << 62][..]), ("blk.0.ffn_gate_exps.weight", &[1 << 62, 8, 2][..])] {
+        let err = Crafted::llama().tensor(name, dims, 0, 0).open_error("overflow", 64);
+        assert!(err.contains(&format!("'{name}' is out of bounds")), "{err}");
+    }
+}
+
 /// A tensor with an empty dimension has no rows to slice: rejected at open
 /// rather than panicking when it is dequantised.
 #[test]

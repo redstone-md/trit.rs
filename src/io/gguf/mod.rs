@@ -174,7 +174,7 @@ impl GgufModel {
             name: name.clone(),
             dtype: type_name(t.ty).into(),
             shape: t.dims.iter().rev().copied().collect(),
-            nbytes: t.nbytes().map(|n| n as u64),
+            nbytes: t.byte_len().map(|n| n as u64),
         };
         self.tensors.iter().map(entry).collect()
     }
@@ -300,8 +300,7 @@ impl GgufModel {
 
     fn row_bytes(t: &TensorInfo) -> usize {
         let (_, cols) = t.matrix_shape().expect("validated");
-        let (bs, ts, _) = type_spec(t.ty).expect("validated");
-        cols / bs * ts
+        t.encoded_row_bytes(cols).expect("validated")
     }
 
     fn dequantize_tensor(&self, t: &TensorInfo) -> Result<Vec<f32>> {
