@@ -22,6 +22,9 @@ const DATA_KEY: &str = "data";
 /// Metadata marking a checkpoint that holds only the trainable parameters.
 const CONTENTS_KEY: &str = "contents";
 const TRAINABLE_ONLY: &str = "trainable";
+/// Metadata of a partial checkpoint: [`Transformer::fingerprint`] of the
+/// fine-tuned model it was saved from, which identifies the base model.
+const FINGERPRINT_KEY: &str = "model_fingerprint";
 
 /// An opened checkpoint file.
 pub struct Checkpoint {
@@ -82,6 +85,7 @@ impl Checkpoint {
         }
         if partial {
             meta.insert(CONTENTS_KEY.into(), TRAINABLE_ONLY.into());
+            meta.insert(FINGERPRINT_KEY.into(), fingerprint(model));
         }
         safetensors::save(path, &tensors, &meta)
     }
@@ -122,6 +126,16 @@ impl Checkpoint {
             );
         }
         Ok(())
+    }
+
+    /// Whether `model`, a base model with the adapters of this
+    /// [partial](Self::is_partial) checkpoint loaded, is the fine-tuned model
+    /// the checkpoint was saved from: `false` for another base model (its
+    /// weights or configuration differ). `None` if the checkpoint does not
+    /// record it.
+    pub fn saved_from(&self, model: &Transformer) -> Option<bool> {
+        let saved = self.file.metadata().get(FINGERPRINT_KEY)?;
+        Some(*saved == fingerprint(model))
     }
 
     /// What the checkpoint stores about its training run, read into memory.
@@ -167,6 +181,11 @@ fn adapters_only(model: &Transformer) -> Result<Vec<(String, Tensor)>> {
         );
     }
     Ok(trainable)
+}
+
+/// The fingerprint of `model` as stored in checkpoint metadata.
+fn fingerprint(model: &Transformer) -> String {
+    format!("{:016x}", model.fingerprint())
 }
 
 /// The training progress stored in a checkpoint, to continue its run.

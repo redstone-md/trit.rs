@@ -114,16 +114,16 @@ pub struct FinetuneArgs {
     pub data: DataArgs,
     #[command(flatten)]
     pub optim: OptimArgs,
-    #[arg(long, default_value_t = LoraConfig::default().rank)]
+    #[arg(long, default_value_t = LoraConfig::default().rank, conflicts_with = "resume")]
     pub rank: usize,
-    #[arg(long, default_value_t = LoraConfig::default().alpha)]
+    #[arg(long, default_value_t = LoraConfig::default().alpha, conflicts_with = "resume")]
     pub alpha: f32,
     /// Projections to adapt (default: attention projections).
-    #[arg(long, value_delimiter = ',')]
+    #[arg(long, value_delimiter = ',', conflicts_with = "resume")]
     pub targets: Option<Vec<String>>,
     /// Continue a fine-tune of the same base model from its checkpoint
-    /// (adapters, optimizer state, step and data position); its rank, alpha
-    /// and targets replace --rank, --alpha and --targets.
+    /// (adapters, optimizer state, step and data position), with the
+    /// checkpoint's rank, alpha and targets.
     #[arg(long)]
     pub resume: Option<PathBuf>,
     /// Output directory.
@@ -294,4 +294,27 @@ fn run_training(
         }
     })?;
     failure.map_or(Ok(()), Err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Finetune {
+        #[command(flatten)]
+        args: FinetuneArgs,
+    }
+
+    #[test]
+    fn resumed_fine_tune_takes_its_adapters_from_the_checkpoint() {
+        let parse = |extra: &[&str]| Finetune::try_parse_from([&["finetune", "-m", "base.trit", "-d", "data.bin"], extra].concat());
+        assert!(parse(&["--resume", "c.safetensors"]).is_ok());
+        assert!(parse(&["--rank", "4", "--targets", "q_proj"]).is_ok());
+        for flag in [["--rank", "4"], ["--alpha", "8"], ["--targets", "q_proj"]] {
+            let err = parse(&[&["--resume", "c.safetensors"], &flag[..]].concat()).err().expect("conflict");
+            assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict, "{flag:?}");
+        }
+    }
 }
