@@ -156,7 +156,7 @@ impl Generator<'_> {
         };
         // Rows need room for the tokens they may feed, not for the whole context.
         let capacity = self.cache.capacity();
-        let room = capacity.min(self.history.len() + cfg.max_new_tokens);
+        let room = capacity.min(self.history.len().saturating_add(cfg.max_new_tokens));
         let bytes = self.model.config().kv_cache_bytes(n, room, self.cache.dtype(), 0);
         MemoryBudget::detect().check(bytes, "KV cache of the samples")?;
         let mut cache = self.cache.fork_rows(n, room)?;

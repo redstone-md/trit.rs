@@ -177,3 +177,22 @@ fn compaction_fills_gaps_with_the_last_rows() {
     assert_eq!(rows(&[false, false, true]), [2]);
     assert_eq!(rows(&[true, true, false]), [0, 1]);
 }
+
+#[test]
+fn any_token_limit_samples_like_generate() {
+    // `generate` takes any `max_new_tokens` (the context bounds it); so do the rows.
+    let m = model(TransformerConfig::new(13, 32, 2, 4, 2, 64), 6);
+    let cfg = GenerationConfig { max_new_tokens: usize::MAX, ..sampled(10, 3, 5) };
+    let got = Generator::with_cache(&m, 32, DType::F32).unwrap().sample_n(&[1, 2, 3], &cfg, 2).unwrap();
+    assert_same(&got, |i| reference(&m, 32, DType::F32, &[1, 2, 3], &cfg, i), "unbounded");
+}
+
+#[test]
+fn rows_filling_the_context_match_generate() {
+    let m = model(TransformerConfig::new(13, 32, 2, 4, 2, 64), 6);
+    let cfg = GenerationConfig { eos_id: None, max_new_tokens: 1000, ..sampled(10, 3, 5) };
+    let prompt = [1u32, 2, 3, 4, 5];
+    let got = Generator::with_cache(&m, 16, DType::F16).unwrap().sample_n(&prompt, &cfg, 6).unwrap();
+    assert!(got.iter().all(|g| g.stop == StopReason::ContextFull), "{:?}", got.iter().map(|g| g.stop).collect::<Vec<_>>());
+    assert_same(&got, |i| reference(&m, 16, DType::F16, &prompt, &cfg, i), "context full");
+}
