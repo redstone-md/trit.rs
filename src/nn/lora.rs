@@ -137,7 +137,11 @@ impl FromStr for LayerRange {
         let bound = |t: &str| if t.trim().is_empty() { Ok(None) } else { number(t).map(Some) };
         let range = match text.split_once("..") {
             Some((start, end)) => Self { start: bound(start)?.unwrap_or(0), end: bound(end)? },
-            None => number(text).map(|layer| Self { start: layer, end: Some(layer + 1) })?,
+            None => {
+                let layer = number(text)?;
+                let end = layer.checked_add(1).ok_or_else(|| TritError::config(format!("layer {layer} is out of range")))?;
+                Self { start: layer, end: Some(end) }
+            }
         };
         if range.end.is_some_and(|end| end <= range.start) {
             bail!(Config, "layer range '{text}' is empty");
@@ -149,7 +153,7 @@ impl FromStr for LayerRange {
 impl fmt::Display for LayerRange {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.end {
-            Some(end) if end == self.start + 1 => write!(f, "{}", self.start),
+            Some(end) if self.start.checked_add(1) == Some(end) => write!(f, "{}", self.start),
             Some(end) => write!(f, "{}..{end}", self.start),
             None => write!(f, "{}..", self.start),
         }
@@ -281,9 +285,14 @@ mod tests {
             assert_eq!((range.start, range.end, range.to_string().as_str()), (start, end, shown), "{text}");
             assert_eq!(shown.parse::<LayerRange>().unwrap(), range);
         }
-        for bad in ["", "x", "4..2", "3..3", "1..2..3", "-1.."] {
+        let huge = usize::MAX.to_string();
+        for bad in ["", "x", "4..2", "3..3", "1..2..3", "-1..", &huge, "18446744073709551616.."] {
             assert!(bad.parse::<LayerRange>().is_err(), "{bad}");
         }
+        // A single layer needs an exclusive end past it; an open range does not.
+        let err = huge.parse::<LayerRange>().unwrap_err().to_string();
+        assert!(err.contains("out of range"), "{err}");
+        assert_eq!(format!("{huge}..").parse::<LayerRange>().unwrap(), LayerRange { start: usize::MAX, end: None });
     }
 
     #[test]
@@ -296,7 +305,9 @@ mod tests {
         let all: LoraConfig = serde_json::from_str(r#"{"rank":8,"alpha":16.0,"targets":["q_proj"]}"#).unwrap();
         assert_eq!(all.layers, None);
         assert!(!serde_json::to_string(&all).unwrap().contains("layers"));
-        assert!(serde_json::from_str::<LoraConfig>(r#"{"rank":8,"alpha":16.0,"layers":"9..1"}"#).is_err());
+        for bad in ["9..1", "18446744073709551615"] {
+            assert!(serde_json::from_str::<LoraConfig>(&format!(r#"{{"rank":8,"alpha":16.0,"layers":"{bad}"}}"#)).is_err(), "{bad}");
+        }
     }
 
     #[test]
