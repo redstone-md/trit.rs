@@ -86,6 +86,37 @@ impl Store {
             }
         }
     }
+
+    /// A zeroed store of `len` elements of the same type.
+    fn like(&self, len: usize) -> Self {
+        match self {
+            Self::F32(_) => Self::F32(vec![0.0; len]),
+            Self::Half(_, half) => Self::Half(vec![0; len * half.dtype().float_size().expect("16-bit")], *half),
+        }
+    }
+
+    /// Copy elements `src..src + len` of `from`, a store of the same type, to `at..at + len`.
+    fn copy_from(&mut self, at: usize, from: &Self, src: usize, len: usize) {
+        match (self, from) {
+            (Self::F32(dst), Self::F32(from)) => dst[at..at + len].copy_from_slice(&from[src..src + len]),
+            (Self::Half(dst, half), Self::Half(from, _)) => {
+                let size = half.dtype().float_size().expect("16-bit");
+                dst[at * size..(at + len) * size].copy_from_slice(&from[src * size..(src + len) * size]);
+            }
+            _ => unreachable!("the stores of a cache share a dtype"),
+        }
+    }
+
+    /// Copy elements `src..src + len` to `at..at + len` (the ranges may overlap).
+    fn copy_within(&mut self, src: usize, at: usize, len: usize) {
+        match self {
+            Self::F32(data) => data.copy_within(src..src + len, at),
+            Self::Half(data, half) => {
+                let size = half.dtype().float_size().expect("16-bit");
+                data.copy_within(src * size..(src + len) * size, at * size);
+            }
+        }
+    }
 }
 
 /// Cached keys and values of one layer, `[batch, capacity, kv_heads, head_dim]`.
@@ -193,6 +224,53 @@ impl LayerCache {
     /// Elements between consecutive batch entries.
     pub fn batch_stride(&self) -> usize {
         self.capacity * self.kv_dim
+    }
+
+    /// Elements per position of the keys, the values (0 when they are the
+    /// keys) and the indexer keys.
+    fn widths(&self) -> [usize; 3] {
+        [self.kv_dim, if self.shared() { 0 } else { self.kv_dim }, self.indexer_dim]
+    }
+
+    /// A cache of `rows` batch entries with room for `capacity` positions
+    /// (at least [`Self::len`]), each holding a copy of the positions of this
+    /// single-entry cache.
+    pub(super) fn fork(&self, rows: usize, capacity: usize) -> Self {
+        assert!(self.batch == 1 && capacity >= self.len, "forking {} entries of {} positions into {capacity}", self.batch, self.len);
+        let widths = self.widths();
+        let [k, v, i] = widths.map(|w| rows * capacity * w);
+        let mut fork = Self {
+            keys: self.keys.like(k),
+            values: self.values.like(v),
+            indexer: self.indexer.like(i),
+            len: self.len,
+            capacity,
+            batch: rows,
+            kv_dim: self.kv_dim,
+            indexer_dim: self.indexer_dim,
+        };
+        for row in 0..rows {
+            let stores = [&mut fork.keys, &mut fork.values, &mut fork.indexer].into_iter().zip([&self.keys, &self.values, &self.indexer]);
+            for ((dst, src), w) in stores.zip(widths) {
+                dst.copy_from(row * capacity * w, src, 0, self.len * w);
+            }
+        }
+        fork
+    }
+
+    /// Keep the batch entries `rows`: entry `j` takes the positions of entry
+    /// `rows[j]`, which must not come before it (`rows[j] >= j`), so that
+    /// every entry is read before it is overwritten.
+    pub(super) fn retain_rows(&mut self, rows: &[usize]) {
+        let valid = rows.iter().enumerate().all(|(j, &r)| j <= r && r < self.batch);
+        assert!(valid, "rows {rows:?} of {} cannot be kept in place", self.batch);
+        let (widths, capacity, len) = (self.widths(), self.capacity, self.len);
+        for (j, &r) in rows.iter().enumerate().filter(|&(j, &r)| j != r) {
+            for (store, w) in [&mut self.keys, &mut self.values, &mut self.indexer].into_iter().zip(widths) {
+                store.copy_within(r * capacity * w, j * capacity * w, len * w);
+            }
+        }
+        self.batch = rows.len();
     }
 
     /// [`Self::attend`] over explicitly selected positions (DSA indexer).

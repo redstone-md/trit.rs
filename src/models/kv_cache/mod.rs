@@ -8,6 +8,7 @@
 
 mod layer;
 mod linear;
+mod rows;
 mod state;
 
 use std::sync::Arc;
