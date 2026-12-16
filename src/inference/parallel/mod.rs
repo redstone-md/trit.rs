@@ -84,9 +84,27 @@ impl Generator<'_> {
         Ok(texts.zip(generations).map(|(text, generation)| TextGeneration { text, generation }).collect())
     }
 
+    /// Fail, before any work, when `n` samples continuing a context of
+    /// `context` tokens (history and prompt) need more memory than `budget`
+    /// has: decoded in lockstep, every sample gets a cache of its own with
+    /// room for the tokens it may add; one after another, they need none.
+    pub fn check_samples(&self, context: usize, cfg: &GenerationConfig, n: usize, budget: &MemoryBudget) -> Result<()> {
+        if n > 1 && self.batches_samples() {
+            let bytes = self.model.config().kv_cache_bytes(n, self.sample_room(context, cfg), self.cache.dtype(), 0);
+            budget.check(bytes, "KV cache of the samples")?;
+        }
+        Ok(())
+    }
+
     /// Whether samples can be decoded as rows of one batch.
     fn batches_samples(&self) -> bool {
         self.speculator.is_none() && !self.cache.has_linear()
+    }
+
+    /// Positions a row of samples continuing a `context`-token context
+    /// needs: room for the tokens it may feed, not for the whole context.
+    fn sample_room(&self, context: usize, cfg: &GenerationConfig) -> usize {
+        self.cache.capacity().min(context.saturating_add(cfg.max_new_tokens))
     }
 
     /// [`Generator::sample_n`] guided by copies of `guide`, passing every
@@ -144,6 +162,7 @@ impl Generator<'_> {
         guide: Option<GuideTemplate<'_>>,
         mut on_token: impl FnMut(usize, u32) -> bool,
     ) -> Result<Vec<Generation>> {
+        self.check_samples(self.history.len() + prompt.len(), cfg, n, &MemoryBudget::detect())?;
         let t0 = Instant::now();
         let logits = self.feed_prompt(prompt, cfg.checkpoint_before)?;
         let prefill = GenerationStats {
@@ -152,12 +171,8 @@ impl Generator<'_> {
             vision_secs: self.vision.take_encode_secs(),
             ..Default::default()
         };
-        // Rows need room for the tokens they may feed, not for the whole context.
         let capacity = self.cache.capacity();
-        let room = capacity.min(self.history.len().saturating_add(cfg.max_new_tokens));
-        let bytes = self.model.config().kv_cache_bytes(n, room, self.cache.dtype(), 0);
-        MemoryBudget::detect().check(bytes, "KV cache of the samples")?;
-        let mut cache = self.cache.fork_rows(n, room)?;
+        let mut cache = self.cache.fork_rows(n, self.sample_room(self.history.len(), cfg))?;
         let mut rows = (0..n)
             .map(|i| {
                 let guide = guide.map(|g| g.copy()).transpose()?;

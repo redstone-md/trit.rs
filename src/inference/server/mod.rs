@@ -68,6 +68,9 @@ pub struct ServerConfig {
     pub images: ImageLimits,
     /// Contexts kept for reuse besides the live one.
     pub cache: PromptCacheConfig,
+    /// Most bytes the caches of a request's choices sampled together may
+    /// take (`None`: the memory available when the request comes).
+    pub choices_ram: Option<u64>,
 }
 
 impl ServerConfig {
@@ -82,6 +85,7 @@ impl ServerConfig {
             log: false,
             images: ImageLimits::default(),
             cache: PromptCacheConfig::default(),
+            choices_ram: None,
         }
     }
 }

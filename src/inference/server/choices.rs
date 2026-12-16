@@ -13,7 +13,7 @@ use super::front::{self, Peer};
 use super::http::{ChunkedResponse, EventStream};
 use super::{Answer, Failure, Job, Server, PEER_CHECK_INTERVAL};
 use crate::inference::{Constraint, GenerationConfig, StopReason, TextGeneration};
-use crate::memory::format_bytes;
+use crate::memory::{format_bytes, MemoryBudget};
 use crate::tokenizer::Tokenizer;
 use crate::{Result, TritError};
 
@@ -114,6 +114,12 @@ impl Server<'_> {
     /// Run `job` and answer in `choices`: a JSON body, or an event stream
     /// written to `out` (then `Ok(None)`).
     pub(super) fn execute(&mut self, job: &Job, mut choices: Choices, out: &TcpStream) -> Answer {
+        // Choices too large for memory are refused before any work, and
+        // before a stream starts, which could only report it as an event.
+        if job.n > 1 {
+            let budget = self.config.choices_ram.map_or_else(MemoryBudget::detect, |bytes| MemoryBudget { total: bytes, available: bytes });
+            self.generator.check_samples(job.ids.len(), &job.cfg, job.n, &budget).map_err(too_large)?;
+        }
         if !job.stream {
             return self.execute_whole(job, choices, out);
         }

@@ -8,7 +8,11 @@ use std::net::Shutdown;
 
 use serde_json::{json, Value};
 
-use common::server::{connect, post, read_reply, serve, serve_with, start, stream_chunks, Guesses, PanicsOnce, ALPHABET, CONTEXT, KEY};
+use common::server::{
+    connect, post, read_reply, serve, serve_configured, serve_with, start, stream_chunks, tokenizer, Guesses, PanicsOnce, ALPHABET,
+    CONTEXT, KEY,
+};
+use trit::inference::server::ServerConfig;
 use trit::inference::{derive_seed, ChatTemplate};
 
 fn chat(n: usize, seed: u64, stream: bool) -> Value {
@@ -132,6 +136,24 @@ fn speculative_servers_sample_choices_one_after_another() {
         assert_eq!(choice["message"], one["choices"][0]["message"]);
     }
     assert_eq!(two["usage"]["completion_tokens"], 2 * one["usage"]["completion_tokens"].as_u64().unwrap());
+}
+
+#[test]
+fn choices_too_large_for_memory_are_refused_before_any_response() {
+    let plain = || ChatTemplate::Plain { user: "User: ".into(), assistant: "Assistant:".into() };
+    let tight = |config: ServerConfig| ServerConfig { choices_ram: Some(1), ..config };
+    let addr = serve_configured(tokenizer, plain(), CONTEXT, Guesses::None, tight);
+    // Streamed or not, the request gets a plain error, not a started response.
+    for stream in [false, true] {
+        let reply = post(addr, "/v1/chat/completions", &chat(2, 1, stream));
+        assert_eq!((reply.status, reply.json()["error"]["type"].as_str()), (400, Some("invalid_request_error")), "{}", reply.body);
+        assert!(reply.json()["error"]["message"].as_str().unwrap().contains("'n'"), "{}", reply.body);
+    }
+    // One choice needs no cache of its own, nor do choices sampled one after another.
+    assert_eq!(post(addr, "/v1/chat/completions", &chat(1, 1, true)).status, 200);
+    let one_by_one = serve_configured(tokenizer, plain(), CONTEXT, Guesses::Head, tight);
+    let reply = post(one_by_one, "/v1/chat/completions", &chat(2, 1, false));
+    assert_eq!((reply.status, reply.json()["choices"].as_array().map(Vec::len)), (200, Some(2)), "{}", reply.body);
 }
 
 #[test]

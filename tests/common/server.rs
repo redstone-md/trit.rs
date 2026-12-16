@@ -90,6 +90,17 @@ pub fn serve_with<T: Tokenizer + 'static>(
     context: usize,
     guesses: Guesses,
 ) -> SocketAddr {
+    serve_configured(make_tokenizer, template, context, guesses, |config| config)
+}
+
+/// [`serve_with`] with the settings `configure` makes of the test defaults.
+pub fn serve_configured<T: Tokenizer + 'static>(
+    make_tokenizer: impl FnOnce() -> T + Send + 'static,
+    template: ChatTemplate,
+    context: usize,
+    guesses: Guesses,
+    configure: impl FnOnce(ServerConfig) -> ServerConfig + Send + 'static,
+) -> SocketAddr {
     spawn(move |listener| {
         let tok = make_tokenizer();
         let random_model = |seed| {
@@ -108,7 +119,7 @@ pub fn serve_with<T: Tokenizer + 'static>(
             let cfg = SpeculationConfig { lookup: Some(2), ..SpeculationConfig::default() };
             generator.set_speculator(Some(Speculator::new(cfg, drafter).unwrap())).unwrap();
         }
-        let config = ServerConfig { api_key: Some(KEY.into()), max_tokens: 6, ..ServerConfig::new("tiny", template) };
+        let config = configure(ServerConfig { api_key: Some(KEY.into()), max_tokens: 6, ..ServerConfig::new("tiny", template) });
         Server::new(generator, &tok, config).unwrap().run(listener).unwrap();
     })
 }
