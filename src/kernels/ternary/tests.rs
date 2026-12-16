@@ -1,3 +1,4 @@
+use super::backward::{matmul_transposed_rows, matmul_transposed_with};
 use super::int8::{matmul_i8_grouped_with, matmul_i8_with};
 use super::quantized::blockwise;
 use super::*;
@@ -295,4 +296,35 @@ fn transposed_kernel_matches_reference() {
     let mut dx = vec![0.0; tokens * inp];
     matmul_transposed_f32(&dy, tokens, &w, &mut dx);
     assert_close(&dx, &naive_matmul(&dy, &w.to_f32(), tokens, out, inp), 1e-4);
+}
+
+#[test]
+fn tiled_transposed_kernel_matches_row_kernel_on_every_isa() {
+    let mut seed = 300;
+    for isa in Isa::available() {
+        // Odd shapes: partial panels, tiles and depth steps; several row and column tasks.
+        for &(tokens, out, inp) in
+            &[(1, 1, 1), (5, 12, 9), (7, 33, 300), (13, 300, 129), (6, 257, 16), (130, 9, 383), (3, 700, 2100), (250, 70, 40)]
+        {
+            for block_scales in [false, true] {
+                seed += 3;
+                let w = random_ternary(out, inp, block_scales, seed);
+                let dy = randn_vec(tokens * out, seed + 1);
+                let start = randn_vec(tokens * inp, seed + 2);
+                let mut want = start.clone();
+                matmul_transposed_rows(&dy, tokens, &w, &mut want);
+                let mut got = start;
+                matmul_transposed_with(isa, &dy, tokens, &w, &mut got);
+                // Relative to the largest gradient: only the order of the sums differs.
+                let peak = want.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+                let err = got.iter().zip(&want).fold(0.0f32, |m, (g, w)| m.max((g - w).abs()));
+                assert!(err <= 1e-5 * peak, "{isa:?}, {tokens}×{out} → {inp}, block scales {block_scales}: error {err} of {peak}");
+                let mut onehot = vec![0.0; tokens * inp];
+                matmul_transposed_with(isa, &dy, tokens, &w.to_layout(TernaryLayout::OneHot3), &mut onehot);
+                let mut rows = vec![0.0; tokens * inp];
+                matmul_transposed_rows(&dy, tokens, &w, &mut rows);
+                assert_eq!(onehot, rows, "{isa:?}: other layouts take the row kernel");
+            }
+        }
+    }
 }

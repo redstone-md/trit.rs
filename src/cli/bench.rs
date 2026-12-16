@@ -34,6 +34,10 @@ pub struct BenchArgs {
     /// Skip kernel benchmarks.
     #[arg(long)]
     pub no_kernels: bool,
+    /// Also benchmark the training kernels (input gradients through frozen
+    /// ternary weights, as in LoRA fine-tuning).
+    #[arg(long)]
+    pub train: bool,
     #[command(flatten)]
     pub cache: CacheArgs,
     #[command(flatten)]
@@ -111,6 +115,30 @@ fn kernels(dim: usize) {
     }
 }
 
+/// Token counts of the training kernel table (micro-batches of a fine-tune).
+const TRAIN_TOKENS: [usize; 3] = [64, 256, 512];
+
+/// Input-gradient kernel `dy · W` of block-scaled ternary weights: the tiled
+/// product on `Planar2` codes and the row-by-row kernel of other layouts.
+fn train_kernels(dim: usize) {
+    println!("training kernels: dy · W through [{dim} × {dim}] block-scaled ternary weights");
+    trit::manual_seed(1);
+    let w = trit::Tensor::randn([dim, dim]).to_vec();
+    let planar = with_random_block_scales(&PackedTernary::quantize(&w, dim, dim, TernaryLayout::Planar2).expect("valid shape"));
+    let onehot = planar.to_layout(TernaryLayout::OneHot3);
+    println!("  {:<16} {:>6} {:>10} {:>10} {:>9}", "kernel", "tokens", "ms", "GFLOP/s", "vs rows");
+    for tokens in TRAIN_TOKENS {
+        let dy = trit::Tensor::randn([tokens, dim]).to_vec();
+        let mut dx = vec![0.0; tokens * dim];
+        let flops = 2.0 * (tokens * dim * dim) as f64 / 1e9;
+        let rows = time(2, || ternary::matmul_transposed_f32(&dy, tokens, &onehot, &mut dx));
+        let tiled = time(2, || ternary::matmul_transposed_f32(&dy, tokens, &planar, &mut dx));
+        for (name, secs) in [("rows (3-bit)", rows), ("tiled (2-bit)", tiled)] {
+            println!("  {name:<16} {tokens:>6} {:>10.3} {:>10.2} {:>8.1}×", secs * 1e3, flops / secs, rows / secs);
+        }
+    }
+}
+
 fn random_packed_model(preset: &str) -> Result<Transformer> {
     let cfg = TransformerConfig::preset(preset, 32000)?;
     let path = std::env::temp_dir().join(format!("trit-bench-{}.trit", std::process::id()));
@@ -123,6 +151,9 @@ fn random_packed_model(preset: &str) -> Result<Transformer> {
 pub fn bench(a: BenchArgs) -> Result<()> {
     if !a.no_kernels {
         kernels(a.dim);
+        if a.train {
+            train_kernels(a.dim);
+        }
     }
     let (model, tokenizer) = match &a.model {
         Some(p) => {

@@ -10,6 +10,10 @@
 //! micro-kernel (`MR × NR` accumulators, as in BLIS). The kernel is written
 //! once in portable Rust; on x86-64 it is compiled a second time with AVX2 +
 //! FMA enabled and chosen at run time, on AArch64 it vectorises to NEON.
+//!
+//! Deep products (thousands of columns of `A`, as when a gradient flows back
+//! through a weight matrix) use [`matmul_add`], which walks the depth in its
+//! outer loop so that every panel of a task reuses one cached block of `A`.
 
 use std::ops::Range;
 
@@ -25,6 +29,23 @@ pub const NR: usize = 16;
 pub const KC: usize = 256;
 /// Panels per parallel task.
 const PANELS_PER_TASK: usize = 2;
+/// Rows of `A` per task of [`matmul_add`], at most: one depth step of them
+/// (`DEEP_ROWS × KC` values, 120 KiB) stays in L2 for every panel of the task.
+const DEEP_ROWS: usize = 20 * MR;
+/// Columns of `C` per task of [`matmul_add`], at most.
+const DEEP_COLS: usize = 32 * NR;
+/// Tasks per thread [`matmul_add`] aims for, so that a descheduled thread
+/// leaves its share to the others.
+const DEEP_TASKS_PER_THREAD: usize = 4;
+
+/// Micro-kernel of a product.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kernel {
+    /// Portable Rust built for the baseline target (SSE2 on x86-64, NEON on AArch64).
+    Portable,
+    /// The fastest one this CPU runs (AVX2 + FMA where available).
+    Best,
+}
 
 /// Right operand `B` (`n × k`) of `C = A · Bᵀ`, widened to `f32` panel by panel.
 pub trait PanelSource: Sync {
@@ -148,15 +169,44 @@ impl PanelSource for Q8Matrix {
 }
 
 /// Destination of [`gemm`]: `C[i][j]` at `data[i · stride + j]`. Tasks of
-/// [`matmul`] write disjoint column ranges of one shared buffer.
+/// [`matmul`] and [`matmul_add`] write disjoint blocks of one shared buffer.
 struct Out {
     ptr: *mut f32,
     stride: usize,
 }
 
-// SAFETY: every task writes only the columns of its own panels (see `matmul`).
+// SAFETY: every task writes only the elements of its own block (see `matmul`).
 unsafe impl Send for Out {}
 unsafe impl Sync for Out {}
+
+impl Out {
+    /// The same destination from row `i` on.
+    ///
+    /// # Safety
+    /// Row `i` must lie within the buffer.
+    unsafe fn at_row(&self, i: usize) -> Self {
+        Self { ptr: self.ptr.add(i * self.stride), stride: self.stride }
+    }
+}
+
+/// How [`gemm_into`] walks its block of `C`.
+#[derive(Clone, Copy)]
+struct Walk {
+    /// Only x86-64 has a second kernel (elsewhere the portable one is the best).
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    kernel: Kernel,
+    /// Step through the depth in the outer loop, every panel of a step reusing
+    /// the same columns of `A` from cache, instead of finishing one panel of
+    /// outputs at a time.
+    depth_first: bool,
+    /// Add the product to `C` instead of overwriting it.
+    accumulate: bool,
+}
+
+impl Walk {
+    /// Panel by panel, overwriting `C` ([`gemm`], [`matmul`]).
+    const PANELS: Self = Self { kernel: Kernel::Best, depth_first: false, accumulate: false };
+}
 
 /// `C[0..m][cols] = A · Bᵀ` for the output columns `cols` (a range of rows
 /// of `B`), single-threaded. `A` is `m × k` with rows `lda ≥ k` apart; `C`
@@ -166,9 +216,10 @@ pub fn gemm(a: &[f32], lda: usize, m: usize, b: &dyn PanelSource, cols: Range<us
     assert!(cols.end <= b.rows(), "output columns {cols:?} beyond the {} rows of B", b.rows());
     assert!(m < 2 || (lda >= k && ldc >= cols.end), "rows of A or C overlap");
     assert!(covers(a.len(), m, lda, k) && covers(c.len(), m, ldc, cols.end), "A or C holds fewer than {m} rows");
+    let out = Out { ptr: c.as_mut_ptr(), stride: ldc };
     // SAFETY: `a` covers every row read and `c` every element written (checked
     // above without overflow); `c` is borrowed exclusively.
-    unsafe { gemm_into(a, lda, m, k, b, cols, &Out { ptr: c.as_mut_ptr(), stride: ldc }) }
+    unsafe { gemm_into(&Product { a, lda, m, k, b, out: &out }, cols, Walk::PANELS) }
 }
 
 /// `C = A · Bᵀ` with `A` contiguous `m × k` and `C` contiguous `m × n`, in
@@ -184,64 +235,120 @@ pub fn matmul(a: &[f32], m: usize, b: &dyn PanelSource, c: &mut [f32]) {
         // SAFETY: `a` holds `m × k` values (checked above); task `t` writes
         // only columns `cols` of rows `0..m`, disjoint from every other task;
         // `c` holds `m × n` elements and outlives `run`.
-        unsafe { gemm_into(a, k, m, k, b, cols, &out) }
+        unsafe { gemm_into(&Product { a, lda: k, m, k, b, out: &out }, cols, Walk::PANELS) }
     });
 }
 
-/// `k` is the depth of `b` as checked by the caller (a [`PanelSource`] is
-/// safe code, so it is not asked again).
+/// `C += A · Bᵀ` with `A` contiguous `m × k` and `C` contiguous `m × n`, for
+/// deep products (`k` in the thousands: a gradient flowing back through a
+/// weight matrix). Parallel tasks on the [`pool`] own blocks of rows and
+/// columns of `C` and walk the depth in their outer loop, so each depth step
+/// of their rows of `A` is fetched once for all of their panels.
 ///
-/// # Safety
-/// `a` must hold `m` rows of `k` values `lda` apart (they are read
-/// unchecked); `out` must be valid for writes of `C[i][j]` for `i < m`,
-/// `j ∈ cols`, with no other thread touching those elements during the call.
-unsafe fn gemm_into(a: &[f32], lda: usize, m: usize, k: usize, b: &dyn PanelSource, cols: Range<usize>, out: &Out) {
-    #[cfg(target_arch = "x86_64")]
-    if half::has_simd() {
-        return gemm_avx2(a, lda, m, k, b, cols, out);
+/// Per element the sum runs over the same blocks in the same order as in
+/// [`matmul`], so with `C = 0` and [`Kernel::Best`] the two agree bit for bit.
+pub fn matmul_add(a: &[f32], m: usize, b: &dyn PanelSource, c: &mut [f32], kernel: Kernel) {
+    let (n, k) = (b.rows(), b.depth());
+    assert_eq!(m.checked_mul(k), Some(a.len()), "left operand has wrong size");
+    assert_eq!(m.checked_mul(n), Some(c.len()), "output buffer has wrong size");
+    if m == 0 || n == 0 || k == 0 {
+        return;
     }
-    gemm_portable::<{ cfg!(target_arch = "aarch64") }>(a, lda, m, k, b, cols, out)
+    let panels = n.div_ceil(NR);
+    let col_tasks = (DEEP_TASKS_PER_THREAD * rayon::current_num_threads()).max(n.div_ceil(DEEP_COLS)).min(panels);
+    let span = panels.div_ceil(col_tasks) * NR;
+    let rows = m.div_ceil(m.div_ceil(DEEP_ROWS)).next_multiple_of(MR);
+    let (col_tasks, row_tasks) = (n.div_ceil(span), m.div_ceil(rows));
+    let walk = Walk { kernel, depth_first: true, accumulate: true };
+    let out = Out { ptr: c.as_mut_ptr(), stride: n };
+    pool::run(col_tasks * row_tasks, |t| {
+        let (i0, j0) = (t / col_tasks * rows, t % col_tasks * span);
+        let (m, cols) = (rows.min(m - i0), j0..(j0 + span).min(n));
+        // SAFETY: `a` holds `m × k` values (checked above); task `t` writes
+        // only rows `i0..i0 + m` of columns `cols`,
+        // disjoint from every other task; `c` holds `m × n` elements and outlives `run`.
+        unsafe { gemm_into(&Product { a: &a[i0 * k..], lda: k, m, k, b, out: &out.at_row(i0) }, cols, walk) }
+    });
+}
+
+/// # Safety
+/// `product.a` must hold `m` rows of `k` values `lda` apart (they are read
+/// unchecked); `product.out` must be valid for writes of `C[i][j]` for
+/// `i < m`, `j ∈ cols`, with no other thread touching those elements during
+/// the call.
+unsafe fn gemm_into(product: &Product<'_>, cols: Range<usize>, walk: Walk) {
+    #[cfg(target_arch = "x86_64")]
+    if walk.kernel == Kernel::Best && half::has_simd() {
+        return gemm_avx2(product, cols, walk);
+    }
+    gemm_portable::<{ cfg!(target_arch = "aarch64") }>(product, cols, walk)
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn gemm_avx2(a: &[f32], lda: usize, m: usize, k: usize, b: &dyn PanelSource, cols: Range<usize>, out: &Out) {
-    gemm_portable::<true>(a, lda, m, k, b, cols, out)
+unsafe fn gemm_avx2(product: &Product<'_>, cols: Range<usize>, walk: Walk) {
+    gemm_portable::<true>(product, cols, walk)
 }
 
 /// The blocked loops; `FMA` selects fused multiply-adds (fast only where the
 /// CPU has them, slow library calls elsewhere).
 #[inline(always)]
-unsafe fn gemm_portable<const FMA: bool>(a: &[f32], lda: usize, m: usize, k: usize, b: &dyn PanelSource, cols: Range<usize>, out: &Out) {
+unsafe fn gemm_portable<const FMA: bool>(product: &Product<'_>, cols: Range<usize>, walk: Walk) {
+    let k = product.k;
     let mut panel = [0.0f32; KC * NR];
-    for j0 in cols.clone().step_by(NR) {
-        let width = NR.min(cols.end - j0);
-        // An empty `k` still takes one (empty) block: its overwriting pass
-        // writes the zeros of the empty sums.
-        for k0 in (0..k.max(1)).step_by(KC) {
-            let depth = KC.min(k - k0);
-            if width < NR {
-                panel.fill(0.0);
+    // One call site, so that the micro-kernels are inlined (and built for
+    // the caller's target features) once.
+    // An empty `k` still takes one (empty) block: its overwriting pass
+    // writes the zeros of the empty sums.
+    let (panels, depths) = (cols.len().div_ceil(NR), k.div_ceil(KC).max(1));
+    for step in 0..panels * depths {
+        let (p, d) = if walk.depth_first { (step % panels, step / panels) } else { (step / depths, step % depths) };
+        let (j0, k0) = (cols.start + p * NR, d * KC);
+        product.panel::<FMA>(&mut panel, j0, NR.min(cols.end - j0), k0, KC.min(k - k0), k0 == 0 && !walk.accumulate);
+    }
+}
+
+/// The operands of one [`gemm_into`] call.
+struct Product<'a> {
+    a: &'a [f32],
+    lda: usize,
+    m: usize,
+    /// The depth of `b`, as checked by the caller (a [`PanelSource`] is safe
+    /// code, so it is not asked again).
+    k: usize,
+    b: &'a dyn PanelSource,
+    out: &'a Out,
+}
+
+impl Product<'_> {
+    /// Pack the panel of `B` at `(j0, k0)` and multiply every row of `A` with
+    /// it: `C[0..m][j0 .. j0 + width] (=|+=) A[0..m][k0 .. k0 + depth] · panel`.
+    ///
+    /// # Safety
+    /// As for [`gemm_into`], for the columns `j0 .. j0 + width`.
+    #[inline(always)]
+    unsafe fn panel<const FMA: bool>(&self, panel: &mut [f32; KC * NR], j0: usize, width: usize, k0: usize, depth: usize, overwrite: bool) {
+        if width < NR {
+            panel.fill(0.0);
+        }
+        if depth > 0 {
+            self.b.pack(j0, width, k0, depth, panel);
+        }
+        let (lda, ldc) = (self.lda, self.out.stride);
+        let mut i0 = 0;
+        while i0 < self.m {
+            let rows = MR.min(self.m - i0);
+            let a = &self.a[i0 * lda + k0..];
+            let c = self.out.ptr.add(i0 * ldc + j0);
+            match rows {
+                6 => tile::<6, FMA>(a, lda, panel, depth, c, ldc, width, overwrite),
+                5 => tile::<5, FMA>(a, lda, panel, depth, c, ldc, width, overwrite),
+                4 => tile::<4, FMA>(a, lda, panel, depth, c, ldc, width, overwrite),
+                3 => tile::<3, FMA>(a, lda, panel, depth, c, ldc, width, overwrite),
+                2 => tile::<2, FMA>(a, lda, panel, depth, c, ldc, width, overwrite),
+                _ => tile::<1, FMA>(a, lda, panel, depth, c, ldc, width, overwrite),
             }
-            if depth > 0 {
-                b.pack(j0, width, k0, depth, &mut panel);
-            }
-            let first = k0 == 0;
-            let mut i0 = 0;
-            while i0 < m {
-                let rows = MR.min(m - i0);
-                let a = &a[i0 * lda + k0..];
-                let c = out.ptr.add(i0 * out.stride + j0);
-                match rows {
-                    6 => tile::<6, FMA>(a, lda, &panel, depth, c, out.stride, width, first),
-                    5 => tile::<5, FMA>(a, lda, &panel, depth, c, out.stride, width, first),
-                    4 => tile::<4, FMA>(a, lda, &panel, depth, c, out.stride, width, first),
-                    3 => tile::<3, FMA>(a, lda, &panel, depth, c, out.stride, width, first),
-                    2 => tile::<2, FMA>(a, lda, &panel, depth, c, out.stride, width, first),
-                    _ => tile::<1, FMA>(a, lda, &panel, depth, c, out.stride, width, first),
-                }
-                i0 += rows;
-            }
+            i0 += rows;
         }
     }
 }

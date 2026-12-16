@@ -288,6 +288,22 @@ mod tests {
     }
 
     #[test]
+    fn tied_packed_head_back_propagates_through_its_table() {
+        use crate::quant::{PackedTernary, TernaryLayout};
+        // An odd vocabulary of ternary rows with a different scale per 128 columns.
+        let (vocab, hidden) = (37, 300);
+        let w: Vec<f32> = (0..vocab * hidden).map(|i| [0.5, 0.0, -0.5][(i * 7 + i / 13) % 3] * (1 + (i % hidden) / 128) as f32).collect();
+        let table = PackedTernary::from_ternary_groups(&w, vocab, hidden, TernaryLayout::Planar2).unwrap().unwrap();
+        assert!(table.block_scales().is_some());
+        let head = Embedding::from_matrix(Matrix::Packed(std::sync::Arc::new(table))).with_act_quant(ActQuant::Block);
+        let x = Tensor::randn([5, hidden]).requires_grad_();
+        let dy = Tensor::randn([5, vocab]);
+        head.attend(&x).mul(&dy).sum().backward();
+        let want = dy.matmul(&Tensor::from_vec(w, [vocab, hidden]));
+        assert!(x.grad().unwrap().allclose(&want, 1e-4, 1e-4));
+    }
+
+    #[test]
     fn state_dict_roundtrip_and_freeze() {
         let a = Sequential::new().push(Linear::new(3, 3, true));
         let b = Sequential::new().push(Linear::new(3, 3, true));

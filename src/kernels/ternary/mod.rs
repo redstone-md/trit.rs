@@ -15,6 +15,7 @@
 //! block (see [`super::planar2`]). Other paths decode a row once (256-entry
 //! tables) and reuse it for every token in the batch.
 
+mod backward;
 mod int8;
 mod quantized;
 #[cfg(test)]
@@ -25,12 +26,10 @@ mod x86;
 
 use std::sync::OnceLock;
 
-use rayon::prelude::*;
-
 #[cfg(target_arch = "aarch64")]
 use super::neon;
 use super::par::for_each_output;
-use super::vector::{axpy, dot};
+use super::vector::dot;
 use crate::quant::{PackedTernary, TernaryLayout};
 pub use int8::{matmul_i8, matmul_i8_grouped, matmul_i8_many, matmul_i8_routed};
 pub use quantized::{QuantizedRows, RowOperands};
@@ -207,23 +206,10 @@ pub fn matmul_f32(x: &[f32], tokens: usize, w: &PackedTernary, y: &mut [f32]) {
     );
 }
 
-/// `dx[t, i] += scale · Σ_j dy[t, j] · W[j, i]` (gradient w.r.t. the input).
+/// `dx[t, i] += Σ_j dy[t, j] · W[j, i]` with the scaled weights (the
+/// gradient w.r.t. the input of `x · Wᵀ`), on the kernels of [`isa`]: a
+/// cache-blocked product decoding `Planar2` codes as it goes, or a
+/// row-by-row one for other layouts.
 pub fn matmul_transposed_f32(dy: &[f32], tokens: usize, w: &PackedTernary, dx: &mut [f32]) {
-    let (out, inp) = w.shape();
-    assert_eq!(dy.len(), tokens * out);
-    assert_eq!(dx.len(), tokens * inp);
-    let per_task = tokens.div_ceil(rayon::current_num_threads()).max(1);
-    dx.par_chunks_mut(per_task * inp).enumerate().for_each(|(c, chunk)| {
-        let t0 = c * per_task;
-        let (mut levels, mut row) = (vec![0i8; inp], vec![0.0f32; inp]);
-        for j in 0..out {
-            w.dequantize_row(j, &mut levels, &mut row);
-            for (tt, dst) in chunk.chunks_mut(inp).enumerate() {
-                let g = dy[(t0 + tt) * out + j];
-                if g != 0.0 {
-                    axpy(g, &row, dst);
-                }
-            }
-        }
-    });
+    backward::matmul_transposed_with(isa(), dy, tokens, w, dx)
 }

@@ -31,6 +31,26 @@ fn panels_of_every_source_match_naive() {
 }
 
 #[test]
+fn deep_products_accumulate_and_match_panel_walk() {
+    for &(m, k, n) in &[(1, 1, 1), (7, 300, 37), (130, 600, 16), (13, 2100, 530), (250, 257, 1100)] {
+        let (a, w) = (randn_vec(m * k, 5), randn_vec(n * k, 6));
+        let b = Rows::new(&w, n, k);
+        let mut want = vec![f32::NAN; m * n];
+        matmul(&a, m, &b, &mut want);
+        let mut c = vec![0.0; m * n];
+        matmul_add(&a, m, &b, &mut c, Kernel::Best);
+        assert_eq!(c, want, "{m}×{k}×{n}");
+        let start = randn_vec(m * n, 7);
+        let sum: Vec<f32> = start.iter().zip(&want).map(|(s, w)| s + w).collect();
+        for kernel in [Kernel::Best, Kernel::Portable] {
+            let mut c = start.clone();
+            matmul_add(&a, m, &b, &mut c, kernel);
+            assert_close(&c, &sum, 1e-4);
+        }
+    }
+}
+
+#[test]
 fn strided_operands_and_column_ranges() {
     let (m, k, n, lda, ldc) = (9, 40, 20, 50, 30);
     let a = randn_vec(m * lda, 3);
