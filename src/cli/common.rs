@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
+use clap::builder::RangedU64ValueParser;
 use clap::Args;
 
 use trit::dtype::{DType, F32_BYTES};
@@ -16,6 +17,11 @@ use trit::nn::Module;
 use trit::quant::ActQuant;
 use trit::tokenizer::{AnyTokenizer, Tokenizer};
 use trit::{bail, Result, TritError};
+
+/// Parser of a count flag that must be at least 1.
+pub fn positive() -> RangedU64ValueParser<usize> {
+    RangedU64ValueParser::new().range(1..)
+}
 
 /// Model location and tokenizer override.
 #[derive(Args, Clone)]

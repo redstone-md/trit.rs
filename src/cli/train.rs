@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use clap::builder::PossibleValuesParser;
 use clap::Args;
 
-use super::common::{describe, ModelArgs};
+use super::common::{describe, positive, ModelArgs};
 use trit::data::{DataLoader, Dataset, TokenDataset};
 use trit::io::{export_trit, Checkpoint, ExportOptions, LoadOptions, SourceBuilder};
 use trit::memory::{format_bytes, MemoryBudget, TrainingFootprint, TrainingShape};
@@ -22,9 +22,9 @@ pub struct DataArgs {
     #[arg(short, long)]
     pub data: PathBuf,
     /// Training sequence length.
-    #[arg(long, default_value_t = 256)]
+    #[arg(long, default_value_t = 256, value_parser = positive())]
     pub seq_len: usize,
-    #[arg(short, long, default_value_t = 8)]
+    #[arg(short, long, default_value_t = 8, value_parser = positive())]
     pub batch_size: usize,
     /// Fraction of tokens held out for validation.
     #[arg(long, default_value_t = 0.05)]
@@ -194,11 +194,7 @@ fn run_training(
     let cfg = model.config();
     let seq_len = data.seq_len.min(cfg.max_seq_len);
     let dataset = TokenDataset::open(&data.data, seq_len)?;
-    if let Some(max) = dataset.max_token() {
-        if max as usize >= cfg.vocab_size {
-            bail!(Config, "data contains token {max} but the vocabulary has {} entries", cfg.vocab_size);
-        }
-    }
+    dataset.check_vocab(cfg.vocab_size)?;
     let (train_ds, val_ds) = dataset.split(data.val_fraction);
     let mut train = DataLoader::new(train_ds, data.batch_size).shuffle(data.seed);
     let mut val = DataLoader::new(val_ds, data.batch_size);

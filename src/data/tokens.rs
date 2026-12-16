@@ -8,7 +8,7 @@ use memmap2::Mmap;
 
 use super::Dataset;
 use crate::storage::{write_atomic, MappedFile};
-use crate::Result;
+use crate::{bail, Result};
 
 /// Bytes per stored token id.
 const TOKEN_BYTES: usize = std::mem::size_of::<u32>();
@@ -85,6 +85,18 @@ impl TokenDataset {
     pub fn max_token(&self) -> Option<u32> {
         (0..self.count).map(|i| self.token(i)).max()
     }
+
+    /// Fails when a token id is outside a vocabulary of `vocab_size` entries
+    /// (scans the stream).
+    pub fn check_vocab(&self, vocab_size: usize) -> Result<()> {
+        match self.max_token() {
+            Some(max) if max as usize >= vocab_size => bail!(
+                Config,
+                "data contains token {max} but the vocabulary has {vocab_size} entries (was it tokenized with another tokenizer?)"
+            ),
+            _ => Ok(()),
+        }
+    }
 }
 
 impl Dataset for TokenDataset {
@@ -138,5 +150,8 @@ mod tests {
         let ds = TokenDataset::open(&path, 2).unwrap();
         assert_eq!(ds.get(0), vec![7, 8, 9]);
         assert_eq!(ds.max_token(), Some(70000));
+        ds.check_vocab(70001).unwrap();
+        let err = ds.check_vocab(70000).unwrap_err().to_string();
+        assert!(err.contains("data contains token 70000 but the vocabulary has 70000 entries"), "{err}");
     }
 }

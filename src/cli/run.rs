@@ -5,11 +5,13 @@ use std::path::PathBuf;
 
 use clap::Args;
 
-use super::common::{describe, describe_speculation, print_stats, CacheArgs, ModelArgs, SamplingArgs, SpeculationArgs, TemplateArgs};
+use super::common::{
+    describe, describe_speculation, positive, print_stats, CacheArgs, ModelArgs, SamplingArgs, SpeculationArgs, TemplateArgs,
+};
 use super::images::{with_images, ImageArgs};
-use trit::data::{DataLoader, TokenDataset};
+use trit::data::{DataLoader, Dataset, TokenDataset};
 use trit::inference::{ChatMessage, Generation, GenerationConfig, Generator, MultimodalPrompt, Role, IMAGE_PLACEHOLDER};
-use trit::models::Transformer;
+use trit::models::{Transformer, TransformerConfig};
 use trit::tokenizer::{AnyTokenizer, Tokenizer};
 use trit::{bail, Result, TritError};
 
@@ -114,27 +116,19 @@ pub struct PerplexityArgs {
     /// Plain text file (encoded with the model's tokenizer).
     #[arg(long)]
     pub text: Option<PathBuf>,
-    #[arg(long, default_value_t = 256)]
+    #[arg(long, default_value_t = 256, value_parser = positive())]
     pub seq_len: usize,
-    #[arg(short, long, default_value_t = 4)]
+    #[arg(short, long, default_value_t = 4, value_parser = positive())]
     pub batch_size: usize,
     /// Upper bound on evaluated batches.
-    #[arg(long, default_value_t = 64)]
+    #[arg(long, default_value_t = 64, value_parser = positive())]
     pub max_batches: usize,
 }
 
 pub fn perplexity(a: PerplexityArgs) -> Result<()> {
     let (loaded, tok) = a.model.load(&Default::default())?;
     let model: Transformer = loaded.model;
-    let seq = a.seq_len.min(model.config().max_seq_len);
-    let dataset = match (&a.data, &a.text) {
-        (Some(d), _) => TokenDataset::open(d, seq)?,
-        (None, Some(t)) => {
-            let tok = tok.ok_or_else(|| TritError::config("--text needs a tokenizer"))?;
-            TokenDataset::from_tokens(tok.encode(&std::fs::read_to_string(t)?), seq)
-        }
-        (None, None) => bail!(Config, "pass --data or --text"),
-    };
+    let dataset = scored_tokens(&a, tok.as_ref(), model.config())?;
     let mut loader = DataLoader::new(dataset, a.batch_size).drop_last(false);
     let stats = trit::train::evaluate(&model, &mut loader, a.max_batches, 0);
     println!(
@@ -145,4 +139,83 @@ pub fn perplexity(a: PerplexityArgs) -> Result<()> {
         stats.tokens_per_sec()
     );
     Ok(())
+}
+
+/// The tokens `trit perplexity` scores, in windows of `--seq-len` (at most
+/// the model's context); fails when an id is outside the model's vocabulary
+/// or when there are too few tokens for one window.
+fn scored_tokens(a: &PerplexityArgs, tok: Option<&AnyTokenizer>, cfg: &TransformerConfig) -> Result<TokenDataset> {
+    let seq = a.seq_len.min(cfg.max_seq_len);
+    let dataset = match (&a.data, &a.text) {
+        (Some(d), _) => TokenDataset::open(d, seq)?,
+        (None, Some(t)) => {
+            let tok = tok.ok_or_else(|| TritError::config("--text needs a tokenizer"))?;
+            TokenDataset::from_tokens(tok.encode(&std::fs::read_to_string(t)?), seq)
+        }
+        (None, None) => bail!(Config, "pass --data or --text"),
+    };
+    dataset.check_vocab(cfg.vocab_size)?;
+    if dataset.is_empty() {
+        bail!(Config, "the data has {} tokens, but scoring a window of {seq} needs {}; lower --seq-len", dataset.num_tokens(), seq + 1);
+    }
+    Ok(dataset)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use clap::error::ErrorKind;
+    use clap::Parser;
+
+    use super::*;
+    use crate::cli::Cli;
+    use trit::data::write_token_file;
+    use trit::testing::TempDir;
+    use trit::tokenizer::CharTokenizer;
+
+    fn parse(args: &str) -> std::result::Result<Cli, clap::Error> {
+        Cli::try_parse_from(std::iter::once("trit").chain(args.split_whitespace()))
+    }
+
+    #[test]
+    fn window_and_batch_counts_must_be_positive() {
+        let (data, all) = (["--seq-len", "-b"].as_slice(), ["--seq-len", "-b", "--max-batches"].as_slice());
+        for (command, flags) in [("perplexity -m m.trit", all), ("train", data), ("finetune -m m.trit", data)] {
+            for flag in flags {
+                assert!(parse(&format!("{command} -d t.bin {flag} 1")).is_ok(), "{command} {flag}");
+                let err = parse(&format!("{command} -d t.bin {flag} 0")).err().expect(flag);
+                assert_eq!(err.kind(), ErrorKind::ValueValidation, "{command} {flag}");
+            }
+        }
+    }
+
+    fn args(data: Option<&Path>, text: Option<&Path>, seq_len: usize) -> PerplexityArgs {
+        let model = ModelArgs { model: "m.trit".into(), tokenizer: None };
+        PerplexityArgs { model, data: data.map(Into::into), text: text.map(Into::into), seq_len, batch_size: 4, max_batches: 64 }
+    }
+
+    #[test]
+    fn perplexity_needs_ids_within_the_vocabulary_and_one_window() {
+        let dir = TempDir::new("perplexity");
+        let (data, text) = (dir.file("t.bin"), dir.file("t.txt"));
+        let cfg = TransformerConfig::new(20, 16, 1, 2, 1, 64);
+        write_token_file(&data, &[1, 2, 3, 19, 5, 6, 7, 8, 9]).unwrap();
+        assert_eq!(scored_tokens(&args(Some(&data), None, 8), None, &cfg).unwrap().len(), 1);
+        let err = scored_tokens(&args(Some(&data), None, 9), None, &cfg).err().unwrap().to_string();
+        assert!(err.contains("the data has 9 tokens, but scoring a window of 9 needs 10"), "{err}");
+        // Windows are at most the model's context.
+        let err = scored_tokens(&args(Some(&data), None, 1000), None, &cfg).err().unwrap().to_string();
+        assert!(err.contains("a window of 64 needs 65"), "{err}");
+
+        write_token_file(&data, &[1, 2, 20, 4]).unwrap();
+        let err = scored_tokens(&args(Some(&data), None, 2), None, &cfg).err().unwrap().to_string();
+        assert!(err.contains("data contains token 20 but the vocabulary has 20 entries"), "{err}");
+
+        let tok: AnyTokenizer = CharTokenizer::from_text("abc").into();
+        std::fs::write(&text, "abcab").unwrap();
+        assert_eq!(scored_tokens(&args(None, Some(&text), 4), Some(&tok), &cfg).unwrap().len(), 1);
+        let err = scored_tokens(&args(None, Some(&text), 5), Some(&tok), &cfg).err().unwrap().to_string();
+        assert!(err.contains("the data has 5 tokens"), "{err}");
+    }
 }
