@@ -191,14 +191,18 @@ pub enum TemplateArg {
     Chatml,
 }
 
+/// Default prefixes of the plain template.
+const USER_PREFIX: &str = "User: ";
+const ASSISTANT_PREFIX: &str = "Assistant:";
+
 /// Chat prompt layout flags.
 #[derive(Args, Clone)]
 pub struct TemplateArgs {
     /// User prefix of the plain template.
-    #[arg(long, default_value = "User: ")]
+    #[arg(long, default_value = USER_PREFIX)]
     pub user_prefix: String,
     /// Assistant prefix of the plain template.
-    #[arg(long, default_value = "Assistant:")]
+    #[arg(long, default_value = ASSISTANT_PREFIX)]
     pub assistant_prefix: String,
     /// Prompt layout: ChatML when the tokenizer has its markers, else the
     /// plain user/assistant prefixes.
@@ -213,6 +217,12 @@ pub struct TemplateArgs {
 }
 
 impl TemplateArgs {
+    /// Whether every flag keeps its default value.
+    pub fn is_default(&self) -> bool {
+        let given = (self.user_prefix.as_str(), self.assistant_prefix.as_str(), self.template, self.no_think);
+        given == (USER_PREFIX, ASSISTANT_PREFIX, TemplateArg::Auto, false)
+    }
+
     /// The selected template (`auto` inspects `tokenizer`).
     pub fn resolve(&self, tokenizer: &dyn Tokenizer) -> ChatTemplate {
         let plain = ChatTemplate::Plain { user: self.user_prefix.clone(), assistant: self.assistant_prefix.clone() };

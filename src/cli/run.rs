@@ -48,27 +48,28 @@ pub struct GenerateArgs {
     #[command(flatten)]
     pub images: ImageArgs,
     /// With `--image`, the prompt becomes one chat turn laid out by this
-    /// template, the images before the text (unless the prompt places them
-    /// itself with `<|vision_start|><|image_pad|><|vision_end|>`); without
-    /// one, the prompt is used as it is and these flags are refused.
+    /// template, the images before the text. A prompt that places them
+    /// itself with `<|vision_start|><|image_pad|><|vision_end|>` is used as it
+    /// is, as is any prompt without `--image`, and these flags are refused.
     #[command(flatten, next_help_heading = "Chat template (with --image only)")]
     pub template: TemplateArgs,
 }
 
 pub fn generate(a: GenerateArgs) -> Result<()> {
     let sampling = a.sampling.config()?;
-    let (model, tok) = a.model.load_for_inference()?;
-    if a.verbose {
-        eprintln!("model: {}", describe(&model));
-    }
     let prompt = match &a.file {
         Some(f) => std::fs::read_to_string(f)?,
         None => a.prompt.clone(),
     };
+    let chat_turn = lays_out_chat_turn(&a, &prompt)?;
+    let (model, tok) = a.model.load_for_inference()?;
+    if a.verbose {
+        eprintln!("model: {}", describe(&model));
+    }
     let images = a.images.load_all(&model)?;
     let mut cfg = GenerationConfig::for_tokenizer(a.n_predict, sampling, &tok, a.ignore_eos);
     let (mut text, mut stops) = (prompt.clone(), Vec::new());
-    if !images.is_empty() && !prompt.contains(IMAGE_PLACEHOLDER) {
+    if chat_turn {
         let template = a.template.resolve(&tok);
         text = template.render(&[ChatMessage::new(Role::User, with_images(images.len(), &prompt))]);
         (cfg.stop_tokens, stops) = (template.stop_tokens(&tok), template.stop_strings());
@@ -90,6 +91,23 @@ pub fn generate(a: GenerateArgs) -> Result<()> {
     println!();
     print_stats(&out.stats);
     Ok(())
+}
+
+/// Whether `generate` lays out `prompt` as a chat turn: only with `--image`,
+/// and not when the prompt places the images itself; it is then used as it
+/// is, so the chat template flags are refused.
+fn lays_out_chat_turn(a: &GenerateArgs, prompt: &str) -> Result<bool> {
+    if a.images.images.is_empty() {
+        return Ok(false);
+    }
+    let placed = prompt.contains(IMAGE_PLACEHOLDER);
+    if placed && !a.template.is_default() {
+        bail!(
+            Config,
+            "the prompt places its images itself and is used as it is, so --template, --no-think, --user-prefix and --assistant-prefix do not apply"
+        );
+    }
+    Ok(!placed)
 }
 
 /// Generate while printing decoded text to stdout as it arrives; generation
@@ -175,7 +193,7 @@ mod tests {
     use clap::Parser;
 
     use super::*;
-    use crate::cli::Cli;
+    use crate::cli::{Cli, Command};
     use trit::data::write_token_file;
     use trit::testing::TempDir;
     use trit::tokenizer::CharTokenizer;
@@ -192,6 +210,22 @@ mod tests {
             assert_eq!(err.kind(), ErrorKind::MissingRequiredArgument, "{flag}");
             assert!(parse(&format!("generate -m m.trit -p hi {flag} --image a.png")).is_ok(), "{flag}");
             assert!(parse(&format!("chat -m m.trit {flag}")).is_ok(), "{flag}");
+        }
+    }
+
+    #[test]
+    fn chat_template_flags_are_refused_when_the_prompt_places_its_images() {
+        let turn = |args: &str| {
+            let Command::Generate(a) = parse(&format!("generate -m m.trit {args}")).unwrap().command else { unreachable!() };
+            lays_out_chat_turn(&a, &a.prompt)
+        };
+        assert!(!turn("-p hi").unwrap());
+        assert!(turn("-p hi --image a.png --no-think").unwrap());
+        let placed = format!("-p {IMAGE_PLACEHOLDER}hi --image a.png");
+        assert!(!turn(&placed).unwrap());
+        for flag in ["--no-think", "--template plain", "--user-prefix Q:", "--assistant-prefix A:"] {
+            let err = turn(&format!("{placed} {flag}")).unwrap_err().to_string();
+            assert!(err.contains("places its images itself"), "{flag}: {err}");
         }
     }
 
