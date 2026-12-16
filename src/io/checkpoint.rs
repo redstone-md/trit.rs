@@ -9,7 +9,7 @@ use super::TensorSource;
 use crate::data::DataPosition;
 use crate::dtype::DType;
 use crate::models::{Transformer, TransformerConfig};
-use crate::nn::{Module, StateDict};
+use crate::nn::{LoraConfig, Module, StateDict};
 use crate::optim::Optimizer;
 use crate::tensor::Tensor;
 use crate::tokenizer::AnyTokenizer;
@@ -46,9 +46,10 @@ impl Checkpoint {
     /// Save a model with what its training run needs to continue: optimiser
     /// state, step and the position of the training data.
     ///
-    /// A model with packed (frozen) weights keeps only its trainable
-    /// parameters, e.g. LoRA adapters: such a checkpoint is
+    /// Of a LoRA fine-tune of a model with packed (frozen) weights, only the
+    /// trained adapters are kept: such a checkpoint is
     /// [partial](Self::is_partial) and continues on top of its base model.
+    /// Any other model with packed weights is refused (see `export_trit`).
     pub fn save_training(
         path: impl AsRef<Path>,
         model: &Transformer,
@@ -58,10 +59,7 @@ impl Checkpoint {
         tokenizer: Option<&AnyTokenizer>,
     ) -> Result<()> {
         let partial = !model.named_buffers().is_empty();
-        let params = if partial { model.trainable_parameters() } else { model.named_parameters() };
-        if params.is_empty() {
-            bail!(Config, "model has packed weights and nothing trainable; save it with `export_trit` instead");
-        }
+        let params = if partial { adapters_only(model)? } else { model.named_parameters() };
         let mut tensors = Vec::new();
         for (name, t) in params {
             tensors.push(RawTensor::from_tensor(format!("{MODEL_PREFIX}{name}"), &t, DType::F32)?);
@@ -154,6 +152,21 @@ impl Checkpoint {
         let sd = self.prefixed(OPTIM_PREFIX)?;
         Ok((!sd.is_empty()).then_some(sd))
     }
+}
+
+/// The parameters of a model with packed weights that a checkpoint keeps:
+/// its LoRA adapters, which must be all it trains.
+fn adapters_only(model: &Transformer) -> Result<Vec<(String, Tensor)>> {
+    let trainable = model.trainable_parameters();
+    let adapters = !trainable.is_empty() && trainable.iter().all(|(n, _)| LoraConfig::is_adapter_param(n));
+    if model.config().lora.is_none() || !adapters {
+        bail!(
+            Config,
+            "model has packed weights; save it with `export_trit` instead \
+             (a checkpoint of a packed model holds only the LoRA adapters it trains)"
+        );
+    }
+    Ok(trainable)
 }
 
 /// The training progress stored in a checkpoint, to continue its run.

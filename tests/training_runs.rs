@@ -136,9 +136,16 @@ fn fine_tune_of_packed_base_checkpoints_its_adapters() {
     resumed.load_state_dict(&state, false).unwrap();
     assert_same_logits(&resumed, &model, 1e-6);
 
-    // A packed model with nothing to train has nothing to checkpoint.
-    let frozen = load_model(&base, &LoadOptions::default()).unwrap().model;
-    assert!(Checkpoint::save(dir.file("none.safetensors"), &frozen, None, 0, None).is_err());
+    // Of a packed model, only the LoRA adapters it trains are checkpointed:
+    // nothing else (e.g. `convert` of a GGUF file to a checkpoint) is saved.
+    let trainable = LoadOptions { trainable: true, ..Default::default() };
+    let unfrozen = LoadOptions { trainable: true, ..lora_options(2, &["q_proj", "v_proj"]) };
+    for opts in [LoadOptions::default(), trainable, unfrozen] {
+        let model = load_model(&base, &opts).unwrap().model;
+        let err = Checkpoint::save(dir.file("refused.safetensors"), &model, None, 0, None).unwrap_err().to_string();
+        assert!(err.contains("packed weights; save it with `export_trit`"), "{err}");
+    }
+    assert!(!dir.file("refused.safetensors").exists());
 }
 
 #[test]
