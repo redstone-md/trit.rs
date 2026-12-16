@@ -32,7 +32,8 @@ pub struct AdapterTraining {
     pub lr: f32,
     /// Final learning rate of the cosine schedule.
     pub min_lr: f32,
-    /// Warm-up steps.
+    /// Warm-up steps, at most a quarter of a round's (so that short rounds
+    /// reach the peak learning rate).
     pub warmup: u64,
     /// AdamW weight decay (towards the base model).
     pub weight_decay: f32,
@@ -84,6 +85,11 @@ impl AdapterTraining {
     pub fn steps(&self, examples: usize) -> u64 {
         let epochs = if examples < self.small_examples { self.small_epochs } else { self.epochs };
         (examples * epochs).div_ceil(self.grad_accum.max(1)) as u64
+    }
+
+    /// Warm-up steps of a run of `steps` steps.
+    pub fn warmup_steps(&self, steps: u64) -> u64 {
+        self.warmup.min(steps / 4)
     }
 
     /// Fails on settings that cannot train.
@@ -151,7 +157,7 @@ pub fn train_adapter(
     let (tokens, steps) = (data.num_supervised(), cfg.steps(examples));
     let optimizer =
         AdamW::for_model(model.trainable_parameters(), AdamWConfig { lr: cfg.lr, weight_decay: cfg.weight_decay, ..AdamWConfig::DEFAULT });
-    let scheduler = CosineWithWarmup { max_lr: cfg.lr, min_lr: cfg.min_lr, warmup_steps: cfg.warmup, total_steps: steps };
+    let scheduler = CosineWithWarmup { max_lr: cfg.lr, min_lr: cfg.min_lr, warmup_steps: cfg.warmup_steps(steps), total_steps: steps };
     let tc = TrainerConfig {
         max_steps: steps,
         grad_accum: cfg.grad_accum,
@@ -187,9 +193,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn small_sets_get_more_epochs() {
+    fn small_sets_get_more_epochs_and_short_runs_a_short_warmup() {
         let cfg = AdapterTraining::default();
         assert_eq!((cfg.steps(100), cfg.steps(150), cfg.steps(161), cfg.steps(0)), (25, 19, 21, 0));
+        assert_eq!((cfg.warmup_steps(1), cfg.warmup_steps(25), cfg.warmup_steps(100)), (0, 6, 10));
         assert_eq!(cfg.lora().targets.len(), 7);
         assert_eq!((cfg.lora().rank, cfg.lora().scale()), (16, 2.0));
         cfg.validate().unwrap();
