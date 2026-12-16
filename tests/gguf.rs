@@ -345,3 +345,15 @@ fn empty_tensor_dimensions_are_rejected() {
         assert!(err.contains("empty dimension"), "{err}");
     }
 }
+
+/// An indexer top-k without its head count or key length names the missing
+/// key instead of panicking on it.
+#[test]
+fn incomplete_indexer_metadata_names_the_missing_key() {
+    let top_k = |b: &mut Vec<u8>| kv_u32(b, "llama.attention.indexer.top_k", 2048);
+    let err = Crafted::llama().kv(top_k).open_error("indexer-heads", 0);
+    assert!(err.contains("missing metadata llama.attention.indexer.head_count"), "{err}");
+    let heads = |b: &mut Vec<u8>| kv_u32(b, "llama.attention.indexer.head_count", 4);
+    let err = Crafted::llama().kv(top_k).kv(heads).open_error("indexer-dim", 0);
+    assert!(err.contains("missing metadata llama.attention.indexer.key_length"), "{err}");
+}

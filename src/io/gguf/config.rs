@@ -164,11 +164,16 @@ impl GgufModel {
             linear_attention,
             nope_full_attention: kimi,
             indexer_types: self.opt_bools("attention.indexer.types"),
-            indexer: self.opt_u64("attention.indexer.top_k").map(|topk| crate::models::IndexerConfig {
-                heads: self.opt_u64("attention.indexer.head_count").expect("indexer head count"),
-                head_dim: self.opt_u64("attention.indexer.key_length").expect("indexer key length"),
-                topk,
-            }),
+            indexer: self
+                .opt_u64("attention.indexer.top_k")
+                .map(|topk| -> Result<_> {
+                    Ok(crate::models::IndexerConfig {
+                        heads: self.need_u64("attention.indexer.head_count")?,
+                        head_dim: self.need_u64("attention.indexer.key_length")?,
+                        topk,
+                    })
+                })
+                .transpose()?,
             moe: if moe_arch {
                 use crate::models::{MoeConfig, Routing};
                 let sigmoid = self.opt_u64("expert_gating_func").is_some_and(|g| g == 2);

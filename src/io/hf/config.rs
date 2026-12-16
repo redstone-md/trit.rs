@@ -93,18 +93,23 @@ pub fn config_from_hf(v: &Value, has_lm_head: bool) -> Result<TransformerConfig>
         layer_scalar: gemma4,
         v_norm: gemma4,
         indexer_types: v["indexer_types"].as_array().map(|types| types.iter().map(|t| t.as_str() != Some("shared")).collect()),
-        indexer: v["index_topk"].as_u64().map(|topk| crate::models::IndexerConfig {
-            heads: v["index_n_heads"].as_u64().expect("index_n_heads") as usize,
-            head_dim: v["index_head_dim"].as_u64().expect("index_head_dim") as usize,
-            topk: topk as usize,
-        }),
-        mla: v["kv_lora_rank"].as_u64().filter(|&r| r > 0).map(|kv| crate::models::MlaConfig {
-            q_lora_rank: v["q_lora_rank"].as_u64().unwrap_or(0) as usize,
-            kv_lora_rank: kv as usize,
-            qk_nope_head_dim: v["qk_nope_head_dim"].as_u64().expect("qk_nope_head_dim") as usize,
-            qk_rope_head_dim: v["qk_rope_head_dim"].as_u64().expect("qk_rope_head_dim") as usize,
-            v_head_dim: v["v_head_dim"].as_u64().expect("v_head_dim") as usize,
-        }),
+        indexer: opt("index_topk")
+            .map(|topk| -> Result<_> {
+                Ok(crate::models::IndexerConfig { heads: req("index_n_heads")?, head_dim: req("index_head_dim")?, topk })
+            })
+            .transpose()?,
+        mla: opt("kv_lora_rank")
+            .filter(|&r| r > 0)
+            .map(|kv_lora_rank| -> Result<_> {
+                Ok(crate::models::MlaConfig {
+                    q_lora_rank: opt("q_lora_rank").unwrap_or(0),
+                    kv_lora_rank,
+                    qk_nope_head_dim: req("qk_nope_head_dim")?,
+                    qk_rope_head_dim: req("qk_rope_head_dim")?,
+                    v_head_dim: req("v_head_dim")?,
+                })
+            })
+            .transpose()?,
         full_attention: if gemma4 {
             let full_rope = &rope["full_attention"];
             // Global layers have their own KV head count only with K=V (the

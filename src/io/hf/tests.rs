@@ -164,3 +164,21 @@ fn chat_templates_of_model_directories() {
     std::fs::write(dir.file("chat_template.jinja"), "jinja").unwrap();
     assert_eq!(super::chat_template(dir.path()).as_deref(), Some("jinja"));
 }
+
+/// A partial MLA or DSA-indexer config names the missing key instead of
+/// panicking on it.
+#[test]
+fn incomplete_mla_and_indexer_configs_name_the_missing_key() {
+    let full: Value = serde_json::json!({
+        "hidden_size": 64, "intermediate_size": 176, "num_hidden_layers": 2, "num_attention_heads": 4, "vocab_size": 100,
+        "kv_lora_rank": 16, "q_lora_rank": 8, "qk_nope_head_dim": 8, "qk_rope_head_dim": 4, "v_head_dim": 8,
+        "index_topk": 4, "index_n_heads": 2, "index_head_dim": 8
+    });
+    config_from_hf(&full, true).unwrap();
+    for key in ["qk_nope_head_dim", "qk_rope_head_dim", "v_head_dim", "index_n_heads", "index_head_dim"] {
+        let mut v = full.clone();
+        v.as_object_mut().unwrap().remove(key);
+        let err = config_from_hf(&v, true).unwrap_err().to_string();
+        assert!(err.contains(&format!("missing '{key}'")), "{key}: {err}");
+    }
+}
