@@ -44,11 +44,10 @@ pub fn matvec(x: &QuantizedRows, w: &Arc<PackedTernary>) -> Option<Vec<f32>> {
     let matrix = match cache.matrices.get(&key) {
         Some((weak, m)) if weak.upgrade().is_some() => m.clone(),
         _ => {
-            let cols_padded = w.blocks() * 128;
-            let m = Arc::new(cache.gpu.upload(w.bytes(), w.block_scales()?, w.rows(), cols_padded));
+            let m = Arc::new(cache.gpu.upload(w).ok()?);
             cache.matrices.insert(key, (Arc::downgrade(w), m.clone()));
             m
         }
     };
-    cache.gpu.matvec(&matrix, x.padded_row(0), x.scales_of(0), x.offsets_of(0)).ok()
+    cache.gpu.matmul(&matrix, x).ok()
 }

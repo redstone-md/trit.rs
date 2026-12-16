@@ -1,68 +1,118 @@
-//! GPU W2A8 matvec correctness against the CPU kernels, on any adapter
-//! `wgpu` finds — including the software Vulkan rasteriser (llvmpipe), so
-//! the test needs no GPU hardware. Skipped silently without an adapter or
-//! without the `gpu` feature.
+//! GPU W2A8 matrix products against the CPU kernels, on any adapter `wgpu`
+//! finds — including software Vulkan (lavapipe), so the tests need no GPU
+//! hardware. Without an adapter they are skipped with a note on stderr (see
+//! [`common::gpu::gpu`]); without the `gpu` feature they do not exist.
+//!
+//! Products with one activation scale per token and no weight block scales
+//! are integer row sums scaled once, so the GPU must match the CPU exactly.
+//! Block-scaled products add one `f32` term per 128-column block in another
+//! order than the CPU kernels, and must agree within
+//! [`common::gpu::TOLERANCE`] of the largest output. Either way, a token's outputs must not depend on its batch.
 
 #![cfg(feature = "gpu")]
 
-use trit::gpu::Gpu;
-use trit::kernels::ternary::{self, QuantizedRows};
-use trit::quant::{ActQuant, PackedTernary, TernaryLayout};
+mod common;
 
-/// Reference rows of a random matrix, both ways: the CPU i8 kernel and the
-/// GPU shader must agree bit-closely (integer arithmetic is exact; the only
-/// float ops are the per-block scale multiply-adds, ordered differently in
-/// the reduction tree, so a small epsilon is expected).
-fn check(rows: usize, cols: usize, seed: u64) {
-    let Some(gpu) = Gpu::try_new() else {
-        eprintln!("no GPU adapter, skipping");
-        return;
-    };
-    // deterministic pseudo-random weights in [-1, 1]
-    let mut state = seed;
-    let mut rnd = move || {
-        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-        (state >> 33) as f32 / (1u32 << 31) as f32 - 1.0
-    };
-    let weights: Vec<f32> = (0..rows * cols).map(|_| rnd()).collect();
-    let packed = PackedTernary::quantize_grouped(&weights, rows, cols, TernaryLayout::COMPUTE).expect("quantizes");
+use common::gpu::{activations, assert_matches, cpu, gpu, inputs, integer, matrix};
+use trit::kernels::ternary::QuantizedRows;
+use trit::quant::{ActQuant, TernaryLayout};
 
-    // activations: quantize through the production path
-    let x: Vec<f32> = (0..cols).map(|_| rnd()).collect();
-    let q = QuantizedRows::quantize_with(&x, cols, ActQuant::Block);
+const MODES: [ActQuant; 2] = [ActQuant::Token, ActQuant::Block];
 
-    // CPU oracle
-    let mut cpu_out = vec![0.0f32; rows];
-    ternary::matmul_i8(&q, &packed, &mut cpu_out);
+/// Every token count of a batch the dispatch may send: decode, speculative
+/// verification batches, partial and full tiles of 8, and prefill chunks.
+const TOKENS: [usize; 11] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 17, 64];
 
-    // GPU
-    let cols_padded = packed.blocks() * 128;
-    let scales: &[u8] = packed.block_scales().expect("grouped scales");
-    let matrix = gpu.upload(packed.bytes(), scales, rows, cols_padded);
-    let gpu_out = gpu.matvec(&matrix, q.padded_row(0), q.scales_of(0), q.offsets_of(0)).expect("matvec dispatches");
-
-    assert_eq!(gpu_out.len(), cpu_out.len());
-    let max = gpu_out.iter().zip(&cpu_out).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
-    let magnitude = cpu_out.iter().map(|v| v.abs()).fold(0f32, f32::max).max(1.0);
-    assert!(
-        max < 1e-3 * magnitude,
-        "max difference {max} (magnitude {magnitude})\ncpu  {:?}\ngpu  {:?}",
-        &cpu_out[..4.min(rows)],
-        &gpu_out[..4.min(rows)]
-    );
+#[test]
+fn every_batch_size_matches_the_cpu() {
+    let Some(gpu) = gpu() else { return };
+    // Odd widths (padded to whole blocks) and row counts that leave the last
+    // workgroup partly empty.
+    for (rows, cols) in [(21, 300), (16, 1000)] {
+        for block_scales in [false, true] {
+            let w = matrix(rows, cols, block_scales, (rows * cols) as u64);
+            let m = gpu.upload(&w).expect("uploads");
+            for mode in MODES {
+                for tokens in TOKENS {
+                    let x = activations(tokens, cols, mode, tokens as u64);
+                    let what = format!("{tokens}×{cols} → {rows}, {mode:?}, block scales {block_scales}");
+                    assert_matches(&gpu.matmul(&m, &x).expect("dispatches"), &cpu(&x, &w), integer(&x, &w), &what);
+                }
+            }
+        }
+    }
 }
 
 #[test]
-fn gpu_matvec_small() {
-    check(8, 256, 42);
+fn wide_tall_and_deep_matrices_match_the_cpu() {
+    let Some(gpu) = gpu() else { return };
+    // A 27B-size MLP down projection width, a matrix of whole 4096-column
+    // rows, and many rows with few columns.
+    for (rows, cols, tokens) in [(5, 17408, 3), (3, 4096, 9), (1100, 130, 17)] {
+        for block_scales in [false, true] {
+            let w = matrix(rows, cols, block_scales, cols as u64);
+            let m = gpu.upload(&w).expect("uploads");
+            for mode in MODES {
+                let x = activations(tokens, cols, mode, rows as u64);
+                let what = format!("{tokens}×{cols} → {rows}, {mode:?}, block scales {block_scales}");
+                assert_matches(&gpu.matmul(&m, &x).expect("dispatches"), &cpu(&x, &w), integer(&x, &w), &what);
+            }
+        }
+    }
 }
 
 #[test]
-fn gpu_matvec_wide() {
-    check(3, 4096, 1337);
+fn tokens_of_a_batch_match_single_tokens_exactly() {
+    // Speculative verification on the GPU must reproduce GPU decoding of one
+    // token at a time bit for bit, whatever the tile a token lands in.
+    let Some(gpu) = gpu() else { return };
+    let (rows, cols) = (19, 1300);
+    for block_scales in [false, true] {
+        let w = matrix(rows, cols, block_scales, 5);
+        let m = gpu.upload(&w).expect("uploads");
+        for mode in MODES {
+            for tokens in [6, 17] {
+                let xs = inputs(tokens, cols, 9);
+                let batch = gpu.matmul(&m, &QuantizedRows::quantize_with(&xs, cols, mode)).expect("dispatches");
+                for (t, want) in batch.chunks(rows).enumerate() {
+                    let one = QuantizedRows::quantize_with(&xs[t * cols..(t + 1) * cols], cols, mode);
+                    let what = format!("token {t} of {tokens}, {mode:?}, block scales {block_scales}");
+                    assert!(gpu.matmul(&m, &one).expect("dispatches") == want, "{what}");
+                }
+            }
+        }
+    }
 }
 
 #[test]
-fn gpu_matvec_many_rows() {
-    check(96, 1024, 7);
+fn grouped_products_match_separate_ones() {
+    // The q/k/v projections of a layer share their input; the experts of a
+    // MoE layer each have their own. One submission computes them all.
+    let Some(gpu) = gpu() else { return };
+    let cols = 700;
+    let ws: Vec<_> = [(40, false), (8, true), (24, true)].iter().map(|&(rows, scaled)| matrix(rows, cols, scaled, rows as u64)).collect();
+    let ms: Vec<_> = ws.iter().map(|w| gpu.upload(w).expect("uploads")).collect();
+    let (shared, own) = (activations(5, cols, ActQuant::Block, 1), activations(2, cols, ActQuant::Token, 2));
+    let jobs = [(&ms[0], &shared), (&ms[1], &shared), (&ms[2], &own), (&ms[0], &own)];
+    let grouped = gpu.matmul_many(&jobs).expect("dispatches");
+    for (i, ((m, x), y)) in jobs.iter().zip(&grouped).enumerate() {
+        assert!(y == &gpu.matmul(m, x).expect("dispatches"), "product {i}");
+    }
+    assert_matches(&grouped[3], &cpu(&own, &ws[0]), true, "per-tensor matrix, per-token scales");
+}
+
+#[test]
+fn layouts_widths_and_empty_batches() {
+    let Some(gpu) = gpu() else { return };
+    let w = matrix(10, 260, true, 3);
+    // The archive layout is converted to `Planar2` on upload.
+    let archived = gpu.upload(&w.to_layout(TernaryLayout::OneHot3)).expect("uploads");
+    let x = activations(3, 260, ActQuant::Block, 4);
+    assert_matches(&gpu.matmul(&archived, &x).expect("dispatches"), &cpu(&x, &w), false, "OneHot3 upload");
+    assert_eq!((archived.rows(), archived.cols()), (10, 260));
+    assert!(archived.device_bytes() >= (10 * 3 * 32 + 10 * 3 * 4) as u64);
+    // Zero tokens give an empty output; a width mismatch is refused.
+    assert!(gpu.matmul(&archived, &activations(0, 260, ActQuant::Block, 4)).expect("no work").is_empty());
+    assert!(gpu.matmul(&archived, &activations(1, 256, ActQuant::Block, 4)).is_err());
+    assert!(gpu.upload(&matrix(0, 260, false, 3)).is_err(), "an empty matrix stays on the CPU");
 }

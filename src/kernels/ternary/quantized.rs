@@ -1,5 +1,7 @@
 //! Int8 activations laid out for the ternary kernels.
 
+use std::ops::Range;
+
 use crate::kernels::par::PAR_ELEMS;
 use crate::kernels::planar2::{ScaledToken, SCALE_PAD};
 use crate::kernels::pool;
@@ -102,6 +104,20 @@ impl QuantizedRows {
         &self.offsets[t * self.scale_stride..(t + 1) * self.scale_stride]
     }
 
+    /// Every operand of the tokens `tokens`, laid out as in the whole batch
+    /// (for kernels that take a run of tokens at once, such as the GPU's).
+    pub fn operands(&self, tokens: Range<usize>) -> RowOperands<'_> {
+        let blocks = tokens.start * self.scale_stride..tokens.end * self.scale_stride;
+        RowOperands {
+            levels: &self.values[tokens.start * self.stride..tokens.end * self.stride],
+            scales: &self.scales[blocks.clone()],
+            offsets: &self.offsets[blocks],
+            sums: &self.sums[tokens],
+            stride: self.stride,
+            scale_stride: self.scale_stride,
+        }
+    }
+
     /// Block-scaled operands of token `t` for the [`planar2`] tile kernels.
     ///
     /// [`planar2`]: crate::kernels::planar2
@@ -111,7 +127,24 @@ impl QuantizedRows {
     }
 }
 
-/// Scales and offsets of the blocks of one token (see [`QuantizedRows`]).
+/// The operands of a run of tokens of [`QuantizedRows`] (see
+/// [`QuantizedRows::operands`]).
+#[derive(Clone, Copy, Debug)]
+pub struct RowOperands<'a> {
+    /// Int8 levels, `stride` per token, zero padded to whole blocks.
+    pub levels: &'a [i8],
+    /// Activation scale of every block, `scale_stride` per token.
+    pub scales: &'a [f32],
+    /// `scale · Σ q` of every block, laid out like `scales`.
+    pub offsets: &'a [f32],
+    /// `Σ q` of every token.
+    pub sums: &'a [i32],
+    /// Levels per token (the width padded to whole 128-column blocks).
+    pub stride: usize,
+    /// Scales per token (the blocks rounded up to [`SCALE_PAD`]).
+    pub scale_stride: usize,
+}
+
 /// Whether `x · Wᵀ` needs per-block scales (else one scale per token and matrix).
 pub(super) fn blockwise(x: &QuantizedRows, w: &PackedTernary) -> bool {
     x.mode == ActQuant::Block || w.block_scales().is_some()

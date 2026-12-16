@@ -8,15 +8,20 @@
 //! `Planar2` weight format needs no change at all: the same bytes are
 //! uploaded once and the shader decodes the two-bit codes in registers.
 //!
-//! Scope of this first version: W2A8 matrix×vector products of one token
-//! (`M=1`) with per-128-block scales — the decode-path hot operation.
-//! Everything else (attention, norms, routing, embedding) stays on the CPU,
-//! as does any machine without a compute-capable adapter: [`Gpu::try_new`]
-//! simply returns `None` and the caller uses the CPU kernels. Correctness is
-//! validated against the scalar CPU kernel on the software Vulkan adapter
-//! (llvmpipe), which needs no GPU hardware.
+//! Scope: W2A8 matrix products — packed ternary weights with a tensor scale
+//! or per-128-block scales, int8 activations with per-token or per-block
+//! scales — of one token or a batch. A workgroup decodes each weight block
+//! once and reuses it for a tile of tokens, as the CPU tile kernels do.
+//! [`dispatch`] sends decode projections here. Everything else (attention,
+//! norms, routing, embedding) stays on the CPU, as does any machine without
+//! a compute-capable adapter: [`Gpu::try_new`] simply returns `None` and the
+//! caller uses the CPU kernels. Correctness is validated against the CPU
+//! kernels on the software Vulkan adapter (lavapipe), which needs no GPU
+//! hardware.
 
+mod context;
 pub mod dispatch;
 mod matmul;
 
-pub use matmul::{Gpu, W2a8Matrix};
+pub use context::Gpu;
+pub use matmul::W2a8Matrix;
