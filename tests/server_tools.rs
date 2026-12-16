@@ -181,6 +181,12 @@ fn legacy_functions_get_a_function_call() {
     assert_eq!(args, message["function_call"]["arguments"].as_str().unwrap());
     assert!(chunks.iter().all(|c| c["choices"][0]["delta"]["tool_calls"].is_null()));
     assert_eq!(chunks.iter().rev().find_map(|c| c["choices"][0]["finish_reason"].as_str()), finish.as_str());
+    // Every choice of a request reports its call so (greedy: the same one).
+    (body["stream"], body["n"]) = (json!(false), json!(2));
+    let v = post(addr, "/v1/chat/completions", &body).json();
+    for (i, choice) in v["choices"].as_array().unwrap().iter().enumerate() {
+        assert_eq!((&choice["index"], &choice["message"], &choice["finish_reason"]), (&json!(i), message, finish), "{v}");
+    }
 }
 
 #[test]

@@ -22,26 +22,27 @@
 //! reports the reused tokens.
 
 pub mod api;
+mod choices;
 mod front;
 pub mod http;
 pub mod images;
 
 use std::net::{TcpListener, TcpStream};
-use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
-use self::api::{CallStyle, ChatDialect, ChatRequest, Dialect, Finished, LlamaDialect, Meta, Params, Prompt, TextDialect};
+use self::api::{CallStyle, ChatDialect, ChatRequest, Dialect, LlamaDialect, Meta, Params, Prompt, TextDialect};
+use self::choices::Choices;
 use self::front::{Endpoint, Front, Incoming};
-use self::http::{ChunkedResponse, EventStream, HttpError, Request};
+use self::http::{HttpError, Request};
 use self::images::ImageLimits;
 use crate::inference::tools::{Body, ReplyConstraint, ReplySpec};
 use crate::inference::{
     no_vision, ChatTemplate, Constraint, GenerationConfig, Generator, ImageSpan, MultimodalPrompt, PromptCache, PromptCacheConfig,
     SamplingConfig,
 };
-use crate::memory::format_bytes;
 use crate::tokenizer::Tokenizer;
 use crate::{Result, TritError};
 
@@ -138,6 +139,8 @@ impl From<HttpError> for Failure {
 struct Job {
     ids: Vec<u32>,
     cfg: GenerationConfig,
+    /// Choices to generate (see [`Params::n`]).
+    n: usize,
     stops: Vec<String>,
     stream: bool,
     /// Start of the reply that ends the prompt; reported as generated text.
@@ -177,10 +180,10 @@ impl<'m> Server<'m> {
     /// prompt's length and how many of its tokens were cached already.
     pub fn warm(&mut self, body: &[u8]) -> Result<(usize, usize)> {
         let (mut job, _) = self.chat_job(body).map_err(|f| TritError::config(f.2))?;
-        job.cfg.max_new_tokens = 0;
-        let done = self.generate(&job, |_| true)?;
+        (job.cfg.max_new_tokens, job.n) = (0, 1);
+        let done = self.generate(&job, |_, _| true)?;
         self.cache.flush();
-        Ok((done.prompt_tokens, done.cached_tokens))
+        Ok((done[0].prompt_tokens, done[0].cached_tokens))
     }
 
     pub fn context_capacity(&self) -> usize {
@@ -278,15 +281,17 @@ impl<'m> Server<'m> {
     /// `/v1/chat/completions`. `Ok(None)` means the response was streamed.
     fn chat(&mut self, req: &Request, out: &TcpStream) -> Answer {
         let (job, (calls, include_usage)) = self.chat_job(&req.body)?;
-        let mut dialect = ChatDialect::new(self.meta("chatcmpl"), self.config.template.splitter(), calls, include_usage);
-        self.execute(&job, &mut dialect, out)
+        let (meta, splitter) = (self.meta("chatcmpl"), self.config.template.splitter());
+        let dialect = |i| ChatDialect::new(meta.clone(), splitter.clone(), calls, include_usage).with_index(i);
+        let choices = (0..job.n).map(|i| Box::new(dialect(i)) as Box<dyn Dialect>).collect();
+        self.execute(&job, Choices::new(choices), out)
     }
 
     /// The job of a chat request `raw`, how its reply reports tool calls and
     /// whether it asks for usage when streaming.
     fn chat_job(&self, raw: &[u8]) -> std::result::Result<(Job, (CallStyle, bool)), Failure> {
         let body: Value = serde_json::from_slice(raw).map_err(TritError::from)?;
-        let params = Params::parse(&body, &self.config.sampling)?;
+        let params = Params::parse(&body, &self.config.sampling, true)?;
         let mut chat = ChatRequest::parse(raw, &body)?;
         chat.add_format_instruction();
         let template = &self.config.template;
@@ -342,7 +347,7 @@ impl<'m> Server<'m> {
     /// `/v1/completions`, or llama.cpp's `/completion` when `llama`.
     fn text(&mut self, req: &Request, out: &TcpStream, llama: bool) -> Answer {
         let body: Value = serde_json::from_slice(&req.body).map_err(TritError::from)?;
-        let params = Params::parse(&body, &self.config.sampling)?;
+        let params = Params::parse(&body, &self.config.sampling, false)?;
         let ids = match api::parse_prompt(&body)? {
             Prompt::Text(text) => self.tokenizer.encode_prompt(&text)?,
             Prompt::Tokens(ids) => ids,
@@ -353,10 +358,14 @@ impl<'m> Server<'m> {
         }
         let job = self.job(ids, &params, self.config.max_tokens)?;
         if llama {
-            self.execute(&job, &mut LlamaDialect, out)
+            if job.n > 1 {
+                return Err(Failure::bad("/completion answers with one choice; use /v1/completions for several ('n')"));
+            }
+            self.execute(&job, Choices::new(vec![Box::new(LlamaDialect)]), out)
         } else {
-            let mut dialect = TextDialect::new(self.meta("cmpl"), params.include_usage);
-            self.execute(&job, &mut dialect, out)
+            let meta = self.meta("cmpl");
+            let dialect = |i| TextDialect::new(meta.clone(), params.include_usage).with_index(i);
+            self.execute(&job, Choices::new((0..job.n).map(|i| Box::new(dialect(i)) as Box<dyn Dialect>).collect()), out)
         }
     }
 
@@ -370,106 +379,19 @@ impl<'m> Server<'m> {
             )));
         }
         let max = params.max_tokens.unwrap_or(default_max);
-        let cfg = GenerationConfig::for_tokenizer(max, params.sampling.clone(), self.tokenizer, false);
+        let cfg = GenerationConfig {
+            logprobs: params.logprobs,
+            ..GenerationConfig::for_tokenizer(max, params.sampling.clone(), self.tokenizer, false)
+        };
         Ok(Job {
             ids,
             cfg,
+            n: params.n,
             stops: params.stop.clone(),
             stream: params.stream,
             prefill: String::new(),
             constraint: None,
             images: Vec::new(),
         })
-    }
-
-    /// Generate from the longest cached prefix of `job.ids`, calling `on_text` with new text.
-    fn generate(&mut self, job: &Job, on_text: impl FnMut(&str) -> bool) -> Result<Finished> {
-        let t0 = Instant::now();
-        let resumed = self.cache.resume(&mut self.generator, &job.ids, &job.images);
-        let (cached, resume_secs) = (resumed.tokens, t0.elapsed().as_secs_f64());
-        let mut constraint = job.constraint.clone();
-        let constraint = constraint.as_mut().map(|c| c as &mut dyn Constraint);
-        let out = self.generator.generate_text_guided(self.tokenizer, &job.ids[cached..], &job.cfg, &job.stops, constraint, on_text)?;
-        let g = out.generation;
-        self.log(format_args!(
-            "prompt {} tokens, {cached} cached ({:?}, restored in {resume_secs:.2}s), {:.2}s prefill; {} generated; {} contexts saved in memory ({})",
-            job.ids.len(),
-            resumed.hit,
-            g.stats.prefill_secs,
-            g.tokens.len(),
-            self.cache.len(),
-            format_bytes(self.cache.ram_bytes()),
-        ));
-        self.cache.finish(&self.generator);
-        Ok(Finished {
-            text: format!("{}{}", job.prefill, out.text),
-            finish: api::finish_reason(g.stop),
-            prompt_tokens: job.ids.len(),
-            cached_tokens: cached,
-            completion_tokens: g.tokens.len(),
-            stats: g.stats,
-        })
-    }
-
-    /// Run `job` and answer in `dialect`: a JSON body, or an event stream
-    /// written to `out` (then `Ok(None)`).
-    fn execute(&mut self, job: &Job, dialect: &mut dyn Dialect, out: &TcpStream) -> Answer {
-        if !job.stream {
-            return self.execute_whole(job, dialect, out);
-        }
-        let Ok(mut events) = EventStream::start(out) else { return Ok(None) };
-        self.streaming = true;
-        let send_all = |events: &mut EventStream<&TcpStream>, values: Vec<Value>| values.iter().all(|v| events.send(&v.to_string()));
-        if send_all(&mut events, dialect.head()) && send_all(&mut events, dialect.delta(&job.prefill)) {
-            // Stop generating as soon as the client is gone.
-            match self.generate(job, |piece| send_all(&mut events, dialect.delta(piece))) {
-                Ok(done) => {
-                    send_all(&mut events, dialect.tail(&done));
-                }
-                Err(e) => {
-                    let f = Failure::from(e);
-                    events.send(&api::error_body(&f.2, f.1).to_string());
-                }
-            }
-        }
-        if dialect.done_marker() {
-            events.send("[DONE]");
-        }
-        events.finish();
-        Ok(None)
-    }
-
-    /// Run `job` for a client that waits for the whole reply, and stop once
-    /// it is gone (the request is fully read, so nobody waits any more). A
-    /// client that only shut down its sending side may still be reading: the
-    /// response is then started at once, in chunked encoding, and a closed
-    /// socket answers that with a reset, which the next check sees.
-    fn execute_whole(&mut self, job: &Job, dialect: &mut dyn Dialect, out: &TcpStream) -> Answer {
-        let (mut pieces, mut started) = (0usize, None);
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            self.generate(job, |_| {
-                pieces += 1;
-                if !pieces.is_multiple_of(PEER_CHECK_INTERVAL) {
-                    return true;
-                }
-                match front::peer(out) {
-                    front::Peer::Open => true,
-                    front::Peer::HalfClosed => {
-                        let response = started.get_or_insert_with(|| ChunkedResponse::start(out, "application/json"));
-                        response.as_ref().is_ok_and(ChunkedResponse::is_open)
-                    }
-                    front::Peer::Gone => false,
-                }
-            })
-        }));
-        // Known before a panic is passed on: a started response gets no second one.
-        self.streaming = started.is_some();
-        let body = dialect.body(&result.unwrap_or_else(|panic| resume_unwind(panic))?);
-        let Some(started) = started else { return Ok(Some(body)) };
-        if let Ok(mut response) = started {
-            response.send(body.to_string().as_bytes());
-            response.finish();
-        }
-        Ok(None)
     }
 }

@@ -1,0 +1,141 @@
+//! `trit serve` with several choices per request (`n`), sampled from one
+//! processing of the prompt, and with log-probabilities of the tokens.
+
+mod common;
+
+use std::io::Write;
+use std::net::Shutdown;
+
+use serde_json::{json, Value};
+
+use common::server::{connect, post, read_reply, serve, serve_with, start, stream_chunks, Guesses, PanicsOnce, ALPHABET, CONTEXT, KEY};
+use trit::inference::{derive_seed, ChatTemplate};
+
+fn chat(n: usize, seed: u64, stream: bool) -> Value {
+    json!({
+        "messages": [{ "role": "user", "content": "Tell me a story." }],
+        "n": n, "seed": seed, "temperature": 1.1, "top_k": 0, "max_tokens": 7,
+        "logprobs": true, "top_logprobs": 2, "stream": stream, "stream_options": { "include_usage": true },
+    })
+}
+
+#[test]
+fn chat_choices_are_the_samples_of_their_seeds() {
+    let addr = start();
+    let body = post(addr, "/v1/chat/completions", &chat(3, 7, false)).json();
+    let choices = body["choices"].as_array().unwrap();
+    assert_eq!(choices.len(), 3);
+    let mut completion_tokens = 0;
+    for (i, choice) in choices.iter().enumerate() {
+        assert_eq!(choice["index"], i);
+        // Choice `i` is what a single request seeded with `derive_seed(7, i)` gets.
+        let alone = post(addr, "/v1/chat/completions", &chat(1, derive_seed(7, i), false)).json();
+        assert_eq!(choice["message"], alone["choices"][0]["message"], "choice {i}");
+        assert_eq!(choice["logprobs"], alone["choices"][0]["logprobs"], "choice {i}");
+        let content = choice["logprobs"]["content"].as_array().unwrap();
+        let text: String = content.iter().map(|t| t["token"].as_str().unwrap()).collect();
+        assert_eq!(text, choice["message"]["content"].as_str().unwrap());
+        for token in content {
+            let top = token["top_logprobs"].as_array().unwrap();
+            assert_eq!(top.len(), 2);
+            assert!(token["logprob"].as_f64().unwrap() <= 0.0 && top[0]["logprob"].as_f64() >= top[1]["logprob"].as_f64());
+        }
+        completion_tokens += alone["usage"]["completion_tokens"].as_u64().unwrap();
+    }
+    assert_eq!(body["usage"]["completion_tokens"], completion_tokens);
+    assert_eq!(body["usage"]["prompt_tokens"], post(addr, "/v1/chat/completions", &chat(1, 0, false)).json()["usage"]["prompt_tokens"]);
+    let distinct: std::collections::HashSet<String> = choices.iter().map(|c| c["message"]["content"].to_string()).collect();
+    assert!(distinct.len() > 1, "the choices are different samples");
+}
+
+#[test]
+fn streamed_choices_interleave_by_index() {
+    let addr = start();
+    let whole = post(addr, "/v1/chat/completions", &chat(2, 3, false)).json();
+    let chunks = stream_chunks(&post(addr, "/v1/chat/completions", &chat(2, 3, true)));
+    let (usage, chunks) = chunks.split_last().unwrap();
+    // The second request found the prompt cached by the first.
+    for key in ["prompt_tokens", "completion_tokens", "total_tokens"] {
+        assert_eq!(usage["usage"][key], whole["usage"][key], "{key}");
+    }
+    assert_eq!(usage["usage"]["prompt_tokens_details"]["cached_tokens"], whole["usage"]["prompt_tokens"].as_u64().unwrap() - 1);
+    for i in 0..2 {
+        let own: Vec<&Value> = chunks.iter().map(|c| &c["choices"][0]).filter(|c| c["index"] == i).collect();
+        assert_eq!(own[0]["delta"]["role"], "assistant");
+        let text: String = own.iter().filter_map(|c| c["delta"]["content"].as_str()).collect();
+        let want = &whole["choices"][i];
+        assert_eq!(text, want["message"]["content"].as_str().unwrap(), "choice {i}");
+        let last = own.last().unwrap();
+        assert_eq!((&last["finish_reason"], &last["logprobs"]), (&want["finish_reason"], &want["logprobs"]), "choice {i}");
+    }
+}
+
+#[test]
+fn text_completions_take_choices_and_logprob_counts() {
+    let addr = start();
+    let request = json!({ "prompt": "Once upon", "n": 2, "seed": 5, "temperature": 1.0, "logprobs": 1, "max_tokens": 4 });
+    let body = post(addr, "/v1/completions", &request).json();
+    let choices = body["choices"].as_array().unwrap();
+    assert_eq!((choices.len(), &choices[1]["index"]), (2, &json!(1)));
+    for choice in choices {
+        let logprobs = &choice["logprobs"];
+        let tokens: String = logprobs["tokens"].as_array().unwrap().iter().map(|t| t.as_str().unwrap()).collect();
+        assert_eq!(tokens, choice["text"].as_str().unwrap());
+        assert_eq!(logprobs["text_offset"][0], 0);
+        assert!(logprobs["top_logprobs"].as_array().unwrap().iter().all(|t| t.as_object().unwrap().len() == 1));
+    }
+    assert_eq!(body["usage"]["completion_tokens"], 8);
+    // Without `logprobs` the field stays null.
+    let plain = post(addr, "/v1/completions", &json!({ "prompt": "Once upon", "max_tokens": 2 })).json();
+    assert_eq!(plain["choices"][0]["logprobs"], Value::Null);
+    let llama = post(addr, "/completion", &json!({ "prompt": "Once upon", "n": 2 }));
+    assert_eq!(llama.status, 400);
+    // No choice, too many, or the flag of chat completions are invalid requests.
+    for (key, bad) in [("n", json!(0)), ("n", json!(65)), ("logprobs", json!(true))] {
+        let reply = post(addr, "/v1/completions", &json!({ "prompt": "Once upon", key: bad }));
+        assert_eq!(reply.status, 400, "{key}: {bad} gave {}", reply.body);
+    }
+}
+
+#[test]
+fn speculative_servers_sample_choices_one_after_another() {
+    let template = ChatTemplate::Plain { user: "User: ".into(), assistant: "Assistant:".into() };
+    let addr = serve(ALPHABET.into(), template, 128, Guesses::Head);
+    let greedy = |n: usize| json!({ "messages": [{ "role": "user", "content": "hi" }], "n": n, "temperature": 0, "max_tokens": 6 });
+    let one = post(addr, "/v1/chat/completions", &greedy(1)).json();
+    let two = post(addr, "/v1/chat/completions", &greedy(2)).json();
+    for choice in two["choices"].as_array().unwrap() {
+        assert_eq!(choice["message"], one["choices"][0]["message"]);
+    }
+    assert_eq!(two["usage"]["completion_tokens"], 2 * one["usage"]["completion_tokens"].as_u64().unwrap());
+}
+
+#[test]
+fn half_closed_clients_get_every_choice() {
+    let addr = start();
+    let request = json!({ "prompt": "Once upon a time", "n": 2, "seed": 3, "temperature": 1.0, "max_tokens": 40 });
+    let whole = post(addr, "/v1/completions", &request).json();
+    // Seen half-closed while the choices are sampled, the client gets the
+    // reply in chunks as soon as that is seen, and every choice in it.
+    let body = request.to_string();
+    let mut s = connect(addr);
+    let head = format!("POST /v1/completions HTTP/1.1\r\nAuthorization: Bearer {KEY}\r\nContent-Length: {}\r\n\r\n", body.len());
+    s.write_all(format!("{head}{body}").as_bytes()).unwrap();
+    s.shutdown(Shutdown::Write).unwrap();
+    let reply = read_reply(s);
+    assert!(reply.status == 200 && reply.head.contains("Transfer-Encoding: chunked"), "{}", reply.head);
+    let half = reply.json();
+    assert_eq!((&half["choices"], &half["usage"]["completion_tokens"]), (&whole["choices"], &whole["usage"]["completion_tokens"]));
+}
+
+#[test]
+fn a_failure_while_sampling_choices_fails_only_its_request() {
+    let plain = ChatTemplate::Plain { user: "User: ".into(), assistant: "Assistant:".into() };
+    let addr = serve_with(|| PanicsOnce::at(30), plain, CONTEXT, Guesses::None);
+    let request = json!({ "prompt": "Once upon a time", "n": 3, "max_tokens": 20 });
+    let failed = post(addr, "/v1/completions", &request);
+    assert_eq!((failed.status, failed.json()["error"]["type"].as_str()), (500, Some("server_error")), "{}", failed.body);
+    // The server goes on.
+    let reply = post(addr, "/v1/completions", &request);
+    assert_eq!((reply.status, reply.json()["choices"].as_array().map(Vec::len)), (200, Some(3)), "{}", reply.body);
+}

@@ -3,6 +3,7 @@
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -27,6 +28,35 @@ pub fn tokenizer() -> CharTokenizer {
 /// The Qwen-like byte-level BPE tokenizer of the vision and hybrid test servers.
 pub fn qwen_tokenizer() -> HfBpeTokenizer {
     HfBpeTokenizer::from_tokenizer_json(&trit::testing::qwen_like_tokenizer_json()).unwrap()
+}
+
+/// The test tokenizer, but its `at`th decoding panics.
+pub struct PanicsOnce {
+    inner: CharTokenizer,
+    decoded: AtomicUsize,
+    at: usize,
+}
+
+impl PanicsOnce {
+    pub fn at(at: usize) -> Self {
+        Self { inner: tokenizer(), decoded: AtomicUsize::new(0), at }
+    }
+}
+
+impl Tokenizer for PanicsOnce {
+    fn encode(&self, text: &str) -> Vec<u32> {
+        self.inner.encode(text)
+    }
+    fn decode_bytes(&self, ids: &[u32]) -> Vec<u8> {
+        assert_ne!(self.decoded.fetch_add(1, Ordering::SeqCst) + 1, self.at, "a bug while generating");
+        self.inner.decode_bytes(ids)
+    }
+    fn vocab_size(&self) -> usize {
+        self.inner.vocab_size()
+    }
+    fn eos_id(&self) -> Option<u32> {
+        self.inner.eos_id()
+    }
 }
 
 /// How a test server guesses tokens.

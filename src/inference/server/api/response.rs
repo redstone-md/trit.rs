@@ -2,10 +2,11 @@
 
 use serde_json::{json, Value};
 
+use super::logprobs::{chat_logprobs, text_logprobs, SpelledToken};
 use crate::inference::tools::{ParsedReply, ReplyEvent, ReplyParser};
 use crate::inference::{GenerationStats, ReasoningSplitter};
 
-/// Outcome of one generation request.
+/// Outcome of one choice of a generation request.
 #[derive(Debug, Clone)]
 pub struct Finished {
     pub text: String,
@@ -16,9 +17,22 @@ pub struct Finished {
     pub cached_tokens: usize,
     pub completion_tokens: usize,
     pub stats: GenerationStats,
+    /// The generated tokens with their log-probabilities, when asked for.
+    pub logprobs: Option<Vec<SpelledToken>>,
 }
 
 impl Finished {
+    /// The usage and timings of a request with the choices `all` (at least
+    /// one), which share the prompt; the text and finish are the first's.
+    pub fn total(all: &[Finished]) -> Self {
+        Self {
+            completion_tokens: all.iter().map(|f| f.completion_tokens).sum(),
+            stats: GenerationStats::total(all.iter().map(|f| &f.stats)),
+            logprobs: None,
+            ..all[0].clone()
+        }
+    }
+
     /// OpenAI `usage` object.
     pub fn usage(&self) -> Value {
         json!({
@@ -55,9 +69,17 @@ impl Meta {
     fn envelope(&self, object: &str, choices: Value) -> Value {
         json!({ "id": self.id, "object": object, "created": self.created, "model": self.model, "choices": choices })
     }
+
+    /// Non-streaming response of `object` type with `choices` and the usage and timings of `total`.
+    fn respond(&self, object: &str, choices: Vec<Value>, total: &Finished) -> Value {
+        let mut body = self.envelope(object, choices.into());
+        body["usage"] = total.usage();
+        body["timings"] = total.timings();
+        body
+    }
 }
 
-/// Response format of one endpoint, streamed or not.
+/// Response format of one endpoint for one choice, streamed or not.
 pub trait Dialect {
     /// Events sent before generation starts.
     fn head(&mut self) -> Vec<Value> {
@@ -67,11 +89,35 @@ pub trait Dialect {
     /// Events carrying a piece of generated text.
     fn delta(&mut self, piece: &str) -> Vec<Value>;
 
-    /// Events sent once generation ended.
-    fn tail(&mut self, done: &Finished) -> Vec<Value>;
+    /// Events sent once the choice's generation ended, before the usage.
+    fn finish(&mut self, done: &Finished) -> Vec<Value>;
 
-    /// Body of the non-streaming response.
-    fn body(&mut self, done: &Finished) -> Value;
+    /// The event ending a stream with the usage of the whole request
+    /// (`total`), if the request asked for one.
+    fn usage(&self, total: &Finished) -> Option<Value> {
+        let _ = total;
+        None
+    }
+
+    /// Events sent once generation ended: the finish and the usage of a single choice.
+    fn tail(&mut self, done: &Finished) -> Vec<Value> {
+        let mut events = self.finish(done);
+        events.extend(self.usage(done));
+        events
+    }
+
+    /// The choice of the non-streaming response.
+    fn choice(&mut self, done: &Finished) -> Value;
+
+    /// The non-streaming response with `choices` and the usage of the
+    /// whole request (`total`).
+    fn respond(&self, choices: Vec<Value>, total: &Finished) -> Value;
+
+    /// Body of the non-streaming response of a single choice.
+    fn body(&mut self, done: &Finished) -> Value {
+        let choice = self.choice(done);
+        self.respond(vec![choice], done)
+    }
 
     /// Whether the stream ends with `data: [DONE]` (OpenAI) or not (llama.cpp).
     fn done_marker(&self) -> bool {
@@ -93,6 +139,8 @@ pub enum CallStyle {
 /// `/v1/chat/completions`: `chat.completion` / `chat.completion.chunk`.
 pub struct ChatDialect {
     meta: Meta,
+    /// Index of the choice.
+    index: usize,
     /// Parser of the streamed reply (a fresh copy parses whole replies).
     parser: ReplyParser,
     fresh: ReplyParser,
@@ -108,11 +156,17 @@ impl ChatDialect {
     pub fn new(meta: Meta, splitter: ReasoningSplitter, calls: CallStyle, include_usage: bool) -> Self {
         let reasoning = splitter.enabled();
         let parser = ReplyParser::new(splitter, calls != CallStyle::None);
-        Self { meta, fresh: parser.clone(), parser, reasoning, calls, include_usage }
+        Self { meta, index: 0, fresh: parser.clone(), parser, reasoning, calls, include_usage }
+    }
+
+    /// The dialect of choice `index` (0 unless set).
+    pub fn with_index(self, index: usize) -> Self {
+        Self { index, ..self }
     }
 
     fn chunk(&self, delta: Value, finish: Option<&str>) -> Value {
-        self.meta.envelope("chat.completion.chunk", json!([{ "index": 0, "delta": delta, "logprobs": null, "finish_reason": finish }]))
+        let choice = json!({ "index": self.index, "delta": delta, "logprobs": null, "finish_reason": finish });
+        self.meta.envelope("chat.completion.chunk", json!([choice]))
     }
 
     fn event_chunks(&self, events: Vec<ReplyEvent>) -> Vec<Value> {
@@ -155,21 +209,24 @@ impl Dialect for ChatDialect {
         self.event_chunks(events)
     }
 
-    fn tail(&mut self, done: &Finished) -> Vec<Value> {
+    fn finish(&mut self, done: &Finished) -> Vec<Value> {
         let events = self.parser.finish();
         let mut events = self.event_chunks(events);
         let mut last = self.chunk(json!({}), Some(self.finish_reason(done, self.parser.calls())));
+        // A streamed choice's log-probabilities come with its last chunk.
+        last["choices"][0]["logprobs"] = chat_logprobs(done.logprobs.as_deref());
         last["timings"] = done.timings();
         events.push(last);
-        if self.include_usage {
-            let mut usage = self.meta.envelope("chat.completion.chunk", json!([]));
-            usage["usage"] = done.usage();
-            events.push(usage);
-        }
         events
     }
 
-    fn body(&mut self, done: &Finished) -> Value {
+    fn usage(&self, total: &Finished) -> Option<Value> {
+        let mut usage = self.meta.envelope("chat.completion.chunk", json!([]));
+        usage["usage"] = total.usage();
+        self.include_usage.then_some(usage)
+    }
+
+    fn choice(&mut self, done: &Finished) -> Value {
         let reply = ParsedReply::parse(self.fresh.clone(), &done.text);
         let mut message = json!({ "role": "assistant", "content": reply.content });
         if self.reasoning {
@@ -190,52 +247,62 @@ impl Dialect for ChatDialect {
             }
         }
         let finish = self.finish_reason(done, reply.calls.len());
-        let choices = json!([{ "index": 0, "message": message, "logprobs": null, "finish_reason": finish }]);
-        let mut body = self.meta.envelope("chat.completion", choices);
-        body["usage"] = done.usage();
-        body["timings"] = done.timings();
-        body
+        json!({ "index": self.index, "message": message, "logprobs": chat_logprobs(done.logprobs.as_deref()), "finish_reason": finish })
+    }
+
+    fn respond(&self, choices: Vec<Value>, total: &Finished) -> Value {
+        self.meta.respond("chat.completion", choices, total)
     }
 }
 
 /// `/v1/completions`: `text_completion` objects.
 pub struct TextDialect {
     meta: Meta,
+    /// Index of the choice.
+    index: usize,
     include_usage: bool,
 }
 
 impl TextDialect {
     pub fn new(meta: Meta, include_usage: bool) -> Self {
-        Self { meta, include_usage }
+        Self { meta, index: 0, include_usage }
     }
 
-    fn completion(&self, text: &str, finish: Option<&str>) -> Value {
-        self.meta.envelope("text_completion", json!([{ "index": 0, "text": text, "logprobs": null, "finish_reason": finish }]))
+    /// The dialect of choice `index` (0 unless set).
+    pub fn with_index(self, index: usize) -> Self {
+        Self { index, ..self }
+    }
+
+    /// A choice with `text`, `finish` and `logprobs`.
+    fn text_choice(&self, text: &str, finish: Option<&str>, logprobs: Option<&[SpelledToken]>) -> Value {
+        json!({ "index": self.index, "text": text, "logprobs": text_logprobs(logprobs), "finish_reason": finish })
     }
 }
 
 impl Dialect for TextDialect {
     fn delta(&mut self, piece: &str) -> Vec<Value> {
-        vec![self.completion(piece, None)]
+        vec![self.meta.envelope("text_completion", json!([self.text_choice(piece, None, None)]))]
     }
 
-    fn tail(&mut self, done: &Finished) -> Vec<Value> {
-        let mut last = self.completion("", Some(done.finish));
+    fn finish(&mut self, done: &Finished) -> Vec<Value> {
+        // A streamed choice's log-probabilities come with its last chunk.
+        let mut last = self.meta.envelope("text_completion", json!([self.text_choice("", Some(done.finish), done.logprobs.as_deref())]));
         last["timings"] = done.timings();
-        let mut events = vec![last];
-        if self.include_usage {
-            let mut usage = self.meta.envelope("text_completion", json!([]));
-            usage["usage"] = done.usage();
-            events.push(usage);
-        }
-        events
+        vec![last]
     }
 
-    fn body(&mut self, done: &Finished) -> Value {
-        let mut body = self.completion(&done.text, Some(done.finish));
-        body["usage"] = done.usage();
-        body["timings"] = done.timings();
-        body
+    fn usage(&self, total: &Finished) -> Option<Value> {
+        let mut usage = self.meta.envelope("text_completion", json!([]));
+        usage["usage"] = total.usage();
+        self.include_usage.then_some(usage)
+    }
+
+    fn choice(&mut self, done: &Finished) -> Value {
+        self.text_choice(&done.text, Some(done.finish), done.logprobs.as_deref())
+    }
+
+    fn respond(&self, choices: Vec<Value>, total: &Finished) -> Value {
+        self.meta.respond("text_completion", choices, total)
     }
 }
 
@@ -257,12 +324,17 @@ impl Dialect for LlamaDialect {
         vec![json!({ "content": piece, "stop": false })]
     }
 
-    fn tail(&mut self, done: &Finished) -> Vec<Value> {
+    fn finish(&mut self, done: &Finished) -> Vec<Value> {
         vec![Self::summary(done, "")]
     }
 
-    fn body(&mut self, done: &Finished) -> Value {
+    fn choice(&mut self, done: &Finished) -> Value {
         Self::summary(done, &done.text)
+    }
+
+    /// The response is the summary of its only choice.
+    fn respond(&self, choices: Vec<Value>, _total: &Finished) -> Value {
+        choices.into_iter().next().unwrap_or(Value::Null)
     }
 
     fn done_marker(&self) -> bool {

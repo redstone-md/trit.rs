@@ -1,5 +1,6 @@
 //! Request parsing and response bodies of the OpenAI and llama.cpp APIs.
 
+mod logprobs;
 mod request;
 mod response;
 
@@ -8,11 +9,15 @@ use serde_json::{json, Value};
 use crate::inference::{json_count, SamplingConfig, StopReason};
 use crate::{bail, Result, TritError};
 
+pub use logprobs::{chat_logprobs, text_logprobs, SpelledToken, MAX_TOP_LOGPROBS};
 pub use request::{parse_conversation, parse_messages, ChatRequest};
 pub use response::{CallStyle, ChatDialect, Dialect, Finished, LlamaDialect, Meta, TextDialect};
 
 /// Keys that may hold the generation limit, most specific first.
 const MAX_TOKEN_KEYS: [&str; 3] = ["max_completion_tokens", "max_tokens", "n_predict"];
+
+/// Most choices a request may ask for (`n`).
+pub const MAX_CHOICES: usize = 64;
 
 /// Generation options shared by every completion endpoint.
 #[derive(Debug, Clone, PartialEq)]
@@ -25,20 +30,30 @@ pub struct Params {
     /// `stream_options.include_usage`: end the stream with a usage chunk.
     pub include_usage: bool,
     pub sampling: SamplingConfig,
+    /// Choices to generate from the prompt (`n`, at least 1); choice `i`
+    /// is sampled with [`SamplingConfig::for_sample`]`(i)`.
+    pub n: usize,
+    /// Report the log-probability of every generated token and of this
+    /// many most likely tokens at its position (`None`: no log-probabilities):
+    /// `logprobs: true` and `top_logprobs` in chat completions, the count
+    /// as `logprobs` in text completions.
+    pub logprobs: Option<usize>,
 }
 
 impl Params {
     /// Read the options of a request body; sampling fields override `defaults`.
     /// Unknown fields are ignored; known ones of the wrong type are errors.
-    pub fn parse(body: &Value, defaults: &SamplingConfig) -> Result<Self> {
+    /// `chat`: a chat completion, which asks for log-probabilities in its
+    /// own way (see [`Params::logprobs`]).
+    pub fn parse(body: &Value, defaults: &SamplingConfig, chat: bool) -> Result<Self> {
         if !body.is_object() {
             bail!(Config, "the request body must be a JSON object");
         }
-        match count(body, "n", false)? {
+        let n = match count(body, "n", false)? {
             Some(0) => bail!(Config, "'n' must be at least 1"),
-            Some(n) if n > 1 => bail!(Config, "only one choice per request is supported ('n' must be 1)"),
-            _ => {}
-        }
+            Some(n) if n > MAX_CHOICES as u64 => bail!(Config, "at most {MAX_CHOICES} choices per request are supported ('n' is {n})"),
+            n => n.map_or(1, |n| n as usize),
+        };
         let stop = match &body["stop"] {
             Value::Null => Vec::new(),
             Value::String(s) => vec![s.clone()],
@@ -63,7 +78,28 @@ impl Params {
             stream: flag(body, "stream")?,
             include_usage: flag(options, "include_usage")?,
             sampling: defaults.with_overrides(body)?,
+            n,
+            logprobs: parse_logprobs(body, chat)?,
         })
+    }
+}
+
+/// [`Params::logprobs`] of a chat (`chat`) or text completion request.
+fn parse_logprobs(body: &Value, chat: bool) -> Result<Option<usize>> {
+    let key = if chat { "top_logprobs" } else { "logprobs" };
+    let top = match count(body, key, false)? {
+        Some(top) if top > MAX_TOP_LOGPROBS as u64 => {
+            bail!(Config, "at most {MAX_TOP_LOGPROBS} log-probabilities per token are supported ('{key}' is {top})")
+        }
+        top => top.map(|top| top as usize),
+    };
+    if !chat {
+        return Ok(top);
+    }
+    match (flag(body, "logprobs")?, top) {
+        (true, top) => Ok(Some(top.unwrap_or(0))),
+        (false, Some(1..)) => bail!(Config, "'top_logprobs' needs 'logprobs': true"),
+        (false, _) => Ok(None),
     }
 }
 

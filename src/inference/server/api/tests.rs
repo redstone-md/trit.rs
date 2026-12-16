@@ -8,12 +8,26 @@ use crate::inference::tools::{ResponseFormat, ToolChoice};
 use crate::inference::{ChatMessage, ReasoningSplitter, Role, SamplingConfig, IMAGE_PLACEHOLDER};
 use crate::Result;
 
+/// The options of a chat completion request `body`.
 fn params(body: Value) -> Result<Params> {
-    Params::parse(&body, &SamplingConfig::DEFAULT)
+    Params::parse(&body, &SamplingConfig::DEFAULT, true)
+}
+
+/// The options of a text completion request `body`.
+fn text_params(body: Value) -> Result<Params> {
+    Params::parse(&body, &SamplingConfig::DEFAULT, false)
 }
 
 fn finished(text: &str) -> Finished {
-    Finished { text: text.into(), finish: "stop", prompt_tokens: 10, cached_tokens: 4, completion_tokens: 3, stats: Default::default() }
+    Finished {
+        text: text.into(),
+        finish: "stop",
+        prompt_tokens: 10,
+        cached_tokens: 4,
+        completion_tokens: 3,
+        stats: Default::default(),
+        logprobs: None,
+    }
 }
 
 fn meta() -> Meta {
@@ -23,7 +37,16 @@ fn meta() -> Meta {
 #[test]
 fn params_defaults_and_overrides() {
     let p = params(json!({ "model": "gpt-4", "messages": [], "tools": [{}], "presence_penalty": 0.5 })).unwrap();
-    assert_eq!(p, Params { max_tokens: None, stop: vec![], stream: false, include_usage: false, sampling: SamplingConfig::DEFAULT });
+    let defaults = Params {
+        max_tokens: None,
+        stop: vec![],
+        stream: false,
+        include_usage: false,
+        sampling: SamplingConfig::DEFAULT,
+        n: 1,
+        logprobs: None,
+    };
+    assert_eq!(p, defaults);
     let p = params(json!({
         "max_tokens": 5, "max_completion_tokens": 9, "temperature": 0, "seed": 3, "stop": ["\n\n", ""],
         "stream": true, "stream_options": { "include_usage": true },
@@ -39,6 +62,13 @@ fn params_defaults_and_overrides() {
         assert_eq!(params(json!({ "max_tokens": limit, "n": n })).unwrap().max_tokens, Some(5), "{limit}");
     }
     assert_eq!(params(json!({ "max_completion_tokens": 1e2 })).unwrap().max_tokens, Some(100));
+    // Chat asks for log-probabilities with a flag, text completions with a count.
+    let p = params(json!({ "n": 3, "logprobs": true, "top_logprobs": 2 })).unwrap();
+    assert_eq!((p.n, p.logprobs), (3, Some(2)));
+    assert_eq!(params(json!({ "logprobs": true })).unwrap().logprobs, Some(0));
+    assert_eq!(text_params(json!({ "logprobs": 4, "n": 2.0 })).unwrap().logprobs, Some(4));
+    assert_eq!(params(json!({ "logprobs": false, "top_logprobs": 0, "n": null })).unwrap(), defaults);
+    assert_eq!(text_params(json!({ "logprobs": null })).unwrap(), defaults);
 }
 
 #[test]
@@ -46,8 +76,16 @@ fn params_errors() {
     assert!(params(json!([1])).is_err());
     assert!(params(json!({ "stop": 3 })).is_err());
     assert!(params(json!({ "stop": ["a", 1] })).is_err());
-    assert!(params(json!({ "n": 2 })).is_err());
-    assert!(params(json!({ "n": 1 })).is_ok());
+    // At least one choice and at most `MAX_CHOICES`.
+    assert_eq!(params(json!({ "n": MAX_CHOICES })).unwrap().n, MAX_CHOICES);
+    let e = params(json!({ "n": MAX_CHOICES + 1 })).unwrap_err().to_string();
+    assert!(e.contains(&format!("at most {MAX_CHOICES} choices")), "{e}");
+    assert!(params(json!({ "n": 0 })).unwrap_err().to_string().contains("'n' must be at least 1"));
+    // At most `MAX_TOP_LOGPROBS` alternatives per token, asked for as each API does.
+    assert_eq!(params(json!({ "logprobs": true, "top_logprobs": MAX_TOP_LOGPROBS })).unwrap().logprobs, Some(MAX_TOP_LOGPROBS));
+    assert!(params(json!({ "logprobs": true, "top_logprobs": MAX_TOP_LOGPROBS + 1 })).is_err());
+    assert!(text_params(json!({ "logprobs": MAX_TOP_LOGPROBS + 1 })).is_err());
+    assert!(params(json!({ "top_logprobs": 2 })).unwrap_err().to_string().contains("'logprobs': true"));
 }
 
 #[test]
@@ -62,8 +100,12 @@ fn params_reject_wrongly_typed_fields() {
         ("n_predict", json!(-2)),
         ("n_predict", json!("8")),
         ("n", json!("2")),
-        ("n", json!(2.0)),
+        ("n", json!(2.5)),
         ("n", json!(0)),
+        ("logprobs", json!(2)),
+        ("logprobs", json!("true")),
+        ("top_logprobs", json!(-1)),
+        ("top_logprobs", json!(1.5)),
         ("stream", json!("true")),
         ("stream", json!(1)),
         ("stream_options", json!(true)),
@@ -73,6 +115,11 @@ fn params_reject_wrongly_typed_fields() {
         body[key] = bad.clone();
         let e = params(body).unwrap_err().to_string();
         assert!(e.contains(&format!("'{key}'")), "{key}: {bad} gave {e}");
+    }
+    // Text completions give a count of alternatives as `logprobs`.
+    for bad in [json!(true), json!(-1), json!("2")] {
+        let e = text_params(json!({ "logprobs": bad })).unwrap_err().to_string();
+        assert!(e.contains("'logprobs'"), "{bad} gave {e}");
     }
     let e = params(json!({ "stream": true, "stream_options": { "include_usage": "yes" } })).unwrap_err();
     assert!(e.to_string().contains("include_usage"), "{e}");
@@ -367,4 +414,53 @@ fn legacy_function_calls() {
     let args: String = calls.iter().filter_map(|c| c["arguments"].as_str()).collect();
     assert_eq!(args, "{\"city\": \"Paris\"}");
     assert_eq!(chunks.last().unwrap()["choices"][0]["finish_reason"], "function_call");
+}
+
+fn spelled(text: &str, logprob: f32, top: &[(&str, f32)]) -> SpelledToken {
+    let top = top.iter().map(|&(t, l)| spelled(t, l, &[])).collect();
+    SpelledToken { text: text.into(), bytes: text.as_bytes().to_vec(), logprob, top }
+}
+
+#[test]
+fn logprobs_take_the_openai_shapes() {
+    let tokens = [spelled("Hé", -0.5, &[("Hé", -0.5), ("Ho", -1.5)]), spelled("!", -0.25, &[("!", -0.25), (".", -2.0)])];
+    assert_eq!(chat_logprobs(None), Value::Null);
+    assert_eq!(
+        chat_logprobs(Some(&tokens))["content"][0],
+        json!({
+            "token": "Hé", "logprob": -0.5, "bytes": [72, 195, 169],
+            "top_logprobs": [{ "token": "Hé", "logprob": -0.5, "bytes": [72, 195, 169] }, { "token": "Ho", "logprob": -1.5, "bytes": [72, 111] }],
+        })
+    );
+    assert_eq!(
+        text_logprobs(Some(&tokens)),
+        json!({
+            "tokens": ["Hé", "!"], "token_logprobs": [-0.5, -0.25],
+            "top_logprobs": [{ "Hé": -0.5, "Ho": -1.5 }, { "!": -0.25, ".": -2.0 }], "text_offset": [0, 2],
+        })
+    );
+}
+
+#[test]
+fn several_choices_share_one_response() {
+    let mut done = [finished("a"), finished("b")];
+    done[1].logprobs = Some(vec![spelled("b", -1.0, &[])]);
+    let total = Finished::total(&done);
+    assert_eq!((total.prompt_tokens, total.completion_tokens), (10, 6));
+    let mut dialects = [0, 1].map(|i| ChatDialect::new(meta(), ReasoningSplitter::new(false), CallStyle::None, false).with_index(i));
+    let choices = dialects.iter_mut().zip(&done).map(|(d, f)| d.choice(f)).collect();
+    let body = dialects[0].respond(choices, &total);
+    let choices = body["choices"].as_array().unwrap();
+    assert_eq!(
+        choices.iter().map(|c| (&c["index"], &c["message"]["content"])).collect::<Vec<_>>(),
+        [(&json!(0), &json!("a")), (&json!(1), &json!("b"))]
+    );
+    assert_eq!((&choices[0]["logprobs"], &choices[1]["logprobs"]["content"][0]["token"]), (&Value::Null, &json!("b")));
+    assert_eq!(body["usage"]["total_tokens"], 16);
+    // Streamed, each choice's last chunk carries its index and log-probabilities.
+    let last = dialects[1].finish(&done[1]);
+    assert_eq!((&last[0]["choices"][0]["index"], &last[0]["choices"][0]["logprobs"]["content"][0]["logprob"]), (&json!(1), &json!(-1.0)));
+    let text = TextDialect::new(meta(), true).with_index(1).tail(&done[1]);
+    assert_eq!((&text[0]["choices"][0]["index"], &text[0]["choices"][0]["logprobs"]["tokens"]), (&json!(1), &json!(["b"])));
+    assert_eq!(text[1]["usage"]["total_tokens"], 13);
 }
