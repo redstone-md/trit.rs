@@ -108,3 +108,16 @@ fn invalid_mla_widths_are_rejected() {
         assert!(c.validate().is_err(), "{bad:?} accepted");
     }
 }
+
+/// `max_seq_len` sizes the rotary tables built up front: zero, or more than
+/// the supported maximum, is a config error before anything is allocated.
+#[test]
+fn max_seq_len_is_bounded() {
+    let mut c = TransformerConfig::new(10, 64, 1, 4, 4, TransformerConfig::MAX_SEQ_LEN);
+    c.validate().unwrap();
+    for len in [0, TransformerConfig::MAX_SEQ_LEN + 1, 1 << 40, usize::MAX] {
+        c.max_seq_len = len;
+        assert!(c.validate().unwrap_err().to_string().contains(&format!("max_seq_len {len} ")), "{len}");
+        assert!(crate::models::Transformer::new(c.clone()).is_err(), "{len}");
+    }
+}

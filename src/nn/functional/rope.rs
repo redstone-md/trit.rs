@@ -25,8 +25,8 @@ impl RopeTables {
     /// with `cos`/`sin` multiplied by `gain`.
     pub fn from_frequencies(freqs: &[f32], max_positions: usize, gain: f32) -> Self {
         let half = freqs.len();
-        let mut cos = Vec::with_capacity(max_positions * half);
-        let mut sin = Vec::with_capacity(max_positions * half);
+        let len = max_positions.checked_mul(half).expect("rotary table size overflows usize");
+        let (mut cos, mut sin) = (Vec::with_capacity(len), Vec::with_capacity(len));
         for pos in 0..max_positions {
             for &freq in freqs {
                 let angle = pos as f32 * freq;

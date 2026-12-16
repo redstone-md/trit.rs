@@ -9,7 +9,15 @@ use crate::{bail, Result};
 const MAX_MLA_WIDTH: usize = 1 << 16;
 
 impl TransformerConfig {
+    /// Longest supported context. The rotary tables are built for every
+    /// position up front, so a header's `max_seq_len` decides an allocation
+    /// that no tensor data in the file bounds.
+    pub const MAX_SEQ_LEN: usize = 1 << 20;
+
     pub fn validate(&self) -> Result<()> {
+        if self.max_seq_len == 0 || self.max_seq_len > Self::MAX_SEQ_LEN {
+            bail!(Config, "max_seq_len {} must be between 1 and {}", self.max_seq_len, Self::MAX_SEQ_LEN);
+        }
         if self.indexer.is_some() {
             match &self.mla {
                 Some(m) if m.q_lora_rank > 0 => {}
