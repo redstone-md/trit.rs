@@ -6,6 +6,7 @@ use std::path::Path;
 
 use serde_json::{json, Map, Value};
 
+use super::TensorEntry;
 use crate::dtype::DType;
 use crate::quant::HalfMatrix;
 use crate::storage::{write_atomic, ByteStorage, MappedFile};
@@ -79,6 +80,23 @@ impl SafeTensors {
             }
         }
         Ok(Self { file, data_start, entries, raw, metadata })
+    }
+
+    /// Every tensor as stored, by name.
+    pub fn tensor_entries(&self) -> Vec<TensorEntry> {
+        let floats = self.entries.iter().map(|(n, e)| (n, e.dtype.safetensors_name(), &e.shape, e.end - e.start));
+        let raw = self.raw.iter().map(|(n, e)| (n, e.dtype.as_str(), &e.shape, e.end - e.start));
+        let mut all: Vec<TensorEntry> = floats
+            .chain(raw)
+            .map(|(name, dtype, shape, n)| TensorEntry {
+                name: name.clone(),
+                dtype: dtype.into(),
+                shape: shape.clone(),
+                nbytes: Some(n as u64),
+            })
+            .collect();
+        all.sort_by(|a, b| a.name.cmp(&b.name));
+        all
     }
 
     /// Names of the floating-point tensors.

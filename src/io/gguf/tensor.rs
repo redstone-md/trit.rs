@@ -39,6 +39,13 @@ impl TensorInfo {
         }
     }
 
+    /// Bytes of the whole tensor, if its encoding is known.
+    pub(super) fn nbytes(&self) -> Option<usize> {
+        let (bs, ts, _) = type_spec(self.ty)?;
+        let (cols, rest) = self.dims.split_first()?;
+        Some(cols / bs * ts * rest.iter().product::<usize>())
+    }
+
     /// Bytes of one row of `cols` values in this tensor's encoding.
     pub(super) fn encoded_row_bytes(&self, cols: usize) -> Result<usize> {
         let (bs, ts, _) = type_spec(self.ty).ok_or_else(|| TritError::format(format!("unknown GGUF type {}", self.ty)))?;

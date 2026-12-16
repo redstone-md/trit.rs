@@ -28,7 +28,8 @@ pub fn positive() -> RangedU64ValueParser<usize> {
 /// Model location and tokenizer override.
 #[derive(Args, Clone)]
 pub struct ModelArgs {
-    /// Model: `.trit` file, GGUF file, training checkpoint or HuggingFace directory.
+    /// Model: `.trit` file, GGUF file, training checkpoint (`.safetensors`)
+    /// or HuggingFace directory (safetensors or MLX weights).
     #[arg(short, long)]
     pub model: PathBuf,
     /// Tokenizer JSON, or a model whose tokenizer to use (overrides the one
@@ -87,7 +88,7 @@ impl CacheArgs {
 /// Speculative decoding flags.
 #[derive(Args, Clone)]
 pub struct SpeculationArgs {
-    /// Draft model (`.trit`) with the same tokenizer: it guesses the next
+    /// Draft model (`.trit`, GGUF, ...) with the same tokenizer: it guesses the next
     /// tokens, which the model checks all in one pass (faster when the
     /// guesses are good; greedy output is unchanged, sampled output keeps the
     /// model's distribution).

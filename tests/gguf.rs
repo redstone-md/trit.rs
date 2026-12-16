@@ -188,3 +188,20 @@ fn truncated_files_are_named() {
     assert!(e.contains("truncated.gguf") && e.contains("truncated GGUF file"), "{e}");
     std::fs::remove_dir_all(dir).ok();
 }
+
+#[test]
+fn tensors_are_listed() {
+    let dir = temp_dir("listing");
+    let path = dir.join("tiny-q.gguf");
+    write_minimal_llama(&path, true);
+    let entries: Vec<_> =
+        GgufModel::open(&path).unwrap().tensor_entries().into_iter().map(|e| (e.name, e.dtype, e.shape, e.nbytes)).collect();
+    assert_eq!(
+        entries,
+        [
+            ("blk.0.attn_q.weight".to_string(), "f32".to_string(), vec![64, 64], Some(64 * 64 * 4)),
+            ("token_embd.weight".to_string(), "f16".to_string(), vec![100, 64], Some(100 * 64 * 2)),
+        ]
+    );
+    std::fs::remove_dir_all(dir).ok();
+}

@@ -14,7 +14,7 @@ mod tests;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use super::TensorSource;
+use super::{TensorEntry, TensorSource};
 use crate::dtype::DType;
 use crate::models::{KimiDeltaAttention, TransformerConfig};
 use crate::quant::{HalfMatrix, PackedTernary, TernaryLayout};
@@ -156,6 +156,17 @@ impl GgufModel {
 
     pub fn tensor_count(&self) -> usize {
         self.tensors.len()
+    }
+
+    /// Every tensor as stored (GGML type names, dimensions outermost first).
+    pub fn tensor_entries(&self) -> Vec<TensorEntry> {
+        let entry = |(name, t): (&String, &TensorInfo)| TensorEntry {
+            name: name.clone(),
+            dtype: type_name(t.ty).into(),
+            shape: t.dims.iter().rev().copied().collect(),
+            nbytes: t.nbytes().map(|n| n as u64),
+        };
+        self.tensors.iter().map(entry).collect()
     }
 
     /// Names of the raw GGUF tensors, for diagnostics.

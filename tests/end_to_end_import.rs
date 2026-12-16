@@ -38,6 +38,10 @@ fn huggingface_directory_import() {
     safetensors::save(dir.file("model-00001-of-00002.safetensors"), &tensors, &BTreeMap::new()).unwrap();
     safetensors::save(dir.file("model-00002-of-00002.safetensors"), &second, &BTreeMap::new()).unwrap();
 
+    let listed = HfModel::open(dir.path()).unwrap().tensor_entries();
+    assert_eq!(listed.len(), source.named_parameters().len());
+    assert!(listed.iter().all(|e| e.dtype == "BF16" && e.nbytes == Some(2 * e.shape.iter().product::<usize>() as u64)), "{listed:?}");
+
     let latent = load_model(dir.path(), &LoadOptions { latent: true, trainable: true, ..Default::default() }).unwrap();
     assert_eq!(latent.format, ModelFormat::HuggingFace);
     assert!(latent.model.named_buffers().is_empty());

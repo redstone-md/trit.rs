@@ -143,60 +143,78 @@ pub fn convert(a: ConvertArgs) -> Result<()> {
 
 #[derive(Args)]
 pub struct InfoArgs {
-    /// Model file or directory.
+    /// Model: `.trit`, GGUF or checkpoint file, or HuggingFace directory.
     pub path: PathBuf,
     /// List every tensor.
     #[arg(long)]
     pub tensors: bool,
 }
 
-fn print_tokenizer(t: Option<AnyTokenizer>) {
+fn print_tokenizer(t: Result<Option<AnyTokenizer>>) {
     match t {
-        Some(t) => println!("tokenizer: {} ({} tokens, eos = {:?})", t.kind(), t.vocab_size(), t.eos_id()),
-        None => println!("tokenizer: none"),
+        Ok(Some(t)) => println!("tokenizer: {} ({} tokens, eos = {:?})", t.kind(), t.vocab_size(), t.eos_id()),
+        Ok(None) => println!("tokenizer: none"),
+        Err(e) => println!("tokenizer: unusable ({e})"),
     }
+}
+
+/// One line of `--tensors`.
+fn print_tensor(name: &str, dtype: &str, shape: &[usize], nbytes: Option<u64>, extra: &str) {
+    let size = nbytes.map_or_else(|| "?".into(), format_bytes);
+    println!("  {name:<48} {dtype:<9} {shape:?} {size}{extra}");
 }
 
 pub fn info(a: InfoArgs) -> Result<()> {
     let format = ModelFormat::detect(&a.path)?;
     println!("file: {} ({format:?})", a.path.display());
-    match format {
+    let entries = match format {
         ModelFormat::Trit => {
             let f = TritFile::open(&a.path)?;
             println!("size: {} — all tensors passed CRC-32 and packed-code validation", format_bytes(f.file_size() as u64));
             println!("config: {}", serde_json::to_string_pretty(f.config())?);
-            print_tokenizer(f.tokenizer()?);
+            print_tokenizer(f.tokenizer());
             for (k, v) in f.metadata() {
                 println!("meta.{k} = {v}");
             }
             if a.tensors {
                 for (name, r) in f.tensors() {
                     let scale = r.scale.map(|s| format!(" scale={s:.5}")).unwrap_or_default();
-                    println!("  {name:<48} {:<9} {:?} {}{scale}", format!("{:?}", r.dtype), r.shape, format_bytes(r.nbytes));
+                    print_tensor(name, &format!("{:?}", r.dtype), &r.shape, Some(r.nbytes), &scale);
                 }
             }
+            Vec::new()
         }
         ModelFormat::Checkpoint => {
             let c = Checkpoint::open(&a.path)?;
             println!("step: {}", c.step());
             println!("config: {}", serde_json::to_string_pretty(c.config())?);
-            print_tokenizer(c.tokenizer()?);
+            print_tokenizer(c.tokenizer());
             println!("optimizer state: {}", if c.optimizer_state()?.is_some() { "yes" } else { "no" });
             if a.tensors {
                 for (name, t) in c.model_state()? {
                     println!("  {name:<48} {}", t.shape());
                 }
             }
+            Vec::new()
         }
         ModelFormat::Gguf => {
             let g = GgufModel::open(&a.path)?;
             println!("tensors: {}", g.tensor_count());
             println!("mapped config: {}", serde_json::to_string_pretty(g.config())?);
+            print_tokenizer(g.tokenizer());
+            g.tensor_entries()
         }
         ModelFormat::HuggingFace => {
             let h = HfModel::open(&a.path)?;
             println!("shards: {}", h.num_shards());
             println!("mapped config: {}", serde_json::to_string_pretty(h.config())?);
+            print_tokenizer(h.tokenizer());
+            h.tensor_entries()
+        }
+    };
+    if a.tensors {
+        for e in entries {
+            print_tensor(&e.name, &e.dtype, &e.shape, e.nbytes, "");
         }
     }
     let loaded = load_model(&a.path, &LoadOptions::default())?;

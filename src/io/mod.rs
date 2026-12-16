@@ -205,6 +205,18 @@ fn check_shape(path: &str, stored: (usize, usize), expected: [usize; 2]) -> Resu
     Ok(())
 }
 
+/// A tensor as stored in a model file, for listings (`trit info --tensors`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TensorEntry {
+    pub name: String,
+    /// Storage type, named as in the file (`BF16`, `q4_k`, ...).
+    pub dtype: String,
+    /// Dimensions, outermost first.
+    pub shape: Vec<usize>,
+    /// Bytes in the file (`None` for an encoding the crate does not know).
+    pub nbytes: Option<u64>,
+}
+
 /// On-disk model formats understood by [`load_model`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModelFormat {

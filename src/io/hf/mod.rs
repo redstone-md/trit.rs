@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use super::mlx::{MlxMatrix, MlxQuant};
 use super::safetensors::SafeTensors;
-use super::TensorSource;
+use super::{TensorEntry, TensorSource};
 use crate::models::names::{EMBED_TOKENS, LM_HEAD, NORM};
 use crate::models::TransformerConfig;
 use crate::nn::join_path;
@@ -282,6 +282,11 @@ impl TensorSource for HfModel {
 }
 
 impl HfModel {
+    /// Every tensor of the shards as stored.
+    pub fn tensor_entries(&self) -> Vec<TensorEntry> {
+        self.shards.iter().flat_map(SafeTensors::tensor_entries).collect()
+    }
+
     /// The directory's `tokenizer.json`, if any, ending text at the model's
     /// end-of-sequence token (`generation_config.json`, else `config.json`;
     /// the first of a list).

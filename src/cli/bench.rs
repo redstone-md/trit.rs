@@ -18,7 +18,8 @@ use trit::Result;
 
 #[derive(Args)]
 pub struct BenchArgs {
-    /// Model to benchmark (default: a random model built from --preset).
+    /// Model to benchmark: `.trit`, GGUF, checkpoint or HuggingFace directory
+    /// (default: a random model built from --preset).
     #[arg(short, long)]
     pub model: Option<PathBuf>,
     #[arg(long, default_value = "small", value_parser = PossibleValuesParser::new(preset_names()))]

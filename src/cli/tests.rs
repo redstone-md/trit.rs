@@ -161,3 +161,14 @@ fn corpus_files_named_are_read_whatever_their_extension() {
     let e = read_corpus(&[dir.file("missing.txt")]).unwrap_err().to_string();
     assert!(e.contains("missing.txt") && e.contains("does not exist"), "{e}");
 }
+
+#[test]
+fn help_lists_gguf_inputs() {
+    use clap::CommandFactory;
+    let mut cli = Cli::command();
+    assert!(cli.render_help().to_string().contains("GGUF"));
+    for sub in ["generate", "chat", "serve", "perplexity", "finetune", "convert", "info", "bench"] {
+        let help = cli.find_subcommand_mut(sub).unwrap().render_help().to_string();
+        assert!(help.contains("GGUF"), "{sub}: {help}");
+    }
+}
