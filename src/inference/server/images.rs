@@ -58,11 +58,21 @@ pub fn parse_part(part: &Value) -> std::result::Result<ImageRef, String> {
     if url.starts_with("http://") || url.starts_with("https://") {
         return Ok(ImageRef::Remote(url.to_string()));
     }
-    let path = url.strip_prefix("file://").unwrap_or(url);
-    if path.starts_with('/') {
+    let path = url.strip_prefix("file://").map_or(url, file_url_path);
+    if std::path::Path::new(path).has_root() {
         return Ok(ImageRef::File(path.to_string()));
     }
     Err("image URLs must be data URLs (data:image/png;base64,…)".into())
+}
+
+/// Local path of a `file://` URL without its scheme. On Windows the path of
+/// `file:///C:/dir/a.png` is `C:/dir/a.png` (RFC 8089, appendix E.2), not the
+/// root-relative `/C:/dir/a.png`.
+fn file_url_path(rest: &str) -> &str {
+    match rest.as_bytes() {
+        [b'/', drive, b':', ..] if cfg!(windows) && drive.is_ascii_alphabetic() => &rest[1..],
+        _ => rest,
+    }
 }
 
 /// Standard or URL-safe base64, padding and whitespace optional.
@@ -171,6 +181,12 @@ mod tests {
         assert_eq!(parse_part(&short).unwrap(), ImageRef::Remote("https://example.com/a.png".into()));
         let file = json!({ "type": "image_url", "image_url": { "url": "file:///tmp/a.png" } });
         assert_eq!(parse_part(&file).unwrap(), ImageRef::File("/tmp/a.png".into()));
+        // Drive-letter paths, as URLs and as plain absolute paths, on Windows.
+        let drive = json!({ "type": "image_url", "image_url": { "url": "file:///C:/img/a.png" } });
+        let want = if cfg!(windows) { "C:/img/a.png" } else { "/C:/img/a.png" };
+        assert_eq!(parse_part(&drive).unwrap(), ImageRef::File(want.into()));
+        let plain = parse_part(&json!({ "type": "image_url", "image_url": r"C:\img\a.png" }));
+        assert_eq!(plain.ok(), cfg!(windows).then(|| ImageRef::File(r"C:\img\a.png".into())));
         for bad in [
             json!({ "type": "image_url", "image_url": {} }),
             json!({ "type": "image_url", "image_url": { "url": "data:text/plain;base64,aGk=" } }),
