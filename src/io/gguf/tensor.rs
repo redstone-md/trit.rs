@@ -12,11 +12,23 @@ pub(super) struct TensorInfo {
 
 impl TensorInfo {
     pub(super) fn matrix_shape(&self) -> Result<(usize, usize)> {
-        match self.dims[..] {
+        // Higher ranks are matrices when all but two dimensions are units: a
+        // depthwise convolution stored as [kernel, 1, channels, 1], a
+        // per-head vector as [1, heads, 1, 1].
+        let dims: Vec<usize> =
+            if self.dims.len() > 2 { self.dims.iter().copied().filter(|&d| d != 1).collect() } else { self.dims.clone() };
+        match dims[..] {
+            [] => Ok((1, 1)),
             [cols] => Ok((1, cols)),
             [cols, rows] => Ok((rows, cols)),
-            ref d => bail!(Format, "GGUF tensors with shape {d:?} are not supported for language-model weights"),
+            _ => bail!(Format, "GGUF tensors with shape {:?} are not supported for language-model weights", self.dims),
         }
+    }
+
+    /// The same bytes as a matrix of `ne[0]`-wide rows (every higher
+    /// dimension folded into the rows).
+    pub(super) fn rows_view(&self) -> Self {
+        Self { dims: vec![self.dims[0], self.dims[1..].iter().product()], ..self.clone() }
     }
 
     /// `(experts, rows per expert, columns)` of a fused expert tensor (`ffn_*_exps`).

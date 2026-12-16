@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 
 use super::TensorSource;
 use crate::dtype::DType;
-use crate::models::TransformerConfig;
+use crate::models::{KimiDeltaAttention, TransformerConfig};
 use crate::quant::{HalfMatrix, PackedTernary, TernaryLayout};
 use crate::storage::{ByteStorage, MappedFile};
 use crate::tensor::Tensor;
@@ -30,6 +30,8 @@ use tensor::{type_name, type_spec, type_supported, TensorInfo};
 pub const MAGIC: [u8; 4] = *b"GGUF";
 const DEFAULT_ALIGNMENT: usize = 32;
 const MAX_IMPORTED_CONTEXT: usize = 32768;
+/// trit name ending of a delta-rule layer's decay-rate logarithms.
+const A_LOG_SUFFIX: &str = ".A_log";
 
 /// A memory-mapped GGUF file exposing LLaMA-family weights as a tensor source.
 pub struct GgufModel {
@@ -91,10 +93,7 @@ impl GgufModel {
 
     fn validate_tensors(&self) -> Result<()> {
         for (name, t) in &self.tensors {
-            let (rows, cols) = match t.matrix_shape() {
-                Ok(s) => s,
-                Err(_) => continue,
-            };
+            let (rows, cols) = t.rows_view().matrix_shape()?;
             let (bs, ts, ty) = type_spec(t.ty).ok_or_else(|| self.file.error(format!("tensor '{name}' uses unsupported type {} ({}); supported: f32/f16/bf16, q4_0/q4_1/q5_0/q5_1/q8_0/q2_k..q6_k, tq1_0/tq2_0", t.ty, type_name(t.ty))))?;
             if cols % bs != 0 {
                 return Err(self.file.error(format!("tensor '{name}' ({ty}) has {cols} columns, not a multiple of block size {bs}")));
@@ -223,6 +222,19 @@ impl GgufModel {
             "self_attn.indexer.weights_proj.weight" => "indexer.proj.weight",
             "self_attn.indexer.k_norm.weight" => "indexer.k_norm.weight",
             "self_attn.indexer.k_norm.bias" => "indexer.k_norm.bias",
+            // Kimi Delta Attention (llama.cpp kimi-linear naming); `ssm_a`
+            // holds -exp(A_log), inverted in `dense`.
+            "self_attn.q_conv1d.weight" => "ssm_conv1d_q.weight",
+            "self_attn.k_conv1d.weight" => "ssm_conv1d_k.weight",
+            "self_attn.v_conv1d.weight" => "ssm_conv1d_v.weight",
+            "self_attn.f_a_proj.weight" => "ssm_f_a.weight",
+            "self_attn.f_b_proj.weight" => "ssm_f_b.weight",
+            "self_attn.b_proj.weight" => "ssm_beta.weight",
+            "self_attn.g_a_proj.weight" => "ssm_g_a.weight",
+            "self_attn.g_b_proj.weight" => "ssm_g_b.weight",
+            "self_attn.o_norm.weight" => "ssm_norm.weight",
+            "self_attn.A_log" => "ssm_a",
+            "self_attn.dt_bias" => "ssm_dt.bias",
             // Mixture-of-experts router, correction bias and shared expert.
             "mlp.gate.weight" => "ffn_gate_inp.weight",
             "mlp.gate.e_score_correction_bias" => "exp_probs_b.bias",
@@ -287,6 +299,35 @@ impl GgufModel {
         Ok(out)
     }
 
+    /// `kv_b_proj` of an MLA layer stored split for llama.cpp's absorbed
+    /// attention: `attn_k_b` holds each head's key rows transposed
+    /// (`[heads, kv_lora, nope]`), `attn_v_b` its value rows
+    /// (`[heads, v, kv_lora]`). Joined back into `[heads · (nope + v), kv_lora]`.
+    fn joined_kv_b(&self, name: &str) -> Option<Result<Tensor>> {
+        let layer = name.strip_prefix("layers.")?.strip_suffix(".self_attn.kv_b_proj.weight")?;
+        let k_b = self.tensors.get(&format!("blk.{layer}.attn_k_b.weight"))?;
+        let v_b = self.tensors.get(&format!("blk.{layer}.attn_v_b.weight"))?;
+        Some((|| {
+            let (&[nope, lora, heads], &[lora_v, width, heads_v]) = (&k_b.dims[..], &v_b.dims[..]) else {
+                bail!(Format, "layer {layer}: attn_k_b {:?} and attn_v_b {:?} are not 3-D", k_b.dims, v_b.dims);
+            };
+            if (lora_v, heads_v) != (lora, heads) {
+                bail!(Format, "layer {layer}: attn_k_b {:?} and attn_v_b {:?} disagree", k_b.dims, v_b.dims);
+            }
+            let (keys, values) = (self.dequantize_tensor(&k_b.rows_view())?, self.dequantize_tensor(&v_b.rows_view())?);
+            let rows = nope + width;
+            let mut out = vec![0.0; heads * rows * lora];
+            for (h, head) in out.chunks_exact_mut(rows * lora).enumerate() {
+                let (k_rows, v_rows) = head.split_at_mut(nope * lora);
+                for (j, key) in keys[h * lora * nope..(h + 1) * lora * nope].chunks_exact(nope).enumerate() {
+                    key.iter().enumerate().for_each(|(n, &x)| k_rows[n * lora + j] = x);
+                }
+                v_rows.copy_from_slice(&values[h * width * lora..(h + 1) * width * lora]);
+            }
+            Tensor::try_from_vec(out, vec![heads * rows, lora])
+        })())
+    }
+
     fn dequantize_row(&self, t: &TensorInfo, row: usize, out: &mut [f32]) {
         let bytes = self.storage(t);
         let rb = Self::row_bytes(t);
@@ -300,10 +341,14 @@ impl TensorSource for GgufModel {
     }
 
     fn dense(&self, name: &str) -> Option<Result<Tensor>> {
-        let (t, _) = self.locate(name)?;
+        let Some((t, _)) = self.locate(name) else { return self.joined_kv_b(name) };
         Some((|| {
             let (rows, cols) = t.matrix_shape()?;
-            let values = self.dequantize_tensor(&t)?;
+            let mut values = self.dequantize_tensor(&t)?;
+            // llama.cpp stores the decay rates of delta-rule layers as -exp(A_log).
+            if name.ends_with(A_LOG_SUFFIX) {
+                values.iter_mut().for_each(|a| *a = (-*a).ln());
+            }
             Tensor::try_from_vec(values, if rows == 1 { vec![cols] } else { vec![rows, cols] })
         })())
     }
@@ -320,8 +365,10 @@ impl TensorSource for GgufModel {
     }
 
     fn packed(&self, name: &str) -> Option<Result<PackedTernary>> {
-        let projection =
-            name.contains(".self_attn.") && name.ends_with("_proj.weight") || name.contains(".mlp.") && name.ends_with("_proj.weight");
+        // KDA's low-rank gates and β stay dense, as Gated DeltaNet's (`linear_attn.*`).
+        let gate = KimiDeltaAttention::DENSE_PROJECTIONS.iter().any(|p| name.ends_with(&format!(".{p}.weight")));
+        let projection = !gate
+            && (name.contains(".self_attn.") && name.ends_with("_proj.weight") || name.contains(".mlp.") && name.ends_with("_proj.weight"));
         // Token tables pack only when every group is ternary (a ternary-trained
         // model's table stored as q6_K/q8_0): the 2-bit head then reads an
         // eighth of the bytes of an f16 one per decoded token. Others stay dense.

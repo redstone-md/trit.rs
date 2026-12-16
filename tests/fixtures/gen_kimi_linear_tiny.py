@@ -24,6 +24,13 @@ calls (fla-core `fused_kda_gate`, `fused_recurrent_kda` / `chunk_kda`,
   vLLM and llama.cpp; the HF remote code adds the bias to the weights too
   (`scores_for_choice += bias` writes through a view of `scores`).
 
+The same weights are also written as `model.gguf` in the layout of llama.cpp's
+`kimi-linear` conversion (`conversion/kimi_linear.py`): per-layer
+head_count_kv (0 on KDA layers), q/k/v convolutions as [1, C, 1, K], A_log as
+-exp(A_log), dt_bias as ssm_dt.bias, stacked experts, kv_b_proj split into a
+transposed attn_k_b and attn_v_b; f16 matrices, f32 vectors, norms, router and
+convolutions.
+
 Usage: python3 tests/fixtures/gen_kimi_linear_tiny.py
 """
 import json, os, struct, sys
@@ -104,7 +111,9 @@ for i in range(NLAYERS):
         W[m + "shared_experts.up_proj.weight"] = rnd((SHARED * EINTER, H), 0.1)
         W[m + "shared_experts.down_proj.weight"] = rnd((H, SHARED * EINTER), 0.1)
 W["norm.weight"] = 1.0 + rnd((H,), 0.1)
-W = {k: v.astype(np.float32) for k, v in W.items()}
+# Every weight lies on the f16 grid, so the f16 matrices of the GGUF copy hold
+# exactly the values of the f32 safetensors and both match one reference.
+W = {k: v.astype(np.float16).astype(np.float32) for k, v in W.items()}
 F = {k: v.astype(np.float64) for k, v in W.items()}   # the reference runs in float64
 
 def short_conv(x, w):
@@ -253,5 +262,90 @@ with open(f"{out_dir}/model.safetensors", "wb") as f:
     f.write(struct.pack("<Q", len(hj)))
     f.write(hj)
     f.write(blob)
+
+def gguf_tensors():
+    """(name, array) pairs as llama.cpp's kimi-linear conversion writes them."""
+    yield "token_embd.weight", W["embed_tokens.weight"]
+    yield "output_norm.weight", W["norm.weight"]
+    yield "output.weight", W["lm_head.weight"]
+    for i in range(NLAYERS):
+        p, b = f"layers.{i}.", f"blk.{i}."
+        a = p + "self_attn."
+        yield b + "attn_norm.weight", W[p + "input_layernorm.weight"]
+        yield b + "ffn_norm.weight", W[p + "post_attention_layernorm.weight"]
+        yield b + "attn_q.weight", W[a + "q_proj.weight"]
+        yield b + "attn_output.weight", W[a + "o_proj.weight"]
+        if i + 1 in KDA_LAYERS:
+            for c in ("q", "k", "v"):
+                conv = W[a + f"{c}_conv1d.weight"]
+                yield b + f"ssm_conv1d_{c}.weight", conv.reshape(1, conv.shape[0], 1, CONV)
+            yield b + "attn_k.weight", W[a + "k_proj.weight"]
+            yield b + "attn_v.weight", W[a + "v_proj.weight"]
+            for hf, gg in (("f_a_proj", "ssm_f_a"), ("f_b_proj", "ssm_f_b"), ("b_proj", "ssm_beta"),
+                           ("g_a_proj", "ssm_g_a"), ("g_b_proj", "ssm_g_b"), ("o_norm", "ssm_norm")):
+                yield b + gg + ".weight", W[a + hf + ".weight"]
+            yield b + "ssm_a", -np.exp(W[a + "A_log"])
+            yield b + "ssm_dt.bias", W[a + "dt_bias"]
+        else:
+            yield b + "attn_kv_a_mqa.weight", W[a + "kv_a_proj_with_mqa.weight"]
+            yield b + "attn_kv_a_norm.weight", W[a + "kv_a_layernorm.weight"]
+            kv_b = W[a + "kv_b_proj.weight"].reshape(NH, NOPE + VD, KVLORA)
+            yield b + "attn_k_b.weight", kv_b[:, :NOPE].transpose(0, 2, 1)
+            yield b + "attn_v_b.weight", kv_b[:, NOPE:]
+        if i == 0:
+            for part in ("gate", "up", "down"):
+                yield b + f"ffn_{part}.weight", W[p + f"mlp.{part}_proj.weight"]
+        else:
+            m = p + "block_sparse_moe."
+            yield b + "ffn_gate_inp.weight", W[m + "gate.weight"]
+            yield b + "exp_probs_b.bias", W[m + "gate.e_score_correction_bias"]
+            for wid, part in (("w1", "gate"), ("w2", "down"), ("w3", "up")):
+                yield b + f"ffn_{part}_exps.weight", np.stack([W[m + f"experts.{e}.{wid}.weight"] for e in range(NEXP)])
+                yield b + f"ffn_{part}_shexp.weight", W[m + f"shared_experts.{part}_proj.weight"]
+
+def write_gguf(path):
+    """GGUF v3: metadata, tensor infos (dims reversed), 32-byte aligned data."""
+    def text(x):
+        return struct.pack("<Q", len(x)) + x.encode()
+    u32, f32, string, array = 4, 6, 8, 9
+    arch = "kimi-linear"
+    kv = [("general.architecture", string, arch)] + [(f"{arch}.{k}", t, v) for k, t, v in [
+        ("block_count", u32, NLAYERS), ("context_length", u32, 1048576), ("embedding_length", u32, H),
+        ("feed_forward_length", u32, INTER), ("attention.head_count", u32, NH),
+        ("attention.head_count_kv", array, [0 if l + 1 in KDA_LAYERS else 1 for l in range(NLAYERS)]),
+        ("rope.freq_base", f32, 10000.0), ("attention.layer_norm_rms_epsilon", f32, EPS),
+        ("expert_count", u32, NEXP), ("expert_used_count", u32, TOPK), ("expert_gating_func", u32, 2),
+        ("vocab_size", u32, V), ("ssm.conv_kernel", u32, CONV), ("kda.head_dim", u32, KD),
+        ("attention.kv_lora_rank", u32, KVLORA), ("rope.dimension_count", u32, RD),
+        ("attention.key_length", u32, KVLORA + RD), ("attention.key_length_mla", u32, NOPE + RD),
+        ("attention.value_length_mla", u32, VD), ("expert_feed_forward_length", u32, EINTER),
+        ("expert_shared_count", u32, SHARED), ("leading_dense_block_count", u32, 1),
+        ("expert_weights_scale", f32, SCALE),
+    ]]
+    tensors = []
+    for name, arr in gguf_tensors():
+        # f32: vectors, norms, the router, the convolutions, ssm_a (no .weight suffix).
+        keep = arr.ndim <= 1 or name.endswith(("_norm.weight", "ffn_gate_inp.weight")) or "ssm_conv1d" in name or not name.endswith(".weight")
+        tensors.append((name, np.ascontiguousarray(arr, np.float32 if keep else np.float16)))
+    out = b"GGUF" + struct.pack("<IQQ", 3, len(tensors), len(kv))
+    for key, ty, val in kv:
+        out += text(key) + struct.pack("<I", ty)
+        if ty == string:
+            out += text(val)
+        elif ty == array:
+            out += struct.pack("<IQ", u32, len(val)) + struct.pack(f"<{len(val)}I", *val)
+        else:
+            out += struct.pack("<I" if ty == u32 else "<f", val)
+    offset, data = 0, b""
+    for name, arr in tensors:
+        out += text(name) + struct.pack("<I", arr.ndim) + struct.pack(f"<{arr.ndim}Q", *reversed(arr.shape))
+        out += struct.pack("<IQ", 0 if arr.dtype == np.float32 else 1, offset)
+        padded = arr.tobytes() + b"\0" * (-arr.nbytes % 32)
+        data, offset = data + padded, offset + len(padded)
+    out += b"\0" * (-len(out) % 32)
+    with open(path, "wb") as f:
+        f.write(out + data)
+
+write_gguf(f"{out_dir}/model.gguf")
 np.save(f"{out_dir}/ref_logits.npy", logits.astype(np.float32))
 print("fixture written:", out_dir, "| checksum", float(logits.sum()))

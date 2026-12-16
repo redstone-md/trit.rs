@@ -2,7 +2,7 @@
 
 use super::meta::MetaValue;
 use super::{GgufModel, MAX_IMPORTED_CONTEXT};
-use crate::models::TransformerConfig;
+use crate::models::{LayerAttention, LinearAttentionConfig, LinearKind, TransformerConfig};
 use crate::nn::RopeScaling;
 use crate::{bail, Result};
 
@@ -26,34 +26,56 @@ impl GgufModel {
         self.meta(suffix).and_then(MetaValue::as_f64)
     }
 
-    /// A bool array metadata entry (`indexer.types` of GLM-5.2/5.3 GGUF).
-    pub(super) fn opt_bools(&self, suffix: &str) -> Option<Vec<bool>> {
+    /// An array metadata entry, if every item converts.
+    fn opt_array<T>(&self, suffix: &str, item: impl Fn(&MetaValue) -> Option<T>) -> Option<Vec<T>> {
         match self.meta(suffix)? {
-            MetaValue::Array(items) => items
-                .iter()
-                .map(|v| match v {
-                    MetaValue::Bool(b) => Some(*b),
-                    MetaValue::U64(x) => Some(*x != 0),
-                    _ => None,
-                })
-                .collect(),
+            MetaValue::Array(items) => items.iter().map(item).collect(),
             _ => None,
         }
     }
 
+    /// A bool array metadata entry (`indexer.types` of GLM-5.2/5.3 GGUF).
+    pub(super) fn opt_bools(&self, suffix: &str) -> Option<Vec<bool>> {
+        self.opt_array(suffix, |v| match v {
+            MetaValue::Bool(b) => Some(*b),
+            MetaValue::U64(x) => Some(*x != 0),
+            _ => None,
+        })
+    }
+
+    /// Kimi Linear's layer pattern: llama.cpp marks the KDA layers by a
+    /// per-layer `attention.head_count_kv` of zero.
+    fn kimi_layers(&self, heads: usize) -> Result<(Vec<LayerAttention>, LinearAttentionConfig)> {
+        let kv = self
+            .opt_array("attention.head_count_kv", MetaValue::as_u64)
+            .ok_or_else(|| self.file.error("missing per-layer attention.head_count_kv"))?;
+        let types = kv.iter().map(|&n| if n == 0 { LayerAttention::Linear } else { LayerAttention::Full }).collect();
+        let dim = self.need_u64("kda.head_dim")?;
+        let conv_kernel = self.need_u64("ssm.conv_kernel")?;
+        let kind = LinearKind::Kda;
+        Ok((types, LinearAttentionConfig { key_heads: heads, key_dim: dim, value_heads: heads, value_dim: dim, conv_kernel, kind }))
+    }
+
     pub(super) fn read_config(&self) -> Result<TransformerConfig> {
-        const MLA_ARCHS: &[&str] = &["deepseek2", "deepseek32", "glm4moe"];
+        const MLA_ARCHS: &[&str] = &["deepseek2", "deepseek32", "glm4moe", "kimi-linear"];
         if !matches!(
             self.arch.as_str(),
-            "llama" | "mistral" | "qwen2" | "qwen3" | "bitnet" | "glm4" | "glm4moe" | "deepseek2" | "deepseek32"
+            "llama" | "mistral" | "qwen2" | "qwen3" | "bitnet" | "glm4" | "glm4moe" | "deepseek2" | "deepseek32" | "kimi-linear"
         ) {
-            bail!(Config, "GGUF architecture '{}' is not supported yet (supported: llama, mistral, qwen2, qwen3, bitnet, glm4, glm4moe, deepseek2, deepseek32)", self.arch);
+            bail!(Config, "GGUF architecture '{}' is not supported yet (supported: llama, mistral, qwen2, qwen3, bitnet, glm4, glm4moe, deepseek2, deepseek32, kimi-linear)", self.arch);
         }
         let moe_arch = self.opt_u64("expert_count").is_some_and(|n| n > 0);
         let mla_arch = MLA_ARCHS.contains(&self.arch.as_str());
+        // Kimi Linear: KDA layers between MLA layers without positional encoding.
+        let kimi = self.arch == "kimi-linear";
         let hidden = self.need_u64("embedding_length")?;
         let heads = self.need_u64("attention.head_count")?;
-        let kv_heads = self.opt_u64("attention.head_count_kv").unwrap_or(heads);
+        // Per layer (Kimi Linear: zero on the KDA layers), take the largest.
+        let kv_heads = match self.opt_array("attention.head_count_kv", MetaValue::as_u64) {
+            Some(kv) => kv.into_iter().max().map_or(heads, |n| n as usize),
+            None => self.opt_u64("attention.head_count_kv").unwrap_or(heads),
+        };
+        let (layer_types, linear_attention) = if kimi { self.kimi_layers(heads).map(|(t, l)| (t, Some(l)))? } else { (Vec::new(), None) };
         let head_dim = self
             .opt_u64("attention.key_length")
             .or_else(|| (self.arch == "llama" || self.arch == "mistral").then(|| self.opt_u64("rope.dimension_count")).flatten())
@@ -115,24 +137,32 @@ impl GgufModel {
                 // The rotary share of the compressed projection is what remains
                 // after the latent rows: derivable from the tensor shape itself,
                 // which never lies about what the writer stored.
-                let rope_dim = self
-                    .tensors
-                    .get("blk.0.attn_kv_a_mqa.weight")
+                let rope_dim = (0..self.need_u64("block_count")?)
+                    .find_map(|i| self.tensors.get(&format!("blk.{i}.attn_kv_a_mqa.weight")))
                     .and_then(|t| t.matrix_shape().ok())
                     .map(|(rows, _)| rows - kv_lora)
                     .or_else(|| self.opt_u64("attention.rope_head_dim"))
                     .ok_or_else(|| self.file.error("missing MLA rotary head width"))?;
-                let key_length = self.need_u64("attention.key_length")?;
+                // Conversions for llama.cpp's absorbed MLA (split attn_k_b /
+                // attn_v_b) give the per-head widths as *_length_mla and the
+                // widths of the latent form as key/value_length.
+                let (key_length, value_length) = match self.opt_u64("attention.key_length_mla") {
+                    Some(k) => (k, self.opt_u64("attention.value_length_mla")),
+                    None => (self.need_u64("attention.key_length")?, self.opt_u64("attention.value_length")),
+                };
                 Some(crate::models::MlaConfig {
                     q_lora_rank: self.opt_u64("attention.q_lora_rank").unwrap_or(0),
                     kv_lora_rank: kv_lora,
                     qk_nope_head_dim: key_length - rope_dim,
                     qk_rope_head_dim: rope_dim,
-                    v_head_dim: self.opt_u64("attention.value_length").unwrap_or(key_length - rope_dim),
+                    v_head_dim: value_length.unwrap_or(key_length - rope_dim),
                 })
             } else {
                 None
             },
+            layer_types,
+            linear_attention,
+            nope_full_attention: kimi,
             indexer_types: self.opt_bools("attention.indexer.types"),
             indexer: self.opt_u64("attention.indexer.top_k").map(|topk| crate::models::IndexerConfig {
                 heads: self.opt_u64("attention.indexer.head_count").expect("indexer head count"),
@@ -152,7 +182,8 @@ impl GgufModel {
                     dense_layers: self.opt_u64("leading_dense_block_count").unwrap_or(0),
                     shared_intermediate_size: shared,
                     routing: if sigmoid { Routing::Sigmoid } else { Routing::Softmax },
-                    normalize_weights: self.opt_u64("expert_weights_norm").is_some_and(|n| n != 0),
+                    // llama.cpp always renormalises Kimi Linear's expert weights.
+                    normalize_weights: self.opt_u64("expert_weights_norm").map_or(kimi, |n| n != 0),
                     routed_scaling_factor: self.opt_f64("expert_weights_scale").map_or(1.0, |x| x as f32),
                     n_group: self.opt_u64("expert_group_count").unwrap_or(0),
                     topk_group: self.opt_u64("expert_group_used_count").unwrap_or(0),

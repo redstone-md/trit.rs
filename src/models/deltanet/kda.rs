@@ -42,6 +42,10 @@ pub struct KimiDeltaAttention {
 }
 
 impl KimiDeltaAttention {
+    /// Projections that stay dense unless stored ternary: the low-rank decay
+    /// and output gates and `β`.
+    pub const DENSE_PROJECTIONS: [&str; 5] = [F_A_PROJ, F_B_PROJ, B_PROJ, G_A_PROJ, G_B_PROJ];
+
     pub(super) fn build(f: &mut LayerFactory<'_>, path: &str, cfg: LinearAttentionConfig) -> Result<Self> {
         let h = f.cfg.hidden_size;
         let (k, v, heads, rank) = (cfg.key_size(), cfg.value_size(), cfg.value_heads, cfg.value_dim);
@@ -51,7 +55,6 @@ impl KimiDeltaAttention {
         };
         let convs = [conv(Q_CONV1D, k)?, conv(K_CONV1D, k)?, conv(V_CONV1D, v)?];
         let joined = Tensor::from_vec(convs.iter().flat_map(|c| c.to_vec()).collect::<Vec<_>>(), [cfg.conv_dim(), cfg.conv_kernel]);
-        // The low-rank gate projections and `β` stay dense unless stored ternary.
         let mut dense = |name: &str, inp: usize, out: usize| f.projection(&join_path(path, name), inp, out, ProjectionKind::Dense, 0.02);
         let (f_a_proj, f_b_proj) = (dense(F_A_PROJ, h, rank)?, dense(F_B_PROJ, rank, heads * cfg.decay_width())?);
         let (g_a_proj, g_b_proj) = (dense(G_A_PROJ, h, rank)?, dense(G_B_PROJ, rank, v)?);
