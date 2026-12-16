@@ -8,6 +8,7 @@
 pub mod attention;
 pub mod gemm;
 pub mod half;
+pub mod low_rank;
 #[cfg(target_arch = "aarch64")]
 mod neon;
 pub mod par;

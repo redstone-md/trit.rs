@@ -18,7 +18,7 @@ use std::sync::Arc;
 pub use builder::{Init, InitBuilder, Matrix, ParamBuilder, ProjectionKind, ProjectionSpec};
 pub use layers::{Activation, Dropout, Embedding, ModuleList, RMSNorm, Sequential};
 pub use linear::{BitLinear, DenseWeight, FrozenLinear, HalfLinear, Linear, PackedBitLinear, Q8Linear};
-pub use lora::{LayerRange, LoRA, LoraConfig};
+pub use lora::{LayerRange, LoRA, LoraConfig, LowRank};
 pub use rope::{Mrope, Positions, RopeScaling, RotaryEmbedding};
 pub use rotation::{RotatedProjection, Rotation, SIGNS};
 
@@ -281,11 +281,18 @@ pub trait Projection: Forward {
     fn rotation(&self) -> Option<(&Rotation, &dyn Projection)> {
         None
     }
+
+    /// The frozen base and the low-rank update of a [`LoRA`]-adapted map,
+    /// which lets [`project_all`] fuse the bases of adapted siblings.
+    fn low_rank(&self) -> Option<(&dyn Projection, &LowRank)> {
+        None
+    }
 }
 
 /// Apply projections that share the input `x`. When all of them are packed
 /// int8 maps, the activations are quantised once and evaluated in one kernel
-/// pass; otherwise each projection runs on its own.
+/// pass; otherwise each projection runs on its own. LoRA-adapted maps take
+/// part through their frozen bases, their low-rank updates added afterwards.
 pub fn project_all<const N: usize>(x: &Tensor, projections: [&dyn Projection; N]) -> [Tensor; N] {
     // Projections expecting the same rotated input share one rotation.
     if let Some((first, _)) = projections[0].rotation() {
@@ -295,6 +302,14 @@ pub fn project_all<const N: usize>(x: &Tensor, projections: [&dyn Projection; N]
             let inner: [&dyn Projection; N] = inner.try_into().unwrap_or_else(|_| unreachable!("one projection each"));
             return project_all(&first.rotate(x, false), inner);
         }
+    }
+    let adapted = projections.map(|p| p.low_rank());
+    if adapted.iter().any(Option::is_some) {
+        let bases = std::array::from_fn(|i| adapted[i].map_or(projections[i], |(base, _)| base));
+        let mut outputs = project_all(x, bases);
+        let updates = outputs.iter_mut().zip(adapted).filter_map(|(y, adapted)| adapted.map(|(_, update)| (update, y)));
+        LowRank::add_all(x, updates.collect());
+        return outputs;
     }
     let packed: Option<Vec<(&Arc<PackedTernary>, ActQuant)>> = projections.iter().map(|p| p.packed_int8()).collect();
     let outputs = match packed {

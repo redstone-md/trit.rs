@@ -3,15 +3,18 @@
 use std::collections::BTreeSet;
 use std::fmt;
 use std::str::FromStr;
+use std::sync::{Arc, RwLockReadGuard};
 
 use serde::{Deserialize, Serialize};
 
-use super::builder::{Init, InitBuilder, ParamBuilder};
+use super::builder::{Init, InitBuilder, Matrix, ParamBuilder};
 use super::functional as F;
 use super::names::{LORA_A, LORA_B};
-use super::{join_path, Forward, Module, Param, Projection};
+use super::{join_path, Buffer, Forward, Module, Param, Projection};
+use crate::kernels::low_rank::{self, Rows};
 use crate::models::names::LAYERS;
-use crate::tensor::Tensor;
+use crate::quant::HalfMatrix;
+use crate::tensor::{will_record, Tensor};
 use crate::{bail, Result, TritError};
 
 /// LoRA hyper-parameters. Part of the model config, so an adapted model can be
@@ -187,15 +190,145 @@ impl From<LayerRange> for String {
     }
 }
 
+/// One factor of a low-rank update: a trainable tensor, or frozen 16-bit
+/// storage (adapters loaded for inference, used as stored).
+enum Factor {
+    Tensor(Tensor),
+    Half(Arc<HalfMatrix>),
+}
+
+impl Factor {
+    /// The factor at `path` of a matrix from a [`ParamBuilder`].
+    fn new(matrix: Matrix, path: &str) -> Result<Self> {
+        match matrix {
+            Matrix::Tensor(t) => Ok(Self::Tensor(t)),
+            Matrix::Half(h) => Ok(Self::Half(h)),
+            Matrix::Q8(_) | Matrix::Packed(_) => bail!(Format, "LoRA tensor '{path}' must hold floating-point values"),
+        }
+    }
+
+    /// `[rows, cols]`.
+    fn shape(&self) -> [usize; 2] {
+        match self {
+            Self::Tensor(t) => [t.size(0), t.size(1)],
+            Self::Half(h) => [h.rows(), h.cols()],
+        }
+    }
+
+    /// `x · selfᵀ`, recorded for autograd.
+    fn linear(&self, x: &Tensor) -> Tensor {
+        match self {
+            Self::Tensor(t) => F::linear(x, t, None),
+            Self::Half(h) => F::half_linear(x, h),
+        }
+    }
+
+    /// The values of the factor, held for reading.
+    fn read(&self) -> FactorData<'_> {
+        match self {
+            Self::Tensor(t) => FactorData::F32(t.data()),
+            Self::Half(h) => FactorData::Half(h),
+        }
+    }
+
+    fn trainable(&self) -> Option<&Tensor> {
+        match self {
+            Self::Tensor(t) => Some(t),
+            Self::Half(_) => None,
+        }
+    }
+
+    /// The factor as a parameter or as a buffer, under `name`.
+    fn param(&self, name: &str) -> Option<Param> {
+        match self {
+            Self::Tensor(t) => Some(Param::dense(name, t)),
+            Self::Half(_) => None,
+        }
+    }
+
+    fn buffer(&self, name: &str) -> Option<(String, Buffer)> {
+        match self {
+            Self::Tensor(_) => None,
+            Self::Half(h) => Some((name.to_string(), Buffer::Half(h.clone()))),
+        }
+    }
+}
+
+/// The values of a [`Factor`] while they are read.
+enum FactorData<'a> {
+    F32(RwLockReadGuard<'a, Vec<f32>>),
+    Half(&'a HalfMatrix),
+}
+
+impl FactorData<'_> {
+    fn rows(&self) -> Rows<'_> {
+        match self {
+            Self::F32(v) => Rows::F32(v),
+            Self::Half(h) => Rows::Half(h),
+        }
+    }
+}
+
+/// The low-rank update `scale · (x Aᵀ) Bᵀ` of an adapted projection, with
+/// `A: [r, in]` and `B: [out, r]`.
+pub struct LowRank {
+    a: Factor,
+    b: Factor,
+    scale: f32,
+}
+
+impl LowRank {
+    fn new(a: Factor, b: Factor, scale: f32) -> Self {
+        assert_eq!(a.shape()[0], b.shape()[1], "lora_a must be [rank, in] and lora_b [out, rank]");
+        Self { a, b, scale }
+    }
+
+    /// `y + scale · (x Aᵀ) Bᵀ`: the output of the adapted projection whose
+    /// frozen base maps `x` to `y`. Outside of autograd (at inference) the
+    /// products run in the parallel [`low_rank`] kernel, which computes the
+    /// same values.
+    pub fn add_to(&self, x: &Tensor, y: &Tensor) -> Tensor {
+        let mut y = y.clone();
+        Self::add_all(x, vec![(self, &mut y)]);
+        y
+    }
+
+    /// [`add_to`](Self::add_to) for the outputs `y` of several projections
+    /// of the same input `x`, each replaced by its adapted output. At
+    /// inference the updates run in the same parallel loops of the kernel.
+    pub fn add_all(x: &Tensor, mut updates: Vec<(&LowRank, &mut Tensor)>) {
+        updates.retain_mut(|(update, y)| {
+            let trainable = [&update.a, &update.b].into_iter().filter_map(Factor::trainable);
+            if !will_record(trainable.chain([x, &**y])) {
+                return true;
+            }
+            let low = update.b.linear(&update.a.linear(x));
+            **y = y.add(&low.mul_scalar(update.scale));
+            false
+        });
+        let Some((first, _)) = updates.first() else { return };
+        let tokens = x.numel() / first.a.shape()[1];
+        let factors: Vec<_> = updates.iter().map(|(update, _)| (update.a.read(), update.b.read(), update.scale)).collect();
+        let mut outputs: Vec<Vec<f32>> = updates.iter().map(|(_, y)| y.to_vec()).collect();
+        let mut work: Vec<_> = factors
+            .iter()
+            .zip(&mut outputs)
+            .map(|((a, b, scale), out)| (low_rank::Update { a: a.rows(), b: b.rows(), scale: *scale }, out.as_mut_slice()))
+            .collect();
+        low_rank::add_low_rank(&x.data(), tokens, &mut work);
+        for ((_, y), out) in updates.into_iter().zip(outputs) {
+            *y = Tensor::from_vec(out, y.dims().to_vec());
+        }
+    }
+}
+
 /// `y = base(x) + (alpha / r) · (x Aᵀ) Bᵀ` with `A: [r, in]`, `B: [out, r]`.
 ///
 /// `B` starts at zero, so a freshly adapted model reproduces the base exactly.
 /// The base keeps its parameter names (the adapter is transparent in paths).
 pub struct LoRA {
     base: Box<dyn Projection>,
-    lora_a: Tensor,
-    lora_b: Tensor,
-    scale: f32,
+    update: LowRank,
 }
 
 impl LoRA {
@@ -204,18 +337,20 @@ impl LoRA {
         Self::build(base, "", &cfg, &mut InitBuilder).expect("fresh initialisation cannot fail")
     }
 
-    /// Adapt `base` with adapter tensors obtained from `builder` at `path`.
+    /// Adapt `base` with adapter tensors obtained from `builder` at `path`
+    /// (see [`ParamBuilder::adapter`]).
     pub fn build(base: Box<dyn Projection>, path: &str, cfg: &LoraConfig, builder: &mut dyn ParamBuilder) -> Result<Self> {
         let (inp, out) = (base.in_features(), base.out_features());
-        let a = builder.tensor(&join_path(path, LORA_A), &[cfg.rank, inp], Init::KaimingUniform { fan_in: inp })?;
-        let b = builder.tensor(&join_path(path, LORA_B), &[out, cfg.rank], Init::Zeros)?;
-        Ok(Self::from_parts(base, a, b, cfg.scale()))
+        let (a_path, b_path) = (join_path(path, LORA_A), join_path(path, LORA_B));
+        let a = Factor::new(builder.adapter(&a_path, [cfg.rank, inp], Init::KaimingUniform { fan_in: inp })?, &a_path)?;
+        let b = Factor::new(builder.adapter(&b_path, [out, cfg.rank], Init::Zeros)?, &b_path)?;
+        Ok(Self { base, update: LowRank::new(a, b, cfg.scale()) })
     }
 
     pub fn from_parts(base: Box<dyn Projection>, lora_a: Tensor, lora_b: Tensor, scale: f32) -> Self {
         assert_eq!(lora_a.size(1), base.in_features(), "lora_a must be [rank, in]");
         assert_eq!(lora_b.size(0), base.out_features(), "lora_b must be [out, rank]");
-        Self { base, lora_a, lora_b, scale }
+        Self { base, update: LowRank::new(Factor::Tensor(lora_a), Factor::Tensor(lora_b), scale) }
     }
 
     pub fn base(&self) -> &dyn Projection {
@@ -225,7 +360,11 @@ impl LoRA {
 
 impl Module for LoRA {
     fn own_params(&self) -> Vec<Param> {
-        vec![Param::dense(LORA_A, &self.lora_a), Param::dense(LORA_B, &self.lora_b)]
+        [self.update.a.param(LORA_A), self.update.b.param(LORA_B)].into_iter().flatten().collect()
+    }
+
+    fn own_buffers(&self) -> Vec<(String, Buffer)> {
+        [self.update.a.buffer(LORA_A), self.update.b.buffer(LORA_B)].into_iter().flatten().collect()
     }
 
     fn children(&self) -> Vec<(String, &dyn Module)> {
@@ -235,8 +374,7 @@ impl Module for LoRA {
 
 impl Forward for LoRA {
     fn forward(&self, x: &Tensor) -> Tensor {
-        let low = F::linear(&F::linear(x, &self.lora_a, None), &self.lora_b, None);
-        self.base.forward(x).add(&low.mul_scalar(self.scale))
+        self.update.add_to(x, &self.base.forward(x))
     }
 }
 
@@ -248,119 +386,11 @@ impl Projection for LoRA {
     fn out_features(&self) -> usize {
         self.base.out_features()
     }
+
+    fn low_rank(&self) -> Option<(&dyn Projection, &LowRank)> {
+        Some((self.base.as_ref(), &self.update))
+    }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::nn::BitLinear;
-
-    #[test]
-    fn fresh_adapter_is_identity_and_trains() {
-        crate::rng::manual_seed(1);
-        let base = BitLinear::new(6, 4, false);
-        let x = Tensor::randn([2, 6]);
-        let reference = base.forward(&x);
-        let lora = LoRA::new(Box::new(base), 2, 4.0);
-        assert!(lora.forward(&x).allclose(&reference, 1e-6, 1e-6));
-
-        let names = lora.parameter_names();
-        assert_eq!(names, vec!["lora_a", "lora_b", "weight"]);
-        lora.freeze_except(&LoraConfig::is_adapter_param);
-        assert_eq!(lora.num_trainable_parameters(), 2 * 6 + 4 * 2);
-
-        lora.forward(&x).sum().backward();
-        assert!(lora.lora_b.grad().is_some());
-        assert!(lora.base.parameters()[0].grad().is_none());
-    }
-
-    #[test]
-    fn target_matching() {
-        let cfg = LoraConfig { rank: 4, alpha: 8.0, targets: vec!["q_proj".into()], layers: None };
-        assert!(cfg.applies_to("layers.0.self_attn.q_proj"));
-        assert!(!cfg.applies_to("layers.0.self_attn.k_proj"));
-        assert_eq!(cfg.scale(), 2.0);
-        assert_eq!(cfg.first_layer(), 0);
-    }
-
-    #[test]
-    fn layer_ranges_select_decoder_layers() {
-        let cfg = LoraConfig { layers: Some("2..4".parse().unwrap()), targets: Vec::new(), ..LoraConfig::default() };
-        assert!(cfg.applies_to("layers.2.self_attn.q_proj") && cfg.applies_to("layers.3.mlp.down_proj"));
-        assert!(!cfg.applies_to("layers.1.self_attn.q_proj") && !cfg.applies_to("layers.4.self_attn.q_proj"));
-        assert!(!cfg.applies_to("lm_head") && !cfg.applies_to("mtp.layers.2.self_attn.q_proj"));
-        assert_eq!(cfg.first_layer(), 2);
-
-        for (text, start, end, shown) in
-            [("14..", 14, None, "14.."), ("..8", 0, Some(8), "0..8"), ("4..12", 4, Some(12), "4..12"), (" 3 ", 3, Some(4), "3")]
-        {
-            let range: LayerRange = text.parse().unwrap();
-            assert_eq!((range.start, range.end, range.to_string().as_str()), (start, end, shown), "{text}");
-            assert_eq!(shown.parse::<LayerRange>().unwrap(), range);
-        }
-        let huge = usize::MAX.to_string();
-        for bad in ["", "x", "4..2", "3..3", "1..2..3", "-1..", &huge, "18446744073709551616.."] {
-            assert!(bad.parse::<LayerRange>().is_err(), "{bad}");
-        }
-        // A single layer needs an exclusive end past it; an open range does not.
-        let err = huge.parse::<LayerRange>().unwrap_err().to_string();
-        assert!(err.contains("out of range"), "{err}");
-        assert_eq!(format!("{huge}..").parse::<LayerRange>().unwrap(), LayerRange { start: usize::MAX, end: None });
-    }
-
-    #[test]
-    fn layer_range_round_trips_through_config_json() {
-        let cfg = LoraConfig { layers: Some("14..".parse().unwrap()), ..LoraConfig::default() };
-        let json = serde_json::to_string(&cfg).unwrap();
-        assert!(json.contains(r#""layers":"14..""#), "{json}");
-        assert_eq!(serde_json::from_str::<LoraConfig>(&json).unwrap(), cfg);
-        // Configs written before layer ranges existed, and those without one, have no such key.
-        let all: LoraConfig = serde_json::from_str(r#"{"rank":8,"alpha":16.0,"targets":["q_proj"]}"#).unwrap();
-        assert_eq!(all.layers, None);
-        assert!(!serde_json::to_string(&all).unwrap().contains("layers"));
-        for bad in ["9..1", "18446744073709551615"] {
-            assert!(serde_json::from_str::<LoraConfig>(&format!(r#"{{"rank":8,"alpha":16.0,"layers":"{bad}"}}"#)).is_err(), "{bad}");
-        }
-    }
-
-    #[test]
-    fn unknown_targets_are_reported() {
-        let paths = ["layers.0.self_attn.q_proj", "layers.0.self_attn.k_proj", "layers.1.self_attn.q_proj"].map(String::from);
-        let cfg =
-            |targets: &[&str]| LoraConfig { rank: 4, alpha: 8.0, targets: targets.iter().map(|t| t.to_string()).collect(), layers: None };
-        assert!(cfg(&["q_proj", "layers.0.self_attn.k_proj"]).check_targets(&paths).is_ok());
-        assert!(cfg(&[]).check_targets(&paths).is_ok());
-        let err = cfg(&["q_proj", "foo", " k_proj"]).check_targets(&paths).unwrap_err().to_string();
-        assert!(err.contains(r#"["foo", " k_proj"]"#) && err.ends_with("projections are: q_proj, k_proj"), "{err}");
-
-        // Only projections in the layer range count: the head and a layer
-        // outside it would silently stay unadapted.
-        let paths = ["layers.0.self_attn.k_proj", "layers.1.self_attn.q_proj", "lm_head"].map(String::from);
-        let ranged = |targets: &[&str]| LoraConfig { layers: Some("1..".parse().unwrap()), ..cfg(targets) };
-        assert!(ranged(&["q_proj"]).check_targets(&paths).is_ok());
-        for target in ["lm_head", "k_proj"] {
-            let err = ranged(&["q_proj", target]).check_targets(&paths).unwrap_err().to_string();
-            assert!(
-                err.contains(&format!(r#"["{target}"] match no projection of this model in layers 1..; its projections are: q_proj"#)),
-                "{err}"
-            );
-        }
-    }
-
-    #[test]
-    fn same_adapters_ignores_target_order() {
-        let cfg = |rank, alpha, targets: &[&str]| LoraConfig {
-            rank,
-            alpha,
-            targets: targets.iter().map(|t| t.to_string()).collect(),
-            layers: None,
-        };
-        assert!(cfg(8, 16.0, &["q_proj", "v_proj"]).same_adapters(&cfg(8, 16.0, &["v_proj", "q_proj"])));
-        assert!(!cfg(8, 16.0, &["q_proj", "v_proj"]).same_adapters(&cfg(8, 16.0, &["o_proj"])));
-        assert!(!cfg(8, 16.0, &["q_proj"]).same_adapters(&cfg(4, 16.0, &["q_proj"])));
-        assert!(!cfg(8, 16.0, &["q_proj"]).same_adapters(&cfg(8, 8.0, &["q_proj"])));
-        let upper = LoraConfig { layers: Some("2..".parse().unwrap()), ..cfg(8, 16.0, &["q_proj"]) };
-        assert!(!upper.same_adapters(&cfg(8, 16.0, &["q_proj"])) && upper.same_adapters(&upper.clone()));
-        assert_eq!(upper.to_string(), "rank 8, alpha 16 on q_proj of layers 2..");
-    }
-}
+mod tests;

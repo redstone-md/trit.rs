@@ -78,6 +78,25 @@ pub fn dot_scalar(half: Half, x: &[f32], w: &[u8]) -> f32 {
         .sum()
 }
 
+/// Widen the first `out.len()` elements of `w` to the `f32` values they
+/// stand for, bit for bit (SIMD where available).
+pub fn widen_exact(half: Half, w: &[u8], out: &mut [f32]) {
+    assert!(w.len() >= out.len() * HALF_BYTES, "16-bit operand too short");
+    #[cfg(target_arch = "x86_64")]
+    if has_simd() {
+        // SAFETY: as in `dot`.
+        let done = unsafe { widen_avx2(w, out, half == Half::BF16) };
+        return widen(half, &w[done * HALF_BYTES..], &mut out[done..]);
+    }
+    #[cfg(target_arch = "aarch64")]
+    if has_simd() {
+        // SAFETY: as in `dot`; `1 · w` is `w` exactly, signed zeros included.
+        let done = unsafe { neon::half_axpy::<false>(1.0, w, out, half == Half::BF16) };
+        return widen(half, &w[done * HALF_BYTES..], &mut out[done..]);
+    }
+    widen(half, w, out)
+}
+
 /// `y[i] += a · w[i]` over the first `y.len()` elements of `w`.
 #[inline]
 pub fn axpy(half: Half, a: f32, w: &[u8], y: &mut [f32]) {
@@ -258,6 +277,18 @@ pub(crate) unsafe fn axpy_rows_avx2<const H: usize, const S: usize>(
     }
 }
 
+/// [`widen_exact`] over whole groups of eight; returns the elements widened.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn widen_avx2(w: &[u8], out: &mut [f32], bf16: bool) -> usize {
+    use std::arch::x86_64::*;
+    let n = out.len() / 8 * 8;
+    for i in (0..n).step_by(8) {
+        _mm256_storeu_ps(out.as_mut_ptr().add(i), load8(w, i, bf16));
+    }
+    n
+}
+
 /// `y[t, j] = Σ_i x[t, i] · W[j, i]`.
 pub fn matmul(x: &[f32], tokens: usize, w: &HalfMatrix, y: &mut [f32]) {
     let inp = w.cols();
@@ -400,6 +431,19 @@ mod tests {
                 unsafe { axpy_rows_avx2::<2, 1>(&rows, col, [&ps[0], &ps[1]], [g0, g1], bf16) };
                 assert_eq!(bits(&got.concat()), bits(&want.concat()), "{half:?} n={n}");
             }
+        }
+    }
+
+    #[test]
+    fn widening_keeps_every_value_exactly() {
+        let values = [0.0, -0.0, 1.5, -2.25, f32::INFINITY, f32::NEG_INFINITY, 6.0e-8, -1.0e-5, 65504.0, 0.1];
+        let values: Vec<f32> = values.iter().cycle().take(19).copied().collect();
+        for dt in [DType::F16, DType::BF16] {
+            let w = HalfMatrix::from_f32(&values, 1, values.len(), dt).unwrap();
+            let mut out = vec![f32::NAN; values.len()];
+            widen_exact(w.half(), w.row(0), &mut out);
+            let bits = |v: &[f32]| v.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&out), bits(&w.to_f32()), "{dt:?}");
         }
     }
 }

@@ -123,6 +123,13 @@ pub trait ParamBuilder {
         Ok(Matrix::Tensor(self.tensor(path, &shape, init)?))
     }
 
+    /// A factor of a LoRA adapter (`[rows, cols]`): frozen 16-bit storage
+    /// when a model is loaded for inference from a source that stores it so,
+    /// otherwise (by default) a regular tensor.
+    fn adapter(&mut self, path: &str, shape: [usize; 2], init: Init) -> Result<Matrix> {
+        Ok(Matrix::Tensor(self.tensor(path, &shape, init)?))
+    }
+
     /// A projection whose weight lives at `{path}.weight`.
     fn projection(&mut self, path: &str, spec: &ProjectionSpec) -> Result<Box<dyn Projection>> {
         Ok(spec.latent(self.tensor(&join_path(path, WEIGHT), &spec.weight_shape(), spec.init)?))

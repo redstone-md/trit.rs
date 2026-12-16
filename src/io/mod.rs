@@ -106,7 +106,8 @@ impl<'a> SourceBuilder<'a> {
         self
     }
 
-    /// Initialise LoRA adapters that the source does not contain.
+    /// Initialise LoRA adapters that the source does not contain (and keep
+    /// those it does as trainable tensors, not frozen 16-bit storage).
     pub fn init_missing_adapters(mut self, init: bool) -> Self {
         self.init_missing_adapters = init;
         self
@@ -167,6 +168,17 @@ impl ParamBuilder for SourceBuilder<'_> {
                 check_shape(path, q.shape(), shape)?;
                 return Ok(Matrix::Q8(Arc::new(q)));
             }
+            if let Some(h) = self.source.half(path) {
+                let h = h?;
+                check_shape(path, h.shape(), shape)?;
+                return Ok(Matrix::Half(Arc::new(h)));
+            }
+        }
+        Ok(Matrix::Tensor(self.tensor(path, &shape, init)?))
+    }
+
+    fn adapter(&mut self, path: &str, shape: [usize; 2], init: Init) -> Result<Matrix> {
+        if !self.trainable && !self.init_missing_adapters {
             if let Some(h) = self.source.half(path) {
                 let h = h?;
                 check_shape(path, h.shape(), shape)?;
