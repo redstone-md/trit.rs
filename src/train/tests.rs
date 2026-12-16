@@ -135,6 +135,36 @@ fn masked_loss_is_the_mean_over_completion_tokens() {
     assert!((loss - manual / 3.0).abs() < 1e-5, "{loss} vs {}", manual / 3.0);
 }
 
+/// Shapes of the tensors in the autograd graph of `root`.
+fn graph_shapes(root: &Tensor) -> Vec<Vec<usize>> {
+    let (mut seen, mut stack, mut shapes) = (std::collections::HashSet::new(), vec![root.clone()], Vec::new());
+    while let Some(t) = stack.pop() {
+        if seen.insert(t.id()) {
+            shapes.push(t.dims().to_vec());
+            stack.extend(t.node().into_iter().flat_map(|node| node.inputs.iter().cloned()));
+        }
+    }
+    shapes
+}
+
+#[test]
+fn loss_runs_the_vocabulary_head_on_the_supervised_span_only() {
+    // A vocabulary size that no other dimension of the model has.
+    const VOCAB: usize = 23;
+    crate::rng::manual_seed(13);
+    let mut cfg = TransformerConfig::new(VOCAB, 32, 2, 4, 2, 32);
+    cfg.intermediate_size = 64;
+    let model = Transformer::new(cfg).unwrap();
+    // Targets count at positions 8..10 of the first example, 2..4 of the second.
+    let (long_prompt, short_prompt) = (Example::new(&[1; 9], &[5, 6]), Example::new(&[1, 2, 3], &[7, 8]));
+    for (examples, rows) in [(vec![long_prompt.clone()], 2), (vec![long_prompt, short_prompt], 2 * 8)] {
+        let loss = model.loss(&Batch::collate(examples));
+        let logits: Vec<usize> =
+            graph_shapes(&loss).iter().filter(|d| d.last() == Some(&VOCAB)).map(|d| d.iter().product::<usize>() / VOCAB).collect();
+        assert!(!logits.is_empty() && logits.iter().all(|&n| n == rows), "rows of logits {logits:?}, expected {rows}");
+    }
+}
+
 #[test]
 fn prompt_rows_give_no_gradient() {
     // The cross-entropy leaves ignored rows alone.
