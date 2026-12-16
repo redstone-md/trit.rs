@@ -241,7 +241,7 @@ fn run_training(
 
     let mut optimizer =
         AdamW::for_model(model.trainable_parameters(), AdamWConfig { lr: o.lr, weight_decay: o.weight_decay, ..AdamWConfig::DEFAULT });
-    if let Some(resume) = &resume {
+    if let Some(resume) = resume {
         resume.restore(&mut optimizer, &mut train)?;
     }
     let scheduler = CosineWithWarmup { max_lr: o.lr, min_lr: o.min_lr, warmup_steps: o.warmup, total_steps: o.steps };

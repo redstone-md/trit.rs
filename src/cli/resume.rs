@@ -21,8 +21,9 @@ impl Resume {
         Ok(Self { path: path.to_path_buf(), state: ckpt.training_state()? })
     }
 
-    /// Restore the optimiser and the position in the training data.
-    pub fn restore(&self, optimizer: &mut dyn Optimizer, train: &mut DataLoader<TokenDataset>) -> Result<()> {
+    /// Restore the optimiser and the position in the training data, then
+    /// free the saved state (the optimiser holds its own copy).
+    pub fn restore(self, optimizer: &mut dyn Optimizer, train: &mut DataLoader<TokenDataset>) -> Result<()> {
         let restored = self.state.restore_optimizer(optimizer)?;
         let fresh = if restored { "" } else { " (no optimizer state saved: fresh moments)" };
         println!("resuming {} at step {}{fresh}", self.path.display(), optimizer.steps());
