@@ -247,7 +247,7 @@ impl<'m> Speculator<'m> {
         let Some(d) = self.drafter.as_mut() else { return Ok(Draft::default()) };
         let Some((mut logits, n)) = d.start(context, n)? else { return Ok(Draft::default()) };
         let mut fork = guide.and_then(|g| Some((g.constraint.fork()?, g.tokenizer)));
-        let stochastic = fork.is_none() && self.sampler.config().temperature > 0.0;
+        let stochastic = fork.is_none() && !self.sampler.config().is_greedy();
         let mut greedy = Sampler::new(SamplingConfig { temperature: 0.0, ..self.sampler.config().clone() });
         // The context at each guess, for the repetition penalty.
         let mut seen = context.to_vec();
