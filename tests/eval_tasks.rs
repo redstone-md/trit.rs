@@ -136,6 +136,8 @@ fn evaluation_reports_levels_and_recomputable_verdicts() {
     let prompts: usize = report.tasks.iter().map(|t| t.prompt_tokens).sum();
     assert_eq!((report.throughput.prefill_tokens, report.throughput.resumed_tokens), (prompts, 6 * 2));
     assert_verdicts_recompute(&report, &template());
+    let huge = Evaluation { specs: vec![TaskSpec::parse("arith:2x1").unwrap()], tasks_per_level: usize::MAX, seed: 2 };
+    assert!(huge.run(&mut sampler, |_, _, _| panic!("no task is answered")).is_err());
     // Timings aside (serde_json may read arbitrary floats back off by an ulp), the report survives JSON.
     let untimed = EvalReport { throughput: Default::default(), secs: 0.0, ..report };
     let json = serde_json::to_string(&untimed).unwrap();
@@ -260,12 +262,14 @@ fn cli_lays_out_prompts_as_chat_commands_do() {
 }
 
 #[test]
-fn cli_rejects_uncountable_task_sets_before_loading_the_model() {
+fn cli_rejects_task_sets_too_large_to_report_before_loading_the_model() {
     let dir = TempDir::new("eval-tasks-huge");
     let missing = dir.file("missing.trit");
     let n = usize::MAX.to_string();
-    let err = eval_tasks(&["-m", missing.to_str().unwrap(), "--family", "arith", "--n", &n]).unwrap_err();
-    assert!(err.contains("makes more tasks than can be counted"), "{err}");
+    for family in ["arith:2x1", "arith"] {
+        let err = eval_tasks(&["-m", missing.to_str().unwrap(), "--family", family, "--n", &n]).unwrap_err();
+        assert!(err.contains("more than a report can hold"), "{err}");
+    }
 }
 
 #[test]

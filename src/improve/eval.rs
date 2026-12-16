@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use super::metrics::Metrics;
 use super::rollout::{RolloutConfig, RolloutSampler, TaskRollouts, Throughput};
 use super::task::TaskSpec;
-use crate::Result;
+use crate::{bail, Result};
 
 /// A task set: `tasks_per_level` tasks of every level of every spec, drawn
 /// with `seed`.
@@ -64,15 +64,28 @@ pub struct EvalReport {
 }
 
 impl Evaluation {
-    /// Tasks in the set, or `None` if there are more than `usize::MAX`.
-    pub fn checked_len(&self) -> Option<usize> {
-        let levels = self.specs.iter().try_fold(0usize, |n, s| n.checked_add(s.levels.len()))?;
-        levels.checked_mul(self.tasks_per_level)
+    /// Most tasks a set may have: the list of tasks of a larger report
+    /// would not fit in the address space, even without the replies' text.
+    pub const MAX_TASKS: usize = isize::MAX as usize / std::mem::size_of::<TaskRollouts>();
+
+    /// Levels of the set, over all its specs.
+    fn levels(&self) -> usize {
+        self.specs.iter().map(|s| s.levels.len()).fold(0, usize::saturating_add)
     }
 
     /// Tasks in the set (`usize::MAX` if there are more).
     pub fn len(&self) -> usize {
-        self.checked_len().unwrap_or(usize::MAX)
+        self.levels().saturating_mul(self.tasks_per_level)
+    }
+
+    /// Tasks in the set, or a configuration error if there are more than
+    /// [`Evaluation::MAX_TASKS`] (checked before any task is answered).
+    pub fn count(&self) -> Result<usize> {
+        let (n, levels) = (self.len(), self.levels());
+        if n > Self::MAX_TASKS {
+            bail!(Config, "{} tasks per level of {levels} level(s) are more than a report can hold", self.tasks_per_level);
+        }
+        Ok(n)
     }
 
     /// Whether the set has no tasks.
@@ -84,6 +97,7 @@ impl Evaluation {
     /// task's replies as soon as they are verified, with the task's index and
     /// the `family:level` label of its level.
     pub fn run(&self, sampler: &mut RolloutSampler<'_>, mut on_task: impl FnMut(usize, &str, &TaskRollouts)) -> Result<EvalReport> {
+        self.count()?;
         let (t0, before) = (Instant::now(), sampler.throughput().clone());
         // Nothing is reserved up front: a set can be larger than memory,
         // and answering a task takes far longer than growing the list.
@@ -127,12 +141,13 @@ mod tests {
 
     #[test]
     fn sets_of_any_size_are_counted_without_overflow() {
-        assert_eq!(eval(&["arith", "arith:2x2-3x3"], 5).len(), 55);
+        assert_eq!(eval(&["arith", "arith:2x2-3x3"], 5).count().unwrap(), 55);
         assert!(eval(&["arith"], 0).is_empty());
-        let one_level = eval(&["arith:2x1"], usize::MAX);
-        assert_eq!((one_level.checked_len(), one_level.len()), (Some(usize::MAX), usize::MAX));
-        let levels = eval(&["arith"], usize::MAX);
-        assert_eq!((levels.checked_len(), levels.len()), (None, usize::MAX));
-        assert!(!levels.is_empty());
+        assert_eq!(eval(&["arith:2x1"], Evaluation::MAX_TASKS).count().unwrap(), Evaluation::MAX_TASKS);
+        let err = eval(&["arith:2x1"], Evaluation::MAX_TASKS + 1).count().unwrap_err().to_string();
+        assert!(err.contains("per level of 1 level(s) are more than a report can hold"), "{err}");
+        let overflowing = eval(&["arith"], usize::MAX);
+        assert_eq!(overflowing.len(), usize::MAX);
+        assert!(overflowing.count().is_err() && !overflowing.is_empty());
     }
 }

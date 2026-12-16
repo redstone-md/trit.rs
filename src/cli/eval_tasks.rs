@@ -81,9 +81,7 @@ pub fn eval_tasks(a: EvalTasksArgs) -> Result<()> {
     }
     let specs = a.family.iter().map(|s| TaskSpec::parse(s)).collect::<Result<Vec<_>>>()?;
     let eval = Evaluation { specs, tasks_per_level: a.n, seed: a.seed };
-    let Some(total) = eval.checked_len() else {
-        bail!(Config, "--n {} makes more tasks than can be counted", a.n);
-    };
+    let total = eval.count()?;
     // Fail now rather than after hours of evaluation.
     if let Some(path) = &a.json {
         check_writable(path)?;
