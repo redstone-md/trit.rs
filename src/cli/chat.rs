@@ -140,12 +140,14 @@ impl Conversation<'_, '_> {
 
     /// Send `message` with the attached images (detaching them) and stream
     /// the reply. Reports on stderr why the message could not be sent (the
-    /// conversation is kept) or why generating failed (it is cleared).
+    /// conversation and the images are kept) or why generating failed (the
+    /// conversation is cleared).
     fn send(&mut self, message: &str) -> Option<Generation> {
         let images = std::mem::take(&mut self.images);
         let prompt = match self.next_turn(message, &images) {
             Ok(prompt) => prompt,
             Err(e) => {
+                self.images = images;
                 eprintln!("({e})");
                 return None;
             }
@@ -244,6 +246,24 @@ mod tests {
         // One that fits only an empty context starts a new conversation.
         assert!(chat.send(&"z".repeat(30)).is_some());
         assert!(!chat.gen.history().starts_with(&history));
+    }
+
+    #[test]
+    fn images_stay_attached_to_a_message_that_is_not_sent() {
+        use trit::testing::{png, qwen_like_tokenizer_json, tiny_vision_config};
+        use trit::tokenizer::HfBpeTokenizer;
+        let tok: AnyTokenizer = HfBpeTokenizer::from_tokenizer_json(&qwen_like_tokenizer_json()).unwrap().into();
+        trit::manual_seed(5);
+        let model = Transformer::new(tiny_vision_config(false)).unwrap();
+        let file = png(8, 8, |x, y| [(x * 30) as u8, (y * 30) as u8, 90]);
+        let image = Arc::new(model.vision().unwrap().config().processor(None).load(&file).unwrap());
+        let mut chat = conversation(&model, &tok, 48);
+        chat.images.push(image);
+        assert!(chat.send(&"word ".repeat(20)).is_none());
+        assert_eq!(chat.images.len(), 1);
+        assert!(chat.send("hi").is_some());
+        assert!(chat.images.is_empty());
+        assert!(chat.gen.history().contains(&model.vision().unwrap().config().image_token_id));
     }
 
     #[test]
