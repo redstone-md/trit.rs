@@ -19,24 +19,27 @@ fn main() {
 /// End the process quietly when it writes to a pipe whose reader has gone
 /// (`trit generate ... | head`), as other command-line tools do: Rust ignores
 /// SIGPIPE, so the write would fail and `print!` would panic instead.
-#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+#[cfg(unix)]
 fn end_on_closed_pipe() {
     use std::ffi::c_int;
     extern "C" {
         /// The C library's `signal`; a handler is a pointer-sized value.
         fn signal(signum: c_int, handler: usize) -> usize;
     }
-    const SIGPIPE: c_int = 13;
     const SIG_DFL: usize = 0;
     // SAFETY: SIG_DFL is a valid disposition for SIGPIPE, and no other code
     // changes signal handlers.
     unsafe { signal(SIGPIPE, SIG_DFL) };
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+/// The signal number of SIGPIPE: 13 on every Unix but Haiku.
+#[cfg(unix)]
+const SIGPIPE: std::ffi::c_int = if cfg!(target_os = "haiku") { 7 } else { 13 };
+
+#[cfg(not(unix))]
 fn end_on_closed_pipe() {}
 
-#[cfg(all(test, any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+#[cfg(all(test, unix))]
 mod tests {
     use std::io::{BufRead, BufReader};
     use std::os::unix::process::ExitStatusExt;
@@ -69,7 +72,7 @@ mod tests {
         drop(stdout);
         let out = child.wait_with_output().unwrap();
         let stderr = String::from_utf8_lossy(&out.stderr);
-        assert_eq!(out.status.signal(), Some(13), "{:?}: {stderr}", out.status);
+        assert_eq!(out.status.signal(), Some(super::SIGPIPE), "{:?}: {stderr}", out.status);
         assert!(!stderr.contains("panicked"), "{stderr}");
     }
 }
