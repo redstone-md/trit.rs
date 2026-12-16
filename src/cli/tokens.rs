@@ -52,16 +52,24 @@ pub fn train_tokenizer(a: TokenizerArgs) -> Result<()> {
         }
     };
     tok.save(&a.output)?;
-    let sample = &corpus[0].1[..corpus[0].1.len().min(100_000)];
-    let ratio = sample.len() as f64 / tok.encode(sample).len().max(1) as f64;
     println!(
         "vocabulary: {} tokens, {:.2} bytes/token, {:.1}s → {}",
         tok.vocab_size(),
-        ratio,
+        bytes_per_token(&tok, &corpus[0].1),
         t0.elapsed().as_secs_f64(),
         a.output.display()
     );
     Ok(())
+}
+
+/// Most bytes of text [`bytes_per_token`] encodes.
+const SAMPLE_BYTES: usize = 100_000;
+
+/// Bytes per token of `tok` on the start of `text` (at most [`SAMPLE_BYTES`],
+/// cut at a character boundary).
+fn bytes_per_token(tok: &AnyTokenizer, text: &str) -> f64 {
+    let sample = &text[..text.floor_char_boundary(SAMPLE_BYTES)];
+    sample.len() as f64 / tok.encode(sample).len().max(1) as f64
 }
 
 #[derive(Args)]
@@ -95,4 +103,19 @@ pub fn tokenize(a: TokenizeArgs) -> Result<()> {
     write_token_file(&a.output, &ids)?;
     println!("{} tokens written to {} in {:.1}s", ids.len(), a.output.display(), t0.elapsed().as_secs_f64());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bytes_per_token_cuts_the_sample_at_a_character_boundary() {
+        // Byte SAMPLE_BYTES falls inside a two-byte 'я'.
+        let text = format!("a{}", "я".repeat(SAMPLE_BYTES / 2 + 1));
+        let tok: AnyTokenizer = CharTokenizer::from_text(&text).into();
+        let chars = SAMPLE_BYTES / 2;
+        assert_eq!(bytes_per_token(&tok, &text), (2 * chars - 1) as f64 / chars as f64);
+        assert_eq!(bytes_per_token(&tok, "ab"), 1.0);
+    }
 }
