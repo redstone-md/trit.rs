@@ -55,13 +55,16 @@ impl Gpu {
             .filter(|a| software || a.get_info().device_type != wgpu::DeviceType::Cpu)
             // Native APIs before OpenGL for adapters of the same kind.
             .max_by_key(|a| (rank(a.get_info().device_type), a.get_info().backend != wgpu::Backend::Gl))?;
-        Self::on(&adapter).ok().map(Arc::new)
+        Self::on(&adapter).map(Arc::new)
     }
 
-    /// A context on `adapter`, with the largest buffers it allows.
-    fn on(adapter: &wgpu::Adapter) -> std::result::Result<Self, wgpu::RequestDeviceError> {
+    /// A context on `adapter`, with the largest buffers it allows; `None`
+    /// if the device or the pipeline cannot be created (a backend that
+    /// cannot translate the shader leaves the products on the CPU).
+    fn on(adapter: &wgpu::Adapter) -> Option<Self> {
         let descriptor = wgpu::DeviceDescriptor { required_limits: adapter.limits(), ..Default::default() };
-        let (device, queue) = pollster::block_on(adapter.request_device(&descriptor))?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&descriptor)).ok()?;
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let source = format!(
             "requires packed_4x8_integer_dot_product;\nconst ROWS: u32 = {ROWS}u;\nconst LANES: u32 = {LANES}u;\nconst TILE: u32 = {TILE}u;\n{}",
             include_str!("w2a8.wgsl")
@@ -99,7 +102,10 @@ impl Gpu {
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             cache: None,
         });
-        Ok(Self { device, queue, pipeline, layout, info: adapter.get_info() })
+        if pollster::block_on(scope.pop()).is_some() {
+            return None;
+        }
+        Some(Self { device, queue, pipeline, layout, info: adapter.get_info() })
     }
 
     /// The adapter's name, kind and backend, e.g. `llvmpipe (Cpu, Vulkan)`.
