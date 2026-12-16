@@ -311,11 +311,15 @@ fn trit_train_logs_its_seeded_curve() {
     let evals = ["--eval-every", "3", "--eval-batches", "2", "--save-every", "0"];
     let stdout = trit_ok(1, &[&["train", "--data", data, "--preset", "tiny", "-o", out][..], &schedule, &evals].concat());
     assert!(stdout.contains("data: 118 train / 6 val sequences of 32 tokens, batch 4×2 (accum)"), "{stdout}");
-    // The logs round losses to 4 decimals and norms to 3; kernels of other
-    // instruction sets may round the last digit the other way.
-    let close = |got: &[f32], want: &[f32], tol: f32| got.len() == want.len() && got.iter().zip(want).all(|(a, b)| (a - b).abs() <= tol);
+    // The run carries a difference of one unit in the last place, such as
+    // between macOS's math library and glibc, to the later steps: moving the
+    // peak learning rate by 1 to 32 units in the last place moves the logged
+    // losses by up to 1.1e-3 of their values and the gradient norms by up to
+    // 3.5e-2, so they are compared to 3e-3 and 7e-2 of the recorded values.
+    let close =
+        |got: &[f32], want: &[f32], tol: f32| got.len() == want.len() && got.iter().zip(want).all(|(a, b)| (a - b).abs() <= tol * b.abs());
     let (losses, norms): (Vec<f32>, Vec<f32>) = TRAIN_CLI_STEPS.into_iter().unzip();
-    assert!(close(&logged(&stdout, "step", "loss"), &losses, 1.5e-4), "{stdout}");
-    assert!(close(&logged(&stdout, "step", "grad"), &norms, 1.5e-3), "{stdout}");
-    assert!(close(&logged(&stdout, "eval", "loss"), &TRAIN_CLI_EVALS, 1.5e-4), "{stdout}");
+    assert!(close(&logged(&stdout, "step", "loss"), &losses, 3e-3), "{stdout}");
+    assert!(close(&logged(&stdout, "step", "grad"), &norms, 7e-2), "{stdout}");
+    assert!(close(&logged(&stdout, "eval", "loss"), &TRAIN_CLI_EVALS, 3e-3), "{stdout}");
 }
