@@ -262,7 +262,7 @@ fn run_training(
     let contents = if model.named_buffers().is_empty() { "" } else { ", LoRA adapters only" };
     let mut failure = None;
 
-    trainer.fit(&mut train, has_val.then_some(&mut val), |event| match event {
+    let fitted = trainer.fit(&mut train, has_val.then_some(&mut val), |event| match event {
         TrainEvent::Log(s) => println!(
             "step {:>6} | loss {:.4} | lr {:.2e} | grad {:.3} | {:.0} tok/s",
             s.step,
@@ -289,10 +289,16 @@ fn run_training(
                 Ok(())
             })();
             if let Err(e) = result {
+                if !last {
+                    eprintln!("warning: saving at step {step} failed, training continues: {e}");
+                }
                 failure.get_or_insert(e);
             }
         }
-    })?;
+    });
+    // A failed periodic save was reported when it happened: an error of the
+    // run itself comes first.
+    fitted?;
     failure.map_or(Ok(()), Err)
 }
 
@@ -305,6 +311,15 @@ mod tests {
     struct Finetune {
         #[command(flatten)]
         args: FinetuneArgs,
+    }
+
+    #[test]
+    fn rates_must_be_finite_and_not_negative() {
+        assert_eq!(non_negative("2e-3"), Ok(2e-3));
+        assert_eq!(non_negative("0"), Ok(0.0));
+        for bad in ["nan", "inf", "-1e-3", "1e39", "fast"] {
+            assert!(non_negative(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
