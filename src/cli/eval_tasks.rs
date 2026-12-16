@@ -8,7 +8,7 @@ use clap::Args;
 use super::common::{describe, CacheArgs, ModelArgs};
 use trit::improve::{EvalReport, Evaluation, Metrics, ReplyStats, RolloutConfig, RolloutSampler, TaskRollouts, TaskSpec};
 use trit::inference::{ChatTemplate, SamplingConfig};
-use trit::storage::write_atomic;
+use trit::storage::{check_writable, write_atomic};
 use trit::{bail, Result};
 
 #[derive(Args)]
@@ -76,6 +76,10 @@ pub fn eval_tasks(a: EvalTasksArgs) -> Result<()> {
     let Some(total) = eval.checked_len() else {
         bail!(Config, "--n {} makes more tasks than can be counted", a.n);
     };
+    // Fail now rather than after hours of evaluation.
+    if let Some(path) = &a.json {
+        check_writable(path)?;
+    }
     let (model, tok) = a.model.load_for_inference()?;
     let template = ChatTemplate::detect(&tok, a.think, ChatTemplate::Plain { user: "User: ".into(), assistant: "Assistant:".into() });
     let mut sampler = RolloutSampler::new(&model, &tok, template, a.rollout_config()).with_cache(a.cache.cache_type)?;
@@ -90,7 +94,7 @@ pub fn eval_tasks(a: EvalTasksArgs) -> Result<()> {
     let report = eval.run(&mut sampler, |i, label, r| progress(i, total, label, r, a.verbose))?;
     print_table(&report);
     if let Some(path) = &a.json {
-        write_atomic(path, |w| Ok(serde_json::to_writer_pretty(w, &report)?))?;
+        write_atomic(path, |w| Ok(serde_json::to_writer_pretty(w, &report)?)).map_err(|e| e.at(path))?;
         eprintln!("report written to {}", path.display());
     }
     Ok(())

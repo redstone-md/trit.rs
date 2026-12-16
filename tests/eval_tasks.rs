@@ -218,3 +218,14 @@ fn cli_rejects_uncountable_task_sets_before_loading_the_model() {
     let err = eval_tasks(&["-m", missing.to_str().unwrap(), "--family", "arith", "--n", &n]).unwrap_err();
     assert!(err.contains("makes more tasks than can be counted"), "{err}");
 }
+
+#[test]
+fn cli_checks_the_report_destination_before_loading_the_model() {
+    let dir = TempDir::new("eval-tasks-json");
+    let missing = dir.file("missing.trit");
+    let json = dir.file("no-such-dir").join("report.json");
+    let err = eval_tasks(&["-m", missing.to_str().unwrap(), "--family", "arith:2x1", "--json", json.to_str().unwrap()]).unwrap_err();
+    assert!(err.contains(&format!("{}: ", json.display())), "{err}");
+    let err = eval_tasks(&["-m", missing.to_str().unwrap(), "--family", "arith:2x1", "--json", dir.path().to_str().unwrap()]).unwrap_err();
+    assert!(err.contains("is a directory"), "{err}");
+}

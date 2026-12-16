@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use memmap2::Mmap;
 
-use crate::{Result, TritError};
+use crate::{bail, Result, TritError};
 
 /// Immutable bytes, either heap-owned or a zero-copy window into an `mmap`.
 #[derive(Clone)]
@@ -106,9 +106,7 @@ impl MappedFile {
 /// crash never leaves a truncated file behind.
 pub fn write_atomic(path: impl AsRef<Path>, write: impl FnOnce(&mut BufWriter<File>) -> Result<()>) -> Result<()> {
     let path = path.as_ref();
-    let mut name = path.file_name().ok_or_else(|| TritError::config(format!("{} is not a file path", path.display())))?.to_os_string();
-    name.push(format!(".{}.tmp", std::process::id()));
-    let tmp = path.with_file_name(name);
+    let tmp = temp_sibling(path)?;
     let at = |e| TritError::io_at(path, e);
     let result = (|| -> Result<()> {
         let mut w = BufWriter::new(File::create(&tmp).map_err(at)?);
@@ -143,6 +141,26 @@ pub fn read_text(path: impl AsRef<Path>) -> Result<String> {
 pub fn read_json<T: serde::de::DeserializeOwned>(path: impl AsRef<Path>) -> Result<T> {
     let path = path.as_ref();
     serde_json::from_str(&read_text(path)?).map_err(|e| TritError::from(e).at(path))
+}
+
+/// Check, before a long computation whose result goes to `path`, that
+/// [`write_atomic`] will be able to write it there: `path` is not a
+/// directory and a file can be created beside it (one is created and
+/// removed). Errors name `path`.
+pub fn check_writable(path: impl AsRef<Path>) -> Result<()> {
+    let path = path.as_ref();
+    if path.is_dir() {
+        bail!(Config, "cannot write {}: it is a directory", path.display());
+    }
+    let tmp = temp_sibling(path)?;
+    File::create(&tmp).and_then(|_| std::fs::remove_file(&tmp)).map_err(|e| TritError::io_at(path, e))
+}
+
+/// The sibling of `path` that [`write_atomic`] writes before renaming it.
+fn temp_sibling(path: &Path) -> Result<PathBuf> {
+    let mut name = path.file_name().ok_or_else(|| TritError::config(format!("{} is not a file path", path.display())))?.to_os_string();
+    name.push(format!(".{}.tmp", std::process::id()));
+    Ok(path.with_file_name(name))
 }
 
 const CRC_POLY: u32 = 0xEDB8_8320;
@@ -229,5 +247,18 @@ mod tests {
         let long: Vec<u8> = (0..1000u32).map(|i| (i * 31) as u8).collect();
         let bytewise = long.iter().fold(!0u32, |c, &b| CRC_TABLES[0][((c ^ b as u32) & 0xFF) as usize] ^ (c >> 8));
         assert_eq!(crc32(&long), !bytewise);
+    }
+
+    #[test]
+    fn writability_is_checked_without_leaving_files_behind() {
+        let dir = crate::testing::TempDir::new("storage-writable");
+        check_writable(dir.file("out.json")).unwrap();
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        let missing = dir.file("no-such-dir").join("out.json");
+        let err = check_writable(&missing).unwrap_err().to_string();
+        assert!(err.contains(&format!("{}: ", missing.display())), "{err}");
+        let err = check_writable(dir.path()).unwrap_err().to_string();
+        assert!(err.contains("is a directory"), "{err}");
+        assert!(check_writable("").is_err());
     }
 }
