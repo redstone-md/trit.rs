@@ -117,6 +117,12 @@ fn parses_calls_out_of_replies() {
     assert_eq!((r.content.as_str(), r.calls.len()), ("a<tool_call>oops</tool_call>b", 0));
     let r = parse("  plain text\n", false);
     assert_eq!((r.content.as_str(), r.calls.len()), ("  plain text\n", 0));
+    // A call cut off (by the token limit) before its name is complete is
+    // dropped, not shown with a closing tag the model never wrote.
+    for cut in ["<tool_call>\n", "Hi <tool_call>\n{\"name", "Hi\n<tool_call>\n{\"name\": \"f\", \"argu"] {
+        let r = parse(cut, false);
+        assert_eq!((r.content.as_str(), r.calls.len()), (cut.split('<').next().unwrap().trim_end(), 0), "{cut:?}");
+    }
 }
 
 #[test]
@@ -126,6 +132,7 @@ fn streaming_matches_whole_parse() {
         "<tool_call>\n{\"name\": \"f\", \"arguments\": {\"a\": {\"b\": [1, 2]} , \"c\": \"}\"} }\n</tool_call>".to_string(),
         "Ok </tool <tool_call x".to_string(),
         "<tool_call>{\"name\": \"é\", \"arguments\": {\"t\": \"ü\"}}".to_string(),
+        "Cut <tool_call>\n{\"name\": \"f".to_string(),
     ];
     for text in &texts {
         let whole = parse(text, false);

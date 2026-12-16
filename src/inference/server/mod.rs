@@ -36,7 +36,7 @@ use self::api::{CallStyle, ChatDialect, ChatRequest, Dialect, Finished, LlamaDia
 use self::front::{Endpoint, Front, Incoming};
 use self::http::{ChunkedResponse, EventStream, HttpError, Request};
 use self::images::ImageLimits;
-use crate::inference::tools::{ReplyConstraint, ReplySpec};
+use crate::inference::tools::{Body, ReplyConstraint, ReplySpec};
 use crate::inference::{
     no_vision, ChatTemplate, Constraint, GenerationConfig, Generator, ImageSpan, MultimodalPrompt, PromptCache, PromptCacheConfig,
     SamplingConfig,
@@ -306,13 +306,33 @@ impl<'m> Server<'m> {
         job.cfg.stop_tokens = template.stop_tokens(self.tokenizer);
         job.cfg.checkpoint_before = template.turn_start(self.tokenizer);
         job.stops.extend(template.stop_strings());
+        let structured = spec.as_ref().is_some_and(|s| !matches!(s.body, Body::Text));
         job.constraint = spec.map(|spec| {
             let mut c = ReplyConstraint::new(spec);
             c.advance(prefill.as_bytes());
             c
         });
         job.prefill = prefill;
+        if structured {
+            self.check_room(&job)?;
+        }
         Ok((job, (chat.call_style(), params.include_usage)))
+    }
+
+    /// Fail when the reply to `job`, which must be a tool call or JSON value,
+    /// cannot be completed within its token limit, so that it never ends cut off.
+    fn check_room(&self, job: &Job) -> std::result::Result<(), Failure> {
+        let Some(completion) = job.constraint.as_ref().and_then(Constraint::completion) else { return Ok(()) };
+        let needed = self.tokenizer.encode(&String::from_utf8_lossy(&completion)).len();
+        let room = self.generator.context_capacity() - job.ids.len();
+        let what = format!("the reply must be a tool call or JSON value of at least {needed} tokens");
+        match job.cfg.max_new_tokens {
+            limit if limit < needed => Err(Failure::bad(format!("max_tokens {limit} is too small: {what}"))),
+            _ if room < needed => Err(Failure::bad(format!(
+                "the prompt leaves room for {room} tokens, but {what}; shorten it or restart the server with a larger --ctx"
+            ))),
+            _ => Ok(()),
+        }
     }
 
     /// `/v1/completions`, or llama.cpp's `/completion` when `llama`.

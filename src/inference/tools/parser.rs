@@ -109,7 +109,7 @@ impl ToolCallSplitter {
             };
             if let Some(end) = self.pending.find(TOOL_CALL_CLOSE) {
                 let call = call.clone();
-                self.finish_call(&call, end, out);
+                self.finish_call(&call, end, true, out);
                 self.pending.drain(..end + TOOL_CALL_CLOSE.len());
                 self.call = None;
                 self.trim_start = true;
@@ -133,8 +133,9 @@ impl ToolCallSplitter {
         }
     }
 
-    /// Pass on the rest of `call`, whose JSON text is `pending[..end]`.
-    fn finish_call(&mut self, call: &OpenCall, end: usize, out: &mut Vec<ReplyEvent>) {
+    /// Pass on the rest of `call`, whose JSON text is `pending[..end]`, and
+    /// which ended with its closing tag if `closed`.
+    fn finish_call(&mut self, call: &OpenCall, end: usize, closed: bool, out: &mut Vec<ReplyEvent>) {
         let body = &self.pending[..end];
         let args = call.args.or_else(|| {
             let (name, start) = call_head(body)?;
@@ -163,9 +164,13 @@ impl ToolCallSplitter {
                 out.push(ReplyEvent::CallArguments { index: call.index, text: args });
             }
             None => {
-                // Not a call after all: show it as text.
+                // Not a call after all: show a complete block as the text it
+                // is, but drop the start of a call that was cut off (by the
+                // token limit) rather than show markup the model never closed.
                 self.calls -= 1;
-                push_text(out, &format!("{TOOL_CALL_OPEN}{body}{TOOL_CALL_CLOSE}"));
+                if closed {
+                    push_text(out, &format!("{TOOL_CALL_OPEN}{body}{TOOL_CALL_CLOSE}"));
+                }
             }
         }
     }
@@ -174,7 +179,7 @@ impl ToolCallSplitter {
         if let Some(call) = self.call.take() {
             // A call cut off before its closing tag (or the model omitted it).
             let end = self.pending.len();
-            self.finish_call(&call, end, out);
+            self.finish_call(&call, end, false, out);
         } else if self.calls > 0 {
             push_text(out, self.pending.trim_end());
         } else if !self.trim_start {

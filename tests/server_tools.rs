@@ -124,6 +124,39 @@ fn auto_and_none_tool_choices() {
 }
 
 #[test]
+fn small_limits_give_whole_calls_or_an_error() {
+    let addr = start_tools();
+    let request = |limit: u64, format: Value| {
+        let extra = json!({ "tool_choice": "required", "temperature": 1.0, "seed": limit, "max_tokens": limit, "response_format": format });
+        post(addr, "/v1/chat/completions", &tool_request(extra))
+    };
+    for format in [Value::Null, json!({ "type": "json_object" })] {
+        // A limit the required call cannot fit in is refused up front...
+        let refused = request(1, format.clone());
+        assert_eq!(refused.status, 400, "{}", refused.body);
+        let message = refused.json()["error"]["message"].as_str().unwrap().to_string();
+        assert!(message.contains("max_tokens 1 is too small"), "{message}");
+        let needed: u64 = message.split("at least ").nth(1).and_then(|m| m.split(' ').next()).unwrap().parse().unwrap();
+        assert_eq!(request(needed - 1, format.clone()).status, 400);
+        // ...and from the shortest fitting one up, the call is whole and the text free of markup.
+        for limit in needed..needed + 12 {
+            let v = request(limit, format.clone()).json();
+            let message = &v["choices"][0]["message"];
+            let calls = message["tool_calls"].as_array().unwrap_or_else(|| panic!("max_tokens {limit}: {v}"));
+            calls.iter().for_each(|c| drop(check_call(c)));
+            assert!(message["content"].as_str().is_none_or(|c| !c.contains("tool_call")), "{v}");
+            assert!(v["usage"]["completion_tokens"].as_u64().unwrap() <= limit);
+        }
+    }
+    let schema = json!({ "type": "json_schema", "json_schema": { "name": "s", "schema": {
+        "type": "object", "properties": { "name": { "type": "string" }, "age": { "type": "integer" } }, "required": ["name", "age"],
+    } } });
+    let body = json!({ "messages": [{ "role": "user", "content": "Who?" }], "max_tokens": 3, "response_format": schema });
+    let refused = post(addr, "/v1/chat/completions", &body);
+    assert_eq!(refused.status, 400, "{}", refused.body);
+}
+
+#[test]
 fn legacy_functions_get_a_function_call() {
     let addr = start_tools();
     let functions: Vec<Value> = tools().as_array().unwrap().iter().map(|t| t["function"].clone()).collect();
