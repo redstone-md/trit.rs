@@ -87,8 +87,11 @@ const SEEDED_EVALS: [f32; 2] = [2.401447, 2.241856];
 
 /// Whether the kernels that recorded [`SEEDED_STEPS`] run here: those of
 /// x86-64 CPUs with AVX2 and FMA, which reproduce the curve bit for bit.
-/// Others (scalar, NEON) round differently, so the curve is only compared
-/// to a relative tolerance there.
+/// Elsewhere the kernels or the platform's math library can round a value
+/// one unit in the last place apart (macOS does), and the optimiser steps
+/// carry that to about 2e-4 of the later losses (moving the learning rate
+/// by one unit in the last place does the same), so the curve is compared
+/// to a relative tolerance of 1e-3 there.
 fn recording_kernels() -> bool {
     #[cfg(target_arch = "x86_64")]
     {
@@ -136,7 +139,7 @@ fn seeded_loss_curve_of_token_windows_is_unchanged() {
         (steps, evals)
     });
     let exact = recording_kernels();
-    let close = |a: f32, b: f32| if exact { a.to_bits() == b.to_bits() } else { (a - b).abs() <= 1e-5 * b.abs() };
+    let close = |a: f32, b: f32| if exact { a.to_bits() == b.to_bits() } else { (a - b).abs() <= 1e-3 * b.abs() };
     assert_eq!(steps.len(), SEEDED_STEPS.len());
     for (i, (&(loss, norm, tokens), &(want_loss, want_norm))) in steps.iter().zip(&SEEDED_STEPS).enumerate() {
         assert!(close(loss, want_loss) && close(norm, want_norm), "step {}: ({loss}, {norm}) != ({want_loss}, {want_norm})", i + 1);
