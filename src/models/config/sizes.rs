@@ -210,7 +210,7 @@ impl TransformerConfig {
     }
 
     /// Bytes of a KV cache for `batch × seq` tokens stored as `dtype` (none
-    /// for KV-shared layers), including the recurrent states of linear-attention layers, as many
+    /// for KV-shared layers, keys only for MLA layers), including the recurrent states of linear-attention layers, as many
     /// checkpoint copies of them as `checkpoints` (see
     /// [`crate::models::KvCache::set_max_checkpoints`]) and the spare slots
     /// used by speculative decoding.
@@ -222,12 +222,22 @@ impl TransformerConfig {
         let linear = (0..self.num_layers).filter(|&i| self.layer_attention(i) == LayerAttention::Linear).count();
         let state = self.linear_attention.map_or(0, |l| l.state_len()) * crate::dtype::F32_BYTES;
         let copies = 2 + checkpoints;
-        // KV-shared layers read another layer's cache and store nothing.
-        let attn_kv: usize = (0..self.num_layers)
+        // KV-shared layers read another layer's cache and store nothing; MLA
+        // rows are their own values, with the f32 DSA indexer keys beside them.
+        let per_token: usize = (0..self.num_layers)
             .filter(|&i| self.layer_attention(i) != LayerAttention::Linear && !self.kv_shared(i))
-            .map(|i| self.layer_kv_dim(i))
+            .map(|i| match self.mla {
+                Some(_) => self.layer_kv_dim(i) * element + self.layer_indexer_dim(i) * crate::dtype::F32_BYTES,
+                None => 2 * self.layer_kv_dim(i) * element,
+            })
             .sum();
-        (2 * attn_kv * batch * seq * element + copies * linear * batch * state) as u64
+        (per_token * batch * seq + copies * linear * batch * state) as u64
+    }
+
+    /// Width of the DSA indexer key layer `i` caches per token (0 without an
+    /// indexer or where the layer reuses another layer's indices).
+    pub fn layer_indexer_dim(&self, i: usize) -> usize {
+        self.indexer.map_or(0, |idx| if self.indexer_full(i) { idx.head_dim } else { 0 })
     }
 
     /// Bytes of packed inference weights: ternary projections in the compute

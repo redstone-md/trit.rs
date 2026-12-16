@@ -60,3 +60,30 @@ fn kv_sharing_sources_and_validation() {
         Some(LinearAttentionConfig { key_heads: 2, value_heads: 2, key_dim: 8, value_dim: 8, conv_kernel: 4, kind: Default::default() });
     assert!(c.validate().unwrap_err().to_string().contains("softmax attention"));
 }
+
+/// The size estimate the memory check relies on is what [`crate::models::KvCache`]
+/// allocates: MLA layers keep one store (their rows are their values) plus
+/// the f32 DSA indexer keys of the layers that compute indices.
+#[test]
+fn cache_estimates_match_the_allocation() {
+    use crate::models::{IndexerConfig, KvCache, LinearKind, MlaConfig};
+    let mla = MlaConfig { q_lora_rank: 0, kv_lora_rank: 8, qk_nope_head_dim: 4, qk_rope_head_dim: 4, v_head_dim: 4 };
+    let mut configs = vec![TransformerConfig::new(20, 32, 2, 2, 2, 64), crate::testing::tiny_hybrid_config(20, 64)];
+    let mut c = TransformerConfig::new(20, 32, 3, 2, 2, 64);
+    c.mla = Some(mla);
+    configs.push(c.clone());
+    (c.indexer, c.indexer_types) = (Some(IndexerConfig { heads: 2, head_dim: 6, topk: 4 }), Some(vec![true, false, true]));
+    configs.push(c);
+    // Kimi Linear: MLA layers between Kimi Delta Attention layers.
+    let mut kimi = crate::testing::tiny_hybrid_config(20, 64);
+    kimi.mla = Some(mla);
+    kimi.linear_attention.as_mut().expect("hybrid").kind = LinearKind::Kda;
+    configs.push(kimi);
+    for c in configs {
+        for (dtype, checkpoints) in [(DType::F32, 1), (DType::F16, 3)] {
+            let mut cache = KvCache::new(&c, 2, 10, dtype).unwrap();
+            cache.set_max_checkpoints(checkpoints);
+            assert_eq!(cache.memory_bytes() as u64, c.kv_cache_bytes(2, 10, dtype, checkpoints), "{c:?}");
+        }
+    }
+}

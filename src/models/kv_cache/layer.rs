@@ -95,7 +95,7 @@ pub struct LayerCache {
     /// DSA indexer keys `[batch, capacity, indexer_dim]`, always f32: the
     /// top-k selection is discrete, so the keys must not be quantized less
     /// exactly than the reference (unlike the attention operands themselves).
-    indexer: Store,
+    pub(super) indexer: Store,
     pub(super) len: usize,
     capacity: usize,
     pub(super) batch: usize,

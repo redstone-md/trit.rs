@@ -105,7 +105,7 @@ impl KvCache {
                     capacity,
                     config.layer_kv_dim(i),
                     dtype,
-                    config.indexer.map_or(0, |idx| if config.indexer_full(i) { idx.head_dim } else { 0 }),
+                    config.layer_indexer_dim(i),
                 )),
                 _ => LayerState::Attention(LayerCache::new(batch, capacity, config.layer_kv_dim(i), dtype)),
             })
@@ -363,14 +363,14 @@ impl KvCache {
         self.rope_marks.clear();
     }
 
-    /// Bytes of cached keys and values and of recurrent states: the live
+    /// Bytes of cached keys, values and indexer keys and of recurrent states: the live
     /// state, the spare slots used while speculating and
     /// [`KvCache::max_checkpoints`] copies.
     pub fn memory_bytes(&self) -> usize {
         self.layers
             .iter()
             .map(|l| match l {
-                LayerState::Attention(c) => c.keys.bytes() + c.values.bytes(),
+                LayerState::Attention(c) => c.keys.bytes() + c.values.bytes() + c.indexer.bytes(),
                 LayerState::Linear(s) => (2 + self.max_checkpoints) * s.bytes(),
                 LayerState::Shared(_) => 0,
             })
