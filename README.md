@@ -70,9 +70,11 @@ SIMD kernels are picked at runtime: AVX2+FMA(+F16C) on x86-64 (the ternary int8 
 AVX-VNNI `vpdpbusd` when available: Alder Lake, Sapphire Rapids, Zen 5), NEON on AArch64
 (Raspberry Pi 4/5, Apple silicon, Graviton), using ARMv8.2 `sdot` where present (the
 Cortex-A76 of the Pi 5). `trit bench` prints the selected ISA; `TRIT_ISA` (`scalar`,
-`avx2`, `avxvnni`, `neon`, `neondot`) forces a simpler available one for the integer kernels
-of ternary and q8 products — e.g. to compare them. The f16/bf16, f32 and attention kernels
-always follow CPU detection.
+`avx2`, `avxvnni`, `neon`, `neondot`) forces a simpler available one for the ternary and q8
+weight kernels — e.g. to compare them. It covers the integer kernels of both and the
+ternary kernel over f32 activations (with an ISA other than `avx2`/`avxvnni` that one
+decodes each row to f32 first). All other kernels (f16/bf16, dense f32, attention, the q8
+dot over f32 activations) ignore it.
 
 Optional GPU support (Vulkan/Metal/DX12 through wgpu), see [GPU](docs/gpu.md):
 
