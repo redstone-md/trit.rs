@@ -126,6 +126,11 @@ pub struct FinetuneData {
 }
 
 #[derive(Args)]
+// The chat template flags only lay out `--sft` conversations, so they
+// conflict with `--data` (with `--sft` required in its place, clap would
+// accept a missing `--sft` once `--data` excludes it). `--no-think` is named
+// on its own, see `GenerateArgs`.
+#[command(mut_group("LayoutArgs", |g| g.conflicts_with("data")), mut_arg("no_think", |a| a.conflicts_with("data")))]
 pub struct FinetuneArgs {
     #[command(flatten)]
     pub model: ModelArgs,
@@ -133,8 +138,7 @@ pub struct FinetuneArgs {
     pub source: FinetuneData,
     #[command(flatten)]
     pub batching: DataArgs,
-    /// Layout of `--sft` conversations.
-    #[command(flatten)]
+    #[command(flatten, next_help_heading = "Chat template (with --sft only)")]
     pub template: TemplateArgs,
     #[command(flatten)]
     pub optim: OptimArgs,
@@ -379,5 +383,15 @@ mod tests {
         // The data is given again: a checkpoint keeps only its position in it.
         let err = Finetune::try_parse_from(["finetune", "-m", "base.trit", "--resume", "c.safetensors"]).err().expect("no data");
         assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+    }
+
+    #[test]
+    fn chat_template_flags_of_finetune_need_sft_data() {
+        let parse = |args: &str| Finetune::try_parse_from(["finetune", "-m", "m.trit"].into_iter().chain(args.split_whitespace()));
+        for flag in ["--no-think", "--template plain", "--user-prefix Q:", "--assistant-prefix A:"] {
+            let err = parse(&format!("-d t.bin {flag}")).err().expect(flag);
+            assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict, "{flag}");
+            assert!(parse(&format!("--sft d.jsonl {flag}")).is_ok(), "{flag}");
+        }
     }
 }
