@@ -82,8 +82,21 @@ impl Generator<'_> {
         &mut self,
         prompt: &[u32],
         cfg: &GenerationConfig,
-        mut guide: Option<&mut Guide<'_>>,
+        guide: Option<&mut Guide<'_>>,
         mut on_token: impl FnMut(u32) -> bool,
+    ) -> Result<Generation> {
+        self.generate_logged(prompt, cfg, guide, |t, _| on_token(t))
+    }
+
+    /// [`Generator::generate_guided`] passing `on_token` the log-probabilities
+    /// recorded so far with every token (those of the tokens drawn, the new
+    /// one included, when asked for; else none).
+    pub(super) fn generate_logged(
+        &mut self,
+        prompt: &[u32],
+        cfg: &GenerationConfig,
+        mut guide: Option<&mut Guide<'_>>,
+        mut on_token: impl FnMut(u32, &[TokenLogprob]) -> bool,
     ) -> Result<Generation> {
         let t0 = Instant::now();
         let logits = self.feed_prompt(prompt, cfg.checkpoint_before)?;
@@ -235,14 +248,15 @@ impl<'c> Decoding<'c> {
     /// Draw the next token from `logits`, those of the position after
     /// `history`: chosen by `guide` if any, else sampled, as the check of
     /// `guess` when the guessed token comes with the distribution it was
-    /// drawn from. A token that does not end the sequence goes to `on_token`.
+    /// drawn from. A token that does not end the sequence goes to `on_token`,
+    /// with the log-probabilities recorded so far.
     pub(super) fn step(
         &mut self,
         logits: &[f32],
         history: &[u32],
         guide: Option<&mut Guide<'_>>,
         guess: Option<&(u32, Option<Distribution>)>,
-        on_token: &mut impl FnMut(u32) -> bool,
+        on_token: &mut impl FnMut(u32, &[TokenLogprob]) -> bool,
     ) -> Step {
         if let Some(stop) = self.limit(history.len()) {
             return Step::Ended(stop);
@@ -264,7 +278,7 @@ impl<'c> Decoding<'c> {
         if is_stop(token) {
             return Step::Stopped(token);
         }
-        Step::Drawn { token, budget, more: on_token(token) }
+        Step::Drawn { token, budget, more: on_token(token, &self.logprobs) }
     }
 
     /// The outcome: the tokens drawn, ended by `stop`, with `stats`, whose

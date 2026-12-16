@@ -2,7 +2,7 @@
 //! outcome so far.
 
 use super::super::decode::{Decoding, Step};
-use super::super::{Constraint, Generation, GenerationStats, Guide, StopReason};
+use super::super::{Constraint, Generation, GenerationStats, Guide, StopReason, TokenLogprob};
 use crate::tokenizer::Tokenizer;
 use crate::{Result, TritError};
 
@@ -60,12 +60,12 @@ impl<'g> Row<'g> {
     }
 
     /// Choose the next token, passing it to `on_token` unless it ends the
-    /// sample. Returns it when it must be fed (the sample goes on), `None`
-    /// once the sample ended.
-    pub fn step(&mut self, on_token: &mut impl FnMut(usize, u32) -> bool) -> Option<u32> {
+    /// sample, with the log-probabilities recorded so far. Returns it when
+    /// it must be fed (the sample goes on), `None` once the sample ended.
+    pub fn step(&mut self, on_token: &mut impl FnMut(usize, u32, &[TokenLogprob]) -> bool) -> Option<u32> {
         let index = self.index;
         let mut guide = self.guide.as_mut().map(OwnedGuide::guide);
-        match self.decoding.step(&self.logits, &self.history, guide.as_mut(), None, &mut |t| on_token(index, t)) {
+        match self.decoding.step(&self.logits, &self.history, guide.as_mut(), None, &mut |t, logprobs| on_token(index, t, logprobs)) {
             Step::Ended(stop) => self.end(stop),
             Step::Stopped(_) => self.end(StopReason::StopToken),
             Step::Drawn { more: false, .. } => self.end(StopReason::Callback),

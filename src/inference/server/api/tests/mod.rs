@@ -233,7 +233,7 @@ fn chat_chunks() {
     let head = d.head();
     assert_eq!(head[0]["object"], "chat.completion.chunk");
     assert_eq!(head[0]["choices"][0]["delta"], json!({ "role": "assistant", "content": "" }));
-    let deltas: Vec<Value> = ["<think>a", "</think>b"].iter().flat_map(|p| d.delta(p)).collect();
+    let deltas: Vec<Value> = ["<think>a", "</think>b"].iter().flat_map(|p| d.delta(p, None)).collect();
     let fields: Vec<&Value> = deltas.iter().map(|c| &c["choices"][0]["delta"]).collect();
     assert_eq!(fields, [&json!({ "reasoning_content": "a" }), &json!({ "content": "b" })]);
     assert!(deltas.iter().all(|c| c["choices"][0]["finish_reason"].is_null() && c["id"] == "chatcmpl-1"));
@@ -374,7 +374,7 @@ fn chat_body_with_tool_calls() {
 #[test]
 fn chat_chunks_with_tool_calls() {
     let mut d = ChatDialect::new(meta(), ReasoningSplitter::new(false), CallStyle::Tools, false);
-    let mut chunks: Vec<Value> = CALL_REPLY.as_bytes().chunks(3).flat_map(|p| d.delta(std::str::from_utf8(p).unwrap())).collect();
+    let mut chunks: Vec<Value> = CALL_REPLY.as_bytes().chunks(3).flat_map(|p| d.delta(std::str::from_utf8(p).unwrap(), None)).collect();
     chunks.extend(d.tail(&finished("")));
     let deltas: Vec<&Value> = chunks.iter().map(|c| &c["choices"][0]["delta"]).collect();
     let content: String = deltas.iter().filter_map(|d| d["content"].as_str()).collect();
@@ -395,7 +395,7 @@ fn chat_chunks_with_tool_calls() {
 fn text_and_llama_formats() {
     let done = finished("abc");
     let mut t = TextDialect::new(meta(), false);
-    assert_eq!(t.delta("x")[0]["choices"][0]["text"], "x");
+    assert_eq!(t.delta("x", None)[0]["choices"][0]["text"], "x");
     assert_eq!(t.tail(&done).len(), 1);
     let body = t.body(&done);
     assert_eq!(
@@ -403,7 +403,7 @@ fn text_and_llama_formats() {
         (&json!("text_completion"), &json!("abc"), &json!(10))
     );
     let mut l = LlamaDialect;
-    assert_eq!(l.delta("x")[0], json!({ "content": "x", "stop": false }));
+    assert_eq!(l.delta("x", None)[0], json!({ "content": "x", "stop": false }));
     assert_eq!((l.body(&done)["content"].as_str(), l.done_marker()), (Some("abc"), false));
     assert_eq!(error_body("no", "invalid_request_error")["error"]["type"], "invalid_request_error");
 }
@@ -419,7 +419,7 @@ fn legacy_function_calls() {
         json!({ "role": "assistant", "content": "Checking.", "function_call": { "name": "get_weather", "arguments": "{\"city\": \"Paris\"}" } })
     );
     let mut d = ChatDialect::new(meta(), ReasoningSplitter::new(false), CallStyle::Functions, false);
-    let mut chunks: Vec<Value> = two_calls.as_bytes().chunks(3).flat_map(|p| d.delta(std::str::from_utf8(p).unwrap())).collect();
+    let mut chunks: Vec<Value> = two_calls.as_bytes().chunks(3).flat_map(|p| d.delta(std::str::from_utf8(p).unwrap(), None)).collect();
     chunks.extend(d.tail(&finished("")));
     let deltas: Vec<&Value> = chunks.iter().map(|c| &c["choices"][0]["delta"]).collect();
     assert!(deltas.iter().all(|d| d["tool_calls"].is_null()));

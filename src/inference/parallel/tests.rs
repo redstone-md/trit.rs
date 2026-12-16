@@ -70,11 +70,25 @@ fn constrained_rows_match_constrained_generation() {
     let stops = ["]".to_string()];
     for threads in [1, 4] {
         let template = JsonMachine::new(schema.clone());
+        // Every sample's text so far, and the log-probabilities that came with it.
+        let mut streamed = vec![(String::new(), Vec::new()); 5];
         let got = with_threads(threads, || {
             let mut g = Generator::with_cache(&m, 128, DType::F32).unwrap();
-            g.sample_n_text(&tok, &prompt, &cfg, 5, &stops, Some(&template), |_, _| true).unwrap()
+            g.sample_n_text(&tok, &prompt, &cfg, 5, &stops, Some(&template), |i, piece, logprobs| {
+                // The text so far is spelled by the tokens whose log-probabilities come with it.
+                let (text, last) = &mut streamed[i];
+                text.push_str(piece);
+                let ids: Vec<u32> = logprobs.iter().map(|l| l.token).collect();
+                assert!(String::from_utf8_lossy(&tok.decode_bytes(&ids)).starts_with(text.as_str()), "{text:?}");
+                assert!(logprobs.starts_with(last));
+                *last = logprobs.to_vec();
+                true
+            })
+            .unwrap()
         });
         for (i, got) in got.iter().enumerate() {
+            let (text, last) = &streamed[i];
+            assert!(text == &got.text && got.generation.logprobs.starts_with(last), "sample {i}");
             let want = with_threads(threads, || {
                 let mut g = Generator::with_cache(&m, 128, DType::F32).unwrap();
                 let mut machine = template.clone();
@@ -102,7 +116,7 @@ fn text_samples_stream_and_stop_separately() {
     // Sample 2 declines after its first piece.
     let mut g = Generator::with_cache(&m, 64, DType::F32).unwrap();
     let got = g
-        .sample_n_text(&tok, &prompt, &cfg, 4, &stops, None, |i, piece| {
+        .sample_n_text(&tok, &prompt, &cfg, 4, &stops, None, |i, piece, _| {
             streamed[i].push_str(piece);
             i != 2
         })

@@ -4,9 +4,9 @@ use std::ops::Range;
 
 use serde_json::{json, Value};
 
-use super::listing::{Listed, TokenListing};
+use super::listing::{Listed, StreamedReply, TokenListing};
 use super::logprobs::{chat_logprobs, content_spans, text_logprobs, SpelledToken};
-use crate::inference::tools::{ParsedReply, ReplyEvent, ReplyParser};
+use crate::inference::tools::{ParsedReply, ReplyCursor, ReplyEvent, ReplyParser};
 use crate::inference::{GenerationStats, ReasoningSplitter};
 
 /// Outcome of one choice of a generation request.
@@ -98,8 +98,11 @@ pub trait Dialect {
         Vec::new()
     }
 
-    /// Events carrying a piece of generated text.
-    fn delta(&mut self, piece: &str) -> Vec<Value>;
+    /// Events carrying a piece of the reply's text, with the choice's
+    /// tokens so far when the piece was generated and their
+    /// log-probabilities are asked for (never with the start of the reply
+    /// that the prompt ended with).
+    fn delta(&mut self, piece: &str, tokens: Option<&[SpelledToken]>) -> Vec<Value>;
 
     /// Events sent once the choice's generation ended, before the usage.
     fn finish(&mut self, done: &Finished) -> Vec<Value>;
@@ -153,9 +156,12 @@ pub struct ChatDialect {
     meta: Meta,
     /// Index of the choice.
     index: usize,
-    /// Parser of the streamed reply (a fresh copy parses whole replies).
+    /// Parser of the streamed reply (a fresh copy parses whole replies),
+    /// and where the pieces it passes on lie in the reply.
     parser: ReplyParser,
     fresh: ReplyParser,
+    cursor: ReplyCursor,
+    streamed: StreamedReply,
     /// Report `reasoning_content`.
     reasoning: bool,
     calls: CallStyle,
@@ -168,7 +174,8 @@ impl ChatDialect {
     pub fn new(meta: Meta, splitter: ReasoningSplitter, calls: CallStyle, include_usage: bool) -> Self {
         let reasoning = splitter.enabled();
         let parser = ReplyParser::new(splitter, calls != CallStyle::None);
-        Self { meta, index: 0, fresh: parser.clone(), parser, reasoning, calls, include_usage }
+        let (fresh, cursor) = (parser.clone(), parser.cursor());
+        Self { meta, index: 0, parser, fresh, cursor, streamed: StreamedReply::default(), reasoning, calls, include_usage }
     }
 
     /// The dialect of choice `index` (0 unless set).
@@ -181,8 +188,22 @@ impl ChatDialect {
         self.meta.envelope("chat.completion.chunk", json!([choice]))
     }
 
-    fn event_chunks(&self, events: Vec<ReplyEvent>) -> Vec<Value> {
-        events.into_iter().filter_map(|e| self.event_delta(e)).map(|d| self.chunk(d, None)).collect()
+    /// Chunks carrying `events`, the next the parser passed on: a piece of
+    /// content comes with the log-probabilities of the tokens out of
+    /// `tokens` (as for [`Dialect::delta`]) that spell it and no chunk before.
+    fn event_chunks(&mut self, events: Vec<ReplyEvent>, tokens: Option<&[SpelledToken]>) -> Vec<Value> {
+        let mut chunks = Vec::new();
+        for event in events {
+            let span = self.cursor.locate(self.streamed.text(), &event);
+            let content = span.filter(|_| matches!(event, ReplyEvent::Text(_)));
+            let Some(delta) = self.event_delta(event) else { continue };
+            let mut chunk = self.chunk(delta, None);
+            if let Some(shown) = content {
+                chunk["choices"][0]["logprobs"] = chat_logprobs(self.streamed.list(tokens, shown).as_deref());
+            }
+            chunks.push(chunk);
+        }
+        chunks
     }
 
     /// Delta of a streamed chat chunk carrying `event` (none for a second legacy call).
@@ -221,17 +242,18 @@ impl Dialect for ChatDialect {
         vec![self.chunk(json!({ "role": "assistant", "content": "" }), None)]
     }
 
-    fn delta(&mut self, piece: &str) -> Vec<Value> {
+    fn delta(&mut self, piece: &str, tokens: Option<&[SpelledToken]>) -> Vec<Value> {
+        self.streamed.push(piece, tokens.is_some());
         let events = self.parser.push(piece);
-        self.event_chunks(events)
+        self.event_chunks(events, tokens)
     }
 
     fn finish(&mut self, done: &Finished) -> Vec<Value> {
+        // The text held back is shown now, with the tokens not shown before.
+        self.streamed.generated_from(done.generated_from);
         let events = self.parser.finish();
-        let mut events = self.event_chunks(events);
+        let mut events = self.event_chunks(events, done.logprobs.as_deref());
         let mut last = self.chunk(json!({}), Some(self.finish_reason(done, self.parser.calls())));
-        // A streamed choice's log-probabilities come with its last chunk.
-        last["choices"][0]["logprobs"] = self.logprobs(done);
         last["timings"] = done.timings();
         events.push(last);
         events
@@ -278,11 +300,14 @@ pub struct TextDialect {
     /// Index of the choice.
     index: usize,
     include_usage: bool,
+    streamed: StreamedReply,
+    /// Characters of the generated text streamed.
+    chars: usize,
 }
 
 impl TextDialect {
     pub fn new(meta: Meta, include_usage: bool) -> Self {
-        Self { meta, index: 0, include_usage }
+        Self { meta, index: 0, include_usage, streamed: StreamedReply::default(), chars: 0 }
     }
 
     /// The dialect of choice `index` (0 unless set).
@@ -298,18 +323,24 @@ impl TextDialect {
     /// The log-probabilities of the tokens of the text of `done`.
     fn logprobs(done: &Finished) -> Value {
         let generated = done.generated_from..done.text.len();
-        text_logprobs(done.logprobs_shown(std::slice::from_ref(&generated)).as_deref(), &done.text, done.generated_from)
+        text_logprobs(done.logprobs_shown(std::slice::from_ref(&generated)).as_deref(), &done.text, done.generated_from, 0)
     }
 }
 
 impl Dialect for TextDialect {
-    fn delta(&mut self, piece: &str) -> Vec<Value> {
-        vec![self.meta.envelope("text_completion", json!([self.text_choice(piece, None, Value::Null)]))]
+    fn delta(&mut self, piece: &str, tokens: Option<&[SpelledToken]>) -> Vec<Value> {
+        let shown = self.streamed.push(piece, tokens.is_some());
+        let listed = self.streamed.list(tokens, shown.clone());
+        let logprobs = text_logprobs(listed.as_deref(), self.streamed.text(), shown.start, self.chars);
+        if tokens.is_some() {
+            self.chars += piece.chars().count();
+        }
+        vec![self.meta.envelope("text_completion", json!([self.text_choice(piece, None, logprobs)]))]
     }
 
     fn finish(&mut self, done: &Finished) -> Vec<Value> {
-        // A streamed choice's log-probabilities come with its last chunk.
-        let mut last = self.meta.envelope("text_completion", json!([self.text_choice("", Some(done.finish), Self::logprobs(done))]));
+        // Every token of the text came with the chunk that showed it.
+        let mut last = self.meta.envelope("text_completion", json!([self.text_choice("", Some(done.finish), Value::Null)]));
         last["timings"] = done.timings();
         vec![last]
     }
@@ -343,7 +374,7 @@ impl LlamaDialect {
 }
 
 impl Dialect for LlamaDialect {
-    fn delta(&mut self, piece: &str) -> Vec<Value> {
+    fn delta(&mut self, piece: &str, _tokens: Option<&[SpelledToken]>) -> Vec<Value> {
         vec![json!({ "content": piece, "stop": false })]
     }
 

@@ -39,7 +39,7 @@ fn logprobs_take_the_openai_shapes() {
         })
     );
     assert_eq!(
-        text_logprobs(Some(&all(&tokens)), "Hé!", 0),
+        text_logprobs(Some(&all(&tokens)), "Hé!", 0, 0),
         json!({
             "tokens": ["Hé", "!"], "token_logprobs": [-0.5, -0.25],
             "top_logprobs": [{ "Hé": -0.5, "Ho": -1.5 }, { "!": -0.25, ".": -2.0 }], "text_offset": [0, 2],
@@ -47,7 +47,7 @@ fn logprobs_take_the_openai_shapes() {
     );
     // Alternatives spelled alike (pieces of characters) keep the most likely one's log-probability.
     let pieces = [spelled("\u{FFFD}", -0.25, &[("\u{FFFD}", -0.25), ("b", -0.5), ("\u{FFFD}", -3.0)])];
-    assert_eq!(text_logprobs(Some(&all(&pieces)), "\u{FFFD}", 0)["top_logprobs"], json!([{ "\u{FFFD}": -0.25, "b": -0.5 }]));
+    assert_eq!(text_logprobs(Some(&all(&pieces)), "\u{FFFD}", 0, 0)["top_logprobs"], json!([{ "\u{FFFD}": -0.25, "b": -0.5 }]));
 }
 
 #[test]
@@ -66,12 +66,16 @@ fn several_choices_share_one_response() {
     );
     assert_eq!((&choices[0]["logprobs"], &choices[1]["logprobs"]["content"][0]["token"]), (&Value::Null, &json!("b")));
     assert_eq!(body["usage"]["total_tokens"], 16);
-    // Streamed, each choice's last chunk carries its index and log-probabilities.
-    let last = dialects[1].finish(&done[1]);
-    assert_eq!((&last[0]["choices"][0]["index"], &last[0]["choices"][0]["logprobs"]["content"][0]["logprob"]), (&json!(1), &json!(-1.0)));
-    let text = TextDialect::new(meta(), true).with_index(1).tail(&done[1]);
-    assert_eq!((&text[0]["choices"][0]["index"], &text[0]["choices"][0]["logprobs"]["tokens"]), (&json!(1), &json!(["b"])));
-    assert_eq!(text[1]["usage"]["total_tokens"], 13);
+    // Streamed, each choice's chunks carry its index, and its text the log-probabilities of its tokens.
+    let chunks = stream(&mut dialects[1], &done[1], 1);
+    assert_eq!(
+        (&chunks[0]["choices"][0]["index"], &chunks[0]["choices"][0]["logprobs"]["content"][0]["logprob"]),
+        (&json!(1), &json!(-1.0))
+    );
+    let mut text = TextDialect::new(meta(), true).with_index(1);
+    let chunks = stream(&mut text, &done[1], 1);
+    assert_eq!((&chunks[0]["choices"][0]["index"], &chunks[0]["choices"][0]["logprobs"]["tokens"]), (&json!(1), &json!(["b"])));
+    assert_eq!(text.usage(&total).unwrap()["usage"]["total_tokens"], 16);
 }
 
 /// `text` spelled by `tokens` (with log-probabilities `-i`), as a finished choice.
@@ -102,7 +106,6 @@ fn logprobs_list_the_tokens_of_the_text_shown() {
     let mut d = ChatDialect::new(meta(), ReasoningSplitter::new(true), CallStyle::None, false);
     let choice = d.choice(&thought);
     assert_eq!((&choice["message"]["content"], listed(&choice["logprobs"])), (&json!("Blue."), vec!["Blue", "."]));
-    assert_eq!(d.finish(&thought).last().unwrap()["choices"][0]["logprobs"], choice["logprobs"], "streamed alike");
     // Nor tool calls; tokens before the generated ones (a prefill) are not spelled.
     let (text, call) = CALL_REPLY.split_at(10);
     let called = Finished { generated_from: 5, ..spelled_choice(&["ing.\n", call], CALL_REPLY) };
@@ -196,4 +199,84 @@ fn token_spans_cover_any_bytes_in_order() {
         }
         assert_eq!(reach, text.len(), "{tokens:?}");
     }
+}
+
+/// The chunks of `done` streamed by `dialect` as the server streams it: the
+/// start of the reply given before generation, then the generated text in
+/// pieces of `size` bytes or more (never splitting a character), each with
+/// the tokens so far that spell it, then the last chunks.
+fn stream(dialect: &mut dyn Dialect, done: &Finished, size: usize) -> Vec<Value> {
+    let (tokens, from) = (done.logprobs.as_deref(), done.generated_from);
+    let mut chunks = if from > 0 { dialect.delta(&done.text[..from], None) } else { Vec::new() };
+    let mut at = from;
+    while at < done.text.len() {
+        let end = ((at + size).min(done.text.len())..=done.text.len()).find(|&end| done.text.is_char_boundary(end)).unwrap();
+        let spelled = |n: &usize| tokens.unwrap()[..*n].iter().map(|t| t.bytes.len()).sum::<usize>() >= end - from;
+        let given = tokens.map(|t| &t[..(0..=t.len()).find(spelled).unwrap_or(t.len())]);
+        chunks.extend(dialect.delta(&done.text[at..end], given));
+        at = end;
+    }
+    chunks.extend(dialect.finish(done));
+    chunks
+}
+
+/// The log-probabilities of a choice streamed in `chunks`, all together.
+fn streamed_logprobs(chunks: &[Value]) -> Value {
+    let logprobs: Vec<&Value> = chunks.iter().map(|c| &c["choices"][0]["logprobs"]).filter(|l| !l.is_null()).collect();
+    if logprobs.iter().any(|l| l.get("content").is_some()) {
+        return json!({ "content": logprobs.iter().flat_map(|l| l["content"].as_array().unwrap().clone()).collect::<Vec<_>>() });
+    }
+    let field = |name: &str| logprobs.iter().flat_map(|l| l[name].as_array().unwrap().clone()).collect::<Vec<_>>();
+    json!({ "tokens": field("tokens"), "token_logprobs": field("token_logprobs"), "top_logprobs": field("top_logprobs"), "text_offset": field("text_offset") })
+}
+
+#[test]
+fn streamed_chunks_carry_the_logprobs_of_their_own_text() {
+    let (head, tail) = ("\n<tool_call>\n{\"name\": \"f\", \"arguments\": {\"city\": \"", "\"}}\n</tool_call>\n");
+    let replies = [
+        (ReasoningSplitter::new(false), CallStyle::None, spelled_choice(&["Ma", "drid", "."], "Madrid")),
+        (
+            ReasoningSplitter::new(true),
+            CallStyle::None,
+            spelled_choice(&["<think>", "hm", "</think>", "\n\n", "Blue", "."], "<think>hm</think>\n\nBlue."),
+        ),
+        (ReasoningSplitter::opened(), CallStyle::None, spelled_choice(&["</think>", "\n\n", "in"], "</think>\n\nin")),
+        (
+            ReasoningSplitter::new(false),
+            CallStyle::Tools,
+            spelled_choice(&["Hi.", head, "Paris", tail, "Paris"], &format!("Hi.{head}Paris{tail}Paris")),
+        ),
+        (
+            ReasoningSplitter::new(false),
+            CallStyle::Tools,
+            Finished { generated_from: 5, ..spelled_choice(&["ing.\n", &CALL_REPLY[10..]], CALL_REPLY) },
+        ),
+    ];
+    for (splitter, calls, done) in replies {
+        let whole = ChatDialect::new(meta(), splitter.clone(), calls, false).choice(&done)["logprobs"].clone();
+        let text = TextDialect::new(meta(), false).choice(&done)["logprobs"].clone();
+        for size in [1, 3, 7, 1000] {
+            let chunks = stream(&mut ChatDialect::new(meta(), splitter.clone(), calls, false), &done, size);
+            assert_eq!(streamed_logprobs(&chunks), whole, "{:?} in pieces of {size}", done.text);
+            // The chunk that finishes has no text, nor log-probabilities.
+            assert_eq!(chunks.last().unwrap()["choices"][0]["logprobs"], Value::Null);
+            let chunks = stream(&mut TextDialect::new(meta(), false), &done, size);
+            assert_eq!(streamed_logprobs(&chunks), text, "{:?} in pieces of {size}", done.text);
+            assert_eq!(chunks.last().unwrap()["choices"][0]["logprobs"], Value::Null);
+        }
+    }
+    // A token comes with the first chunk that shows part of its text.
+    let cut = spelled_choice(&["Ma", "drid", "."], "Madrid");
+    let chunks = stream(&mut TextDialect::new(meta(), false), &cut, 1);
+    let tokens: Vec<&Value> = chunks.iter().map(|c| &c["choices"][0]["logprobs"]["tokens"]).collect();
+    assert_eq!(tokens, [&json!(["Ma"]), &json!([]), &json!(["drid"]), &json!([]), &json!([]), &json!([]), &Value::Null]);
+    let chunks = stream(&mut ChatDialect::new(meta(), ReasoningSplitter::new(false), CallStyle::None, false), &cut, 3);
+    let tokens: Vec<Vec<&str>> = chunks.iter().map(|c| &c["choices"][0]["logprobs"]).filter(|l| !l.is_null()).map(listed).collect();
+    assert_eq!(tokens, [vec!["Ma", "drid"], vec![]]);
+    // Offsets count the characters of the text streamed before.
+    let tokens = vec![token_of(&[0xF0, 0x9F, 0x98], -1.0), token_of(&[0x8A], -2.0), token_of(b" ok", -3.0)];
+    let emoji = Finished { logprobs: Some(tokens), ..finished("\u{1F60A} ok") };
+    let chunks = stream(&mut TextDialect::new(meta(), false), &emoji, 1);
+    let offsets: Vec<&Value> = chunks.iter().map(|c| &c["choices"][0]["logprobs"]["text_offset"]).collect();
+    assert_eq!(offsets, [&json!([0, 0]), &json!([1]), &json!([]), &json!([]), &Value::Null]);
 }

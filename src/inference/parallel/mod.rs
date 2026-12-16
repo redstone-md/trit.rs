@@ -27,7 +27,7 @@ use std::time::Instant;
 
 use self::row::{GuideTemplate, Row};
 use super::decode::{Decoding, TextSink};
-use super::{Constraint, Generation, GenerationConfig, GenerationStats, Generator, TextGeneration};
+use super::{Constraint, Generation, GenerationConfig, GenerationStats, Generator, TextGeneration, TokenLogprob};
 use crate::data::Tokens;
 use crate::memory::MemoryBudget;
 use crate::models::KvCache;
@@ -52,14 +52,15 @@ impl Generator<'_> {
     /// more, it ends at the prompt (or, decoding one sample after another,
     /// before it at the latest checkpoint).
     pub fn sample_n(&mut self, prompt: &[u32], cfg: &GenerationConfig, n: usize) -> Result<Vec<Generation>> {
-        self.sample_rows(prompt, cfg, n, None, |_, _| true)
+        self.sample_rows(prompt, cfg, n, None, |_, _, _| true)
     }
 
     /// Text-level [`Generator::sample_n`]: the tokens of every sample satisfy
     /// a copy of `constraint` if given (see [`Guide`](super::Guide)), its
-    /// text goes to `on_text(sample, piece)` in pieces as for
+    /// text goes to `on_text(sample, piece, logprobs)` in pieces as for
     /// [`Generator::generate_text_while`] (`false` stops that sample) and
-    /// ends at any of `stops`.
+    /// ends at any of `stops`. `logprobs` are those of the sample's tokens
+    /// whose bytes the text was given so far, when asked for (else none).
     ///
     /// Every sample, the first included, follows a copy of `constraint`
     /// ([`Constraint::fork`]), which is left as it is; fails when it cannot
@@ -73,15 +74,23 @@ impl Generator<'_> {
         n: usize,
         stops: &[String],
         constraint: Option<&dyn Constraint>,
-        mut on_text: impl FnMut(usize, &str) -> bool,
+        mut on_text: impl FnMut(usize, &str, &[TokenLogprob]) -> bool,
     ) -> Result<Vec<TextGeneration>> {
         let mut sinks: Vec<TextSink> = (0..n).map(|_| TextSink::new(stops)).collect();
+        // Log-probabilities of every sample's tokens given to its text (not of a stop token).
+        let mut given = vec![0; n];
         let guide = constraint.map(|constraint| GuideTemplate { constraint, tokenizer });
-        let generations = self.sample_rows(prompt, cfg, n, guide, |i, t| {
-            sinks[i].push(&tokenizer.decode_bytes(&[t]), &mut |piece: &str| on_text(i, piece))
+        let generations = self.sample_rows(prompt, cfg, n, guide, |i, t, logprobs| {
+            given[i] = logprobs.len();
+            sinks[i].push(&tokenizer.decode_bytes(&[t]), &mut |piece: &str| on_text(i, piece, logprobs))
         })?;
-        let texts = sinks.into_iter().enumerate().map(|(i, sink)| sink.finish(&mut |piece: &str| on_text(i, piece)));
-        Ok(texts.zip(generations).map(|(text, generation)| TextGeneration { text, generation }).collect())
+        let texts: Vec<String> = sinks
+            .into_iter()
+            .zip(&generations)
+            .enumerate()
+            .map(|(i, (sink, generation))| sink.finish(&mut |piece: &str| on_text(i, piece, &generation.logprobs[..given[i]])))
+            .collect();
+        Ok(texts.into_iter().zip(generations).map(|(text, generation)| TextGeneration { text, generation }).collect())
     }
 
     /// Fail, before any work, when `n` samples continuing a context of
@@ -108,14 +117,15 @@ impl Generator<'_> {
     }
 
     /// [`Generator::sample_n`] guided by copies of `guide`, passing every
-    /// new token of sample `i` to `on_token(i, token)` (`false` ends the sample).
+    /// new token of sample `i` to `on_token(i, token, logprobs)` with the
+    /// sample's log-probabilities so far (`false` ends the sample).
     fn sample_rows(
         &mut self,
         prompt: &[u32],
         cfg: &GenerationConfig,
         n: usize,
         guide: Option<GuideTemplate<'_>>,
-        on_token: impl FnMut(usize, u32) -> bool,
+        on_token: impl FnMut(usize, u32, &[TokenLogprob]) -> bool,
     ) -> Result<Vec<Generation>> {
         if n > 1 && self.batches_samples() {
             self.decode_rows(prompt, cfg, n, guide, on_token)
@@ -131,7 +141,7 @@ impl Generator<'_> {
         cfg: &GenerationConfig,
         n: usize,
         guide: Option<GuideTemplate<'_>>,
-        mut on_token: impl FnMut(usize, u32) -> bool,
+        mut on_token: impl FnMut(usize, u32, &[TokenLogprob]) -> bool,
     ) -> Result<Vec<Generation>> {
         let context = [self.history.as_slice(), prompt].concat();
         // Images of the context, known once it was fed.
@@ -142,7 +152,7 @@ impl Generator<'_> {
             let cfg = GenerationConfig { sampling: cfg.sampling.for_sample(i), ..cfg.clone() };
             let mut owned = guide.map(|g| g.copy()).transpose()?;
             let mut guide = owned.as_mut().map(|g| g.guide());
-            samples.push(self.generate_guided(&context[fed..], &cfg, guide.as_mut(), |t| on_token(i, t))?);
+            samples.push(self.generate_logged(&context[fed..], &cfg, guide.as_mut(), |t, logprobs| on_token(i, t, logprobs))?);
             if i == 0 {
                 images = self.vision.history().to_vec();
             }
@@ -160,7 +170,7 @@ impl Generator<'_> {
         cfg: &GenerationConfig,
         n: usize,
         guide: Option<GuideTemplate<'_>>,
-        mut on_token: impl FnMut(usize, u32) -> bool,
+        mut on_token: impl FnMut(usize, u32, &[TokenLogprob]) -> bool,
     ) -> Result<Vec<Generation>> {
         self.check_samples(self.history.len() + prompt.len(), cfg, n, &MemoryBudget::detect())?;
         let t0 = Instant::now();

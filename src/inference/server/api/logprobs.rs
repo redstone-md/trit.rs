@@ -64,13 +64,14 @@ pub fn chat_logprobs(tokens: Option<&[Listed]>) -> Value {
     json!({ "content": content })
 }
 
-/// `logprobs` of a text completion choice: `{"tokens", "token_logprobs",
-/// "top_logprobs", "text_offset"}`, or `null` when not asked for. The
-/// offsets count the characters of `text` from byte `from` (the start of
-/// the generated text) to where each token's text starts.
-pub fn text_logprobs(tokens: Option<&[Listed]>, text: &str, from: usize) -> Value {
+/// `logprobs` of a text completion choice, or of a chunk of one:
+/// `{"tokens", "token_logprobs", "top_logprobs", "text_offset"}`, or `null`
+/// when not asked for. The offsets count the characters of the generated
+/// text up to where each token's text starts in `text`: `chars` up to byte
+/// `from`, then those of `text` from there.
+pub fn text_logprobs(tokens: Option<&[Listed]>, text: &str, from: usize, chars: usize) -> Value {
     let Some(tokens) = tokens else { return Value::Null };
-    let (mut byte, mut chars) = (from, 0);
+    let (mut byte, mut chars) = (from, chars);
     let offsets: Vec<usize> = tokens
         .iter()
         .map(|t| {

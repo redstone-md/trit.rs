@@ -12,7 +12,7 @@ use super::api::{self, Dialect, Finished, SpelledToken};
 use super::front::{self, Peer};
 use super::http::{ChunkedResponse, EventStream};
 use super::{Answer, Failure, Job, Server, PEER_CHECK_INTERVAL};
-use crate::inference::{Constraint, GenerationConfig, StopReason, TextGeneration};
+use crate::inference::{Constraint, Generation, GenerationConfig, StopReason, TextGeneration, TokenLogprob};
 use crate::memory::{format_bytes, MemoryBudget};
 use crate::tokenizer::Tokenizer;
 use crate::{Result, TritError};
@@ -34,8 +34,8 @@ impl Choices {
         self.dialects.iter_mut().flat_map(|d| d.head()).collect()
     }
 
-    fn delta(&mut self, choice: usize, piece: &str) -> Vec<Value> {
-        self.dialects[choice].delta(piece)
+    fn delta(&mut self, choice: usize, piece: &str, tokens: Option<&[SpelledToken]>) -> Vec<Value> {
+        self.dialects[choice].delta(piece, tokens)
     }
 
     /// Every choice's last events, then the usage of the request.
@@ -55,15 +55,20 @@ impl Choices {
     }
 }
 
-/// The log-probabilities of `out`'s tokens spelled by `tokenizer`, without
-/// a final stop token (no text of the reply).
-fn spell(tokenizer: &dyn Tokenizer, cfg: &GenerationConfig, out: &TextGeneration) -> Vec<SpelledToken> {
-    let g = &out.generation;
-    let stopped = g.stop == StopReason::StopToken && g.tokens.last().is_some_and(|&t| cfg.is_stop(t));
+/// Add to `spelled`, the tokens of a choice spelled by `tokenizer` so far,
+/// those of `logprobs` (the choice's log-probabilities) past them.
+fn spell(tokenizer: &dyn Tokenizer, spelled: &mut Vec<SpelledToken>, logprobs: &[TokenLogprob]) {
     let token =
         |t: u32, logprob: f32| SpelledToken { text: tokenizer.decode(&[t]), bytes: tokenizer.decode_bytes(&[t]), logprob, top: Vec::new() };
-    let logprobs = &g.logprobs[..g.logprobs.len() - usize::from(stopped)];
-    logprobs.iter().map(|l| SpelledToken { top: l.top.iter().map(|&(t, p)| token(t, p)).collect(), ..token(l.token, l.logprob) }).collect()
+    let more = logprobs.iter().skip(spelled.len());
+    spelled.extend(more.map(|l| SpelledToken { top: l.top.iter().map(|&(t, p)| token(t, p)).collect(), ..token(l.token, l.logprob) }));
+}
+
+/// The log-probabilities of the tokens of `g` (asked for) without a final
+/// stop token (no text of the reply).
+fn reply_logprobs<'g>(cfg: &GenerationConfig, g: &'g Generation) -> &'g [TokenLogprob] {
+    let stopped = g.stop == StopReason::StopToken && g.tokens.last().is_some_and(|&t| cfg.is_stop(t));
+    &g.logprobs[..g.logprobs.len() - usize::from(stopped)]
 }
 
 /// The failure of a request whose choices need more memory for their caches
@@ -78,14 +83,29 @@ fn too_large(e: TritError) -> TritError {
 
 impl Server<'_> {
     /// Generate the choices of `job` from the longest cached prefix of its
-    /// prompt, calling `on_text(choice, piece)` with new text.
-    pub(super) fn generate(&mut self, job: &Job, on_text: impl FnMut(usize, &str) -> bool) -> Result<Vec<Finished>> {
+    /// prompt, calling `on_text(choice, piece, tokens)` with new text and,
+    /// when their log-probabilities are asked for, the choice's tokens so
+    /// far (those of the text given so far, and maybe some more).
+    pub(super) fn generate(
+        &mut self,
+        job: &Job,
+        mut on_text: impl FnMut(usize, &str, Option<&[SpelledToken]>) -> bool,
+    ) -> Result<Vec<Finished>> {
         let t0 = Instant::now();
         let resumed = self.cache.resume(&mut self.generator, &job.ids, &job.images);
         let (cached, resume_secs) = (resumed.tokens, t0.elapsed().as_secs_f64());
         let constraint = job.constraint.as_ref().map(|c| c as &dyn Constraint);
         let (prompt, tok) = (&job.ids[cached..], self.tokenizer);
-        let outs = self.generator.sample_n_text(tok, prompt, &job.cfg, job.n, &job.stops, constraint, on_text).map_err(too_large)?;
+        let asked = job.cfg.logprobs.is_some();
+        // Every choice's tokens spelled so far (none unless asked for).
+        let mut spelled = vec![Vec::new(); job.n];
+        let outs = self
+            .generator
+            .sample_n_text(tok, prompt, &job.cfg, job.n, &job.stops, constraint, |i, piece, logprobs| {
+                spell(tok, &mut spelled[i], logprobs);
+                on_text(i, piece, asked.then_some(spelled[i].as_slice()))
+            })
+            .map_err(too_large)?;
         let stats = crate::inference::GenerationStats::total(outs.iter().map(|o| &o.generation.stats));
         self.log(format_args!(
             "prompt {} tokens, {cached} cached ({:?}, restored in {resume_secs:.2}s), {:.2}s prefill; {} generated{}; {} contexts saved in memory ({})",
@@ -98,17 +118,23 @@ impl Server<'_> {
             format_bytes(self.cache.ram_bytes()),
         ));
         self.cache.finish(&self.generator);
-        let finished = |out: TextGeneration| Finished {
-            finish: api::finish_reason(out.generation.stop),
-            prompt_tokens: job.ids.len(),
-            cached_tokens: cached,
-            completion_tokens: out.generation.tokens.len(),
-            logprobs: job.cfg.logprobs.map(|_| spell(tok, &job.cfg, &out)),
-            generated_from: job.prefill.len(),
-            text: format!("{}{}", job.prefill, out.text),
-            stats: out.generation.stats,
+        let finished = |(out, mut tokens): (TextGeneration, Vec<SpelledToken>)| {
+            let logprobs = asked.then(|| {
+                spell(tok, &mut tokens, reply_logprobs(&job.cfg, &out.generation));
+                tokens
+            });
+            Finished {
+                finish: api::finish_reason(out.generation.stop),
+                prompt_tokens: job.ids.len(),
+                cached_tokens: cached,
+                completion_tokens: out.generation.tokens.len(),
+                logprobs,
+                generated_from: job.prefill.len(),
+                text: format!("{}{}", job.prefill, out.text),
+                stats: out.generation.stats,
+            }
         };
-        Ok(outs.into_iter().map(finished).collect())
+        Ok(outs.into_iter().zip(spelled).map(finished).collect())
     }
 
     /// Run `job` and answer in `choices`: a JSON body, or an event stream
@@ -126,10 +152,10 @@ impl Server<'_> {
         let Ok(mut events) = EventStream::start(out) else { return Ok(None) };
         self.streaming = true;
         let send_all = |events: &mut EventStream<&TcpStream>, values: Vec<Value>| values.iter().all(|v| events.send(&v.to_string()));
-        let prefill: Vec<Value> = (0..job.n).flat_map(|i| choices.delta(i, &job.prefill)).collect();
+        let prefill: Vec<Value> = (0..job.n).flat_map(|i| choices.delta(i, &job.prefill, None)).collect();
         if send_all(&mut events, choices.head()) && send_all(&mut events, prefill) {
             // Stop generating as soon as the client is gone.
-            match self.generate(job, |i, piece| send_all(&mut events, choices.delta(i, piece))) {
+            match self.generate(job, |i, piece, tokens| send_all(&mut events, choices.delta(i, piece, tokens))) {
                 Ok(done) => {
                     send_all(&mut events, choices.tail(&done));
                 }
@@ -154,7 +180,7 @@ impl Server<'_> {
     fn execute_whole(&mut self, job: &Job, mut choices: Choices, out: &TcpStream) -> Answer {
         let (mut pieces, mut started, mut gone) = (0usize, None, false);
         let result = catch_unwind(AssertUnwindSafe(|| {
-            self.generate(job, |_, _| {
+            self.generate(job, |_, _, _| {
                 pieces += 1;
                 if !gone && pieces.is_multiple_of(PEER_CHECK_INTERVAL) {
                     gone = match front::peer(out) {

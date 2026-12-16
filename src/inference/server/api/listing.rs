@@ -1,5 +1,6 @@
 //! Where the generated tokens of a reply lie in its text, and which of them
-//! a response lists: those that spell the parts of the text it shows.
+//! a response lists: those that spell the parts of the text it shows, all
+//! at once or chunk by chunk as the reply streams.
 
 use std::ops::Range;
 
@@ -130,5 +131,51 @@ impl TokenListing {
             self.next = last + 1;
         }
         listed.into_iter().map(|i| Listed { token: &tokens[i], at: spans[i].start }).collect()
+    }
+}
+
+/// A reply streamed in pieces, whose generated tokens are listed for the
+/// parts of the pieces that chunks show, as they come: each token once,
+/// with the first chunk that shows part of its text.
+#[derive(Debug, Clone, Default)]
+pub struct StreamedReply {
+    /// The text of the reply so far.
+    text: String,
+    /// The tokens listed, once the generated text started.
+    listing: Option<TokenListing>,
+}
+
+impl StreamedReply {
+    /// Add `piece` to the text, a piece of the generated text if
+    /// `generated` (else of a start of the reply given before), returning
+    /// its byte range in the text.
+    pub fn push(&mut self, piece: &str, generated: bool) -> Range<usize> {
+        let start = self.text.len();
+        if generated {
+            self.generated_from(start);
+        }
+        self.text.push_str(piece);
+        start..self.text.len()
+    }
+
+    /// The generated text starts at byte `from`, unless a piece of it came before.
+    pub fn generated_from(&mut self, from: usize) {
+        self.listing.get_or_insert_with(|| TokenListing::new(from));
+    }
+
+    /// The text of the reply so far.
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// The tokens, out of `tokens`, the generated tokens so far when their
+    /// log-probabilities are asked for, that were not listed yet and spell
+    /// part of the byte range `shown` of the text.
+    pub fn list<'t>(&mut self, tokens: Option<&'t [SpelledToken]>, shown: Range<usize>) -> Option<Vec<Listed<'t>>> {
+        let tokens = tokens?;
+        Some(match &mut self.listing {
+            Some(listing) if !shown.is_empty() => listing.list(tokens, std::slice::from_ref(&shown)),
+            _ => Vec::new(),
+        })
     }
 }

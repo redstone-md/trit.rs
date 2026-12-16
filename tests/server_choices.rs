@@ -69,8 +69,36 @@ fn streamed_choices_interleave_by_index() {
         let text: String = own.iter().filter_map(|c| c["delta"]["content"].as_str()).collect();
         let want = &whole["choices"][i];
         assert_eq!(text, want["message"]["content"].as_str().unwrap(), "choice {i}");
-        let last = own.last().unwrap();
-        assert_eq!((&last["finish_reason"], &last["logprobs"]), (&want["finish_reason"], &want["logprobs"]), "choice {i}");
+        // Each chunk carries the log-probabilities of its own text; the last, none.
+        let (last, own) = own.split_last().unwrap();
+        assert_eq!((&last["finish_reason"], &last["logprobs"]), (&want["finish_reason"], &Value::Null), "choice {i}");
+        let content: Vec<&Value> =
+            own.iter().filter(|c| !c["logprobs"].is_null()).flat_map(|c| c["logprobs"]["content"].as_array().unwrap()).collect();
+        assert_eq!(json!(content), want["logprobs"]["content"], "choice {i}");
+        assert!(own.iter().all(|c| c["delta"]["content"].as_str().is_none_or(str::is_empty) || !c["logprobs"].is_null()), "choice {i}");
+    }
+}
+
+#[test]
+fn streamed_text_choices_carry_the_logprobs_of_their_chunks() {
+    let addr = start();
+    let request = json!({ "prompt": "Once upon", "n": 2, "seed": 4, "temperature": 1.0, "logprobs": 2, "max_tokens": 9, "stream": true });
+    let chunks = stream_chunks(&post(addr, "/v1/completions", &request));
+    let mut whole = request.clone();
+    whole["stream"] = json!(false);
+    let whole = post(addr, "/v1/completions", &whole).json();
+    for i in 0..2 {
+        let own: Vec<&Value> = chunks.iter().map(|c| &c["choices"][0]).filter(|c| c["index"] == i).collect();
+        let (last, own) = own.split_last().unwrap();
+        assert_eq!(last["logprobs"], Value::Null);
+        // Only the empty chunk before the generated text has none.
+        let generated: Vec<&Value> = own.iter().map(|c| &c["logprobs"]).filter(|l| !l.is_null()).collect();
+        assert!(generated.len() + 1 >= own.len() && generated.len() > 1, "{own:?}");
+        let field = |name: &str| json!(generated.iter().flat_map(|l| l[name].as_array().unwrap()).collect::<Vec<_>>());
+        let want = &whole["choices"][i]["logprobs"];
+        for name in ["tokens", "token_logprobs", "top_logprobs", "text_offset"] {
+            assert_eq!(field(name), want[name], "choice {i}: {name}");
+        }
     }
 }
 
