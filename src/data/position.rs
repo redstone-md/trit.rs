@@ -1,0 +1,112 @@
+//! Where a [`DataLoader`] stands in its stream of epochs, so that an
+//! interrupted training run continues with the batches it has not seen yet.
+
+use rand::rngs::StdRng;
+use rand::SeedableRng;
+use serde::{Deserialize, Serialize};
+
+use super::{DataLoader, Dataset};
+use crate::{bail, Result};
+
+/// Position of a [`DataLoader`], saved with training checkpoints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DataPosition {
+    /// Shuffle seed (`None`: samples in dataset order).
+    pub seed: Option<u64>,
+    /// Samples per epoch, which identifies the data the position refers to.
+    pub samples: usize,
+    /// Batch size of the run that saved the position (a resumed run may differ).
+    pub batch_size: usize,
+    /// Epoch, counted from 0.
+    pub epoch: usize,
+    /// Samples already taken from the current epoch.
+    pub cursor: usize,
+}
+
+impl<D: Dataset> DataLoader<D> {
+    /// The current position (see [`Self::seek`]).
+    pub fn position(&self) -> DataPosition {
+        DataPosition {
+            seed: self.shuffle.then_some(self.seed),
+            samples: self.order.len(),
+            batch_size: self.batch_size,
+            epoch: self.epoch,
+            cursor: self.cursor,
+        }
+    }
+
+    /// Continue from `pos`, the position of a loader over the same samples
+    /// with the same shuffle seed: the next batches are the ones that loader
+    /// would have produced (with this loader's batch size).
+    pub fn seek(&mut self, pos: &DataPosition) -> Result<()> {
+        let samples = self.order.len();
+        if pos.samples != samples {
+            bail!(Config, "the saved data position is for {} samples per epoch, but the data has {samples}", pos.samples);
+        }
+        let seed = self.shuffle.then_some(self.seed);
+        if pos.seed != seed {
+            bail!(Config, "the saved data position is for shuffle seed {:?}, but the data is shuffled with {seed:?}", pos.seed);
+        }
+        if pos.cursor > samples {
+            bail!(Config, "the saved data position {} is past the end of its epoch ({samples} samples)", pos.cursor);
+        }
+        // Every epoch reshuffles the previous order, starting from the
+        // dataset order: replay the shuffles up to and including `pos.epoch`.
+        self.order = (0..samples).collect();
+        self.rng = StdRng::seed_from_u64(self.seed);
+        for _ in 0..=pos.epoch {
+            self.reshuffle();
+        }
+        self.epoch = pos.epoch;
+        self.cursor = pos.cursor;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::data::{Batch, DataLoader, TokenDataset};
+
+    fn loader(seed: Option<u64>, batch: usize) -> DataLoader<TokenDataset> {
+        let dl = DataLoader::new(TokenDataset::from_tokens((0..200).collect(), 4), batch);
+        match seed {
+            Some(s) => dl.shuffle(s),
+            None => dl,
+        }
+    }
+
+    fn next_ids(dl: &mut DataLoader<TokenDataset>, n: usize) -> Vec<Vec<u32>> {
+        (0..n).map(|_| dl.next_batch::<Batch>().unwrap().inputs.ids).collect()
+    }
+
+    #[test]
+    fn seek_continues_the_stream_across_epochs() {
+        for seed in [Some(7), None] {
+            // 49 windows in batches of 4: 12 batches per epoch, so 30 batches
+            // end in the third epoch.
+            let mut original = loader(seed, 4);
+            next_ids(&mut original, 30);
+            let pos = original.position();
+            assert_eq!((pos.epoch, pos.cursor, pos.samples), (2, 24, 49));
+            let expected = next_ids(&mut original, 20);
+
+            let mut resumed = loader(seed, 4);
+            resumed.seek(&pos).unwrap();
+            assert_eq!(resumed.position(), pos);
+            assert_eq!(next_ids(&mut resumed, 20), expected);
+        }
+    }
+
+    #[test]
+    fn seek_rejects_other_data() {
+        let pos = loader(Some(7), 4).position();
+        assert!(loader(Some(8), 4).seek(&pos).unwrap_err().to_string().contains("seed"));
+        assert!(loader(None, 4).seek(&pos).is_err());
+        let mut longer = DataLoader::new(TokenDataset::from_tokens((0..400).collect(), 4), 4).shuffle(7);
+        assert!(longer.seek(&pos).unwrap_err().to_string().contains("samples"));
+        // Another batch size reads the same samples in other groupings.
+        let mut wide = loader(Some(7), 8);
+        wide.seek(&pos).unwrap();
+        assert_eq!(wide.position().batch_size, 8);
+    }
+}

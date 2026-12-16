@@ -1,7 +1,9 @@
 //! Datasets and batching (`torch.utils.data` analogue).
 
+mod position;
 mod tokens;
 
+pub use position::DataPosition;
 pub use tokens::{write_token_file, TokenDataset};
 
 use rand::rngs::StdRng;
@@ -101,6 +103,7 @@ pub struct DataLoader<D: Dataset> {
     batch_size: usize,
     shuffle: bool,
     drop_last: bool,
+    seed: u64,
     rng: StdRng,
     order: Vec<usize>,
     cursor: usize,
@@ -111,12 +114,13 @@ impl<D: Dataset> DataLoader<D> {
     pub fn new(dataset: D, batch_size: usize) -> Self {
         assert!(batch_size > 0, "batch size must be positive");
         let order = (0..dataset.len()).collect();
-        Self { dataset, batch_size, shuffle: false, drop_last: true, rng: StdRng::seed_from_u64(0), order, cursor: 0, epoch: 0 }
+        Self { dataset, batch_size, shuffle: false, drop_last: true, seed: 0, rng: StdRng::seed_from_u64(0), order, cursor: 0, epoch: 0 }
     }
 
     /// Shuffle every epoch with a reproducible seed.
     pub fn shuffle(mut self, seed: u64) -> Self {
         self.shuffle = true;
+        self.seed = seed;
         self.rng = StdRng::seed_from_u64(seed);
         self.reshuffle();
         self

@@ -1,15 +1,102 @@
 //! Training runs: LoRA targets that must exist and trained adapters that
-//! must not be dropped.
+//! must not be dropped, and checkpoints that continue a run at its step and
+//! data position.
 
 mod common;
 
+use std::path::Path;
+
 use common::models::{assert_same_logits, lossless, tiny_config};
-use trit::io::{export_trit, load_model, LoadOptions};
+use trit::data::{DataLoader, TokenDataset};
+use trit::io::{export_trit, load_model, Checkpoint, LoadOptions};
 use trit::nn::{LoraConfig, Module};
+use trit::optim::{AdamW, AdamWConfig, ConstantLr, Optimizer};
 use trit::prelude::*;
 use trit::testing::TempDir;
+use trit::train::{TrainEvent, Trainer, TrainerConfig};
 
 const VOCAB: usize = 13;
+
+/// 56 shuffled windows in batches of 4: 14 batches per epoch.
+fn loader() -> DataLoader<TokenDataset> {
+    let tokens: Vec<u32> = (0..900).map(|i| ((i * 7 + i / 5) % VOCAB) as u32).collect();
+    DataLoader::new(TokenDataset::from_tokens(tokens, 16), 4).shuffle(9)
+}
+
+fn adamw(params: Vec<(String, Tensor)>) -> AdamW {
+    AdamW::for_model(params, AdamWConfig { lr: 3e-3, weight_decay: 0.0, ..Default::default() })
+}
+
+/// Train until step `max_steps`, saving a checkpoint at step `save.0`;
+/// returns the loss of every step.
+fn run(
+    model: &Transformer,
+    optimizer: AdamW,
+    train: &mut DataLoader<TokenDataset>,
+    max_steps: u64,
+    save: Option<(u64, &Path)>,
+) -> Vec<(u64, f32)> {
+    let cfg = TrainerConfig { max_steps, log_every: 1, save_every: save.map_or(0, |(at, _)| at), ..Default::default() };
+    let mut trainer = Trainer::new(model, Box::new(optimizer), Box::new(ConstantLr(3e-3)), cfg);
+    let mut losses = Vec::new();
+    trainer
+        .fit(train, None, |e| match e {
+            TrainEvent::Log(s) => losses.push((s.step, s.loss)),
+            TrainEvent::Save { step, optimizer, data, .. } => {
+                if let Some((_, path)) = save.filter(|(at, _)| *at == step) {
+                    Checkpoint::save_training(path, model, Some(optimizer), step, Some(&data), None).unwrap();
+                }
+            }
+            TrainEvent::Eval(_) => {}
+        })
+        .unwrap();
+    losses
+}
+
+#[test]
+fn resumed_run_continues_where_it_stopped() {
+    let dir = TempDir::new("resume");
+    let path = dir.file("c.safetensors");
+    manual_seed(4);
+    let model = Transformer::new(tiny_config(VOCAB)).unwrap();
+    // The checkpoint at step 16 is two batches into the second epoch.
+    let full = run(&model, adamw(model.named_parameters()), &mut loader(), 24, Some((16, &path)));
+
+    let ckpt = Checkpoint::open(&path).unwrap();
+    let state = ckpt.training_state().unwrap();
+    let data = state.data.expect("data position saved");
+    assert_eq!((state.step, data.epoch, data.cursor), (16, 1, 8));
+    let resumed = load_model(&path, &LoadOptions { trainable: true, ..Default::default() }).unwrap().model;
+    let mut opt = adamw(resumed.named_parameters());
+    assert!(state.restore_optimizer(&mut opt).unwrap());
+    let mut train = loader();
+    train.seek(&data).unwrap();
+    let rest = run(&resumed, opt, &mut train, 24, None);
+
+    // The same batches, weights and moments give the same losses.
+    assert_eq!(rest.len(), 8);
+    for ((step, loss), (step_full, loss_full)) in rest.iter().zip(&full[16..]) {
+        assert_eq!(step, step_full);
+        assert!((loss - loss_full).abs() < 1e-4, "step {step}: {loss} vs {loss_full}");
+    }
+}
+
+#[test]
+fn checkpoint_without_optimizer_state_keeps_its_step() {
+    let dir = TempDir::new("resume-step");
+    let path = dir.file("c.safetensors");
+    manual_seed(5);
+    let model = Transformer::new(tiny_config(VOCAB)).unwrap();
+    Checkpoint::save(&path, &model, None, 7, None).unwrap();
+
+    let state = Checkpoint::open(&path).unwrap().training_state().unwrap();
+    assert_eq!((state.step, state.optimizer.is_none(), state.data), (7, true, None));
+    let mut opt = adamw(model.named_parameters());
+    assert!(!state.restore_optimizer(&mut opt).unwrap());
+    assert_eq!(opt.steps(), 7);
+    let steps: Vec<u64> = run(&model, opt, &mut loader(), 9, None).into_iter().map(|(s, _)| s).collect();
+    assert_eq!(steps, vec![8, 9]);
+}
 
 /// A `.trit` base model in `dir`.
 fn packed_base(dir: &TempDir, seed: u64) -> std::path::PathBuf {

@@ -7,6 +7,7 @@ mod images;
 mod model;
 mod parse;
 mod plan;
+mod resume;
 mod run;
 mod serve;
 mod tokens;

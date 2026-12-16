@@ -3,7 +3,7 @@
 
 use std::time::Instant;
 
-use crate::data::{Batch, DataLoader, Dataset};
+use crate::data::{Batch, DataLoader, DataPosition, Dataset};
 use crate::models::Transformer;
 use crate::nn::Module;
 use crate::optim::{clip_grad_norm, grad_norm, LrScheduler, Optimizer};
@@ -97,6 +97,8 @@ pub enum TrainEvent<'a> {
         step: u64,
         optimizer: &'a dyn Optimizer,
         last: bool,
+        /// Where the training data stream continues (for resuming).
+        data: DataPosition,
     },
 }
 
@@ -222,13 +224,13 @@ impl<'m, M: LossModel> Trainer<'m, M> {
                 self.emit_eval(eval.as_deref_mut(), &mut on_event);
             }
             if every(c.save_every, step) && step != c.max_steps {
-                on_event(TrainEvent::Save { step, optimizer: self.optimizer.as_ref(), last: false });
+                on_event(TrainEvent::Save { step, optimizer: self.optimizer.as_ref(), last: false, data: train.position() });
             }
         }
         if !every(c.eval_every, self.step()) {
             self.emit_eval(eval, &mut on_event);
         }
-        on_event(TrainEvent::Save { step: self.step(), optimizer: self.optimizer.as_ref(), last: true });
+        on_event(TrainEvent::Save { step: self.step(), optimizer: self.optimizer.as_ref(), last: true, data: train.position() });
         Ok(())
     }
 }

@@ -1,11 +1,12 @@
-//! Training checkpoints: latent weights, optimiser state, config and tokenizer
-//! in a single safetensors file.
+//! Training checkpoints: latent weights, optimiser state, config, tokenizer
+//! and the position of the training data in a single safetensors file.
 
 use std::collections::BTreeMap;
 use std::path::Path;
 
 use super::safetensors::{self, RawTensor, SafeTensors};
 use super::TensorSource;
+use crate::data::DataPosition;
 use crate::dtype::DType;
 use crate::models::{Transformer, TransformerConfig};
 use crate::nn::{Module, StateDict};
@@ -17,6 +18,7 @@ use crate::{bail, Result, TritError};
 const FORMAT: &str = "trit-checkpoint";
 const MODEL_PREFIX: &str = "model.";
 const OPTIM_PREFIX: &str = "optim.";
+const DATA_KEY: &str = "data";
 
 /// An opened checkpoint file.
 pub struct Checkpoint {
@@ -26,12 +28,26 @@ pub struct Checkpoint {
 }
 
 impl Checkpoint {
-    /// Save model parameters (and optionally optimiser state) to `path`.
+    /// Save model parameters (and optionally optimiser state) to `path`; see
+    /// [`Self::save_training`].
     pub fn save(
         path: impl AsRef<Path>,
         model: &Transformer,
         optimizer: Option<&dyn Optimizer>,
         step: u64,
+        tokenizer: Option<&AnyTokenizer>,
+    ) -> Result<()> {
+        Self::save_training(path, model, optimizer, step, None, tokenizer)
+    }
+
+    /// Save a model with what its training run needs to continue: optimiser
+    /// state, step and the position of the training data.
+    pub fn save_training(
+        path: impl AsRef<Path>,
+        model: &Transformer,
+        optimizer: Option<&dyn Optimizer>,
+        step: u64,
+        data: Option<&DataPosition>,
         tokenizer: Option<&AnyTokenizer>,
     ) -> Result<()> {
         if !model.named_buffers().is_empty() {
@@ -53,6 +69,9 @@ impl Checkpoint {
         ]);
         if let Some(tok) = tokenizer {
             meta.insert("tokenizer".into(), tok.to_json()?);
+        }
+        if let Some(data) = data {
+            meta.insert(DATA_KEY.into(), serde_json::to_string(data)?);
         }
         safetensors::save(path, &tensors, &meta)
     }
@@ -77,6 +96,12 @@ impl Checkpoint {
         self.step
     }
 
+    /// What the checkpoint stores about its training run, read into memory.
+    pub fn training_state(&self) -> Result<TrainingState> {
+        let data = self.file.metadata().get(DATA_KEY).map(|j| serde_json::from_str(j)).transpose()?;
+        Ok(TrainingState { step: self.step, optimizer: self.optimizer_state()?, data })
+    }
+
     pub fn tokenizer(&self) -> Result<Option<AnyTokenizer>> {
         self.file.metadata().get("tokenizer").map(|j| AnyTokenizer::from_json(j)).transpose()
     }
@@ -98,6 +123,32 @@ impl Checkpoint {
     pub fn optimizer_state(&self) -> Result<Option<StateDict>> {
         let sd = self.prefixed(OPTIM_PREFIX)?;
         Ok((!sd.is_empty()).then_some(sd))
+    }
+}
+
+/// The training progress stored in a checkpoint, to continue its run.
+#[derive(Clone)]
+pub struct TrainingState {
+    pub step: u64,
+    /// Optimiser state (`None` if the checkpoint was saved without it).
+    pub optimizer: Option<StateDict>,
+    /// Position of the training data (`None` if the checkpoint was saved
+    /// without one, e.g. by an older version).
+    pub data: Option<DataPosition>,
+}
+
+impl TrainingState {
+    /// Prepare `optimizer` to continue the run: the saved optimiser state, or,
+    /// if there is none, the saved step with fresh moments. Returns whether
+    /// the state was restored.
+    pub fn restore_optimizer(&self, optimizer: &mut dyn Optimizer) -> Result<bool> {
+        match &self.optimizer {
+            Some(state) => optimizer.load_state_dict(state).map(|()| true),
+            None => {
+                optimizer.set_steps(self.step);
+                Ok(false)
+            }
+        }
     }
 }
 

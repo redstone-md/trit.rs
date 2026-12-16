@@ -16,7 +16,7 @@ pub mod trit_file;
 use std::path::Path;
 use std::sync::Arc;
 
-pub use checkpoint::Checkpoint;
+pub use checkpoint::{Checkpoint, TrainingState};
 pub use gguf::GgufModel;
 pub use hf::HfModel;
 pub use mtp::MtpSidecar;

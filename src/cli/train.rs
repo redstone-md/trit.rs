@@ -7,12 +7,13 @@ use clap::Args;
 
 use super::common::{describe, ModelArgs};
 use super::parse::{fraction, non_negative, positive};
+use super::resume::{checkpoint_model, Resume};
 use trit::data::{DataLoader, Dataset, TokenDataset};
-use trit::io::{export_trit, load_tokenizer, Checkpoint, ExportOptions, LoadOptions, SourceBuilder};
+use trit::io::{export_trit, load_tokenizer, Checkpoint, ExportOptions, LoadOptions};
 use trit::memory::{format_bytes, MemoryBudget, TrainingFootprint, TrainingShape};
 use trit::models::{preset_names, Transformer, TransformerConfig};
-use trit::nn::{LoraConfig, Module, ProjectionKind, StateDict};
-use trit::optim::{AdamW, AdamWConfig, CosineWithWarmup, Optimizer, UpdateRule};
+use trit::nn::{LoraConfig, Module, ProjectionKind};
+use trit::optim::{AdamW, AdamWConfig, CosineWithWarmup, UpdateRule};
 use trit::storage::read_json;
 use trit::tokenizer::{AnyTokenizer, Tokenizer};
 use trit::train::{TrainEvent, Trainer, TrainerConfig};
@@ -147,12 +148,10 @@ fn build_config(a: &TrainArgs, vocab: usize) -> Result<TransformerConfig> {
 
 pub fn train(a: TrainArgs) -> Result<()> {
     trit::manual_seed(a.data.seed);
-    let (model, tokenizer, opt_state) = match &a.resume {
+    let (model, tokenizer, resume) = match &a.resume {
         Some(path) => {
             let ckpt = Checkpoint::open(path)?;
-            let model = Transformer::build(ckpt.config().clone(), &mut SourceBuilder::new(&ckpt).trainable(true))?;
-            println!("resuming {} at step {}", path.display(), ckpt.step());
-            (model, ckpt.tokenizer()?, ckpt.optimizer_state()?)
+            (checkpoint_model(&ckpt)?, ckpt.tokenizer()?, Some(Resume::new(path, &ckpt)?))
         }
         None => {
             let tokenizer = a.tokenizer.as_ref().map(load_tokenizer).transpose()?;
@@ -163,7 +162,7 @@ pub fn train(a: TrainArgs) -> Result<()> {
             (Transformer::new(build_config(&a, vocab)?)?, tokenizer, None)
         }
     };
-    run_training(&model, tokenizer.as_ref(), &a.data, &a.optim, &a.out, opt_state)
+    run_training(&model, tokenizer.as_ref(), &a.data, &a.optim, &a.out, resume)
 }
 
 pub fn finetune(a: FinetuneArgs) -> Result<()> {
@@ -197,7 +196,7 @@ fn run_training(
     data: &DataArgs,
     o: &OptimArgs,
     out: &Path,
-    optimizer_state: Option<StateDict>,
+    resume: Option<Resume>,
 ) -> Result<()> {
     check_trainable(model.config())?;
     std::fs::create_dir_all(out)?;
@@ -232,8 +231,8 @@ fn run_training(
 
     let mut optimizer =
         AdamW::for_model(model.trainable_parameters(), AdamWConfig { lr: o.lr, weight_decay: o.weight_decay, ..AdamWConfig::DEFAULT });
-    if let Some(state) = &optimizer_state {
-        optimizer.load_state_dict(state)?;
+    if let Some(resume) = &resume {
+        resume.restore(&mut optimizer, &mut train)?;
     }
     let scheduler = CosineWithWarmup { max_lr: o.lr, min_lr: o.min_lr, warmup_steps: o.warmup, total_steps: o.steps };
     let tc = TrainerConfig {
@@ -262,10 +261,10 @@ fn run_training(
             s.tokens_per_sec()
         ),
         TrainEvent::Eval(e) => println!("eval   {:>6} | loss {:.4} | ppl {:.2}", e.step, e.loss, e.perplexity()),
-        TrainEvent::Save { step, optimizer, last } => {
+        TrainEvent::Save { step, optimizer, last, data } => {
             let result = (|| -> Result<()> {
                 if can_checkpoint {
-                    Checkpoint::save(&ckpt_path, model, Some(optimizer), step, tokenizer)?;
+                    Checkpoint::save_training(&ckpt_path, model, Some(optimizer), step, Some(&data), tokenizer)?;
                     println!("saved checkpoint {} (step {step})", ckpt_path.display());
                 }
                 if last {
