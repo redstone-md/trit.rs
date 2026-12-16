@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use clap::builder::RangedU64ValueParser;
 use clap::Args;
 
+use super::parse::dtype_with;
 use trit::dtype::{DType, F32_BYTES};
 use trit::inference::{
     check_same_vocabulary, ChatTemplate, Drafter, GenerationStats, Generator, MtpDrafter, SamplingConfig, SpeculationConfig, Speculator,
@@ -72,9 +73,7 @@ pub struct CacheArgs {
 }
 
 fn parse_cache_type(s: &str) -> Result<DType> {
-    let dtype: DType = s.parse()?;
-    KvCache::check_dtype(dtype)?;
-    Ok(dtype)
+    dtype_with(s, KvCache::check_dtype)
 }
 
 impl CacheArgs {

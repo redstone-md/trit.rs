@@ -5,6 +5,7 @@ mod chat;
 mod common;
 mod images;
 mod model;
+mod parse;
 mod plan;
 mod run;
 mod serve;
@@ -37,7 +38,8 @@ pub enum Command {
     Train(train::TrainArgs),
     /// Fine-tune any model with LoRA adapters on frozen ternary weights.
     Finetune(train::FinetuneArgs),
-    /// Convert between formats: HuggingFace dir / GGUF / checkpoint / .trit → .trit or checkpoint.
+    /// Convert between formats: GGUF / HuggingFace dir / checkpoint → .trit or
+    /// checkpoint, .trit → .trit.
     Convert(model::ConvertArgs),
     /// Generate text from a prompt (and images: `--image`).
     #[command(visible_alias = "run")]
@@ -75,3 +77,6 @@ pub fn run(cli: Cli) -> Result<()> {
         Command::Bench(a) => bench::bench(a),
     }
 }
+
+#[cfg(test)]
+mod tests;

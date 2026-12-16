@@ -88,6 +88,19 @@ fn trit_versions_are_checked() {
 }
 
 #[test]
+fn export_refuses_dense_dtypes_that_are_not_floats() {
+    let dir = TempDir::new("dense-dtype");
+    let model = Transformer::new(tiny_config(20)).unwrap();
+    let path = dir.file("m.trit");
+    for dtype in [DType::Q8, DType::Ternary2, DType::Ternary3] {
+        // An error, not a panic, and nothing written.
+        let err = export_trit(&path, &model, None, &ExportOptions { dense_dtype: dtype, ..Default::default() }).unwrap_err();
+        assert!(matches!(err, TritError::Config(_)) && err.to_string().contains("f16, bf16 or f32"), "{dtype}: {err}");
+        assert!(!path.exists(), "{dtype}");
+    }
+}
+
+#[test]
 fn archival_and_compute_layouts_load_identically() {
     let dir = TempDir::new("layouts");
     manual_seed(7);

@@ -1,10 +1,11 @@
 //! `trit convert` and `trit info`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::Args;
 
 use super::common::{describe, load_with_tokenizer};
+use super::parse::dtype_with;
 use trit::dtype::DType;
 use trit::io::{
     export_trit, load_model, Checkpoint, ExportOptions, GgufModel, HfModel, LoadOptions, ModelFormat, MtpSidecar, SourceBuilder, TritFile,
@@ -20,28 +21,29 @@ pub struct ConvertArgs {
     /// Source: HuggingFace directory, GGUF file, checkpoint or `.trit` file.
     pub input: PathBuf,
     /// Destination: `*.trit` (packed inference model) or `*.safetensors`
-    /// (training checkpoint with latent weights).
+    /// (training checkpoint with latent weights; not from a `.trit` source).
     pub output: PathBuf,
     /// Tokenizer to embed.
     #[arg(long)]
     pub tokenizer: Option<PathBuf>,
-    /// Storage type of dense tensors in `.trit` output: f16, bf16 or f32.
-    #[arg(long, default_value_t = ExportOptions::DEFAULT_DENSE_DTYPE)]
+    /// Storage type of dense tensors in `.trit` output: f16, bf16 or f32
+    /// (8-bit embeddings and output head: --head-dtype q8).
+    #[arg(long, default_value_t = ExportOptions::DEFAULT_DENSE_DTYPE, value_parser = dense_dtype)]
     pub dense_dtype: DType,
     /// Packing of ternary tensors: ternary2 (2 bits, compute layout, CRC-checked)
     /// or ternary3 (3-bit one-hot archival layout with per-bit error detection).
-    #[arg(long, default_value_t = TernaryLayout::COMPUTE.dtype())]
-    pub ternary_dtype: DType,
+    #[arg(long, default_value_t = TernaryLayout::COMPUTE, value_parser = ternary_layout)]
+    pub ternary_dtype: TernaryLayout,
     /// Storage of dense token embedding tables (the per-layer one of Gemma 4
     /// E2B/E4B too), output head and multi-token prediction head in `.trit`
     /// output: q8 (8-bit codes, f16 scale per 32 values; half the memory
     /// traffic of f16, recommended for Raspberry Pi) or the --dense-dtype
     /// (default). Ternary heads stay ternary.
-    #[arg(long)]
+    #[arg(long, value_parser = q8_only)]
     pub head_dtype: Option<DType>,
     /// Storage of the vision tower's matrices in `.trit` output: q8 halves
     /// its memory and bandwidth (default: the --dense-dtype).
-    #[arg(long)]
+    #[arg(long, value_parser = q8_only)]
     pub vision_dtype: Option<DType>,
     /// Leave out the vision tower of a vision-language model (text only).
     #[arg(long)]
@@ -54,30 +56,69 @@ pub struct ConvertArgs {
     pub mtp: Option<PathBuf>,
 }
 
+fn dense_dtype(s: &str) -> Result<DType> {
+    dtype_with(s, ExportOptions::check_dense_dtype)
+}
+
+fn q8_only(s: &str) -> Result<DType> {
+    dtype_with(s, |d| match d {
+        DType::Q8 => Ok(()),
+        _ => Err(TritError::config("only q8 is accepted (without the flag these tensors are stored as the --dense-dtype)")),
+    })
+}
+
+fn ternary_layout(s: &str) -> Result<TernaryLayout> {
+    let dtype: DType = s.parse()?;
+    TernaryLayout::from_dtype(dtype)
+        .ok_or_else(|| TritError::config(format!("ternary tensors are stored as ternary2 or ternary3, not {dtype}")))
+}
+
+impl ConvertArgs {
+    /// Whether the output is a `.trit` model rather than a checkpoint,
+    /// refusing conversions that cannot be written before the (slow) load.
+    pub(super) fn to_trit(&self) -> Result<bool> {
+        let out = self.output.display();
+        let to_trit = match self.output.extension().and_then(|e| e.to_str()) {
+            Some("trit") => true,
+            Some("safetensors") => false,
+            _ => bail!(
+                Config,
+                "cannot write {out}: the output must be a `.trit` model or a `.safetensors` checkpoint (there is no GGUF export)"
+            ),
+        };
+        let dir = self.output.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        if !dir.is_dir() {
+            bail!(Config, "cannot write {out}: directory {} does not exist", dir.display());
+        }
+        if !to_trit {
+            if ModelFormat::detect(&self.input)? == ModelFormat::Trit {
+                bail!(
+                    Config,
+                    "{}: a packed .trit model cannot be turned back into latent weights (convert it to `.trit` only)",
+                    self.input.display()
+                );
+            }
+            if self.mtp.is_some() {
+                bail!(Config, "--mtp adds a head to `.trit` output only");
+            }
+        }
+        Ok(to_trit)
+    }
+}
+
 pub fn convert(a: ConvertArgs) -> Result<()> {
-    let to_trit = a.output.extension().is_some_and(|e| e == "trit");
+    let to_trit = a.to_trit()?;
     let opts = LoadOptions { trainable: !to_trit, latent: !to_trit, lora: None, no_vision: a.no_vision };
     let (mut loaded, tokenizer) = load_with_tokenizer(&a.input, a.tokenizer.as_deref(), &opts)?;
     if let Some(path) = &a.mtp {
-        if !to_trit {
-            bail!(Config, "--mtp adds a head to `.trit` output only");
-        }
         let head = MtpSidecar::open(path)?;
         loaded.model = loaded.model.with_mtp(MtpSidecar::LAYERS, &mut SourceBuilder::new(&head))?;
     }
     println!("loaded {:?} model: {}", loaded.format, describe(&loaded.model));
     if to_trit {
-        let ternary_layout = TernaryLayout::from_dtype(a.ternary_dtype)
-            .ok_or_else(|| TritError::config(format!("--ternary-dtype must be ternary2 or ternary3, got {}", a.ternary_dtype)))?;
-        if a.head_dtype.is_some_and(|d| d != DType::Q8) {
-            bail!(Config, "--head-dtype must be q8 (other heads are stored as the --dense-dtype)");
-        }
-        if a.vision_dtype.is_some_and(|d| d != DType::Q8) {
-            bail!(Config, "--vision-dtype must be q8 (otherwise the vision tower is stored as the --dense-dtype)");
-        }
         let mut opts = ExportOptions {
             dense_dtype: a.dense_dtype,
-            ternary_layout,
+            ternary_layout: a.ternary_dtype,
             head_dtype: a.head_dtype,
             vision_dtype: a.vision_dtype,
             ..Default::default()
@@ -94,9 +135,6 @@ pub fn convert(a: ConvertArgs) -> Result<()> {
             s.dense_params as f64 / 1e6
         );
     } else {
-        if loaded.format == ModelFormat::Trit {
-            bail!(Config, "a packed .trit model cannot be turned back into latent weights");
-        }
         Checkpoint::save(&a.output, &loaded.model, None, loaded.step, tokenizer.as_ref())?;
         println!("wrote checkpoint {}", a.output.display());
     }

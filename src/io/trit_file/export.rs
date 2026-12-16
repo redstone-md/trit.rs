@@ -39,6 +39,14 @@ pub struct ExportOptions {
 impl ExportOptions {
     /// Dense tensors are stored as `f16` unless requested otherwise.
     pub const DEFAULT_DENSE_DTYPE: DType = DType::F16;
+
+    /// Check that `dtype` can store dense tensors: f16, bf16 or f32.
+    pub fn check_dense_dtype(dtype: DType) -> Result<()> {
+        if dtype.float_size().is_none() {
+            bail!(Config, "dense tensors must be stored as f16, bf16 or f32, not {dtype}");
+        }
+        Ok(())
+    }
 }
 
 impl Default for ExportOptions {
@@ -115,9 +123,7 @@ pub fn export_trit(
     tokenizer: Option<&AnyTokenizer>,
     opts: &ExportOptions,
 ) -> Result<ExportSummary> {
-    if opts.dense_dtype.is_ternary() {
-        bail!(Config, "dense tensors cannot be stored as ternary");
-    }
+    ExportOptions::check_dense_dtype(opts.dense_dtype)?;
     let mut summary = ExportSummary::default();
     let mut jobs: Vec<Job> = Vec::new();
     let dense_dtype = opts.dense_dtype;

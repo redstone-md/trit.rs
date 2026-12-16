@@ -263,6 +263,13 @@ impl TernaryLayout {
     }
 }
 
+/// The name of the layout's [`DType`] (`ternary2`, `ternary3`).
+impl std::fmt::Display for TernaryLayout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.dtype().fmt(f)
+    }
+}
+
 const fn build_lut<const N: usize>(layout: TernaryLayout) -> [[i8; N]; 256] {
     let mut lut = [[0i8; N]; 256];
     let mut b = 0;
