@@ -357,3 +357,34 @@ fn incomplete_indexer_metadata_names_the_missing_key() {
     let err = Crafted::llama().kv(top_k).kv(heads).open_error("indexer-dim", 0);
     assert!(err.contains("missing metadata llama.attention.indexer.key_length"), "{err}");
 }
+
+/// MLA widths derived from an attn_kv_a_mqa tensor narrower than the latent,
+/// or from a key length below the rotary width, are errors instead of
+/// wrapping into absurd widths that overflowed the rotary-table allocation.
+#[test]
+fn inconsistent_mla_widths_are_rejected() {
+    let mla = |rows: u64, key_length: u32| {
+        let keys = [
+            ("embedding_length", 64),
+            ("block_count", 1),
+            ("feed_forward_length", 128),
+            ("attention.head_count", 4),
+            ("context_length", 2048),
+            ("vocab_size", 100),
+            ("attention.key_length", key_length),
+            ("attention.kv_lora_rank", 512),
+        ];
+        Crafted::arch("deepseek2", &keys).tensor("blk.0.attn_kv_a_mqa.weight", &[64, rows], 0, 0)
+    };
+    let data = |rows: u64| (64 * rows * 4) as usize;
+    let cfg = mla(576, 192).open("mla-ok", data(576)).expect("consistent MLA").config().mla.expect("MLA config");
+    assert_eq!((cfg.qk_rope_head_dim, cfg.qk_nope_head_dim, cfg.v_head_dim), (64, 128, 128));
+    for (tag, rows, key_length, msg) in [
+        ("mla-rows", 64, 192, "64 rows, fewer than kv_lora_rank 512"),
+        ("mla-key", 576, 32, "key_length 32 is smaller than the rotary width 64"),
+        ("mla-odd", 515, 192, "even qk_rope_head_dim"),
+    ] {
+        let err = mla(rows, key_length).open_error(tag, data(rows));
+        assert!(err.contains(msg), "{err}");
+    }
+}

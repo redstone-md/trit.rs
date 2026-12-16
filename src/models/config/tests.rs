@@ -87,3 +87,24 @@ fn cache_estimates_match_the_allocation() {
         }
     }
 }
+
+/// Zero, odd or absurd MLA widths (the latter what an unchecked subtraction
+/// used to wrap into) fail validation before any rotary table is built.
+#[test]
+fn invalid_mla_widths_are_rejected() {
+    let mut c = TransformerConfig::new(10, 64, 1, 4, 4, 16);
+    let ok = MlaConfig { q_lora_rank: 8, kv_lora_rank: 16, qk_nope_head_dim: 8, qk_rope_head_dim: 4, v_head_dim: 8 };
+    c.mla = Some(ok);
+    c.validate().unwrap();
+    for bad in [
+        MlaConfig { kv_lora_rank: 0, ..ok },
+        MlaConfig { v_head_dim: 0, ..ok },
+        MlaConfig { qk_rope_head_dim: 0, ..ok },
+        MlaConfig { qk_rope_head_dim: 3, ..ok },
+        MlaConfig { qk_rope_head_dim: usize::MAX - 447, ..ok },
+        MlaConfig { qk_nope_head_dim: usize::MAX - 447, ..ok },
+    ] {
+        c.mla = Some(bad);
+        assert!(c.validate().is_err(), "{bad:?} accepted");
+    }
+}

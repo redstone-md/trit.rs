@@ -3,6 +3,11 @@
 use super::{LayerAttention, TransformerConfig};
 use crate::{bail, Result};
 
+/// Upper bound of every MLA rank and head width (real models use at most a
+/// few thousand): larger values from a corrupt header would only overflow
+/// the sizes derived from them, or allocate rotary tables without limit.
+const MAX_MLA_WIDTH: usize = 1 << 16;
+
 impl TransformerConfig {
     pub fn validate(&self) -> Result<()> {
         if self.indexer.is_some() {
@@ -10,6 +15,15 @@ impl TransformerConfig {
                 Some(m) if m.q_lora_rank > 0 => {}
                 Some(_) => bail!(Config, "the DSA indexer scores queries from the low-rank latent: q_lora_rank must be positive"),
                 None => bail!(Config, "the DSA indexer requires MLA attention"),
+            }
+        }
+        if let Some(m) = &self.mla {
+            let widths = [m.q_lora_rank, m.kv_lora_rank, m.qk_nope_head_dim, m.qk_rope_head_dim, m.v_head_dim];
+            if m.kv_lora_rank == 0 || m.v_head_dim == 0 || m.qk_rope_head_dim == 0 || !m.qk_rope_head_dim.is_multiple_of(2) {
+                bail!(Config, "MLA needs positive kv_lora_rank and v_head_dim and a positive even qk_rope_head_dim: {m:?}");
+            }
+            if widths.iter().any(|&w| w > MAX_MLA_WIDTH) {
+                bail!(Config, "MLA ranks and head widths must not exceed {MAX_MLA_WIDTH}: {m:?}");
             }
         }
         if self.vocab_size == 0 || self.hidden_size == 0 || self.num_layers == 0 {

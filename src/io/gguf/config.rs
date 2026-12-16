@@ -137,12 +137,15 @@ impl GgufModel {
                 // The rotary share of the compressed projection is what remains
                 // after the latent rows: derivable from the tensor shape itself,
                 // which never lies about what the writer stored.
-                let rope_dim = (0..self.need_u64("block_count")?)
+                let rope_dim = match (0..self.need_u64("block_count")?)
                     .find_map(|i| self.tensors.get(&format!("blk.{i}.attn_kv_a_mqa.weight")))
                     .and_then(|t| t.matrix_shape().ok())
-                    .map(|(rows, _)| rows - kv_lora)
-                    .or_else(|| self.opt_u64("attention.rope_head_dim"))
-                    .ok_or_else(|| self.file.error("missing MLA rotary head width"))?;
+                {
+                    Some((rows, _)) => rows
+                        .checked_sub(kv_lora)
+                        .ok_or_else(|| self.file.error(format!("attn_kv_a_mqa has {rows} rows, fewer than kv_lora_rank {kv_lora}")))?,
+                    None => self.opt_u64("attention.rope_head_dim").ok_or_else(|| self.file.error("missing MLA rotary head width"))?,
+                };
                 // Conversions for llama.cpp's absorbed MLA (split attn_k_b /
                 // attn_v_b) give the per-head widths as *_length_mla and the
                 // widths of the latent form as key/value_length.
@@ -150,12 +153,15 @@ impl GgufModel {
                     Some(k) => (k, self.opt_u64("attention.value_length_mla")),
                     None => (self.need_u64("attention.key_length")?, self.opt_u64("attention.value_length")),
                 };
+                let nope = key_length.checked_sub(rope_dim).ok_or_else(|| {
+                    self.file.error(format!("attention.key_length {key_length} is smaller than the rotary width {rope_dim}"))
+                })?;
                 Some(crate::models::MlaConfig {
                     q_lora_rank: self.opt_u64("attention.q_lora_rank").unwrap_or(0),
                     kv_lora_rank: kv_lora,
-                    qk_nope_head_dim: key_length - rope_dim,
+                    qk_nope_head_dim: nope,
                     qk_rope_head_dim: rope_dim,
-                    v_head_dim: value_length.unwrap_or(key_length - rope_dim),
+                    v_head_dim: value_length.unwrap_or(nope),
                 })
             } else {
                 None
