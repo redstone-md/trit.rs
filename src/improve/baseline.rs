@@ -1,0 +1,130 @@
+//! The base model's evaluation when a run starts: its greedy results on the
+//! gate set (the incumbent's until a round is accepted), a calibration
+//! table per level, and whether each family is worth improving.
+
+use std::time::Instant;
+
+use serde::{Deserialize, Serialize};
+
+use super::config::{GoCriteria, ImproveConfig};
+use super::curriculum::LevelStats;
+use super::eval::LevelReport;
+use super::metrics::Metrics;
+use super::policy::Policies;
+use super::scorecard::Scorecard;
+use super::sets::{Purpose, TaskSets};
+use crate::Result;
+
+/// Whether a family is worth improving.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FamilyGo {
+    /// The family.
+    pub family: String,
+    /// Some level qualifies (see [`GoCriteria`]).
+    pub go: bool,
+    /// The qualifying levels.
+    pub levels: Vec<u32>,
+}
+
+/// The base model on the gate set.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BaseEval {
+    /// Greedy results task by task.
+    pub gate: Scorecard,
+    /// Greedy and sampled metrics per level: the calibration table.
+    pub levels: Vec<LevelReport>,
+    /// The samples per level, the curriculum's first estimate.
+    pub level_stats: Vec<LevelStats>,
+    /// Go or no-go per family.
+    pub families: Vec<FamilyGo>,
+    /// Perplexity of the guard text, if one is set.
+    pub perplexity: Option<f64>,
+    /// Wall-clock time.
+    pub secs: f64,
+}
+
+impl BaseEval {
+    /// Evaluate the base model of `policies` on the gate set of `cfg`:
+    /// greedily and with `K` samples per task.
+    pub fn measure(policies: &Policies, cfg: &ImproveConfig, mut progress: impl FnMut(usize, usize)) -> Result<Self> {
+        let t0 = Instant::now();
+        let tasks = TaskSets::new(policies.specs(), cfg.seed).spread(Purpose::Gate, cfg.sets.gate);
+        let model = policies.load(None)?;
+        let rollout = cfg.sampling.rollout(true, cfg.sampling.samples, Purpose::BaseSamples.seed(cfg.seed));
+        let mut done = 0;
+        let rollouts = policies.answer(&model, &tasks, rollout, |_| {
+            done += 1;
+            progress(done, tasks.len());
+            Ok(())
+        })?;
+        let mut levels = Vec::new();
+        for spec in policies.specs() {
+            for &level in &spec.levels {
+                let of_level = rollouts.iter().filter(|r| r.task.family == spec.family.name() && r.task.level == level);
+                let metrics = Metrics::of(of_level);
+                levels.push(LevelReport { label: spec.label(level), family: spec.family.name().to_string(), level, metrics });
+            }
+        }
+        let families = policies.specs().iter().map(|s| go(s.family.name(), &levels, &cfg.go)).collect();
+        Ok(Self {
+            gate: Scorecard::greedy(&rollouts),
+            level_stats: LevelStats::of(&rollouts),
+            levels,
+            families,
+            perplexity: policies.perplexity(&model),
+            secs: t0.elapsed().as_secs_f64(),
+        })
+    }
+
+    /// Whether `family` may be trained on: it qualified, or the criteria are not enforced.
+    pub fn allows(&self, family: &str, criteria: &GoCriteria) -> bool {
+        !criteria.enforce || self.families.iter().any(|f| f.family == family && f.go)
+    }
+}
+
+/// The verdict on `family` from its `levels`: a level qualifies when its
+/// greedy pass@1 is at most [`GoCriteria::max_greedy`] and its pass@K
+/// exceeds it by [`GoCriteria::min_gap`] or more.
+fn go(family: &str, levels: &[LevelReport], criteria: &GoCriteria) -> FamilyGo {
+    let qualifies = |m: &Metrics| {
+        let (Some(greedy), Some(pass_k)) = (m.pass1(), m.pass_at.get(&m.samples)) else { return false };
+        greedy <= criteria.max_greedy && pass_k - greedy >= criteria.min_gap
+    };
+    let levels: Vec<u32> = levels.iter().filter(|l| l.family == family && qualifies(&l.metrics)).map(|l| l.level).collect();
+    FamilyGo { family: family.to_string(), go: !levels.is_empty(), levels }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::improve::ReplyStats;
+
+    fn level(family: &str, level: u32, greedy: f64, pass_k: f64) -> LevelReport {
+        let metrics = Metrics {
+            tasks: 10,
+            samples: 4,
+            greedy: Some(ReplyStats { passed: greedy, ..ReplyStats::default() }),
+            pass_at: [(4, pass_k)].into(),
+            ..Metrics::default()
+        };
+        LevelReport { label: format!("{family}:{level}"), family: family.into(), level, metrics }
+    }
+
+    #[test]
+    fn families_go_with_a_level_of_headroom() {
+        let c = GoCriteria::default();
+        let levels = [level("a", 1, 0.95, 1.0), level("a", 2, 0.5, 0.7), level("a", 3, 0.1, 0.15), level("b", 1, 0.9, 1.0)];
+        assert_eq!(go("a", &levels, &c), FamilyGo { family: "a".into(), go: true, levels: vec![2] });
+        assert!(!go("b", &levels, &c).go);
+        let base = BaseEval {
+            gate: Scorecard::default(),
+            levels: levels.to_vec(),
+            level_stats: Vec::new(),
+            families: vec![go("a", &levels, &c), go("b", &levels, &c)],
+            perplexity: None,
+            secs: 0.0,
+        };
+        assert!(base.allows("a", &c) && !base.allows("b", &c));
+        assert!(base.allows("b", &GoCriteria { enforce: false, ..c }));
+    }
+}

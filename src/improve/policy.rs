@@ -1,0 +1,134 @@
+//! The policies of a run: the frozen base model, alone or with an adapter,
+//! rebuilt from the memory-mapped file whenever one is needed.
+
+use std::path::{Path, PathBuf};
+
+use super::config::ImproveConfig;
+use super::rollout::{RolloutConfig, RolloutSampler, TaskRollouts};
+use super::scorecard::Scorecard;
+use super::task::{Task, TaskFamily, TaskSpec};
+use crate::data::{DataLoader, TokenDataset};
+use crate::inference::ChatTemplate;
+use crate::io::{load_model, load_tokenizer, LoadOptions};
+use crate::models::Transformer;
+use crate::nn::LoraConfig;
+use crate::storage::read_text;
+use crate::tokenizer::{AnyTokenizer, Tokenizer};
+use crate::{bail, Result, TritError};
+
+/// Loads the policies of a run and lets them answer tasks.
+pub struct Policies {
+    model: PathBuf,
+    tokenizer: AnyTokenizer,
+    template: ChatTemplate,
+    specs: Vec<TaskSpec>,
+    /// Tokens of the guard text, if any.
+    guard: Option<Vec<u32>>,
+    guard_seq_len: usize,
+}
+
+impl Policies {
+    /// The policies of the run configured by `cfg`, whose tasks `specs` verify.
+    pub fn new(cfg: &ImproveConfig, specs: Vec<TaskSpec>) -> Result<Self> {
+        // The override first: a wrong path fails before the slow model load.
+        let tokenizer = cfg.tokenizer.as_ref().map(load_tokenizer).transpose()?;
+        let loaded = load_model(&cfg.model, &LoadOptions { no_vision: true, ..LoadOptions::default() })?;
+        let tokenizer = tokenizer.or(loaded.tokenizer).ok_or_else(|| TritError::config("no tokenizer embedded in the model; set one"))?;
+        if tokenizer.vocab_size() > loaded.model.config().vocab_size {
+            bail!(
+                Config,
+                "tokenizer has {} tokens but the model vocabulary is {}",
+                tokenizer.vocab_size(),
+                loaded.model.config().vocab_size
+            );
+        }
+        let template = cfg.layout.resolve(&tokenizer);
+        let guard = match &cfg.guard.path {
+            Some(path) => {
+                let mut ids = tokenizer.encode(&read_text(path)?);
+                ids.truncate(cfg.guard.tokens);
+                if ids.len() < 2 {
+                    bail!(Config, "{}: the guard text needs at least two tokens", path.display());
+                }
+                Some(ids)
+            }
+            None => None,
+        };
+        let guard_seq_len = cfg.guard.seq_len.min(loaded.model.config().max_seq_len);
+        Ok(Self { model: cfg.model.clone(), tokenizer, template, specs, guard, guard_seq_len })
+    }
+
+    /// The tokenizer.
+    pub fn tokenizer(&self) -> &AnyTokenizer {
+        &self.tokenizer
+    }
+
+    /// The template tasks are laid out with.
+    pub fn template(&self) -> &ChatTemplate {
+        &self.template
+    }
+
+    /// The families and levels of the run.
+    pub fn specs(&self) -> &[TaskSpec] {
+        &self.specs
+    }
+
+    /// The base model with `adapter` on it (none: the base model), for inference.
+    pub fn load(&self, adapter: Option<&Path>) -> Result<Transformer> {
+        let opts = LoadOptions { adapter: adapter.map(Path::to_path_buf), no_vision: true, ..LoadOptions::default() };
+        Ok(load_model(&self.model, &opts)?.model)
+    }
+
+    /// The base model with fresh adapters of `lora` to train, in place of
+    /// any it stores (as an adapter file replaces them when applied).
+    pub fn load_trainable(&self, lora: LoraConfig) -> Result<Transformer> {
+        let opts = LoadOptions { lora: Some(lora), fresh_adapters: true, no_vision: true, ..LoadOptions::default() };
+        Ok(load_model(&self.model, &opts)?.model)
+    }
+
+    /// Prompt ids of `task`, as rollouts lay it out.
+    pub fn prompt(&self, task: &Task) -> Result<Vec<u32>> {
+        self.tokenizer.encode_prompt(&self.template.render(&task.messages))
+    }
+
+    /// The family that verifies `task`.
+    pub fn family(&self, task: &Task) -> Result<&dyn TaskFamily> {
+        match self.specs.iter().find(|s| s.family.name() == task.family) {
+            Some(spec) => Ok(&*spec.family),
+            None => bail!(Config, "no task family '{}' in this run", task.family),
+        }
+    }
+
+    /// Answer `tasks` with `model` as `cfg` says; `each` sees every task's
+    /// replies as soon as they are verified.
+    pub fn answer(
+        &self,
+        model: &Transformer,
+        tasks: &[Task],
+        cfg: RolloutConfig,
+        mut each: impl FnMut(&TaskRollouts) -> Result<()>,
+    ) -> Result<Vec<TaskRollouts>> {
+        let mut sampler = RolloutSampler::new(model, &self.tokenizer, self.template.clone(), cfg);
+        let mut out = Vec::with_capacity(tasks.len());
+        for task in tasks {
+            let replies = sampler.rollouts(self.family(task)?, task)?;
+            each(&replies)?;
+            out.push(replies);
+        }
+        Ok(out)
+    }
+
+    /// Greedy results of `model` on `tasks`, replies of at most `max_new` tokens.
+    pub fn scorecard(&self, model: &Transformer, tasks: &[Task], max_new: usize) -> Result<Scorecard> {
+        let cfg = RolloutConfig { greedy: true, samples: 0, max_new_tokens: max_new, ..RolloutConfig::default() };
+        Ok(Scorecard::greedy(&self.answer(model, tasks, cfg, |_| Ok(()))?))
+    }
+
+    /// Perplexity of `model` on the guard text, if there is one.
+    pub fn perplexity(&self, model: &Transformer) -> Option<f64> {
+        let ids = self.guard.as_ref()?;
+        let seq = self.guard_seq_len.min(ids.len() - 1).max(1);
+        let mut loader = DataLoader::new(TokenDataset::from_tokens(ids.clone(), seq), 1).drop_last(false);
+        Some(f64::from(crate::train::evaluate(model, &mut loader, usize::MAX, 0).loss).exp())
+    }
+}

@@ -1,4 +1,4 @@
-//! Machine-checked tasks for measuring (and later improving) a model.
+//! Machine-checked tasks for measuring and improving a model.
 //!
 //! A [`TaskFamily`] generates problems of increasing difficulty whose answers
 //! a deterministic verifier checks, such as multiplying numbers
@@ -7,6 +7,14 @@
 //! verdicts into pass@1, per-sample accuracy, pass@k, maj@k, the share of
 //! well-formed replies, a lenient accuracy, reply lengths and truncations;
 //! an [`Evaluation`] runs a whole task set and reports per level.
+//!
+//! A [`SelfTrainer`] improves a model by verified expert iteration: each
+//! round samples replies with the incumbent policy, keeps the verified ones
+//! ([`Selector`]) with some of earlier accepted rounds' ([`ReplayBuffer`])
+//! on levels the [`Curriculum`] picks, trains a fresh LoRA adapter on the
+//! frozen base model, and lets a [`Gate`] (an exact McNemar test plus
+//! guards against forgetting) decide whether it replaces the incumbent. The
+//! [`Ledger`] keeps every round on disk, so runs resume where they stopped.
 //!
 //! Every task and every sample has a seed derived from one run seed, so the
 //! same command gives the same numbers.
@@ -22,15 +30,18 @@
 //! assert!(!Arith.verify(&task, &format!("Answer: {gold}.")).passed);
 //! ```
 
+mod baseline;
 mod config;
 mod curriculum;
 mod eval;
 pub mod families;
 mod gate;
+mod inspect;
 mod learn;
 pub mod ledger;
 mod metrics;
 mod paired;
+mod policy;
 mod replay;
 mod rollout;
 mod scorecard;
@@ -38,16 +49,20 @@ mod seed;
 mod select;
 mod sets;
 mod task;
+mod trainer;
 mod verify;
 
+pub use baseline::{BaseEval, FamilyGo};
 pub use config::{split_assignments, GoCriteria, GuardText, ImproveConfig, Layout, RoundSampling, Schedule, SetSizes, TemplateKind};
 pub use curriculum::{Curriculum, CurriculumConfig, LevelQuota, LevelStats};
 pub use eval::{EvalReport, EvalSettings, Evaluation, LevelReport};
 pub use gate::{Check, Confirmation, Decision, Gate, GateConfig, GuardStats, Perplexities};
+pub use inspect::{parse_round, passed_samples, EvalSet, Sample, SetEvaluation};
 pub use learn::{train_adapter, AdapterTraining, TrainReport};
 pub use ledger::{Ledger, RoundRecord, RunDir};
 pub use metrics::{majority, pass_at_k, report_ks, Metrics, ReplyStats};
 pub use paired::{binomial_tail_half, bootstrap_delta, Paired};
+pub use policy::Policies;
 pub use replay::{ReplayBuffer, ReplayConfig};
 pub use rollout::{Rollout, RolloutConfig, RolloutSampler, TaskRollouts, Throughput};
 pub use scorecard::{Outcome, Scorecard};
@@ -55,4 +70,5 @@ pub use seed::{derive_seed, name_hash};
 pub use select::{Reward, SelectConfig, Selection, Selector, TrainRecord};
 pub use sets::{task_key, Purpose, TaskSets};
 pub use task::{Problem, Task, TaskFamily, TaskSpec};
+pub use trainer::{ConfirmReport, GateReport, RoundPlan, SelfTrainer, Summary};
 pub use verify::{answer_line, last_integer, parse_integer, verify_integer, Verdict, ANSWER_MARKER};
