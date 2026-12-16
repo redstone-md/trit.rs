@@ -94,6 +94,7 @@ pub struct ServeArgs {
 }
 
 pub fn serve(a: ServeArgs) -> Result<()> {
+    let sampling = a.sampling.config()?;
     let (model, tok) = a.model.load_for_inference()?;
     let template = a.template.resolve(&tok);
     let draft = a.speculation.load_draft(Some(&tok))?;
@@ -101,7 +102,7 @@ pub fn serve(a: ServeArgs) -> Result<()> {
     a.speculation.attach(&mut generator, draft.as_ref(), a.cache.cache_type)?;
     let name = a.model.model.file_stem().map_or_else(|| "trit".to_string(), |s| s.to_string_lossy().into_owned());
     let config = ServerConfig {
-        sampling: a.sampling.config(),
+        sampling,
         max_tokens: a.n_predict,
         api_key: a.api_key.clone(),
         log: true,

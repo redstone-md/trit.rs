@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::kernels::softmax::softmax_inplace;
-use crate::Result;
+use crate::{bail, Result};
 
 /// Sampling hyper-parameters (`temperature = 0` means greedy).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -46,7 +46,25 @@ impl SamplingConfig {
         Self { temperature: 0.0, ..Self::UNFILTERED }
     }
 
-    /// Copy with fields replaced by the matching keys of a JSON object.
+    /// Fails unless the temperature is finite (at most 0: greedy), `top_p`
+    /// and `min_p` lie within [0, 1] and the repetition penalty is finite and
+    /// positive.
+    pub fn validate(&self) -> Result<()> {
+        let (unit, penalty) = (0.0..=1.0, self.repetition_penalty);
+        let fields = [
+            ("temperature", self.temperature, self.temperature.is_finite(), "finite"),
+            ("top_p", self.top_p, unit.contains(&self.top_p), "within [0, 1]"),
+            ("min_p", self.min_p, unit.contains(&self.min_p), "within [0, 1]"),
+            ("repetition_penalty", penalty, penalty.is_finite() && penalty > 0.0, "finite and above 0"),
+        ];
+        match fields.iter().find(|(_, _, valid, _)| !valid) {
+            Some((name, value, _, range)) => bail!(Config, "sampling: {name} must be {range}, got {value}"),
+            None => Ok(()),
+        }
+    }
+
+    /// Copy with fields replaced by the matching keys of a JSON object;
+    /// fails when the result is not [valid](Self::validate).
     ///
     /// Unknown keys and values that do not fit a field (`null`, `-1` used by
     /// clients as "unset", wrong types) are ignored. llama.cpp spellings
@@ -70,6 +88,7 @@ impl SamplingConfig {
                 current = updated;
             }
         }
+        current.validate()?;
         Ok(current)
     }
 }
@@ -370,6 +389,28 @@ mod tests {
         let c =
             SamplingConfig::DEFAULT.with_overrides(&serde_json::json!({ "temperature": 0.1, "repeat_penalty": 1.3, "foo": 1 })).unwrap();
         assert_eq!((c.temperature, c.repetition_penalty, c.top_k), (0.1, 1.3, SamplingConfig::DEFAULT.top_k));
+    }
+
+    #[test]
+    fn invalid_settings_are_refused() {
+        let d = SamplingConfig::DEFAULT;
+        d.validate().unwrap();
+        SamplingConfig { temperature: -1.0, top_p: 0.0, min_p: 1.0, ..SamplingConfig::greedy() }.validate().unwrap();
+        for bad in [
+            SamplingConfig { temperature: f32::NAN, ..d.clone() },
+            SamplingConfig { temperature: f32::INFINITY, ..d.clone() },
+            SamplingConfig { top_p: 1.5, ..d.clone() },
+            SamplingConfig { top_p: f32::NAN, ..d.clone() },
+            SamplingConfig { min_p: -0.1, ..d.clone() },
+            SamplingConfig { repetition_penalty: 0.0, ..d.clone() },
+            SamplingConfig { repetition_penalty: f32::NAN, ..d.clone() },
+            SamplingConfig { repetition_penalty: f32::INFINITY, ..d.clone() },
+        ] {
+            assert!(bad.validate().is_err(), "{bad:?}");
+        }
+        let err = d.with_overrides(&serde_json::json!({ "repeat_penalty": 0 })).unwrap_err().to_string();
+        assert!(err.contains("repetition_penalty must be finite and above 0, got 0"), "{err}");
+        assert!(d.with_overrides(&serde_json::json!({ "top_p": 5 })).is_err());
     }
 
     #[test]

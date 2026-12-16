@@ -241,8 +241,9 @@ pub struct SamplingArgs {
 }
 
 impl SamplingArgs {
-    pub fn config(&self) -> SamplingConfig {
-        SamplingConfig {
+    /// The settings of these flags; fails when they are not [valid](SamplingConfig::validate).
+    pub fn config(&self) -> Result<SamplingConfig> {
+        let config = SamplingConfig {
             temperature: self.temperature,
             top_k: self.top_k,
             top_p: self.top_p,
@@ -250,7 +251,9 @@ impl SamplingArgs {
             repetition_penalty: self.repetition_penalty,
             repetition_window: self.repetition_window,
             seed: self.seed,
-        }
+        };
+        config.validate()?;
+        Ok(config)
     }
 }
 

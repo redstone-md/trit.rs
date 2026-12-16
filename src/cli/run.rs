@@ -53,6 +53,7 @@ pub struct GenerateArgs {
 }
 
 pub fn generate(a: GenerateArgs) -> Result<()> {
+    let sampling = a.sampling.config()?;
     let (model, tok) = a.model.load_for_inference()?;
     if a.verbose {
         eprintln!("model: {}", describe(&model));
@@ -62,7 +63,7 @@ pub fn generate(a: GenerateArgs) -> Result<()> {
         None => a.prompt.clone(),
     };
     let images = a.images.load_all(&model)?;
-    let mut cfg = GenerationConfig::for_tokenizer(a.n_predict, a.sampling.config(), &tok, a.ignore_eos);
+    let mut cfg = GenerationConfig::for_tokenizer(a.n_predict, sampling, &tok, a.ignore_eos);
     let (mut text, mut stops) = (prompt.clone(), Vec::new());
     if !images.is_empty() && !prompt.contains(IMAGE_PLACEHOLDER) {
         let template = a.template.resolve(&tok);
@@ -127,12 +128,13 @@ pub struct ChatArgs {
 }
 
 pub fn chat(a: ChatArgs) -> Result<()> {
+    let sampling = a.sampling.config()?;
     let (model, tok) = a.model.load_for_inference()?;
     let draft = a.speculation.load_draft(Some(&tok))?;
     let mut gen = a.cache.generator(&model, chat_context(a.ctx, &model))?;
     a.speculation.attach(&mut gen, draft.as_ref(), a.cache.cache_type)?;
     let template = a.template.resolve(&tok);
-    let mut cfg = GenerationConfig::for_tokenizer(a.n_predict, a.sampling.config(), &tok, false);
+    let mut cfg = GenerationConfig::for_tokenizer(a.n_predict, sampling, &tok, false);
     cfg.stop_tokens = template.stop_tokens(&tok);
     let stops = template.stop_strings();
     let commands = if model.vision().is_some() { "/image <path>, /reset, /exit" } else { "/reset, /exit" };
