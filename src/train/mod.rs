@@ -1,9 +1,14 @@
 //! Training loop: gradient accumulation, clipping, LR scheduling, evaluation
 //! and checkpoint hooks.
+//!
+//! The loop is generic over the samples of a [`Dataset`]: anything
+//! [`Batch`] collates, such as token windows of language modelling or
+//! [`Example`](crate::data::Example)s of supervised fine-tuning whose
+//! prompts do not count towards the loss.
 
 use std::time::Instant;
 
-use crate::data::{Batch, DataLoader, DataPosition, Dataset};
+use crate::data::{Batch, Collate, DataLoader, DataPosition, Dataset};
 use crate::models::Transformer;
 use crate::nn::Module;
 use crate::optim::{clip_grad_norm, grad_norm, LrScheduler, Optimizer};
@@ -55,9 +60,11 @@ impl Default for TrainerConfig {
 #[derive(Debug, Clone)]
 pub struct StepStats {
     pub step: u64,
+    /// Mean loss over the targets that count of all micro-batches.
     pub loss: f32,
     pub lr: f32,
     pub grad_norm: f32,
+    /// Input positions processed (prompts and padding included).
     pub tokens: usize,
     pub secs: f64,
 }
@@ -73,6 +80,7 @@ impl StepStats {
 pub struct EvalStats {
     pub step: u64,
     pub loss: f32,
+    /// Targets scored (those that count towards the loss).
     pub tokens: usize,
     pub secs: f64,
 }
@@ -134,6 +142,11 @@ impl<'m, M: LossModel> Trainer<'m, M> {
     }
 
     /// One optimiser step over `micro_batches` (gradient accumulation).
+    ///
+    /// The gradient is that of the mean loss over all targets that count:
+    /// every micro-batch is weighted by its share of them (equal shares for
+    /// token windows of one length), so an example with a long completion
+    /// weighs as much as several short ones.
     pub fn train_step(&mut self, micro_batches: &[Batch]) -> StepStats {
         let t0 = Instant::now();
         let step = self.optimizer.steps();
@@ -142,14 +155,18 @@ impl<'m, M: LossModel> Trainer<'m, M> {
         self.model.train();
         self.optimizer.zero_grad();
 
-        let scale = 1.0 / micro_batches.len() as f32;
-        let mut loss_sum = 0.0;
+        let counted: usize = micro_batches.iter().map(Batch::num_tokens).sum();
+        let mut loss_sum = 0.0f64;
         let mut tokens = 0;
         for batch in micro_batches {
+            let n = batch.num_tokens();
+            if n == 0 {
+                continue;
+            }
+            tokens += batch.inputs.len();
             let loss = self.model.loss(batch);
-            loss_sum += loss.item();
-            tokens += batch.num_tokens();
-            loss.mul_scalar(scale).backward();
+            loss_sum += loss.item() as f64 * n as f64;
+            loss.mul_scalar(n as f32 / counted as f32).backward();
         }
         let params = self.optimizer.parameters();
         let norm = match self.cfg.grad_clip {
@@ -167,17 +184,24 @@ impl<'m, M: LossModel> Trainer<'m, M> {
             self.optimizer.set_steps(step + 1);
         }
         self.optimizer.zero_grad();
-        StepStats { step: step + 1, loss: loss_sum * scale, lr, grad_norm: norm, tokens, secs: t0.elapsed().as_secs_f64() }
+        let loss = if counted == 0 { 0.0 } else { (loss_sum / counted as f64) as f32 };
+        StepStats { step: step + 1, loss, lr, grad_norm: norm, tokens, secs: t0.elapsed().as_secs_f64() }
     }
 
     /// Mean loss over up to `max_batches` batches from the start of `loader`.
-    pub fn evaluate<D: Dataset<Item = Vec<u32>>>(&self, loader: &mut DataLoader<D>, max_batches: usize) -> EvalStats {
+    pub fn evaluate<D: Dataset>(&self, loader: &mut DataLoader<D>, max_batches: usize) -> EvalStats
+    where
+        Batch: Collate<D::Item, Output = Batch>,
+    {
         let stats = evaluate(self.model, loader, max_batches, self.step());
         self.model.train();
         stats
     }
 
-    fn emit_eval<D: Dataset<Item = Vec<u32>>>(&self, loader: Option<&mut DataLoader<D>>, on_event: &mut impl FnMut(TrainEvent<'_>)) {
+    fn emit_eval<D: Dataset>(&self, loader: Option<&mut DataLoader<D>>, on_event: &mut impl FnMut(TrainEvent<'_>))
+    where
+        Batch: Collate<D::Item, Output = Batch>,
+    {
         if let Some(ev) = loader {
             on_event(TrainEvent::Eval(&self.evaluate(ev, self.cfg.eval_batches)));
         }
@@ -188,12 +212,15 @@ impl<'m, M: LossModel> Trainer<'m, M> {
     /// Fails if no parameter is trainable, and once [`MAX_NONFINITE_STEPS`]
     /// consecutive steps had non-finite gradients; the final save is then
     /// skipped, so the last periodic save of the run is kept as it was.
-    pub fn fit<D: Dataset<Item = Vec<u32>>>(
+    pub fn fit<D: Dataset>(
         &mut self,
         train: &mut DataLoader<D>,
         mut eval: Option<&mut DataLoader<D>>,
         mut on_event: impl FnMut(TrainEvent<'_>),
-    ) -> Result<()> {
+    ) -> Result<()>
+    where
+        Batch: Collate<D::Item, Output = Batch>,
+    {
         if !self.optimizer.parameters().iter().any(Tensor::requires_grad) {
             bail!(Config, "nothing to train: no parameter of the optimizer requires gradients");
         }
@@ -241,13 +268,12 @@ fn every(n: u64, step: u64) -> bool {
 }
 
 /// Token-weighted mean loss of `model` over up to `max_batches` batches from
-/// the start of `loader` (evaluation mode, no gradients).
-pub fn evaluate<M: LossModel, D: Dataset<Item = Vec<u32>>>(
-    model: &M,
-    loader: &mut DataLoader<D>,
-    max_batches: usize,
-    step: u64,
-) -> EvalStats {
+/// the start of `loader` (evaluation mode, no gradients): the mean over all
+/// targets that count.
+pub fn evaluate<M: LossModel, D: Dataset>(model: &M, loader: &mut DataLoader<D>, max_batches: usize, step: u64) -> EvalStats
+where
+    Batch: Collate<D::Item, Output = Batch>,
+{
     let t0 = Instant::now();
     model.eval();
     loader.reset();
@@ -255,8 +281,11 @@ pub fn evaluate<M: LossModel, D: Dataset<Item = Vec<u32>>>(
     no_grad(|| {
         for _ in 0..max_batches {
             let Some(batch) = loader.next_in_epoch::<Batch>() else { break };
-            sum += model.loss(&batch).item() as f64 * batch.num_tokens() as f64;
-            tokens += batch.num_tokens();
+            let n = batch.num_tokens();
+            if n > 0 {
+                sum += model.loss(&batch).item() as f64 * n as f64;
+                tokens += n;
+            }
         }
     });
     let loss = if tokens == 0 { f32::NAN } else { (sum / tokens as f64) as f32 };

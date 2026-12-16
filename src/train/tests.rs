@@ -3,7 +3,7 @@ use crate::data::{Collate, Example, TokenDataset, Tokens, IGNORE_TARGET};
 use crate::models::TransformerConfig;
 use crate::nn::functional as F;
 use crate::nn::Param;
-use crate::optim::{AdamW, AdamWConfig, ConstantLr, CosineWithWarmup};
+use crate::optim::{AdamW, AdamWConfig, ConstantLr, CosineWithWarmup, Sgd, SgdConfig};
 
 /// A freshly initialised ternary model with a vocabulary of 16 tokens.
 fn tiny_model(seed: u64) -> Transformer {
@@ -20,6 +20,10 @@ fn batch_of(examples: &[&Example]) -> Batch {
 /// Gradients of every parameter (zeros where none was computed).
 fn gradients(model: &Transformer) -> Vec<Vec<f32>> {
     model.named_parameters().iter().map(|(_, p)| p.grad().map_or_else(|| vec![0.0; p.numel()], |g| g.to_vec())).collect()
+}
+
+fn parameters(model: &Transformer) -> Vec<Vec<f32>> {
+    model.named_parameters().iter().map(|(_, p)| p.to_vec()).collect()
 }
 
 fn assert_all_close(a: &[Vec<f32>], b: &[Vec<f32>], tol: f32) {
@@ -155,6 +159,27 @@ fn prompt_rows_give_no_gradient() {
     assert_eq!(model.loss(&silent).item(), 0.0);
     model.loss(&silent).backward();
     assert!(gradients(&model).iter().flatten().all(|&g| g == 0.0));
+}
+
+#[test]
+fn accumulation_weights_micro_batches_by_their_counted_targets() {
+    // One target in the first micro-batch, four in the second: the step is
+    // the one of both examples in one (padded) batch.
+    let short = Example::new(&[1, 2, 3, 4, 5], &[6]);
+    let long = Example::new(&[7], &[8, 9, 10, 11]);
+    let step = |micro: &[Batch]| {
+        let model = tiny_model(5);
+        let sgd = Sgd::from_params(model.trainable_parameters(), SgdConfig { lr: 0.5, momentum: 0.0, nesterov: false, weight_decay: 0.0 });
+        let cfg = TrainerConfig { grad_clip: None, ..TrainerConfig::DEFAULT };
+        let stats = Trainer::new(&model, Box::new(sgd), Box::new(ConstantLr(0.5)), cfg).train_step(micro);
+        (stats, parameters(&model))
+    };
+    let (split, split_params) = step(&[batch_of(&[&short]), batch_of(&[&long])]);
+    let (joint, joint_params) = step(&[batch_of(&[&short, &long])]);
+    assert!((split.loss - joint.loss).abs() < 1e-5, "{} vs {}", split.loss, joint.loss);
+    assert_eq!((split.tokens, joint.tokens), (5 + 4, 2 * 5));
+    assert_all_close(&split_params, &joint_params, 1e-5);
+    assert_ne!(split_params, parameters(&tiny_model(5)));
 }
 
 /// One parameter whose gradient is NaN on every batch.
