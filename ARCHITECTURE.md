@@ -64,6 +64,8 @@ CPU path. v1 scope is deliberate: single-token decode, projections only.
 
 The cache allocates **per-layer geometry** — Gemma 4's heterogeneous layers (sliding
 256-wide vs full 512-wide) and MLA's compressed latents both fit the same machinery.
+KV-shared layers (Gemma 4 E2B/E4B) allocate nothing: they read the cache of the last
+earlier layer of their type, which saves the shared layers' keys and values.
 Attention fuses online softmax; sliding windows use start-position arithmetic, not
 masking.
 

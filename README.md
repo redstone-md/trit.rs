@@ -104,7 +104,7 @@ verified by comparing logits against independent reference implementations
 
 | Family | Key mechanics | Status |
 |---|---|---|
-| **Gemma 4** (26B-A4B/32B) | heterogeneous hybrid attention (sliding + full layers with different head widths), K=V on full layers, partial/proportional RoPE, qk/v-norms, sandwich norms, trained `layer_scalar`, GeGLU, logit softcap | parity-tested vs NumPy reference, incl. cached decode |
+| **Gemma 4** (E2B/E4B/31B) | heterogeneous hybrid attention (sliding + full layers with different head widths), K=V on full layers, partial/proportional RoPE, qk/v-norms, sandwich norms, trained `layer_scalar`, GeGLU, logit softcap; E2B/E4B: KV sharing (the last 20 of 35 / 18 of 42 layers attend over the keys and values of the last earlier layer of their type and cache nothing, so the KV cache is 57% / 43% smaller), per-layer token embeddings, double-wide MLP of the shared layers | parity-tested vs NumPy reference (cross-checked against HF `transformers` 5.27), incl. cached decode |
 | **GLM-4.x / DeepSeek-style MoE** | sigmoid routing with selection-only correction bias, `routed_scaling_factor`, shared experts, dense-first layers, q/k/v biases | parity-tested vs NumPy reference |
 | **MLA: GLM-4.7-Flash, GLM-5.x, DeepSeek-V2/V3, Kimi K2/K3** | multi-head latent attention: compressed latent KV cache (576 values/token at GLM-5 geometry vs 16384 expanded), absorbed-form attention (exact by associativity), interleaved RoPE, YaRN mscale, optional q-lora path, group-limited routing (DeepSeek-V3/GLM-5 `n_group`/`topk_group`) | parity-tested vs expanded-form reference; DeepSeek-V2-Lite 15.7B real-checkpoint smoke test (converts to 4.77 GiB `.trit`, generates at 10.8 tok/s on a 6-core CPU) |
 | **DSA: GLM-5.x, DeepSeek-V3.2** | sparse attention indexer over MLA: lightning-indexer scoring (per-query causal ReLU dot products), per-query top-k selection, indexed attention; shared-indexer threading of GLM-5.2/5.3 (layers without indexer weights reuse the preceding full layer's selection) | parity-tested vs NumPy reference incl. cached decode, fixture reproduces the exact GLM-5.2 shared layout |
@@ -116,8 +116,9 @@ and GLM-5.3 layout) import transparently: codes are dequantised to f32 at load a
 feed the same quantisation pipeline, verified byte-for-byte against real GLM-5.3
 checkpoint shards.
 
-Current limitations: Kimi KDA layers and the KV-sharing of the smaller Gemma 4
-variants (E2B/E4B) are documented but not yet implemented.
+Current limitations: Kimi KDA layers are documented but not yet implemented. Gemma 4
+26B-A4B (a dense MLP plus routed experts in every layer) and Gemma 4 GGUF files are not
+supported; loading them fails with a clear error. Gemma 4 runs text-only.
 
 ## Converting models
 

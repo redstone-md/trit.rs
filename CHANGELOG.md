@@ -12,6 +12,18 @@ All notable changes to this project are documented here. The format follows
   proportional RoPE, trained per-layer `layer_scalar`, sandwich norms, GeGLU,
   embedding scaling, final logit softcap — parity-verified against a NumPy
   reference implementation including the cached decode path.
+- **Gemma 4 E2B/E4B**: KV sharing — the last `num_kv_shared_layers` layers
+  attend with their own queries over the keys and values of the last earlier
+  layer of their type and allocate no cache of their own (the KV cache is 57%
+  smaller for E2B and 43% for E4B); per-layer token embeddings with their
+  gated per-layer projections; the double-wide MLP of the shared layers. The
+  NumPy reference and a new tiny fixture are cross-checked against HF
+  `transformers` 5.27 (logits within 1.2e-5), and parity tests cover the full
+  forward, cached decode and a `.trit` export with a saved and restored cache.
+  `--head-dtype q8` also quantises the per-layer embedding table. Gemma 4
+  configs with a mixture-of-experts block (26B-A4B) or bidirectional attention
+  are rejected with a clear error.
+- `trit info` shows the KV cache size per token and which layers share it.
 - **DeepSeek/GLM-style MoE**: sigmoid routing with selection-only correction
   bias, routed scaling factor, shared experts, dense-first layers, attention
   q/k/v biases — parity-verified.
@@ -82,6 +94,12 @@ perplexity matches llama.cpp (75.62 vs 75.60).
 - A GGUF without projection biases no longer resolves `*.bias` to the weight
   matrix of the same name.
 - MSRV raised to 1.91 (`str::floor_char_boundary`).
+- Saving and restoring a KV cache whose layers have different widths (Gemma 4
+  sliding and full layers) used one row size for all layers and panicked or
+  restored wrong rows; the cache state records the width of every layer.
+- Gemma 4 full-attention layers without `attention_k_eq_v` use
+  `num_key_value_heads` (as HF does) instead of `num_attention_heads`.
+- Parameter counts include the trained `layer_scalar` of each layer.
 
 ### Changed
 
