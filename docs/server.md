@@ -1,0 +1,320 @@
+# Server for coding tools and agents
+
+*[Русская версия](ru/server.md) · [README](../README.md)*
+
+`trit serve` is an OpenAI-compatible server with no external dependencies, also when the
+model runs on a Raspberry Pi. It supports native function calling (`tools` /
+`tool_calls`) and structured output (`response_format`), so agent clients work too:
+opencode, the agent mode of Continue, Cline (native and XML tools), aider, the OpenAI
+Agents SDK, LangChain, the `openai` SDKs for Python/JS and curl.
+
+```bash
+trit serve -m bonsai-8b.trit --host 0.0.0.0 --port 8080 --ctx 8192 --no-think
+```
+
+| Endpoint | What it does |
+|---|---|
+| `POST /v1/chat/completions` | chat: `messages` (`system`/`developer`/`user`/`assistant`/`tool`; a string or an array of `{type: "text", text}` and `{type: "image_url", image_url: {url: "data:image/…;base64,…"}}` parts — see [Images](vision.md#images-through-the-server); `assistant` messages may carry `tool_calls` and `reasoning_content`), `tools`, `tool_choice`, `parallel_tool_calls`, `response_format`, the legacy `functions`/`function_call`, `max_tokens`/`max_completion_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `repeat_penalty`/`repetition_penalty`, `repeat_last_n`, `stop`, `stream`, `stream_options.include_usage` |
+| `POST /v1/completions` | text continuation (`prompt` is a string or token ids), the same sampling parameters |
+| `POST /completion` | llama.cpp style (`prompt`, `n_predict`, `stream`) |
+| `GET /v1/models`, `GET /v1/models/{id}` | the model id is the file name without its extension; the `model` field of requests may be anything |
+| `GET /health` | liveness check (no key needed) |
+
+The `/v1` prefix is optional. Unknown fields (`presence_penalty`, `store`, …) are ignored;
+errors come in the OpenAI format `{"error": {"message", "type"}}` (400, e.g., for a
+`tool_choice` naming an unknown function or an invalid JSON schema). Requests are served one
+at a time; a request has 60 s to arrive in full, and a non-streaming generation stops when
+the client disconnects. A chat request without `max_tokens` generates to the end of the
+reply (bounded by the context). The sampling flags of `trit serve` (`--temp`,
+`--repeat-penalty`, …) are the defaults, which a request can override field by field. The
+repetition penalty defaults to 1.0 (off, as in llama.cpp): it spoils indentation in code
+and lowers the share of accepted `--lookup`/`--draft` guesses (see
+[Raspberry Pi](raspberry-pi.md)).
+
+* **Chat template** — `--template auto|plain|chatml`: `auto` picks ChatML when the tokenizer
+  has `<|im_start|>`/`<|im_end|>` (Qwen), else the `--user-prefix`/`--assistant-prefix`
+  prefixes. With models whose tokenizer has a `<think>` token the reply starts with
+  reasoning by default (`<think>\n` at the end of the prompt — the layout of Maple's
+  template); the reasoning is returned separately in `message.reasoning_content` (as in
+  DeepSeek/vLLM) and the answer in `content`. `--no-think` pre-fills an empty
+  `<think>\n\n</think>\n\n` block — the layout of the Ternary-Bonsai template, which was
+  trained without reasoning, so **run Bonsai with `--no-think`**. The template is not read
+  from the `.trit` file; this flag selects the family.
+* **Prompt cache** — coding assistants resend the whole conversation every turn, and the
+  server computes only what it has not seen: the prefix comes from the current KV cache
+  (`--ctx` tokens, by default the model's maximum but at most 8192), from other
+  conversations kept in memory or from disk — see
+  [Prompt caching](#prompt-caching-as-in-openai-and-anthropic). The number of cached tokens is
+  reported in `usage.prompt_tokens_details.cached_tokens` and `timings.cache_n`; the result
+  equals a computation from scratch.
+* **Streaming** — `"stream": true` gives Server-Sent Events (`data: {chunk}` …
+  `data: [DONE]`); text pieces never split UTF-8 characters and never contain stop strings
+  or tool-call markup. When the client disconnects, generation stops.
+* **Key** — without `--api-key` any `Authorization: Bearer …` key (or none) is accepted; with
+  `--api-key KEY` the server requires exactly that key (`Authorization: Bearer KEY` or
+  `x-api-key: KEY`) on every route but `/health`.
+* **Network** — by default the server listens on `127.0.0.1` only; `--host 0.0.0.0` exposes it
+  on the local network. Requests are served one at a time (on the 4 cores of a Pi,
+  decoding two in parallel would only slow both down), and sockets have read and write
+  timeouts. Every response carries `Access-Control-Allow-Origin: *` unless
+  `TRIT_CORS_ORIGIN` names an origin, so a web page in a local browser can call the server;
+  see the [operational notes](../README.md#operational-notes).
+* **Speculative decoding** — `--draft small.trit` or `--mtp`, and/or `--lookup` (see
+  [Speculative decoding](speculative.md)): greedy answers are the same, including tool calls
+  and JSON under constraints; acceptance is reported in `timings.draft_n` /
+  `timings.draft_n_accepted`.
+* `-n` sets the default reply length for `/v1/completions` and `/completion`; a chat request
+  without `max_tokens` generates to the end of the turn (bounded by the context).
+
+## Prompt caching (as in OpenAI and Anthropic)
+
+An agent's system prompt with its tool descriptions is 5–20 thousand tokens, sent with
+every request. On a Pi 5 a 27B/9B model takes minutes for such a prompt, on a Pi 4 tens of
+minutes, so the server reuses what it has computed, like OpenAI's automatic prefix caching
+or Anthropic's cache breakpoints, but with nothing to configure on the client: opencode,
+Cline, Aider, Continue and any OpenAI API client fit.
+
+```bash
+trit serve -m bonsai-25-27b.trit --no-think --cache-dir ~/.cache/trit --cache-warm agent.json
+```
+
+* **Several conversations in memory** — `--cache-slots N` (4 by default) and `--cache-ram`
+  (e.g. `2G`; by default an eighth of the RAM). Agents interleave the main conversation with
+  side requests: a chat title, a summary, sub-agents, a second chat. Each such request used
+  to evict the cache of the main conversation, and the agent's next step recomputed
+  everything. Now the context a request would discard is set aside in memory, and every
+  request continues from the context (current, set aside or on disk) with which it shares
+  the longest usable prefix. Only the occupied KV positions are set aside, in the cache
+  type (f16) — not the whole `--ctx` — and the recurrent-state snapshots are shared between
+  the current and the set-aside contexts. The surplus is evicted LRU; a context that alone
+  does not fit `--cache-ram` is not set aside (and evicts nothing).
+* **Checkpoints at message boundaries** — `--checkpoints N` (4 by default). The recurrent
+  layers of hybrid models (Qwen3.5, Bonsai 2/2.5) cannot be rewound to an arbitrary
+  position, only to a saved snapshot. Snapshots are taken before `<|im_start|>`: at the end
+  of the system prompt (shared by all conversations with the same instructions and tools)
+  and before the latest `N − 1` turns (the last one being the reply header). If an agent
+  edited an early message or compacted its history, the server returns to the latest point
+  before the divergence rather than to zero. A snapshot weighs ~157 MB for the 27B and
+  ~19 MB for the 2B.
+* **Disk** — `--cache-dir DIR`, `--cache-disk 8G`, `--cache-min-tokens 512`. After a request,
+  a context of at least 512 tokens is written in the background to
+  `DIR/<model fingerprint>-<cache type>/<token hash>.ctx` (a temporary file and a rename),
+  unless the files already cover it to within 512 tokens: a conversation is saved again
+  every 512 new tokens, and files the new one can restore entirely (it has a snapshot where
+  they end) are deleted. A context larger than `--cache-disk` is not written (the log warns
+  once). On a memory miss the server finds the longest matching prefix on disk and reads
+  only what it needs: the KV of its positions and two snapshots (the end of the system
+  prompt and the point to continue from). A file is valid only for the same model (a
+  fingerprint of the config and weights) and the same KV cache type; the header and every
+  block carry a CRC-32, and damaged or foreign files are deleted. Beyond `--cache-disk` the
+  least recently used files are deleted.
+* **Warm-up** — `--cache-warm agent.json`: the body of a `/v1/chat/completions` request (an
+  agent's system prompt and `tools`) is processed at startup, so the agent's first request
+  starts from the cache. With `--cache-dir`, warming up after a restart is reading a file.
+* **Speculation** — with `--draft` the draft model's context is set aside and written to disk
+  together with the model's. The cache of the `--mtp` head is not saved: after a context is
+  restored from memory or disk the head has no pairs for the restored part (the model does
+  not recompute it), and until the end of the conversation it guesses from new tokens only —
+  which changes the share of accepted guesses, not the output.
+
+For every request the server log shows how many tokens came from the cache and from where
+(`Live` — the current context, `Memory`, `Disk`), how long the context took to restore and
+how much the set-aside contexts take.
+
+| Model | KV per token (f16) | recurrent-state snapshot | context file |
+|---|---|---|---|
+| Ternary-Bonsai-2-2B | 12 KiB | 19 MB | 62 MiB (3679 tokens, 1 snapshot) – 127 MiB (4280 tokens, 4 snapshots) |
+| Ternary-Bonsai-2.5-27B | 64 KiB | 157 MB | 380 MiB (3679 tokens, 1 snapshot) – 864 MiB (4248 tokens, 4 snapshots) |
+
+A context set aside in memory costs as much, but shares its snapshots with the current one.
+Files are written in the background (0.1–2 s on x86 with the file in the page cache; longer
+on a Pi's SD card, but the request does not wait).
+
+Measured: an agent with a 3.7K-token system prompt and 10 tools (`prompt_tokens` 3.7–4.3K),
+two conversations on one system prompt interleaved with a title request, then a server
+restart with the same `--cache-dir`; x86, 4 threads, `--temp 0`, with other builds running
+on the machine (load average 6–15, so the seconds are noisy, `cached_tokens` are not). The
+"before" column is `--cache-slots 0 --checkpoints 1`: one context and one snapshot.
+
+| Request (Bonsai-2-2B) | before: cached / new, prefill | now: cached / new, prefill |
+|---|---|---|
+| A1, the agent's first step | 0 / 3723, 100 s | 0 / 3723, 103 s (no warm-up) |
+| chat title | 0 / 67 | 0 / 67 |
+| A2, a `read_file` result | 0 / 4213, 97 s | 3716 / 497, 17 s (from memory) |
+| B1, a second conversation | 0 / 3718, 66 s | 3679 / 39, 1.1 s (system prompt) |
+| A3 | 0 / 4287, 86 s | 4206 / 81, 3.2 s (from memory) |
+| B2 | 0 / 3779, 98 s | 3711 / 68, 2.1 s (from memory) |
+| A4 after the restart | — | 4280 / 59, 1.1 s (127 MiB file read in 0.23 s) |
+| B3 after the restart | — | 3679 / 590, 15 s (system prompt from A's file) |
+
+The same scenario on Bonsai-2.5-27B (`max_tokens` 16; another 27B was running on the
+machine, so the weights did not fit the page cache together with its weights and prefill
+ran at ~2.5 tok/s instead of 5.5):
+
+| Request (Bonsai-2.5-27B) | cached / new | prefill |
+|---|---|---|
+| `--cache-warm` warm-up (system prompt and 10 tools) | 0 / 3686 | 1497 s |
+| A1 | 3679 / 44 | 52 s |
+| chat title | 0 / 67 | 46 s |
+| A2 | 3716 / 481 (from memory) | 102 s |
+| B1 | 3679 / 39 | 7.5 s |
+| A3 | 4190 / 65 (from memory) | 12 s |
+| B2 | 3711 / 52 (from memory) | 13 s |
+| warm-up after the restart | 3679 / 7 (from disk in 1.7 s) | 10.4 s in total |
+| A4 after the restart | 4248 / 43 (864 MiB file read in 1.45 s) | 8.5 s |
+| B3 after the restart | 3679 / 558 | 175 s |
+
+In both measurements the restart came right after the files were written, and they were
+in the page cache: 0.23 s and 1.45–1.7 s are the CRC check and the copy, not disk reads.
+After a reboot the time is bound by the drive: from a Pi's SD card (40–90 MB/s) the 864 MiB
+file of the 27B reads in ~10–20 s and the 380 MiB system prompt in 4–9 s, from an NVMe or
+USB SSD on a Pi 5 in 2–3 s. That is still minutes saved against recomputation.
+
+Without the cache (as before) each of the requests A2–B3 would recompute the whole
+3.7–4.3K-token prompt: 25–28 minutes each at this speed, 11–13 minutes on an idle machine.
+
+## Tool calling (function calling)
+
+Tools reach the model the way it was trained: the prompt is byte-identical to the output of
+the model's own Jinja template in `transformers` (Qwen3/Bonsai and Maple; checked by
+`tests/chat_templates.rs`). Function descriptions go into the system prompt in the Hermes
+format (`<tools>…</tools>`), and the model answers with blocks
+
+```text
+<tool_call>
+{"name": "get_weather", "arguments": {"city": "Paris"}}
+</tool_call>
+```
+
+which the server returns as OpenAI `message.tool_calls` (an `id` like `call_…`,
+`type: "function"`, `function.arguments` as a JSON string) with
+`finish_reason: "tool_calls"`; text outside the calls goes to `content` (`null` if there is
+none). Tool results (`role: "tool"`) go back to the model as `<tool_response>` blocks,
+consecutive ones in one turn.
+
+**Constrained decoding.** Small models often get JSON wrong, so every sampled token is
+checked by an automaton: once the model has opened `<tool_call>`, only an object
+`{"name": <one of the functions>, "arguments": <an object matching its parameters schema>}`
+and the closing tag are admitted. Supported: `type` (including arrays of types),
+`properties`, `required`, `additionalProperties`, `items`, `enum`, `const`, `anyOf`/`oneOf`,
+a single-member `allOf`, `nullable` and local `$ref`s (`#/$defs/…`); other keywords are
+ignored. Usually the model picks an admissible token anyway (on Bonsai-1.7B decoding runs at
+the same ~14 tok/s with and without the constraint); if not, the token is masked and sampled
+again, and then the most likely candidates are tried in turn. The reply can end only once
+the JSON is complete; if few tokens remain before `max_tokens` or the end of the context,
+the server appends the shortest valid completion itself, so a call always parses.
+
+| `tool_choice` | Behaviour |
+|---|---|
+| `"auto"` (default) | the model decides: text and/or calls |
+| `"none"` | the tools are visible to the model but `<tool_call>` is forbidden |
+| `"required"` | the reply must start with a call (`<tool_call>` is pre-filled in the prompt, or forced after reasoning) |
+| `{"type": "function", "function": {"name": "f"}}` | a call of exactly `f` (the name is pre-filled too) |
+
+`parallel_tool_calls: false` allows at most one call per reply (by default any number,
+separated by newlines as in the Qwen template). When streaming, a call arrives in
+`delta.tool_calls`: first `{index, id, type, function: {name, arguments: ""}}` as soon as the
+name is known, then pieces of `function.arguments` as they are generated. Without `tools` in
+the request the reply text is not parsed.
+
+**Structured output.** `response_format: {"type": "json_object"}` makes the whole reply a
+JSON object, `{"type": "json_schema", "json_schema": {"schema": …}}` an object matching the
+schema (after the reasoning, if it is on). A short instruction "Respond with a JSON object
+only…" with the schema is added to the system prompt.
+
+Tested on Ternary-Bonsai-8B and 1.7B (`--no-think`) with the `openai` SDK, the OpenAI Agents
+SDK and LangChain (`bind_tools`, streaming included): the model calls
+`get_weather`/`read_file`, gets the result and answers in text; streamed calls and
+`json_schema` work too. Limitations: models of other families (Llama 3, Mistral) with their
+own call formats are not supported — only the Hermes/Qwen format is used; a schema sets the
+structure, but not `pattern`, `format`, `minLength`, `minimum` and similar constraints.
+
+## Clients
+
+Any OpenAI-compatible client is pointed at the base URL `http://<pi>:8080/v1` with any key:
+
+```bash
+curl -s http://raspberrypi.local:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "messages": [{"role": "user", "content": "Weather in Paris?"}],
+  "tools": [{"type": "function", "function": {"name": "get_weather",
+    "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}]
+}'
+```
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://raspberrypi.local:8080/v1", api_key="anything")
+reply = client.chat.completions.create(model="bonsai", messages=[{"role": "user", "content": "Hi"}])
+print(reply.choices[0].message.content)
+```
+
+**opencode** (`opencode.json`):
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "provider": {
+    "trit": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "trit",
+      "options": { "baseURL": "http://raspberrypi.local:8080/v1", "apiKey": "anything" },
+      "models": { "bonsai-8b": { "name": "Bonsai 8B (trit)", "limit": { "context": 8192, "output": 2048 } } }
+    }
+  }
+}
+```
+
+**Continue** (agent mode, `config.yaml`):
+
+```yaml
+models:
+  - name: Bonsai 8B (trit)
+    provider: openai
+    model: bonsai-8b
+    apiBase: http://raspberrypi.local:8080/v1
+    apiKey: anything
+    roles: [chat, edit, apply]
+    capabilities: [tool_use]
+```
+
+**Cline** — the "OpenAI Compatible" provider, the same base URL, any key and model name;
+both native tool calls and Cline's XML tools (which travel as plain text) work.
+
+**aider** (edits travel as text, no function calling needed):
+
+```bash
+OPENAI_API_BASE=http://raspberrypi.local:8080/v1 OPENAI_API_KEY=anything aider --model openai/bonsai
+```
+
+**OpenAI Agents SDK**:
+
+```python
+from agents import Agent, OpenAIChatCompletionsModel, Runner, function_tool, set_tracing_disabled
+from openai import AsyncOpenAI
+
+set_tracing_disabled(True)
+client = AsyncOpenAI(base_url="http://raspberrypi.local:8080/v1", api_key="anything")
+
+@function_tool
+def get_weather(city: str) -> str:
+    return f"18°C and sunny in {city}"
+
+agent = Agent(name="assistant", tools=[get_weather], model=OpenAIChatCompletionsModel(model="bonsai", openai_client=client))
+print(Runner.run_sync(agent, "What's the weather in Paris?").final_output)
+```
+
+**LangChain**:
+
+```python
+from langchain_core.tools import tool
+from langchain_openai import ChatOpenAI
+
+@tool
+def get_weather(city: str) -> str:
+    """Get the current weather in a city."""
+    return f"18°C in {city}"
+
+llm = ChatOpenAI(base_url="http://raspberrypi.local:8080/v1", api_key="anything", model="bonsai")
+print(llm.bind_tools([get_weather]).invoke("Weather in Paris?").tool_calls)
+```

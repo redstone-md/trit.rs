@@ -1,0 +1,103 @@
+# Ternary models worth running
+
+*[Русская версия](ru/models.md) · [README](../README.md)*
+
+Converting a regular bf16/fp16 model to ternary weights degrades it; the conversion path
+is most meaningful for checkpoints that were trained ternary. This page covers the ones
+trit has been run on: the PrismML Bonsai family (Qwen3 and Qwen3.5/3.6 based) and the
+Maple-Preview mixture of experts. Speeds marked *measured* were taken on an x86 host
+shared with other jobs; Raspberry Pi 5 figures are *estimates* (memory bandwidth divided
+by the bytes of weights read per token), not measurements.
+
+## Ternary Qwen3 (PrismML Bonsai)
+
+trit imports HuggingFace checkpoints of Qwen3 ternarised in groups of 128 weights
+(`prism-ml/Ternary-Bonsai-{1.7B,4B,8B}-unpacked`) directly: the ternary values and the f16
+group scales carry over losslessly, and the embeddings and `lm_head` are packed to 2 bits
+as well. `tokenizer.json`, `<|im_end|>` and the ChatML template are picked up
+automatically.
+
+```bash
+trit convert path/to/Ternary-Bonsai-8B-unpacked bonsai-8b.trit
+trit chat -m bonsai-8b.trit --no-think
+```
+
+| Model | `.trit` | Memory in use | x86, 4 threads (measured) | Raspberry Pi 5 (estimate) |
+|---|---|---|---|---|
+| Ternary-Bonsai-1.7B | 440 MB | ~0.5 GB | 17 tok/s | ~15–20 tok/s |
+| Ternary-Bonsai-8B | 2.03 GiB | ~2.3 GB | 6 tok/s | ~4–5 tok/s |
+
+The Pi estimate is memory bandwidth (~11.8 GB/s while decoding) divided by the bytes of
+weights read per token. Activations are quantised to int8 with a scale per 128 values (as
+Q8 in llama.cpp); the exact f32 computation matches `transformers` to within 0.002 in the
+logits.
+
+## Hybrid Qwen3.5/3.6 models (Gated DeltaNet) and Bonsai 27B
+
+The Qwen3.5 architecture is supported: three Gated DeltaNet linear-attention layers (a
+fixed-size recurrent state instead of a KV cache) for every full-attention layer with an
+output gate, partial RoPE and `x·(1+w)` norms. Qwen3.5-0.8B matches `transformers` to within
+10⁻⁴ in the logits (370 tokens, with and without the cache). Both regular HF checkpoints
+and MLX packs (`*-mlx-2bit`) import; ternary MLX matrices (codes 0..2, `bias = −scale`,
+groups of 128) carry over losslessly. The strongest ternary model for code is
+Ternary-Bonsai-27B (from Qwen3.6-27B):
+
+```bash
+trit convert path/to/Ternary-Bonsai-2.5-27B-mlx-2bit bonsai-25-27b.trit
+trit serve -m bonsai-25-27b.trit --no-think
+```
+
+| Model | `.trit` | x86, 4 threads (measured) | Raspberry Pi 5 (estimate) |
+|---|---|---|---|
+| Ternary-Bonsai-27B | 6.66 GiB | 1.25 tok/s, prompt 3.9 tok/s | ~1.2–1.5 tok/s (needs an 8–16 GB Pi) |
+| Ternary-Bonsai-2.5-27B | 6.71 GiB | 1.56 tok/s, prompt 4.1 tok/s | ~1.2–1.5 tok/s (needs an 8–16 GB Pi) |
+
+A recurrent state cannot be rewound to an arbitrary position, so the generator snapshots
+it at message boundaries (before `<|im_start|>`): at the end of the system prompt and
+before the latest turns, including the reply header (`<|im_start|>assistant`; for
+`/v1/completions`, before the last prompt token). A repeated request with the same
+conversation (as agents send) continues from the latest snapshot even if the template
+re-rendered the reply header, and an edit of an early message from the latest snapshot
+before it. In an agent loop on Bonsai-2.5-27B the second step takes 258 of 326 prompt
+tokens from the cache (29 s instead of 103 s on x86). A snapshot is as large as the state
+(~157 MB for the 27B); `--checkpoints` sets how many are kept (default 4), and they count
+in the memory estimate. See [prompt caching](server.md#prompt-caching-as-in-openai-and-anthropic).
+
+Bonsai 2/2.5 were trained with a Hadamard rotation folded into the weights: before a
+projection the input is multiplied by signs and goes through a normalised Walsh–Hadamard
+transform in blocks of 1024 (`hadamard.json`, tensors `*.signs`). trit reads this at import
+and applies the rotation once per group of projections that share an input (q/k/v,
+gate/up); the embedding table gets the inverse rotation.
+
+## Mixture-of-experts (Maple-Preview, Qwen3-MoE)
+
+Expert layers (a router and top-k SwiGLU experts), sliding-window attention, layers without
+positional encoding (NoPE) and partial RoPE are supported for inference. All selected
+experts of a layer are computed in two parallel passes (gate/up and down), so a token
+reads only its active experts. Example: the ternary MoE `deepgrove/maple-preview` (20B
+parameters, ~1.5B active per token, 256 experts, 8 active):
+
+```bash
+trit convert path/to/maple-preview maple.trit
+trit serve -m maple.trit --host 0.0.0.0
+```
+
+| | `.trit` | Memory in use | Raspberry Pi 5 (estimate) |
+|---|---|---|---|
+| Maple-Preview 20B-A1.5B | ~6.5 GB (~5.9 GB with `--head-dtype q8`) | ~7 GB (tight on an 8 GB Pi, comfortable on 16 GB) | ~13 tok/s, ~20 tok/s with a q8 head |
+
+A token reads ~0.86 GB, 0.62 GB of which is the dense bf16 `lm_head`. With
+`--head-dtype q8` the embeddings and the head are stored as 8-bit codes (int8 and an f16
+scale per 32 values, like `Q8_0` in llama.cpp): the head reads 0.31 GB, the Pi 5 estimate
+becomes ~20 tok/s, and in a 4-layer x86 check decoding is 25% faster at a KL divergence of
+0.002 from the reference:
+
+```bash
+trit convert path/to/maple-preview maple.trit --head-dtype q8
+```
+
+The first four layers of Maple match an independent torch implementation of its
+`modeling_maple.py` to within 3·10⁻⁵ in the logits (f32 activations, 645 tokens).
+Qwen3-MoE (`Qwen3MoeForCausalLM`) imports the same way but only makes sense for ternary
+checkpoints: ternarising a regular bf16 model without further training destroys its
+quality. MoE training is not supported (inference only).
