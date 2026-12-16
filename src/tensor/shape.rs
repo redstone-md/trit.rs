@@ -26,8 +26,18 @@ impl Shape {
         self.0.len()
     }
 
+    /// Number of elements; panics where [`Shape::checked_numel`] is `None`.
     pub fn numel(&self) -> usize {
-        self.0.iter().product()
+        self.checked_numel().unwrap_or_else(|| panic!("shape {self} has too many elements for usize"))
+    }
+
+    /// Number of elements, or `None` if the product of the nonzero sizes
+    /// overflows `usize`: an empty shape such as `[0, 2^40, 2^40]` is refused
+    /// too, as products of its sizes (strides, splits around an axis) would
+    /// overflow.
+    pub fn checked_numel(&self) -> Option<usize> {
+        let nonzero = self.0.iter().filter(|&&d| d != 0).try_fold(1usize, |n, &d| n.checked_mul(d))?;
+        Some(if self.0.contains(&0) { 0 } else { nonzero })
     }
 
     /// Size of dimension `dim` (negative values count from the end).
@@ -298,6 +308,22 @@ mod tests {
         assert_eq!(m.reduce(&[1.0; 6], 2), vec![3.0, 3.0]);
         let row = BroadcastMap::new(&out, &Shape::from([1, 3]));
         assert!(matches!(row, BroadcastMap::Cycle(3)));
+    }
+
+    #[test]
+    fn element_counts_that_overflow_are_refused() {
+        use crate::tensor::Tensor;
+        let huge = 1usize << (usize::BITS / 2);
+        assert_eq!(Shape::from([2, 3, 4]).checked_numel(), Some(24));
+        assert_eq!(Shape::from([2, 0, 4]).checked_numel(), Some(0));
+        assert_eq!(Shape::scalar().checked_numel(), Some(1));
+        // `huge²` wraps to 0, the length of the empty data.
+        for dims in [vec![huge, huge], vec![0, huge, huge], vec![huge, huge, 0]] {
+            assert_eq!(Shape::new(dims.clone()).checked_numel(), None, "{dims:?}");
+            assert!(Tensor::try_from_vec(vec![], dims.clone()).is_err(), "{dims:?}");
+        }
+        let message = crate::testing::panic_message(|| Shape::new(vec![huge, huge]).numel());
+        assert!(message.is_some_and(|m| m.contains("too many elements")));
     }
 
     #[test]

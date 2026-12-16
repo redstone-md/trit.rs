@@ -59,11 +59,14 @@ impl Tensor {
 
     // ── construction ────────────────────────────────────────────────────
 
-    /// Tensor owning `data` with the given shape; fails on size mismatch.
+    /// Tensor owning `data` with the given shape; fails on size mismatch or a
+    /// shape too large for `usize` (see [`Shape::checked_numel`]).
     pub fn try_from_vec(data: Vec<f32>, shape: impl Into<Shape>) -> Result<Self> {
         let shape = shape.into();
-        if data.len() != shape.numel() {
-            bail!(Shape, "{} values do not fit shape {shape}", data.len());
+        match shape.checked_numel() {
+            None => bail!(Shape, "shape {shape} has too many elements for usize"),
+            Some(n) if n != data.len() => bail!(Shape, "{} values do not fit shape {shape}", data.len()),
+            Some(_) => {}
         }
         Ok(Self::build(new_storage(data), shape, None, false))
     }
