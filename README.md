@@ -30,7 +30,7 @@ an HTTP server — on an ordinary CPU, with no external BLAS and no GPU required
   every unpacked weight block), f16/bf16 kernel (F16C), attention with f16/bf16/f32 KV
   cache; short decode loops run on a custom spin thread pool, the rest on rayon.
 * **io** — safetensors, training checkpoints, packed `.trit` (mmap, zero-copy for `ternary2`
-  tensors, CRC32C integrity), streaming GGUF import, streaming HuggingFace conversion that
+  tensors, CRC-32 integrity), streaming GGUF import, streaming HuggingFace conversion that
   never materializes the whole model in RAM.
 * **inference** — greedy/sampling with temperature, top-k/top-p/min-p, repetition penalty,
   speculative decoding (draft model, MTP head, prompt lookup), prompt caching across
@@ -52,7 +52,9 @@ SIMD kernels are picked at runtime: AVX2+FMA(+F16C) on x86-64 (the ternary int8 
 AVX-VNNI `vpdpbusd` when available: Alder Lake, Sapphire Rapids, Zen 5), NEON on AArch64
 (Raspberry Pi 4/5, Apple silicon, Graviton), using ARMv8.2 `sdot` where present.
 `trit bench` prints the selected ISA; `TRIT_ISA` (`scalar`, `avx2`, `avxvnni`, `neon`,
-`neondot`) forces a simpler available one — e.g. to compare kernels.
+`neondot`) forces a simpler available one for the integer kernels of ternary and q8
+products — e.g. to compare them. The f16/bf16, f32 and attention kernels always follow
+CPU detection.
 
 Optional GPU support (Vulkan/Metal/DX12 through wgpu):
 
@@ -124,9 +126,10 @@ scripts/bench/compare.sh --llama ../llama.cpp --model models/Ternary-Bonsai-1.7B
 ## Supported architectures
 
 Beyond Llama-like dense models, trit runs modern architectures directly from
-HuggingFace checkpoints (safetensors) and GGUF. Numerical equivalence of each family is
+HuggingFace checkpoints (safetensors) and GGUF. Families marked *parity-tested* are
 verified by comparing logits against independent reference implementations
-(`tests/*_parity.rs`):
+(`tests/*_parity.rs`); the *base support* families are covered by self-consistency tests
+(packed against dense, cached against uncached decoding):
 
 | Family | Key mechanics | Status |
 |---|---|---|
@@ -176,7 +179,7 @@ trit convert model.gguf model.trit
 trit info model.gguf
 ```
 
-Streaming import of GGUF v2/v3: llama, mistral, qwen2/qwen3, bitnet, plus the MLA/MoE
+Streaming import of GGUF v2/v3: llama, mistral, qwen2/qwen3, bitnet, glm4, plus the MLA/MoE
 families (deepseek2/deepseek32/glm4moe — fused expert tensors are sliced per expert at
 row granularity, split `attn_k_b`/`attn_v_b` are joined back) and Kimi Linear
 (kimi-linear). Dequantizes `f32/f16/bf16`, `q8_0/q8_1`, `q4_0/q4_1`, `q5_0/q5_1`,
@@ -191,7 +194,8 @@ Measured: a 15.7B-param MoE GGUF converts in 25 seconds on a 6-core CPU.
 
 The conversion path is most meaningful for natively-ternary checkpoints. The README's
 Russian version documents the PrismML Bonsai family (Qwen3-based) and Maple-Preview
-(20B-A1.5B MoE) in detail, including measured speeds on Raspberry Pi 5.
+(20B-A1.5B MoE) in detail, including measured x86 speeds and estimated Raspberry Pi 5
+speeds.
 
 ## Mixture-of-experts
 
@@ -203,10 +207,12 @@ and parity-verified. MoE training is not supported (inference-only).
 
 ## Speculative decoding
 
-Three composable methods, all bit-exact against non-speculative decoding in tests:
-draft model (`--draft`), multi-token prediction head (`--mtp`), and prompt lookup for
-code edits and quotes (`--draft-lookup`). The KV cache supports verification rollback
-natively.
+Three sources of guesses: a draft model (`--draft`) or the model's multi-token prediction
+head (`--mtp`) — one or the other — and prompt lookup for code edits and quotes
+(`--lookup`, `--lookup-ngram`), which combines with either. Greedy output, and with prompt
+lookup alone also sampled output, is token-for-token identical to plain decoding; when
+sampling with `--draft` or `--mtp` the output keeps the model's distribution, but a seeded
+run may produce different text. The KV cache supports verification rollback natively.
 
 ## Server for coding tools and agents
 
@@ -290,7 +296,7 @@ and the rustdoc (`cargo doc --open`) for the full surface.
 * **Inference**: weights pack to 2 bits (`w+1 ∈ {0,1,2}`, 128 weights per 32 bytes in a
   SIMD-friendly planar layout). The identity `Σwx = Σ(w+1)x − Σx` removes the offset
   without a decode buffer; integer dot products run in `vpdpbusd`/`maddubs`/`sdot`.
-* **Formats**: `.trit` is mmap-friendly with per-tensor CRC32C; GGUF and safetensors
+* **Formats**: `.trit` is mmap-friendly with a per-tensor CRC-32 (IEEE); GGUF and safetensors
   import streaming; everything converts both ways.
 
 ## How much can be trained
@@ -306,10 +312,13 @@ the adapters train.
   must not be modified, replaced or truncated while in use: like every mmap-based engine,
   external mutation can corrupt state or crash the process. Copy models onto local
   storage before serving; do not serve directly off a network mount or a sync folder.
-* **The server is unauthenticated** and binds localhost by default. The CORS origin
-  defaults to reflecting same-origin tooling; set `TRIT_CORS_ORIGIN` explicitly when
-  exposing it beyond localhost, and put it behind your own auth proxy in multi-user
-  environments.
+* **Server exposure.** `trit serve` binds `127.0.0.1` by default and accepts any API key
+  (or none); `--api-key KEY` makes it require `Authorization: Bearer KEY` (or
+  `x-api-key: KEY`) on every route but `/health`. Every response carries
+  `Access-Control-Allow-Origin: *` (as ollama does), so any web page open in a browser on
+  the same machine can call the server and read its replies. Set `TRIT_CORS_ORIGIN` to a
+  specific origin and use `--api-key` when that matters or when binding beyond localhost
+  (`--host 0.0.0.0`), and put it behind your own auth proxy in multi-user environments.
 * **Trainer gradient skips**: when a non-finite gradient norm is detected, the optimizer
   step is skipped for that batch (and gradients are zeroed) rather than poisoning the
   latent weights — visible as a flat loss step in the log, not a failure.

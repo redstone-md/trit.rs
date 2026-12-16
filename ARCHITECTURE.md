@@ -11,14 +11,22 @@ src/
   tensor/     N-dimensional tensor, autograd tape, broadcasting
   nn/         modules (Linear/BitLinear/PackedBitLinear/Embedding/…), fused ops, LoRA
   optim/      AdamW, SGD, schedulers, gradient clipping
-  quant/      absmean scaling, 2-bit packing, block-scaled grouped quantization
+  quant/      absmean scaling, 2-bit packing, block-scaled grouped quantization, q8
   kernels/    SIMD GEMM: planar2 ternary tiles, f32 GEMM, attention; runtime ISA dispatch
   models/     transformer inference: dense GQA, MoE, MLA, Gemma hybrid, Gated DeltaNet, KDA
   tokenizer/  byte-level BPE (trainable), HF tokenizer.json import incl. DeepSeek chains
-  io/         .trit format (mmap, CRC32C), safetensors, checkpoints, streaming GGUF
-  inference/  sampling, speculative decoding (draft/MTP/lookup), prompt caching
-  serve/      OpenAI-compatible HTTP server with persistent prompt cache
+  io/         .trit format (mmap, CRC-32), safetensors, checkpoints, streaming GGUF
+  inference/  generation, sampling, speculative decoding (draft/MTP/lookup), constrained
+              decoding, chat templates
+    prompt_cache/  contexts kept in memory and on disk across requests and restarts
+    server/        OpenAI-compatible HTTP server
+  image/      PNG/JPEG decoding and the preprocessing of vision-language models
+  data/       token datasets (mmap) and loaders
+  train/      training loop: accumulation, clipping, schedules, evaluation
+  memory/     RAM detection, pre-flight checks, training footprint (`trit plan`)
   gpu/        optional wgpu backend for ternary projections (decode and batches)
+  cli/        the `trit` command
+  storage.rs  owned or mmap byte storage, atomic writes, CRC-32
 ```
 
 ## The two faces of a weight
@@ -93,7 +101,7 @@ batched passes.
 ## I/O and conversion economics
 
 `.trit` is mmap-first: ternary tensors are used in place without copying, per-tensor
-CRC32C is validated once at open. GGUF and HuggingFace imports stream row-by-row — a
+CRC-32 (IEEE 802.3, the zlib polynomial) is validated once at open. GGUF and HuggingFace imports stream row-by-row — a
 15.7B model converts without ever being wholly resident in RAM. Expert tensors stored
 fused in GGUF slice at row granularity during streaming.
 
@@ -101,7 +109,7 @@ The format versions independently of the crate (writes v5, reads v2–v5).
 
 ## Verification methodology
 
-Every architecture family is pinned by a *parity test*: an independent NumPy reference
+Every parity-tested architecture family is pinned by a *parity test*: an independent NumPy reference
 implementation of the same math (written from the HuggingFace modeling source, not from
 trit) produces fixtures — config, weights, inputs, expected logits — and the test
 compares logits through dense loading, per layer and end-to-end, including cached decode
