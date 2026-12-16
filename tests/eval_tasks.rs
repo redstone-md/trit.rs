@@ -1,0 +1,191 @@
+//! Task evaluation on a tiny random model of the `tiny` preset, exported to
+//! `.trit` with a Qwen-like tokenizer: rollouts are reproducible, a sample
+//! drawn after a resumed prefill is the one a fresh generator draws, every
+//! stored verdict can be recomputed, and `trit eval-tasks` writes the same
+//! report twice.
+
+use std::path::Path;
+use std::process::Command;
+
+use serde_json::Value;
+
+use trit::improve::{families::Arith, EvalReport, Evaluation, Metrics, RolloutConfig, RolloutSampler, TaskFamily, TaskSpec};
+use trit::inference::{ChatTemplate, GenerationConfig, Generator, SamplingConfig, Thinking};
+use trit::io::{export_trit, load_model, ExportOptions, LoadOptions};
+use trit::prelude::*;
+use trit::testing::{qwen_like_tokenizer_json, TempDir};
+use trit::tokenizer::HfBpeTokenizer;
+
+const MAX_NEW: usize = 10;
+
+fn tokenizer() -> AnyTokenizer {
+    HfBpeTokenizer::from_tokenizer_json(&qwen_like_tokenizer_json()).unwrap().into()
+}
+
+/// Export a random `tiny` model with the tokenizer embedded to `path`.
+fn export_tiny(path: &Path) {
+    let tok = tokenizer();
+    manual_seed(42);
+    let model = Transformer::new(TransformerConfig::preset("tiny", tok.vocab_size()).unwrap()).unwrap();
+    export_trit(path, &model, Some(&tok), &ExportOptions::default()).unwrap();
+}
+
+fn load_tiny(dir: &TempDir) -> Transformer {
+    let path = dir.file("tiny.trit");
+    export_tiny(&path);
+    load_model(&path, &LoadOptions::default()).unwrap().model
+}
+
+fn config(samples: usize) -> RolloutConfig {
+    RolloutConfig { samples, max_new_tokens: MAX_NEW, seed: 5, ..RolloutConfig::default() }
+}
+
+fn template() -> ChatTemplate {
+    ChatTemplate::ChatMl { think: Thinking::Unsupported }
+}
+
+#[test]
+fn rollouts_are_reproducible_and_independent_of_order_and_sample_count() {
+    let dir = TempDir::new("eval-tasks-rollouts");
+    let (model, tok) = (load_tiny(&dir), tokenizer());
+    let tasks = TaskSpec::parse("arith:2x1+3x2").unwrap().tasks(2, 9);
+    let mut sampler = RolloutSampler::new(&model, &tok, template(), config(3));
+    let first: Vec<_> = tasks.iter().map(|t| sampler.rollouts(&Arith, t).unwrap()).collect();
+
+    let mut fewer = RolloutSampler::new(&model, &tok, template(), config(2));
+    for (task, earlier) in tasks.iter().zip(&first).rev() {
+        let again = fewer.rollouts(&Arith, task).unwrap();
+        assert_eq!(again.greedy, earlier.greedy);
+        assert_eq!(again.samples[..], earlier.samples[..2]);
+        assert_eq!(again.prompt_tokens, earlier.prompt_tokens);
+    }
+    let seeds: Vec<Option<u64>> = first[0].samples.iter().map(|s| s.seed).collect();
+    assert_eq!(seeds, (0..3).map(|k| Some(config(3).sample_seed(&tasks[0], k))).collect::<Vec<_>>());
+    for r in &first {
+        assert!(r.samples.iter().any(|s| s.tokens != r.greedy.as_ref().unwrap().tokens), "samples vary");
+    }
+
+    let end = [tok.token_id("<|im_end|>").unwrap(), tok.eos_id().unwrap()];
+    for r in first.iter().flat_map(|r| r.replies()) {
+        assert!(r.tokens.len() <= MAX_NEW);
+        let stopped = r.tokens.last().is_some_and(|t| end.contains(t));
+        assert_eq!(r.truncated, !stopped, "{:?}", r.tokens);
+    }
+}
+
+#[test]
+fn a_resumed_sample_is_the_one_a_fresh_generator_draws() {
+    let dir = TempDir::new("eval-tasks-fresh");
+    let (model, tok) = (load_tiny(&dir), tokenizer());
+    let cfg = config(3);
+    let task = Arith.task(4, 1, 0);
+    let mut sampler = RolloutSampler::new(&model, &tok, template(), cfg.clone());
+    let rollouts = sampler.rollouts(&Arith, &task).unwrap();
+    let ids = sampler.prompt(&task).unwrap();
+    assert_eq!(ids, tok.encode(&template().render(&task.messages)));
+    let stops = vec![tok.token_id("<|im_end|>").unwrap(), tok.eos_id().unwrap()];
+    for (k, sample) in rollouts.samples.iter().enumerate() {
+        let sampling = SamplingConfig { seed: Some(cfg.sample_seed(&task, k)), ..cfg.sampling.clone() };
+        let gen_cfg =
+            GenerationConfig { max_new_tokens: MAX_NEW, sampling, eos_id: None, stop_tokens: stops.clone(), checkpoint_before: None };
+        let mut fresh = Generator::new(&model, ids.len() + MAX_NEW).unwrap();
+        let out = fresh.generate(&ids, &gen_cfg, |_| true).unwrap();
+        assert_eq!(out.tokens, sample.tokens, "sample {k}");
+    }
+}
+
+#[test]
+fn evaluation_reports_levels_and_recomputable_verdicts() {
+    let dir = TempDir::new("eval-tasks-report");
+    let (model, tok) = (load_tiny(&dir), tokenizer());
+    let eval = Evaluation { specs: vec![TaskSpec::parse("arith:2x1-2x2").unwrap()], tasks_per_level: 3, seed: 2 };
+    assert_eq!(eval.len(), 6);
+    let mut sampler = RolloutSampler::new(&model, &tok, template(), config(2));
+    let mut seen = Vec::new();
+    let report = eval.run(&mut sampler, |i, label, r| seen.push((i, r.task.id, label.to_string()))).unwrap();
+    assert_eq!(seen.iter().map(|s| s.0).collect::<Vec<_>>(), (0..6).collect::<Vec<_>>());
+    assert_eq!(report.tasks.iter().map(|t| t.task.id).collect::<Vec<_>>(), seen.iter().map(|s| s.1).collect::<Vec<_>>());
+    assert_eq!(seen.iter().map(|s| s.2.as_str()).collect::<Vec<_>>(), [["arith:2x1"; 3], ["arith:2x2"; 3]].concat());
+    assert_eq!(report.levels.iter().map(|l| l.label.as_str()).collect::<Vec<_>>(), ["arith:2x1", "arith:2x2"]);
+    assert_eq!(report.levels[1].metrics, Metrics::of(&report.tasks[3..]));
+    assert_eq!(report.overall, Metrics::of(&report.tasks));
+    assert_eq!((report.overall.tasks, report.overall.samples), (6, 2));
+    let generated: usize = report.tasks.iter().flat_map(|t| t.replies()).map(|r| r.tokens.len()).sum();
+    assert_eq!(report.throughput.generated_tokens, generated);
+    for t in &report.tasks {
+        for r in t.replies() {
+            let verdict = Arith.verify(&t.task, &r.text);
+            assert_eq!(r.verdict, if r.truncated { verdict.truncated() } else { verdict });
+        }
+    }
+    // Timings aside (serde_json may read arbitrary floats back off by an ulp), the report survives JSON.
+    let untimed = EvalReport { throughput: Default::default(), secs: 0.0, ..report };
+    let json = serde_json::to_string(&untimed).unwrap();
+    assert_eq!(serde_json::from_str::<EvalReport>(&json).unwrap(), untimed);
+}
+
+/// Run `trit eval-tasks` with `args`, returning its stdout (or its stderr as the error).
+fn eval_tasks(args: &[&str]) -> std::result::Result<String, String> {
+    let out = Command::new(env!("CARGO_BIN_EXE_trit")).args(["-t", "2", "eval-tasks"]).args(args).output().unwrap();
+    let text = |b: Vec<u8>| String::from_utf8(b).unwrap();
+    if out.status.success() {
+        Ok(text(out.stdout))
+    } else {
+        Err(text(out.stderr))
+    }
+}
+
+/// A report without its timings.
+fn untimed(path: &Path) -> Value {
+    let mut v: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let o = v.as_object_mut().unwrap();
+    o.remove("secs");
+    o.remove("throughput");
+    v
+}
+
+#[test]
+fn cli_writes_the_same_report_twice() {
+    let dir = TempDir::new("eval-tasks-cli");
+    let model = dir.file("tiny.trit");
+    export_tiny(&model);
+    let run = |json: &Path| {
+        let (m, j) = (model.to_str().unwrap(), json.to_str().unwrap());
+        eval_tasks(&[
+            "-m",
+            m,
+            "--family",
+            "arith:2x1,arith:3x2",
+            "--n",
+            "2",
+            "--samples",
+            "2",
+            "--max-new",
+            "6",
+            "--seed",
+            "3",
+            "--json",
+            j,
+        ])
+    };
+    let (a, b) = (dir.file("a.json"), dir.file("b.json"));
+    let table = run(&a).unwrap();
+    run(&b).unwrap();
+    assert_eq!(untimed(&a), untimed(&b));
+    for column in ["greedy", "samples", "pass@1", "format", "lenient", "pass@2", "maj@2", "arith:2x1", "arith:3x2", "all"] {
+        assert!(table.contains(column), "{column} missing from\n{table}");
+    }
+    let report = untimed(&a);
+    assert_eq!(report["tasks"].as_array().unwrap().len(), 4);
+    assert_eq!(report["tasks"][0]["samples"].as_array().unwrap().len(), 2);
+    assert_eq!(report["settings"]["rollout"]["sampling"]["temperature"].as_f64(), Some(0.7));
+    assert_eq!(report["overall"]["samples"], 2);
+
+    let m = model.to_str().unwrap();
+    let err = eval_tasks(&["-m", m, "--family", "nope"]).unwrap_err();
+    assert!(err.contains("unknown task family 'nope'"), "{err}");
+    let err = eval_tasks(&["-m", m, "--family", "arith:7x7"]).unwrap_err();
+    assert!(err.contains("no level '7x7'"), "{err}");
+    let err = eval_tasks(&["-m", m, "--family", "arith", "--n", "0"]).unwrap_err();
+    assert!(err.contains("--n must be at least 1"), "{err}");
+}
