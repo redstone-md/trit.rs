@@ -59,6 +59,11 @@ impl Params {
         if !body.is_object() {
             bail!(Config, "the request body must be a JSON object");
         }
+        if endpoint == Endpoint::Text && flag(body, "echo")? {
+            // Clients ask for it to score the prompt: answering without the
+            // prompt's log-probabilities would give them wrong scores.
+            bail!(Config, "'echo' is not supported: the log-probabilities of the prompt are not reported");
+        }
         let n = match count(body, "n", false)? {
             Some(0) => bail!(Config, "'n' must be at least 1"),
             Some(n) if n > MAX_CHOICES as u64 => bail!(Config, "at most {MAX_CHOICES} choices per request are supported ('n' is {n})"),

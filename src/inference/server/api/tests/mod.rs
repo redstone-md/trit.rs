@@ -94,6 +94,13 @@ fn params_errors() {
     assert!(params(json!({ "logprobs": true, "top_logprobs": MAX_TOP_LOGPROBS + 1 })).is_err());
     assert!(text_params(json!({ "logprobs": MAX_TOP_LOGPROBS + 1 })).is_err());
     assert!(params(json!({ "top_logprobs": 2 })).unwrap_err().to_string().contains("'logprobs': true"));
+    // Text completions cannot echo the prompt (nor report its log-probabilities).
+    let e = text_params(json!({ "echo": true, "logprobs": 1 })).unwrap_err().to_string();
+    assert!(e.contains("'echo' is not supported"), "{e}");
+    assert!(text_params(json!({ "echo": "yes" })).unwrap_err().to_string().contains("'echo'"));
+    assert_eq!(text_params(json!({ "echo": false })).unwrap().n, 1);
+    // Other endpoints have no such option.
+    assert!(Params::parse(&json!({ "echo": true }), &SamplingConfig::DEFAULT, Endpoint::Llama).is_ok());
 }
 
 #[test]

@@ -100,10 +100,12 @@ fn text_completions_take_choices_and_logprob_counts() {
         assert_eq!(llama.status, 200, "{}", llama.body);
         assert!(llama.json().get("logprobs").is_none(), "{}", llama.body);
     }
-    // No choice, too many, or the flag of chat completions are invalid requests.
-    for (key, bad) in [("n", json!(0)), ("n", json!(65)), ("logprobs", json!(true))] {
+    // No choice, too many, the flag of chat completions, or the prompt
+    // echoed (whose log-probabilities are not reported) are invalid requests.
+    for (key, bad) in [("n", json!(0)), ("n", json!(65)), ("logprobs", json!(true)), ("echo", json!(true))] {
         let reply = post(addr, "/v1/completions", &json!({ "prompt": "Once upon", key: bad }));
-        assert_eq!(reply.status, 400, "{key}: {bad} gave {}", reply.body);
+        let kind = reply.json()["error"]["type"].as_str().map(String::from);
+        assert_eq!((reply.status, kind.as_deref()), (400, Some("invalid_request_error")), "{key}: {bad} gave {}", reply.body);
     }
 }
 
