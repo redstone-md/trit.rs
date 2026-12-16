@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use trit::data::{DataLoader, TokenDataset};
 use trit::io::{Checkpoint, SourceBuilder, TrainingState};
 use trit::models::Transformer;
+use trit::nn::{LoraConfig, Module};
 use trit::optim::Optimizer;
 use trit::Result;
 
@@ -46,7 +47,46 @@ impl Resume {
     }
 }
 
-/// The model of a `trit train` checkpoint, ready to train.
+/// The model of a `trit train` checkpoint, ready to train: a LoRA fine-tune
+/// keeps its base frozen and trains only its adapters.
 pub fn checkpoint_model(ckpt: &Checkpoint) -> Result<Transformer> {
-    Transformer::build(ckpt.config().clone(), &mut SourceBuilder::new(ckpt).trainable(true))
+    let model = Transformer::build(ckpt.config().clone(), &mut SourceBuilder::new(ckpt).trainable(true))?;
+    if model.config().lora.is_some() {
+        model.freeze_except(&LoraConfig::is_adapter_param);
+        println!("LoRA checkpoint: training the adapters, the base stays frozen");
+    }
+    Ok(model)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use trit::models::TransformerConfig;
+    use trit::testing::TempDir;
+
+    fn config(lora: Option<LoraConfig>) -> TransformerConfig {
+        let mut c = TransformerConfig::new(16, 32, 2, 4, 2, 32);
+        c.intermediate_size = 48;
+        c.lora = lora;
+        c
+    }
+
+    fn q_lora() -> LoraConfig {
+        LoraConfig { rank: 2, alpha: 4.0, targets: vec!["q_proj".into()] }
+    }
+
+    #[test]
+    fn lora_checkpoint_resumes_with_a_frozen_base() {
+        let dir = TempDir::new("cli-resume");
+        let path = dir.file("c.safetensors");
+        Checkpoint::save(&path, &Transformer::new(config(Some(q_lora()))).unwrap(), None, 3, None).unwrap();
+        let model = checkpoint_model(&Checkpoint::open(&path).unwrap()).unwrap();
+        let trainable = model.trainable_parameters();
+        assert_eq!(trainable.len(), 2 * 2, "A and B of q_proj in two layers");
+        assert!(trainable.iter().all(|(n, _)| LoraConfig::is_adapter_param(n)));
+
+        Checkpoint::save(&path, &Transformer::new(config(None)).unwrap(), None, 3, None).unwrap();
+        let model = checkpoint_model(&Checkpoint::open(&path).unwrap()).unwrap();
+        assert_eq!(model.trainable_parameters().len(), model.named_parameters().len());
+    }
 }
