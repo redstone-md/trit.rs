@@ -1,16 +1,14 @@
-//! `trit generate`, `trit chat` and `trit perplexity`.
+//! `trit generate` and `trit perplexity`.
 
-use std::io::{BufRead, Write};
+use std::io::Write;
 use std::path::PathBuf;
 
 use clap::Args;
 
-use super::common::{
-    chat_context, describe, describe_speculation, print_stats, CacheArgs, ModelArgs, SamplingArgs, SpeculationArgs, TemplateArgs,
-};
+use super::common::{describe, describe_speculation, print_stats, CacheArgs, ModelArgs, SamplingArgs, SpeculationArgs, TemplateArgs};
 use super::images::{with_images, ImageArgs};
 use trit::data::{DataLoader, TokenDataset};
-use trit::inference::{ChatMessage, Generation, GenerationConfig, Generator, MultimodalPrompt, Role, StopReason, IMAGE_PLACEHOLDER};
+use trit::inference::{ChatMessage, Generation, GenerationConfig, Generator, MultimodalPrompt, Role, IMAGE_PLACEHOLDER};
 use trit::models::Transformer;
 use trit::tokenizer::{AnyTokenizer, Tokenizer};
 use trit::{bail, Result, TritError};
@@ -91,102 +89,19 @@ pub fn generate(a: GenerateArgs) -> Result<()> {
 
 /// Generate while printing decoded text to stdout as it arrives; generation
 /// ends at any of `stops`, which are never printed.
-fn stream(gen: &mut Generator<'_>, tok: &AnyTokenizer, prompt: &[u32], cfg: &GenerationConfig, stops: &[String]) -> Result<Generation> {
+pub(super) fn stream(
+    gen: &mut Generator<'_>,
+    tok: &AnyTokenizer,
+    prompt: &[u32],
+    cfg: &GenerationConfig,
+    stops: &[String],
+) -> Result<Generation> {
     let out = gen.generate_text(tok, prompt, cfg, stops, |piece| {
         let mut stdout = std::io::stdout().lock();
         let _ = write!(stdout, "{piece}");
         let _ = stdout.flush();
     })?;
     Ok(out.generation)
-}
-
-#[derive(Args)]
-pub struct ChatArgs {
-    #[command(flatten)]
-    pub model: ModelArgs,
-    #[command(flatten)]
-    pub sampling: SamplingArgs,
-    #[command(flatten)]
-    pub cache: CacheArgs,
-    #[command(flatten)]
-    pub speculation: SpeculationArgs,
-    /// Maximum tokens per reply.
-    #[arg(short = 'n', long = "n-predict", default_value_t = 256)]
-    pub n_predict: usize,
-    /// Context size (default: the model's maximum, at most 8192).
-    #[arg(short = 'c', long)]
-    pub ctx: Option<usize>,
-    /// Text placed before the conversation.
-    #[arg(long, default_value = "")]
-    pub system: String,
-    #[command(flatten)]
-    pub template: TemplateArgs,
-    /// `--image` files are shown with the first message; `/image <path>`
-    /// attaches one to the next message.
-    #[command(flatten)]
-    pub images: ImageArgs,
-}
-
-pub fn chat(a: ChatArgs) -> Result<()> {
-    let sampling = a.sampling.config()?;
-    let (model, tok) = a.model.load_for_inference()?;
-    let draft = a.speculation.load_draft(Some(&tok))?;
-    let mut gen = a.cache.generator(&model, chat_context(a.ctx, &model))?;
-    a.speculation.attach(&mut gen, draft.as_ref(), a.cache.cache_type)?;
-    let template = a.template.resolve(&tok);
-    let mut cfg = GenerationConfig::for_tokenizer(a.n_predict, sampling, &tok, false);
-    cfg.stop_tokens = template.stop_tokens(&tok);
-    let stops = template.stop_strings();
-    let commands = if model.vision().is_some() { "/image <path>, /reset, /exit" } else { "/reset, /exit" };
-    eprintln!("model: {}\ncontext: {} tokens. Commands: {commands}", describe(&model), gen.context_capacity());
-    if let Some(line) = describe_speculation(&gen) {
-        eprintln!("{line}");
-    }
-    let (mut first, mut after_reply) = (true, false);
-    let mut images = a.images.load_all(&model)?;
-    let stdin = std::io::stdin();
-    loop {
-        print!("\n> ");
-        std::io::stdout().flush()?;
-        let mut line = String::new();
-        if stdin.lock().read_line(&mut line)? == 0 {
-            break;
-        }
-        let line = line.trim();
-        match line {
-            "/exit" | "/quit" => break,
-            "/reset" => {
-                gen.reset();
-                (first, after_reply) = (true, false);
-                eprintln!("(context cleared)");
-                continue;
-            }
-            "" => continue,
-            _ => {}
-        }
-        if let Some(path) = line.strip_prefix("/image ") {
-            match a.images.load(&model, path.trim().as_ref()) {
-                Ok(img) => images.push(img),
-                Err(e) => eprintln!("({e})"),
-            }
-            continue;
-        }
-        let vision = model.vision().map(|v| v.config());
-        let turn = |first: bool, after_reply: bool| template.turn(&a.system, first, after_reply, &with_images(images.len(), line));
-        let mut prompt = MultimodalPrompt::from_text(&tok, &turn(first, after_reply), &images, vision)?;
-        if prompt.ids.len() + 1 > gen.context_capacity() - gen.history().len() {
-            eprintln!("(context full — resetting)");
-            gen.reset();
-            prompt = MultimodalPrompt::from_text(&tok, &turn(true, false), &images, vision)?;
-        }
-        (first, images) = (false, Vec::new());
-        gen.attach_images(&prompt.images);
-        let out = stream(&mut gen, &tok, &prompt.ids, &cfg, &stops)?;
-        // Every reply that was not cut by a full context still needs its end-of-turn marker.
-        after_reply = out.stop != StopReason::ContextFull;
-        print_stats(&out.stats);
-    }
-    Ok(())
 }
 
 #[derive(Args)]

@@ -1,6 +1,7 @@
 //! Command-line interface.
 
 mod bench;
+mod chat;
 mod common;
 mod images;
 mod model;
@@ -42,7 +43,7 @@ pub enum Command {
     #[command(visible_alias = "run")]
     Generate(run::GenerateArgs),
     /// Interactive chat with a persistent context.
-    Chat(run::ChatArgs),
+    Chat(chat::ChatArgs),
     /// Serve completions over HTTP (OpenAI-compatible subset).
     Serve(serve::ServeArgs),
     /// Measure perplexity on a token file or text file.
@@ -66,7 +67,7 @@ pub fn run(cli: Cli) -> Result<()> {
         Command::Finetune(a) => train::finetune(a),
         Command::Convert(a) => model::convert(a),
         Command::Generate(a) => run::generate(a),
-        Command::Chat(a) => run::chat(a),
+        Command::Chat(a) => chat::chat(a),
         Command::Serve(a) => serve::serve(a),
         Command::Perplexity(a) => run::perplexity(a),
         Command::Plan(a) => plan::plan(a),
