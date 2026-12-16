@@ -51,50 +51,43 @@ impl SamplingConfig {
     /// Unknown keys are ignored, and so are `null` and the `-1` that clients
     /// send as "unset" for `seed`, `top_k` and `repeat_last_n`. llama.cpp
     /// spellings (`repeat_penalty`, `repeat_last_n`) take precedence over the
-    /// canonical ones. Fails for a value of the wrong type or out of range
-    /// (see [`SamplingConfig::validate`]).
+    /// canonical ones. Fails for a value (of any spelling) of the wrong type
+    /// or out of range (see [`SamplingConfig::validate`]).
     pub fn with_overrides(&self, overrides: &Value) -> Result<Self> {
         let Some(obj) = overrides.as_object() else { return Ok(self.clone()) };
-        // The first of `keys` that is set, with its value.
-        let set = |keys: &[&'static str]| keys.iter().find_map(|&k| obj.get(k).filter(|v| !v.is_null()).map(|v| (k, v)));
+        // The spellings of a setting that are set, the first one applied last.
+        let set = |keys: &'static [&'static str]| keys.iter().rev().filter_map(|&k| obj.get(k).filter(|v| !v.is_null()).map(|v| (k, v)));
         let mut c = self.clone();
-        for (keys, field) in [
-            (&["temperature"][..], &mut c.temperature),
-            (&["top_p"], &mut c.top_p),
-            (&["min_p"], &mut c.min_p),
-            (&["repeat_penalty", "repetition_penalty"], &mut c.repetition_penalty),
-        ] {
-            if let Some((key, v)) = set(keys) {
-                *field = v.as_f64().ok_or_else(|| TritError::config(format!("'{key}' must be a number")))? as f32;
+        for ((keys, allowed, range), field) in FLOATS.iter().zip(c.floats()) {
+            for (key, v) in set(keys) {
+                let x = v.as_f64().map(|x| x as f32).filter(|&x| allowed(x));
+                *field = x.ok_or_else(|| TritError::config(format!("'{key}' must be {range}, not {v}")))?;
             }
         }
         for (keys, field) in [(&["top_k"][..], &mut c.top_k), (&["repeat_last_n", "repetition_window"], &mut c.repetition_window)] {
-            if let Some(n) = set(keys).map(|(key, v)| json_count(key, v, true)).transpose()?.flatten() {
-                *field = n as usize;
+            for (key, v) in set(keys) {
+                *field = json_count(key, v, true)?.map_or(*field, |n| n as usize);
             }
         }
-        if let Some(seed) = set(&["seed"]).map(|(key, v)| json_count(key, v, true)).transpose()?.flatten() {
-            c.seed = Some(seed);
+        for (key, v) in set(&["seed"]) {
+            c.seed = json_count(key, v, true)?.or(c.seed);
         }
-        c.validate()?;
         Ok(c)
     }
 
-    /// Fails for values sampling is not defined for: a negative or
-    /// non-finite temperature, `top_p` or `min_p` outside `[0, 1]`, a
-    /// repetition penalty that is not positive.
+    /// The fields of [`FLOATS`].
+    fn floats(&mut self) -> [&mut f32; 4] {
+        [&mut self.temperature, &mut self.top_p, &mut self.min_p, &mut self.repetition_penalty]
+    }
+
+    /// Fails for values sampling is not defined for: a negative or non-finite
+    /// temperature, `top_p` or `min_p` outside `[0, 1]`, a penalty <= 0.
     pub fn validate(&self) -> Result<()> {
-        let (t, r) = (self.temperature, self.repetition_penalty);
-        let checks = [
-            ("temperature", t, t.is_finite() && t >= 0.0, "a number >= 0"),
-            ("top_p", self.top_p, (0.0..=1.0).contains(&self.top_p), "between 0 and 1"),
-            ("min_p", self.min_p, (0.0..=1.0).contains(&self.min_p), "between 0 and 1"),
-            ("repetition_penalty", r, r.is_finite() && r > 0.0, "a number > 0"),
-        ];
-        match checks.into_iter().find(|c| !c.2) {
-            Some((name, value, _, range)) => bail!(Config, "'{name}' must be {range}, not {value}"),
-            None => Ok(()),
+        let mut c = self.clone();
+        if let Some(((keys, _, range), x)) = FLOATS.iter().zip(c.floats()).find(|((_, allowed, _), x)| !allowed(**x)) {
+            bail!(Config, "'{}' must be {range}, not {x}", keys[keys.len() - 1]);
         }
+        Ok(())
     }
 
     /// Whether the most likely token is always picked: at temperature 0, or
@@ -103,6 +96,16 @@ impl SamplingConfig {
         self.temperature.is_nan() || self.temperature < MIN_TEMPERATURE
     }
 }
+
+type FloatSetting = (&'static [&'static str], fn(f32) -> bool, &'static str);
+/// Float settings of [`SamplingConfig::with_overrides`]: their keys
+/// (llama.cpp's first, the field last), which values are allowed, and how to say so.
+const FLOATS: [FloatSetting; 4] = [
+    (&["temperature"], |t| t.is_finite() && t >= 0.0, "a number >= 0"),
+    (&["top_p"], |p| (0.0..=1.0).contains(&p), "between 0 and 1"),
+    (&["min_p"], |p| (0.0..=1.0).contains(&p), "between 0 and 1"),
+    (&["repeat_penalty", "repetition_penalty"], |r| r.is_finite() && r > 0.0, "a number > 0"),
+];
 
 /// Temperatures below this sample greedily (see [`SamplingConfig::is_greedy`]).
 pub const MIN_TEMPERATURE: f32 = 1e-6;
@@ -118,8 +121,8 @@ pub fn json_count(key: &str, v: &Value, minus_one_unset: bool) -> Result<Option<
     match whole {
         Some(-1) if minus_one_unset => Ok(None),
         Some(n) if n >= 0 => Ok(Some(u64::try_from(n).unwrap_or(u64::MAX))),
-        _ if minus_one_unset => bail!(Config, "'{key}' must be a non-negative integer (or -1 for the default)"),
-        _ => bail!(Config, "'{key}' must be a non-negative integer"),
+        _ if minus_one_unset => bail!(Config, "'{key}' must be a non-negative integer (or -1 for the default), not {v}"),
+        _ => bail!(Config, "'{key}' must be a non-negative integer, not {v}"),
     }
 }
 
@@ -411,8 +414,9 @@ mod tests {
         let d = SamplingConfig::DEFAULT;
         let unset = serde_json::json!({ "seed": -1, "top_k": -1, "repeat_last_n": -1, "temperature": null, "foo": "x" });
         assert_eq!(d.with_overrides(&unset).unwrap(), d);
-        let c = d.with_overrides(&serde_json::json!({ "repetition_penalty": 1.2, "repeat_penalty": 1.5, "seed": 7 })).unwrap();
-        assert_eq!((c.repetition_penalty, c.seed), (1.5, Some(7)));
+        let c = d.with_overrides(&serde_json::json!({ "repetition_penalty": 1.2, "repeat_penalty": 1.5, "seed": 7, "temperature": 0.1 }));
+        let c = c.unwrap();
+        assert_eq!((c.repetition_penalty, c.seed, c.temperature, c.top_k), (1.5, Some(7), 0.1, d.top_k));
         let c = d.with_overrides(&serde_json::json!({ "top_k": 5.0, "repeat_last_n": 0, "seed": 1e3 })).unwrap();
         assert_eq!((c.top_k, c.repetition_window, c.seed), (5, 0, Some(1000)));
     }
@@ -433,10 +437,14 @@ mod tests {
             serde_json::json!({ "repeat_penalty": 0 }),
             serde_json::json!({ "repetition_penalty": -1 }),
         ] {
+            // The message names the key and the value as sent.
             let e = SamplingConfig::DEFAULT.with_overrides(&bad).unwrap_err().to_string();
-            let key = bad.as_object().unwrap().keys().next().unwrap().replace("repeat_penalty", "repetition_penalty");
-            assert!(e.contains(&key), "{bad}: {e}");
+            let (key, value) = bad.as_object().unwrap().iter().next().unwrap();
+            assert!(e.contains(&format!("'{key}'")) && e.ends_with(&format!("not {value}")), "{bad}: {e}");
         }
+        // Every spelling sent must be valid, not only the one that counts.
+        let e = SamplingConfig::DEFAULT.with_overrides(&serde_json::json!({ "repeat_penalty": 1.5, "repetition_penalty": "x" }));
+        assert!(e.unwrap_err().to_string().contains("'repetition_penalty'"));
         assert!(SamplingConfig::DEFAULT.validate().is_ok() && SamplingConfig::greedy().validate().is_ok());
     }
 
@@ -454,13 +462,6 @@ mod tests {
             assert_eq!(s.distribution(&logits, &[]).prob(1), 1.0);
         }
         assert!(!SamplingConfig { temperature: 1e-3, ..SamplingConfig::UNFILTERED }.is_greedy());
-    }
-
-    #[test]
-    fn json_overrides() {
-        let c =
-            SamplingConfig::DEFAULT.with_overrides(&serde_json::json!({ "temperature": 0.1, "repeat_penalty": 1.3, "foo": 1 })).unwrap();
-        assert_eq!((c.temperature, c.repetition_penalty, c.top_k), (0.1, 1.3, SamplingConfig::DEFAULT.top_k));
     }
 
     #[test]
