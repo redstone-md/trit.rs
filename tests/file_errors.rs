@@ -4,7 +4,7 @@
 mod common;
 
 use common::models::tiny_config;
-use trit::data::TokenDataset;
+use trit::data::{SftDataset, TokenDataset};
 use trit::io::{export_trit, load_model, load_tokenizer, Checkpoint, ExportOptions, LoadOptions, ModelFormat};
 use trit::prelude::*;
 use trit::storage::read_json;
@@ -27,6 +27,8 @@ fn missing_and_foreign_files_are_named() {
     assert!(names(load_model(&missing, &LoadOptions::default()), &missing).contains(&not_found));
     assert!(names(TokenDataset::open(&missing, 8), &missing).contains(&not_found));
     assert!(names(read_json::<serde_json::Value>(&missing), &missing).contains(&not_found));
+    let sft = names(SftDataset::open(&missing, None), &missing);
+    assert!(sft.starts_with("io error: ") && sft.contains(&not_found), "{sft}");
 
     for (name, bytes) in [("empty.trit", &b""[..]), ("short.gguf", b"GG"), ("text.txt", b"just some text, not a model")] {
         let path = dir.file(name);

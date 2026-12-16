@@ -8,6 +8,7 @@ use serde_json::Value;
 use super::{Dataset, Example};
 use crate::inference::server::api::ChatRequest;
 use crate::inference::{ChatMessage, ChatTemplate};
+use crate::storage::read_text;
 use crate::tokenizer::Tokenizer;
 use crate::{bail, Result, TritError};
 
@@ -73,7 +74,7 @@ fn ids(body: &Value, key: &str) -> Result<Vec<u32>> {
     items.iter().map(|v| v.as_u64().and_then(|id| u32::try_from(id).ok()).ok_or_else(bad)).collect()
 }
 
-/// `e` as a configuration error about `at` (a file or a line).
+/// `e` as a configuration error about the line `at`.
 fn located(at: impl std::fmt::Display, e: TritError) -> TritError {
     match e {
         TritError::Config(m) => TritError::config(format!("{at}: {m}")),
@@ -124,8 +125,7 @@ impl SftDataset {
     /// Read a JSON Lines file of [`SftRecord`]s (blank lines are skipped).
     pub fn open(path: impl AsRef<Path>, encoder: Option<&SftEncoder<'_>>) -> Result<Self> {
         let path = path.as_ref();
-        let text = std::fs::read_to_string(path).map_err(|e| located(path.display(), e.into()))?;
-        Self::parse(&text, encoder).map_err(|e| located(path.display(), e))
+        Self::parse(&read_text(path)?, encoder).map_err(|e| e.at(path))
     }
 
     /// Examples of the JSON lines of `text`; errors name the line.
