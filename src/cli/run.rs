@@ -5,9 +5,10 @@ use std::path::PathBuf;
 
 use clap::Args;
 
-use super::common::{describe, describe_speculation, print_stats, CacheArgs, ModelArgs, SamplingArgs, SpeculationArgs, TemplateArgs};
+use super::common::{describe, describe_speculation, print_stats, CacheArgs, ModelArgs, SamplingArgs, SpeculationArgs};
 use super::images::{with_images, ImageArgs};
 use super::parse::positive;
+use super::template::TemplateArgs;
 use trit::data::{DataLoader, Dataset, TokenDataset};
 use trit::inference::{ChatMessage, Generation, GenerationConfig, Generator, MultimodalPrompt, Role, IMAGE_PLACEHOLDER};
 use trit::models::{Transformer, TransformerConfig};
@@ -16,8 +17,10 @@ use trit::tokenizer::{AnyTokenizer, Tokenizer};
 use trit::{bail, Result, TritError};
 
 #[derive(Args)]
-// The chat template flags (the group derived for `TemplateArgs`) only apply with `--image`.
-#[command(mut_group("TemplateArgs", |g| g.requires("images")))]
+// The chat template flags only apply with `--image`: the group derived for
+// `LayoutArgs`, and `--no-think` (clap derives an empty group for
+// `TemplateArgs`, which nests `LayoutArgs`).
+#[command(mut_group("LayoutArgs", |g| g.requires("images")), mut_arg("no_think", |a| a.requires("images")))]
 pub struct GenerateArgs {
     #[command(flatten)]
     pub model: ModelArgs,

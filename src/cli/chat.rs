@@ -5,12 +5,11 @@ use std::sync::Arc;
 
 use clap::Args;
 
-use super::common::{
-    chat_context, describe, describe_speculation, print_stats, CacheArgs, ModelArgs, SamplingArgs, SpeculationArgs, TemplateArgs,
-};
+use super::common::{chat_context, describe, describe_speculation, print_stats, CacheArgs, ModelArgs, SamplingArgs, SpeculationArgs};
 use super::images::{with_images, ImageArgs};
 use super::parse::positive;
 use super::run::print_piece;
+use super::template::TemplateArgs;
 use trit::image::ImagePatches;
 use trit::inference::{ChatSession, Generation, GenerationConfig, Generator, MultimodalPrompt};
 use trit::tokenizer::AnyTokenizer;

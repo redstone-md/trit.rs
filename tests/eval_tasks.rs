@@ -240,6 +240,23 @@ fn cli_writes_the_same_report_twice() {
 }
 
 #[test]
+fn cli_lays_out_prompts_as_chat_commands_do() {
+    let dir = TempDir::new("eval-tasks-layout");
+    let model = dir.file("tiny.trit");
+    export_tiny(&model);
+    let template = |extra: &[&str]| {
+        let json = dir.file("layout.json");
+        let (m, j) = (model.to_str().unwrap(), json.to_str().unwrap());
+        let args = [&["-m", m, "--family", "arith:2x1", "--n", "1", "--samples", "0", "--max-new", "2", "--json", j], extra].concat();
+        eval_tasks(&args).unwrap();
+        untimed(&json)["settings"]["template"].as_str().unwrap().to_string()
+    };
+    assert_eq!(template(&[]), format!("{:?}", ChatTemplate::ChatMl { think: Thinking::Unsupported }));
+    let plain = template(&["--template", "plain", "--user-prefix", "Q: ", "--assistant-prefix", "A:"]);
+    assert_eq!(plain, format!("{:?}", ChatTemplate::Plain { user: "Q: ".into(), assistant: "A:".into() }));
+}
+
+#[test]
 fn cli_rejects_uncountable_task_sets_before_loading_the_model() {
     let dir = TempDir::new("eval-tasks-huge");
     let missing = dir.file("missing.trit");

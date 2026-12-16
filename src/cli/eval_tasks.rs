@@ -6,8 +6,9 @@ use std::path::PathBuf;
 use clap::Args;
 
 use super::common::{describe, CacheArgs, ModelArgs};
+use super::template::LayoutArgs;
 use trit::improve::{EvalReport, Evaluation, Metrics, ReplyStats, RolloutConfig, RolloutSampler, TaskRollouts, TaskSpec};
-use trit::inference::{ChatTemplate, SamplingConfig};
+use trit::inference::SamplingConfig;
 use trit::storage::{check_writable, write_atomic};
 use trit::{bail, Result};
 
@@ -17,6 +18,8 @@ pub struct EvalTasksArgs {
     pub model: ModelArgs,
     #[command(flatten)]
     pub cache: CacheArgs,
+    #[command(flatten)]
+    pub layout: LayoutArgs,
     /// Task families and levels: `arith` (every level), `arith:4x3`,
     /// `arith:2x2-4x3` or `arith:2x2+4x3`, levels by name or number;
     /// several separated by commas.
@@ -34,16 +37,21 @@ pub struct EvalTasksArgs {
     /// Temperature of the samples.
     #[arg(long = "temp", default_value_t = RolloutConfig::SAMPLING.temperature)]
     pub temperature: f32,
+    /// Sample only among this many most likely tokens (0: no limit).
     #[arg(long, default_value_t = RolloutConfig::SAMPLING.top_k)]
     pub top_k: usize,
+    /// Sample only among the most likely tokens whose probabilities add up to this (1: no limit).
     #[arg(long, default_value_t = RolloutConfig::SAMPLING.top_p)]
     pub top_p: f32,
+    /// Leave out tokens less likely than this share of the most likely one (0: none).
     #[arg(long, default_value_t = RolloutConfig::SAMPLING.min_p)]
     pub min_p: f32,
     /// Most tokens per reply; longer replies are cut and fail.
     #[arg(long, default_value_t = RolloutConfig::DEFAULT_MAX_NEW_TOKENS)]
     pub max_new: usize,
-    /// Let models that reason (`<think>`) do so before answering (default: they answer directly).
+    /// Let models that reason (`<think>`) do so before answering; only the
+    /// answer after the reasoning is verified (default: an empty reasoning
+    /// block is pre-filled, so they answer directly).
     #[arg(long)]
     pub think: bool,
     /// Write the report, with every reply and verdict, as JSON.
@@ -81,7 +89,7 @@ pub fn eval_tasks(a: EvalTasksArgs) -> Result<()> {
         check_writable(path)?;
     }
     let (model, tok) = a.model.load_for_inference()?;
-    let template = ChatTemplate::detect(&tok, a.think, ChatTemplate::Plain { user: "User: ".into(), assistant: "Assistant:".into() });
+    let template = a.layout.resolve(&tok, a.think);
     let mut sampler = RolloutSampler::new(&model, &tok, template, a.rollout_config()).with_cache(a.cache.cache_type)?;
     eprintln!("model: {}", describe(&model));
     eprintln!(

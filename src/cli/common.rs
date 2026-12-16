@@ -8,7 +8,6 @@ use super::parse::dtype_with;
 use trit::dtype::{DType, F32_BYTES};
 use trit::inference::{
     check_same_vocabulary, ChatTemplate, Drafter, GenerationStats, Generator, MtpDrafter, SamplingConfig, SpeculationConfig, Speculator,
-    Thinking,
 };
 use trit::io::{load_model, load_tokenizer, ExportOptions, LoadOptions, LoadedModel, ModelFormat};
 use trit::memory::format_bytes;
@@ -208,70 +207,6 @@ pub(super) fn check_context(capacity: usize, tok: &dyn Tokenizer, template: &Cha
         bail!(Config, "a context of {capacity} tokens cannot hold a chat turn, which takes {needed} with this {layout}; raise --ctx");
     }
     Ok(())
-}
-
-/// Chat template choice.
-#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
-pub enum TemplateArg {
-    Auto,
-    Plain,
-    Chatml,
-}
-
-/// Default prefixes of the plain template.
-const USER_PREFIX: &str = "User: ";
-const ASSISTANT_PREFIX: &str = "Assistant:";
-
-/// Chat prompt layout flags.
-#[derive(Args, Clone)]
-pub struct TemplateArgs {
-    /// User prefix of the plain template.
-    #[arg(long, default_value = USER_PREFIX)]
-    pub user_prefix: String,
-    /// Assistant prefix of the plain template.
-    #[arg(long, default_value = ASSISTANT_PREFIX)]
-    pub assistant_prefix: String,
-    /// Prompt layout: ChatML when the tokenizer has its markers, else the
-    /// plain user/assistant prefixes.
-    #[arg(long, value_enum, default_value_t = TemplateArg::Auto)]
-    pub template: TemplateArg,
-    /// Skip Qwen3-style reasoning: pre-fill an empty `<think>` block (the
-    /// layout of Ternary-Bonsai's chat template, also chosen by default when
-    /// the model's own template, kept from its GGUF or HuggingFace source,
-    /// does so; `.trit` files converted by earlier versions keep no template,
-    /// so pass this flag for Bonsai ones or convert them again). Otherwise
-    /// models whose tokenizer knows `<think>` reason first (`<think>\n` is
-    /// pre-filled, the layout of Maple's chat template).
-    #[arg(long)]
-    pub no_think: bool,
-}
-
-impl TemplateArgs {
-    /// Whether every flag keeps its default value.
-    pub fn is_default(&self) -> bool {
-        let given = (self.user_prefix.as_str(), self.assistant_prefix.as_str(), self.template, self.no_think);
-        given == (USER_PREFIX, ASSISTANT_PREFIX, TemplateArg::Auto, false)
-    }
-
-    /// The selected template (`auto` inspects `tokenizer`), with a note on
-    /// stderr when it pre-fills reasoning without knowing that the model does.
-    pub fn resolve(&self, tokenizer: &dyn Tokenizer) -> ChatTemplate {
-        let plain = ChatTemplate::Plain { user: self.user_prefix.clone(), assistant: self.assistant_prefix.clone() };
-        let think = !self.no_think;
-        let template = match self.template {
-            TemplateArg::Auto => ChatTemplate::detect(tokenizer, think, plain),
-            TemplateArg::Plain => plain,
-            TemplateArg::Chatml => ChatTemplate::ChatMl { think: Thinking::detect(tokenizer, think) },
-        };
-        if template.reasoning_is_guessed(tokenizer) {
-            eprintln!(
-                "note: replies start with reasoning (`<think>`), but the model's own chat template is unknown (`.trit` files \
-                 converted by earlier versions keep none): pass --no-think for models that answer straight away, such as \
-                 Ternary-Bonsai, whose tool calls otherwise end up in the reasoning, or convert the model again"
-            );
-        }
-        template
-    }
 }
 
 /// Sampling flags (llama.cpp naming).

@@ -6,9 +6,10 @@ use std::time::Instant;
 
 use clap::Args;
 
-use super::common::{chat_context, describe, describe_speculation, CacheArgs, ModelArgs, SamplingArgs, SpeculationArgs, TemplateArgs};
+use super::common::{chat_context, describe, describe_speculation, CacheArgs, ModelArgs, SamplingArgs, SpeculationArgs};
 use super::images::ServerImageArgs;
 use super::parse::positive;
+use super::template::TemplateArgs;
 use trit::inference::server::{Server, ServerConfig};
 use trit::inference::{DiskConfig, Generator, PromptCacheConfig};
 use trit::memory::{format_bytes, parse_bytes};
