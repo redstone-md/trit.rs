@@ -8,9 +8,9 @@
 use rayon::prelude::*;
 
 use crate::dtype::{Half, HALF_BYTES};
-use crate::quant::ACT_QMAX;
+use crate::quant::{check_size, ACT_QMAX};
 use crate::storage::ByteStorage;
-use crate::{bail, Result};
+use crate::Result;
 
 /// Elements sharing one scale.
 pub const Q8_BLOCK: usize = 32;
@@ -33,13 +33,8 @@ impl Q8Matrix {
     }
 
     pub fn from_storage(codes: ByteStorage, scales: ByteStorage, rows: usize, cols: usize) -> Result<Self> {
-        if codes.len() != rows * cols {
-            bail!(Shape, "q8 [{rows}, {cols}] needs {} code bytes, got {}", rows * cols, codes.len());
-        }
-        let expected = rows * Self::blocks_of(cols) * HALF_BYTES;
-        if scales.len() != expected {
-            bail!(Shape, "q8 [{rows}, {cols}] needs {expected} scale bytes, got {}", scales.len());
-        }
+        check_size("q8", (rows, cols), Some(cols), "code bytes", codes.len())?;
+        check_size("q8", (rows, cols), Some(Self::blocks_of(cols) * HALF_BYTES), "scale bytes", scales.len())?;
         Ok(Self { codes, scales, rows, cols })
     }
 
@@ -71,9 +66,7 @@ impl Q8Matrix {
 
     /// Quantise row-major `f32` values.
     pub fn quantize(values: &[f32], rows: usize, cols: usize) -> Result<Self> {
-        if values.len() != rows * cols {
-            bail!(Shape, "expected {} values for [{rows}, {cols}], got {}", rows * cols, values.len());
-        }
+        check_size("q8", (rows, cols), Some(cols), "values", values.len())?;
         Ok(Self::quantize_rows(rows, cols, |r, out| out.copy_from_slice(&values[r * cols..(r + 1) * cols])))
     }
 

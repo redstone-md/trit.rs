@@ -90,9 +90,13 @@ impl TernaryLayout {
         }
     }
 
-    /// Bytes of one packed row.
+    /// Bytes of one packed row (counted in whole padding groups, as the
+    /// padded width of a huge `cols` can overflow).
     pub const fn row_bytes(self, cols: usize) -> usize {
-        self.padded_cols(cols) / self.per_byte()
+        match self {
+            Self::OneHot3 => cols.div_ceil(2),
+            Self::Planar2 => cols.div_ceil(PLANAR_BLOCK) * PLANAR_BLOCK_BYTES,
+        }
     }
 
     /// Bytes of a packed `[rows, cols]` matrix.

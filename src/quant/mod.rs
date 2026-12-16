@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::kernels::par::{par_map, par_sum_by};
 use crate::kernels::softmax::abs_max;
+use crate::{bail, Result};
 
 /// Smallest admissible absmean scale; keeps all-zero tensors well defined and
 /// prevents denormal scales from slowing down kernels.
@@ -70,6 +71,18 @@ impl ActQuant {
             Self::Block => ACT_BLOCK,
             _ => width.max(1),
         }
+    }
+}
+
+/// Fail unless `got` items are exactly `rows` rows of `per_row` items (`None`:
+/// a row alone overflows `usize`) of a `[rows, cols]` matrix. The total is
+/// computed without overflow: a wrapped product would let a huge shape claim
+/// a small buffer.
+fn check_size(what: &str, (rows, cols): (usize, usize), per_row: Option<usize>, unit: &str, got: usize) -> Result<()> {
+    match per_row.and_then(|n| rows.checked_mul(n)) {
+        Some(need) if need == got => Ok(()),
+        Some(need) => bail!(Shape, "{what} [{rows}, {cols}] needs {need} {unit}, got {got}"),
+        None => bail!(Shape, "{what} [{rows}, {cols}] has more {unit} than fit in usize"),
     }
 }
 
@@ -263,6 +276,29 @@ mod tests {
         let (q, s) = quantize_absmean(&[0.0; 8]);
         assert_eq!(s, SCALE_EPS);
         assert!(q.iter().all(|&v| v == 0));
+    }
+
+    #[test]
+    fn matrices_whose_size_overflows_are_refused() {
+        use crate::dtype::DType;
+        use crate::storage::ByteStorage;
+        let empty = || ByteStorage::owned(Vec::new());
+        let (top, huge) = (1usize << (usize::BITS - 1), 1usize << (usize::BITS / 2));
+        // Every size below wraps to 0, the length of the empty buffer.
+        assert!(HalfMatrix::from_storage(empty(), top, 1, DType::F16).is_err());
+        assert!(Q8Matrix::from_storage(empty(), empty(), top, 2).is_err());
+        assert!(Q8Matrix::quantize(&[], huge, huge).is_err());
+        for layout in [TernaryLayout::OneHot3, TernaryLayout::Planar2] {
+            let rows = top / layout.row_bytes(PLANAR_BLOCK) * 2;
+            assert!(PackedTernary::from_storage(empty(), rows, PLANAR_BLOCK, 1.0, layout).is_err(), "{layout:?}");
+            // The padded width of `usize::MAX` columns wraps to 0 bytes a row.
+            assert!(PackedTernary::from_storage(empty(), 1, usize::MAX, 1.0, layout).is_err(), "{layout:?}");
+            assert!(PackedTernary::from_ternary(&[], huge, huge, 1.0, layout).is_err(), "{layout:?}");
+            assert!(PackedTernary::from_dense(&[], huge, huge, layout).is_err(), "{layout:?}");
+            assert!(PackedTernary::quantize_grouped(&[], huge, huge, layout).is_err(), "{layout:?}");
+        }
+        let half = HalfMatrix::from_storage(ByteStorage::owned(vec![0; 12]), 2, 3, DType::BF16).unwrap();
+        assert_eq!(half.shape(), (2, 3));
     }
 
     #[test]

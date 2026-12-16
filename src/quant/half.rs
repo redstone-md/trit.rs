@@ -1,6 +1,7 @@
 //! Frozen 16-bit (`f16` / `bf16`) matrices used straight from storage.
 
 use crate::dtype::{DType, Half, HALF_BYTES};
+use crate::quant::check_size;
 use crate::storage::ByteStorage;
 use crate::{bail, Result};
 
@@ -18,9 +19,7 @@ impl HalfMatrix {
         if !matches!(dtype, DType::F16 | DType::BF16) {
             bail!(Format, "half matrix needs f16 or bf16, got {dtype}");
         }
-        if data.len() != rows * cols * HALF_BYTES {
-            bail!(Shape, "half [{rows}, {cols}] needs {} bytes, got {}", rows * cols * HALF_BYTES, data.len());
-        }
+        check_size("half", (rows, cols), cols.checked_mul(HALF_BYTES), "bytes", data.len())?;
         Ok(Self { data, rows, cols, dtype })
     }
 

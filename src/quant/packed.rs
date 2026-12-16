@@ -2,7 +2,7 @@
 
 use super::layout::{TernaryLayout, PLANAR_BLOCK};
 use crate::dtype::{Half, HALF_BYTES};
-use crate::quant::{quantize_absmean, ternary_group, Ternary};
+use crate::quant::{check_size, quantize_absmean, ternary_group, Ternary};
 use rayon::prelude::*;
 
 use crate::storage::ByteStorage;
@@ -51,9 +51,7 @@ impl PackedTernary {
 
     /// Pack already-ternary values (`-1`, `0`, `1`).
     pub fn from_ternary(values: &[i8], rows: usize, cols: usize, scale: f32, layout: TernaryLayout) -> Result<Self> {
-        if values.len() != rows * cols {
-            bail!(Shape, "expected {} values for [{rows}, {cols}], got {}", rows * cols, values.len());
-        }
+        check_size("ternary", (rows, cols), Some(cols), "values", values.len())?;
         let rb = layout.row_bytes(cols);
         let mut data = vec![0u8; rows * rb];
         if cols > 0 {
@@ -66,10 +64,7 @@ impl PackedTernary {
 
     /// Wrap existing packed bytes, validating every byte.
     pub fn from_storage(data: ByteStorage, rows: usize, cols: usize, scale: f32, layout: TernaryLayout) -> Result<Self> {
-        let expected = layout.packed_len(rows, cols);
-        if data.len() != expected {
-            bail!(Shape, "packed [{rows}, {cols}] needs {expected} bytes, got {}", data.len());
-        }
+        check_size("packed", (rows, cols), Some(layout.row_bytes(cols)), "bytes", data.len())?;
         layout.validate(&data)?;
         Ok(Self { data, rows, cols, scale, layout, block_scales: None })
     }
@@ -87,9 +82,7 @@ impl PackedTernary {
     /// `{-m, 0, +m}` (models ternarised in groups; see [`ternary_group`]),
     /// packed with `m` as the block scale. `None` if any group is not ternary.
     pub fn from_ternary_groups(weights: &[f32], rows: usize, cols: usize, layout: TernaryLayout) -> Result<Option<Self>> {
-        if weights.len() != rows * cols {
-            bail!(Shape, "expected {} values for [{rows}, {cols}], got {}", rows * cols, weights.len());
-        }
+        check_size("dense", (rows, cols), Some(cols), "values", weights.len())?;
         Self::from_ternary_group_rows(rows, cols, layout, |r, out| out.copy_from_slice(&weights[r * cols..(r + 1) * cols]))
     }
 
@@ -155,9 +148,7 @@ impl PackedTernary {
     /// path for weights that were not trained ternary: a single tensor scale is
     /// too coarse for the varying magnitudes of ordinary fp16/GGUF checkpoints.
     pub fn quantize_grouped(weights: &[f32], rows: usize, cols: usize, layout: TernaryLayout) -> Result<Self> {
-        if weights.len() != rows * cols {
-            bail!(Shape, "expected {} values for [{rows}, {cols}], got {}", rows * cols, weights.len());
-        }
+        check_size("dense", (rows, cols), Some(cols), "values", weights.len())?;
         Self::quantize_grouped_rows(rows, cols, layout, |r, out| out.copy_from_slice(&weights[r * cols..(r + 1) * cols]))
     }
 
