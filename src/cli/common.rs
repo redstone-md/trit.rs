@@ -238,8 +238,10 @@ pub struct TemplateArgs {
     /// Skip Qwen3-style reasoning: pre-fill an empty `<think>` block (the
     /// layout of Ternary-Bonsai's chat template, also chosen by default when
     /// the model's own template, kept from its GGUF or HuggingFace source,
-    /// does so). Otherwise models whose tokenizer knows `<think>` reason first
-    /// (`<think>\n` is pre-filled, the layout of Maple's chat template).
+    /// does so; `.trit` files converted by earlier versions keep no template,
+    /// so pass this flag for Bonsai ones or convert them again). Otherwise
+    /// models whose tokenizer knows `<think>` reason first (`<think>\n` is
+    /// pre-filled, the layout of Maple's chat template).
     #[arg(long)]
     pub no_think: bool,
 }
@@ -251,15 +253,24 @@ impl TemplateArgs {
         given == (USER_PREFIX, ASSISTANT_PREFIX, TemplateArg::Auto, false)
     }
 
-    /// The selected template (`auto` inspects `tokenizer`).
+    /// The selected template (`auto` inspects `tokenizer`), with a note on
+    /// stderr when it pre-fills reasoning without knowing that the model does.
     pub fn resolve(&self, tokenizer: &dyn Tokenizer) -> ChatTemplate {
         let plain = ChatTemplate::Plain { user: self.user_prefix.clone(), assistant: self.assistant_prefix.clone() };
         let think = !self.no_think;
-        match self.template {
+        let template = match self.template {
             TemplateArg::Auto => ChatTemplate::detect(tokenizer, think, plain),
             TemplateArg::Plain => plain,
             TemplateArg::Chatml => ChatTemplate::ChatMl { think: Thinking::detect(tokenizer, think) },
+        };
+        if template.reasoning_is_guessed(tokenizer) {
+            eprintln!(
+                "note: replies start with reasoning (`<think>`), but the model's own chat template is unknown (`.trit` files \
+                 converted by earlier versions keep none): pass --no-think for models that answer straight away, such as \
+                 Ternary-Bonsai, whose tool calls otherwise end up in the reasoning, or convert the model again"
+            );
         }
+        template
     }
 }
 

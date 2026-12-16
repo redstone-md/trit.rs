@@ -153,6 +153,12 @@ fn thinking_follows_the_models_own_template() {
         assert_eq!(Thinking::detect(&Tok(template), true), Thinking::Open, "{template:?}");
         assert_eq!(Thinking::detect(&Tok(template), false), Thinking::Skip, "{template:?}");
     }
+    // Reasoning is only a guess without the model's template (a `.trit` file
+    // converted by an earlier version), which the CLI points out.
+    let chat = |think| ChatTemplate::ChatMl { think };
+    assert!(chat(Thinking::Open).reasoning_is_guessed(&Tok(None)));
+    assert!(!chat(Thinking::Open).reasoning_is_guessed(&Tok(Some(maple))));
+    assert!(!chat(Thinking::Skip).reasoning_is_guessed(&Tok(None)));
 }
 
 #[test]

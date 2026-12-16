@@ -67,6 +67,13 @@ impl ChatTemplate {
         matches!(self, Self::ChatMl { think: Thinking::Open })
     }
 
+    /// Whether replies start inside a reasoning block only by default, as
+    /// the model's own chat template, which would tell, is unknown (`.trit`
+    /// files converted by earlier versions keep none).
+    pub fn reasoning_is_guessed(&self, tokenizer: &dyn Tokenizer) -> bool {
+        self.reasoning() && tokenizer.chat_template().is_none()
+    }
+
     /// Splitter of the reasoning and the answer of a reply.
     pub fn splitter(&self) -> ReasoningSplitter {
         if self.reasoning() {
