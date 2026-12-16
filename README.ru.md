@@ -159,6 +159,22 @@ trit bench --preset small
 
 Общий флаг `-t N` задаёт число потоков.
 
+## Бенчмарки
+
+Скорость относительно llama.cpp не цитируется, а измеряется скриптом:
+[`scripts/bench/compare.sh`](scripts/bench/compare.sh) запускает `trit bench` и
+`llama-bench` поочерёдно на одном и том же GGUF при нескольких числах потоков и выводит
+лучший и медианный tok/s префилла и декодирования для каждого движка, их отношение,
+описание машины и версии; `--ppl` добавляет сверку перплексии с одинаковой методикой
+подсчёта. Методика, советы по железу и текущие результаты (на английском):
+[BENCHMARKS.md](BENCHMARKS.md).
+
+```bash
+scripts/bench/fetch.sh --wikitext --llama ../llama.cpp --build
+cargo build --release
+scripts/bench/compare.sh --llama ../llama.cpp --model models/Ternary-Bonsai-1.7B-TQ2_0.gguf --ppl models/wiki.test.raw --ppl-chunks 20
+```
+
 ## Тернарные модели Qwen3 (PrismML Bonsai)
 
 trit напрямую импортирует HuggingFace-чекпоинты Qwen3, тернаризованные группами по 128

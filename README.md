@@ -95,6 +95,21 @@ Serve over HTTP (OpenAI-compatible subset):
 trit serve -m runs/tiny/model.trit --host 0.0.0.0 --port 8080
 ```
 
+## Benchmarks
+
+Speed against llama.cpp is measured with a script, not quoted:
+[`scripts/bench/compare.sh`](scripts/bench/compare.sh) runs `trit bench` and
+`llama-bench` alternately on the same GGUF at several thread counts and reports the best
+and median prefill and decode tok/s of each engine, their ratio, the machine and the
+versions; `--ppl` adds a perplexity check with matched scoring. Methodology, hardware
+advice and current results: [BENCHMARKS.md](BENCHMARKS.md).
+
+```bash
+scripts/bench/fetch.sh --wikitext --llama ../llama.cpp --build
+cargo build --release
+scripts/bench/compare.sh --llama ../llama.cpp --model models/Ternary-Bonsai-1.7B-TQ2_0.gguf --ppl models/wiki.test.raw --ppl-chunks 20
+```
+
 ## Supported architectures
 
 Beyond Llama-like dense models, trit runs modern architectures directly from
