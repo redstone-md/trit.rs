@@ -319,7 +319,7 @@ pub fn load_model(path: impl AsRef<Path>, opts: &LoadOptions) -> Result<LoadedMo
                 bail!(
                     Config,
                     "the model already has trained LoRA adapters ({stored}) that adapters with {lora} would drop; \
-                     use the same rank, alpha and targets to keep training them"
+                     use the same rank, alpha, targets and layer range to keep training them"
                 );
             }
             cfg.lora = Some(lora.clone());

@@ -40,7 +40,13 @@ impl LoraConfig {
     /// (`layers.N.…`) in it are.
     pub fn applies_to(&self, path: &str) -> bool {
         let target = self.targets.is_empty() || self.targets.iter().any(|t| names_projection(t, path));
-        target && self.layers.is_none_or(|range| layer_of(path).is_some_and(|layer| range.contains(layer)))
+        target && self.in_layers(path)
+    }
+
+    /// Whether the projection at `path` lies in the layer range (any does
+    /// without one).
+    fn in_layers(&self, path: &str) -> bool {
+        self.layers.is_none_or(|range| layer_of(path).is_some_and(|layer| range.contains(layer)))
     }
 
     /// The lowest adapted decoder layer (0 without a layer range).
@@ -49,20 +55,23 @@ impl LoraConfig {
     }
 
     /// Fails unless every target names at least one of `projections` (the
-    /// paths of a model's projections); the error lists the valid names.
+    /// paths of a model's projections) in the layer range; the error lists
+    /// the valid names.
     pub fn check_targets(&self, projections: &[String]) -> Result<()> {
+        let adaptable: Vec<&String> = projections.iter().filter(|p| self.in_layers(p)).collect();
         let unknown: Vec<&str> =
-            self.targets.iter().filter(|t| !projections.iter().any(|p| names_projection(t, p))).map(String::as_str).collect();
+            self.targets.iter().filter(|t| !adaptable.iter().any(|p| names_projection(t, p))).map(String::as_str).collect();
         if unknown.is_empty() {
             return Ok(());
         }
         let mut valid: Vec<&str> = Vec::new();
-        for leaf in projections.iter().map(|p| leaf_name(p)) {
+        for leaf in adaptable.iter().map(|p| leaf_name(p)) {
             if !valid.contains(&leaf) {
                 valid.push(leaf);
             }
         }
-        bail!(Config, "LoRA target(s) {unknown:?} match no projection of this model; its projections are: {}", valid.join(", "))
+        let scope = self.layers.map(|r| format!(" in layers {r}")).unwrap_or_default();
+        bail!(Config, "LoRA target(s) {unknown:?} match no projection of this model{scope}; its projections are: {}", valid.join(", "))
     }
 
     /// Whether `other` describes the same adapters: rank, alpha, set of
@@ -83,7 +92,11 @@ impl LoraConfig {
 impl fmt::Display for LoraConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let targets = if self.targets.is_empty() { "all projections".to_string() } else { self.targets.join(",") };
-        write!(f, "rank {}, alpha {} on {targets}", self.rank, self.alpha)
+        write!(f, "rank {}, alpha {} on {targets}", self.rank, self.alpha)?;
+        match self.layers {
+            Some(range) => write!(f, " of layers {range}"),
+            None => Ok(()),
+        }
     }
 }
 
@@ -319,6 +332,19 @@ mod tests {
         assert!(cfg(&[]).check_targets(&paths).is_ok());
         let err = cfg(&["q_proj", "foo", " k_proj"]).check_targets(&paths).unwrap_err().to_string();
         assert!(err.contains(r#"["foo", " k_proj"]"#) && err.ends_with("projections are: q_proj, k_proj"), "{err}");
+
+        // Only projections in the layer range count: the head and a layer
+        // outside it would silently stay unadapted.
+        let paths = ["layers.0.self_attn.k_proj", "layers.1.self_attn.q_proj", "lm_head"].map(String::from);
+        let ranged = |targets: &[&str]| LoraConfig { layers: Some("1..".parse().unwrap()), ..cfg(targets) };
+        assert!(ranged(&["q_proj"]).check_targets(&paths).is_ok());
+        for target in ["lm_head", "k_proj"] {
+            let err = ranged(&["q_proj", target]).check_targets(&paths).unwrap_err().to_string();
+            assert!(
+                err.contains(&format!(r#"["{target}"] match no projection of this model in layers 1..; its projections are: q_proj"#)),
+                "{err}"
+            );
+        }
     }
 
     #[test]
@@ -333,5 +359,8 @@ mod tests {
         assert!(!cfg(8, 16.0, &["q_proj", "v_proj"]).same_adapters(&cfg(8, 16.0, &["o_proj"])));
         assert!(!cfg(8, 16.0, &["q_proj"]).same_adapters(&cfg(4, 16.0, &["q_proj"])));
         assert!(!cfg(8, 16.0, &["q_proj"]).same_adapters(&cfg(8, 8.0, &["q_proj"])));
+        let upper = LoraConfig { layers: Some("2..".parse().unwrap()), ..cfg(8, 16.0, &["q_proj"]) };
+        assert!(!upper.same_adapters(&cfg(8, 16.0, &["q_proj"])) && upper.same_adapters(&upper.clone()));
+        assert_eq!(upper.to_string(), "rank 8, alpha 16 on q_proj of layers 2..");
     }
 }

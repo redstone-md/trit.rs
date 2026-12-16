@@ -335,12 +335,7 @@ fn collect_text_files(dir: &Path, out: &mut Vec<PathBuf>, skipped: &mut usize) -
 /// One-paragraph description of a model.
 pub fn describe(model: &Transformer) -> String {
     let c = model.config();
-    let targets = |t: &[String]| if t.is_empty() { "all projections".to_string() } else { format!("{t:?}") };
-    let lora = c.lora.as_ref().map(|l| {
-        let layers = l.layers.map(|r| format!(" of layers {r}")).unwrap_or_default();
-        format!(", LoRA r={} on {}{layers}", l.rank, targets(&l.targets))
-    });
-    let lora = lora.unwrap_or_default();
+    let lora = c.lora.as_ref().map(|l| format!(", LoRA {l}")).unwrap_or_default();
     format!(
         "{} layers, hidden {}, {}, heads {}/{} (q/kv), head dim {}, vocab {}, ctx {}, {:?} projections{}{}\n\
          parameters: {:.2} M total, {:.2} M trainable; {}",

@@ -148,7 +148,7 @@ pub struct FinetuneArgs {
     pub targets: Option<Vec<String>>,
     /// Continue a fine-tune of the same base model from its checkpoint
     /// (adapters, optimizer state, step and data position), with the
-    /// checkpoint's rank, alpha and targets.
+    /// checkpoint's rank, alpha, targets and layer range.
     #[arg(long)]
     pub resume: Option<PathBuf>,
     /// Decoder layers to adapt, e.g. `14..` for the upper half of a 28-layer
@@ -216,7 +216,10 @@ pub fn finetune(a: FinetuneArgs) -> Result<()> {
     let resume = ckpt.map(|(path, ckpt)| load_adapters(&model, path, &ckpt).and_then(|()| Resume::new(path, &ckpt))).transpose()?;
     model.freeze_except(&LoraConfig::is_adapter_param);
     if model.num_trainable_parameters() == 0 {
-        bail!(Config, "LoRA adapters ({adapters}) leave nothing to train (see --targets: e.g. q_proj, gate_proj or all)");
+        bail!(
+            Config,
+            "LoRA adapters ({adapters}) leave nothing to train (see --targets, e.g. q_proj, gate_proj or all, and --lora-layers)"
+        );
     }
     let (tokenizer, cfg) = (tokenizer.as_ref(), model.config());
     match (&a.source.data, &a.source.sft) {
@@ -369,9 +372,12 @@ mod tests {
         let parse = |extra: &[&str]| Finetune::try_parse_from([&["finetune", "-m", "base.trit", "-d", "data.bin"], extra].concat());
         assert!(parse(&["--resume", "c.safetensors"]).is_ok());
         assert!(parse(&["--rank", "4", "--targets", "q_proj"]).is_ok());
-        for flag in [["--rank", "4"], ["--alpha", "8"], ["--targets", "q_proj"]] {
+        for flag in [["--rank", "4"], ["--alpha", "8"], ["--targets", "q_proj"], ["--targets", "all"], ["--lora-layers", "1.."]] {
             let err = parse(&[&["--resume", "c.safetensors"], &flag[..]].concat()).err().expect("conflict");
             assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict, "{flag:?}");
         }
+        // The data is given again: a checkpoint keeps only its position in it.
+        let err = Finetune::try_parse_from(["finetune", "-m", "base.trit", "--resume", "c.safetensors"]).err().expect("no data");
+        assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
     }
 }

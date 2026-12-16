@@ -123,7 +123,7 @@ fn finetune_targets_all_projections_and_rejects_unknown_ones() {
     let run = ["finetune", "-m", base, "--sft", data, "--steps", "1", "--eval-every", "0", "--save-every", "0"];
 
     let stdout = trit_ok(2, &[&run[..], &["--targets", "all", "-o", out_arg]].concat());
-    assert!(stdout.contains("LoRA r=8 on all projections"), "{stdout}");
+    assert!(stdout.contains("LoRA rank 8, alpha 16 on all projections"), "{stdout}");
     let tuned = load_model(out.join("model.trit"), &LoadOptions::default()).unwrap().model;
     let adapted = |proj: &str| tuned.named_parameters().iter().any(|(n, _)| n.contains(proj) && LoraConfig::is_adapter_param(n));
     assert!(["q_proj", "o_proj", "gate_proj", "down_proj", "lm_head"].into_iter().all(adapted));

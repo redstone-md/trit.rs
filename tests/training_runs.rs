@@ -174,6 +174,11 @@ fn trained_adapters_are_never_silently_dropped() {
         let err = load_model(&tuned_path, &other).err().expect("adapters would be dropped").to_string();
         assert!(err.contains("would drop") && err.contains("rank 4, alpha 8 on q_proj,v_proj"), "{err}");
     }
+    // Only the layer range differs: the message names both ranges.
+    let mut upper = lora_options(4, &["q_proj", "v_proj"]);
+    upper.lora.as_mut().unwrap().layers = Some("1..".parse().unwrap());
+    let err = load_model(&tuned_path, &upper).err().expect("adapters would be dropped").to_string();
+    assert!(err.contains("(rank 4, alpha 8 on q_proj,v_proj) that adapters with rank 4, alpha 8 on q_proj,v_proj of layers 1.."), "{err}");
     // The same adapters, in any target order, load as trained.
     let again = load_model(&tuned_path, &lora_options(4, &["v_proj", "q_proj"])).unwrap().model;
     assert_same_logits(&again, &tuned, 1e-6);
