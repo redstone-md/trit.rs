@@ -190,3 +190,37 @@ fn a_tool_call_ends_the_reasoning_where_calls_are_parsed() {
     let mut first = s();
     assert_eq!(first.push("a<tool_call>b</think>c"), ReplyParts { reasoning: "a".into(), content: "<tool_call>b</think>c".into() });
 }
+
+#[test]
+fn split_reply_separates_the_prompt_from_the_generated_reply() {
+    let mut msgs = conversation();
+    msgs.truncate(3);
+    for think in [Thinking::Unsupported, Thinking::Skip] {
+        let t = ChatTemplate::ChatMl { think };
+        let (prompt, reply) = t.split_reply(&msgs, &[]).unwrap();
+        assert_eq!(prompt, t.turn("Be brief.", true, false, "hi"));
+        assert_eq!(reply, "Hello!<|im_end|>");
+    }
+    // A pre-filled `<think>` block is continued by the reasoning.
+    let open = ChatTemplate::ChatMl { think: Thinking::Open };
+    assert!(open.split_reply(&msgs, &[]).is_err());
+    msgs[2].reasoning = Some("Hmm.".into());
+    let (prompt, reply) = open.split_reply(&msgs, &[]).unwrap();
+    assert!(prompt.ends_with("<|im_start|>assistant\n<think>\n"));
+    assert_eq!(reply, "Hmm.\n</think>\n\nHello!<|im_end|>");
+    msgs[2].reasoning = None;
+
+    let plain = ChatTemplate::Plain { user: "User: ".into(), assistant: "Assistant:".into() };
+    assert_eq!(plain.split_reply(&msgs, &[]).unwrap(), ("Be brief.\nUser: hi\nAssistant:".into(), "Hello!\n".into()));
+
+    // Tool calls are part of the reply; the tools go into the prompt.
+    let t = ChatTemplate::ChatMl { think: Thinking::Skip };
+    msgs[2].tool_calls = vec![ToolCall { name: "f".into(), arguments: "{}".into() }];
+    let tools = ["{\"type\": \"function\"}".to_string()];
+    let (prompt, reply) = t.split_reply(&msgs, &tools).unwrap();
+    assert!(prompt.contains("<tools>") && prompt.ends_with("<think>\n\n</think>\n\n"));
+    assert_eq!(reply, "Hello!\n<tool_call>\n{\"name\": \"f\", \"arguments\": {}}\n</tool_call><|im_end|>");
+
+    assert!(t.split_reply(&msgs[..2], &[]).is_err());
+    assert!(t.split_reply(&[], &[]).is_err());
+}

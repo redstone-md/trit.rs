@@ -2,10 +2,12 @@
 
 mod example;
 mod position;
+mod sft;
 mod tokens;
 
 pub use example::{Example, IGNORE_TARGET, PAD_INPUT};
 pub use position::DataPosition;
+pub use sft::{SftDataset, SftEncoder, SftRecord};
 pub use tokens::{write_token_file, TokenDataset};
 
 use std::ops::Range;

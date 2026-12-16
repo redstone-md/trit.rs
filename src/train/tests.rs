@@ -1,5 +1,6 @@
 use super::*;
-use crate::data::{Collate, Example, TokenDataset, Tokens, IGNORE_TARGET};
+use crate::data::{Collate, Example, SftDataset, TokenDataset, Tokens, IGNORE_TARGET};
+use crate::inference::argmax;
 use crate::models::TransformerConfig;
 use crate::nn::functional as F;
 use crate::nn::Param;
@@ -180,6 +181,28 @@ fn accumulation_weights_micro_batches_by_their_counted_targets() {
     assert_eq!((split.tokens, joint.tokens), (5 + 4, 2 * 5));
     assert_all_close(&split_params, &joint_params, 1e-5);
     assert_ne!(split_params, parameters(&tiny_model(5)));
+}
+
+#[test]
+fn tiny_model_learns_a_prompt_to_completion_mapping() {
+    // The middle prompt token decides the completion.
+    let examples: Vec<Example> = (0..4).map(|k| Example::new(&[1, 4 + k, 2], &[8 + k, 8 + k, 3])).collect();
+    let model = tiny_model(11);
+    let mut train =
+        DataLoader::new(SftDataset::from_examples([examples.clone(), examples.clone()].concat()), 1).shuffle(0).drop_last(false);
+    let opt = AdamW::for_model(model.trainable_parameters(), AdamWConfig { lr: 1e-2, weight_decay: 0.0, ..AdamWConfig::DEFAULT });
+    let tc = TrainerConfig { max_steps: 150, grad_accum: 4, log_every: 0, ..TrainerConfig::DEFAULT };
+    let mut trainer = Trainer::new(&model, Box::new(opt), Box::new(ConstantLr(1e-2)), tc);
+    trainer.fit(&mut train, None, |_| {}).unwrap();
+    model.eval();
+    for e in &examples {
+        let mut ids = e.prompt().to_vec();
+        for _ in 0..e.completion().len() {
+            let logits = no_grad(|| model.forward(&Tokens::single(&ids), None)).to_vec();
+            ids.push(argmax(&logits[logits.len() - 16..]));
+        }
+        assert_eq!(&ids[e.prompt_len..], e.completion(), "prompt {:?}", e.prompt());
+    }
 }
 
 /// One parameter whose gradient is NaN on every batch.

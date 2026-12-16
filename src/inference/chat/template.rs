@@ -4,6 +4,7 @@
 use super::reasoning::ReasoningSplitter;
 use super::{ChatMessage, Role, ToolCall, EMPTY_THINK, IM_END, IM_START, THINK_CLOSE, THINK_OPEN, TOOL_CALL_CLOSE, TOOL_CALL_OPEN};
 use crate::tokenizer::Tokenizer;
+use crate::{bail, Result};
 
 /// How a ChatML model handles Qwen3-style `<think>` reasoning.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -154,6 +155,30 @@ impl ChatTemplate {
         }
         self.push_reply_prefix(&mut out);
         out
+    }
+
+    /// The prompt and the reply of a conversation that ends with an
+    /// assistant message, for supervised fine-tuning: the prompt is the
+    /// text [`Self::render_with_tools`] lays out for the messages before the
+    /// reply (ending with the start of a reply), the reply is the text the
+    /// model is to generate after it, up to and including its end-of-turn
+    /// marker (ChatML's `<|im_end|>`).
+    ///
+    /// Fails when the reply does not continue the prompt, e.g. when a
+    /// template that pre-fills `<think>` meets a reply without reasoning.
+    pub fn split_reply(&self, messages: &[ChatMessage], tools: &[String]) -> Result<(String, String)> {
+        let Some((last, context)) = messages.split_last() else { bail!(Config, "the conversation has no messages") };
+        if last.role != Role::Assistant {
+            bail!(Config, "the conversation must end with an assistant message (the reply to learn)");
+        }
+        let prompt = self.render_with_tools(context, tools);
+        let full = self.render_with_tools(messages, tools);
+        let Some(reply) = full.strip_prefix(prompt.as_str()).and_then(|r| r.strip_suffix(self.render(&[]).as_str())) else {
+            let hint = if self.reasoning() { " (the template pre-fills <think>, so the reply needs its reasoning)" } else { "" };
+            bail!(Config, "the reply does not continue the prompt as the chat template lays it out{hint}")
+        };
+        let end = self.stop_strings().iter().filter_map(|s| reply.rfind(s.as_str()).map(|at| at + s.len())).max().unwrap_or(reply.len());
+        Ok((prompt, reply[..end].to_string()))
     }
 
     /// Append a whole system or user turn.
