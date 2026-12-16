@@ -55,8 +55,8 @@ const SCALAR_CHUNK: usize = 64;
 
 /// Widen the first `out.len()` elements of `w`.
 fn widen(half: Half, w: &[u8], out: &mut [f32]) {
-    for (o, b) in out.iter_mut().zip(w.chunks_exact(HALF_BYTES)) {
-        *o = half.decode(u16::from_le_bytes([b[0], b[1]]));
+    for (o, &b) in out.iter_mut().zip(w.as_chunks::<HALF_BYTES>().0) {
+        *o = half.decode(u16::from_le_bytes(b));
     }
 }
 

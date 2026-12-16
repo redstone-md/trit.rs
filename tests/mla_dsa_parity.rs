@@ -19,7 +19,7 @@ const TOKENS: [u32; 6] = [1, 5, 9, 2, 7, 3];
 fn reference_logits() -> Vec<f32> {
     let raw = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/mla_dsa_tiny/ref_logits.npy")).unwrap();
     let data = &raw[raw.len() - 6 * 80 * 4..];
-    data.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect()
+    data.as_chunks::<4>().0.iter().map(|&c| f32::from_le_bytes(c)).collect()
 }
 
 fn build_fixture() -> Transformer {

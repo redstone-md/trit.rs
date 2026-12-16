@@ -62,9 +62,9 @@ impl DType {
 
     /// Decode little-endian bytes of this float type into `f32` values.
     pub fn decode_f32(self, bytes: &[u8]) -> Result<Vec<f32>> {
-        let half = |f: fn(u16) -> f32| bytes.chunks_exact(HALF_BYTES).map(|c| f(u16::from_le_bytes([c[0], c[1]]))).collect();
+        let half = |f: fn(u16) -> f32| bytes.as_chunks::<HALF_BYTES>().0.iter().map(|&c| f(u16::from_le_bytes(c))).collect();
         Ok(match self {
-            Self::F32 => bytes.chunks_exact(F32_BYTES).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect(),
+            Self::F32 => bytes.as_chunks::<F32_BYTES>().0.iter().map(|&c| f32::from_le_bytes(c)).collect(),
             Self::F16 => half(f16_to_f32),
             Self::BF16 => half(bf16_to_f32),
             Self::Ternary3 | Self::Ternary2 | Self::Q8 => return Err(Self::not_float()),
@@ -134,8 +134,8 @@ impl Half {
     /// Encode `src` into `dst` (`2 · src.len()` bytes).
     pub fn encode_into(self, src: &[f32], dst: &mut [u8]) {
         assert_eq!(dst.len(), src.len() * HALF_BYTES, "destination has wrong size");
-        for (d, &v) in dst.chunks_exact_mut(HALF_BYTES).zip(src) {
-            d.copy_from_slice(&self.encode(v).to_le_bytes());
+        for (d, &v) in dst.as_chunks_mut::<HALF_BYTES>().0.iter_mut().zip(src) {
+            *d = self.encode(v).to_le_bytes();
         }
     }
 }

@@ -41,13 +41,12 @@ pub fn uniform_vec(len: usize, lo: f32, hi: f32) -> Vec<f32> {
 /// Fill a buffer with standard normal samples (Box–Muller).
 pub fn fill_normal(out: &mut [f32], mean: f32, std: f32) {
     with_rng(|r| {
-        let mut chunks = out.chunks_exact_mut(2);
-        for pair in &mut chunks {
+        let (pairs, rest) = out.as_chunks_mut::<2>();
+        for pair in pairs {
             let (a, b) = box_muller(r);
-            pair[0] = mean + std * a;
-            pair[1] = mean + std * b;
+            *pair = [mean + std * a, mean + std * b];
         }
-        if let Some(last) = chunks.into_remainder().first_mut() {
+        if let Some(last) = rest.first_mut() {
             *last = mean + std * box_muller(r).0;
         }
     })

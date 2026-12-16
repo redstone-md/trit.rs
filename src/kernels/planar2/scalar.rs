@@ -24,7 +24,7 @@ fn block_of<'a, const T: usize>(x: impl Fn(usize) -> &'a [i8], blk: usize) -> [&
 
 pub(super) fn sums_scalar<const T: usize>(row: &[u8], x: &[&[i8]; T]) -> [i32; T] {
     let mut acc = [0i32; T];
-    for (blk, bytes) in row.chunks_exact(PLANAR_BLOCK_BYTES).enumerate() {
+    for (blk, bytes) in row.as_chunks::<PLANAR_BLOCK_BYTES>().0.iter().enumerate() {
         for (a, s) in acc.iter_mut().zip(block_scalar::<T>(bytes, block_of(|t| x[t], blk))) {
             *a += s;
         }
@@ -33,7 +33,7 @@ pub(super) fn sums_scalar<const T: usize>(row: &[u8], x: &[&[i8]; T]) -> [i32; T
 }
 
 pub(super) fn scaled_scalar<const T: usize>(row: &[u8], w_scales: &[f32], x: &[ScaledToken; T], acc: &mut [Partial; T]) {
-    for (blk, bytes) in row.chunks_exact(PLANAR_BLOCK_BYTES).enumerate() {
+    for (blk, bytes) in row.as_chunks::<PLANAR_BLOCK_BYTES>().0.iter().enumerate() {
         let sums = block_scalar::<T>(bytes, block_of(|t| x[t].x, blk));
         for ((y, s), x) in acc.iter_mut().zip(sums).zip(x) {
             y[0] += w_scales[blk] * x.scales[blk] * s as f32 - w_scales[blk] * x.offsets[blk];

@@ -177,19 +177,19 @@ impl std::hash::Hasher for Fnv64 {
 pub fn crc32(data: &[u8]) -> u32 {
     let t = &CRC_TABLES;
     let mut crc = !0u32;
-    let mut chunks = data.chunks_exact(8);
-    for c in &mut chunks {
-        let lo = crc ^ u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+    let (chunks, rest) = data.as_chunks::<8>();
+    for &[b0, b1, b2, b3, b4, b5, b6, b7] in chunks {
+        let lo = crc ^ u32::from_le_bytes([b0, b1, b2, b3]);
         crc = t[7][(lo & 0xFF) as usize]
             ^ t[6][((lo >> 8) & 0xFF) as usize]
             ^ t[5][((lo >> 16) & 0xFF) as usize]
             ^ t[4][(lo >> 24) as usize]
-            ^ t[3][c[4] as usize]
-            ^ t[2][c[5] as usize]
-            ^ t[1][c[6] as usize]
-            ^ t[0][c[7] as usize];
+            ^ t[3][b4 as usize]
+            ^ t[2][b5 as usize]
+            ^ t[1][b6 as usize]
+            ^ t[0][b7 as usize];
     }
-    for &b in chunks.remainder() {
+    for &b in rest {
         crc = t[0][((crc ^ b as u32) & 0xFF) as usize] ^ (crc >> 8);
     }
     !crc

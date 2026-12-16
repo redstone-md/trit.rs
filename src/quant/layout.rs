@@ -219,7 +219,7 @@ impl TernaryLayout {
         match self {
             Self::OneHot3 => {
                 let full = cols / 2;
-                for (pair, &b) in out[..full * 2].chunks_exact_mut(2).zip(row) {
+                for (pair, &b) in out[..full * 2].as_chunks_mut::<2>().0.iter_mut().zip(row) {
                     pair.copy_from_slice(self.decode_byte(b));
                 }
                 if cols % 2 == 1 {
@@ -228,7 +228,7 @@ impl TernaryLayout {
             }
             Self::Planar2 => {
                 let full = cols / PLANAR_BLOCK;
-                for (blk, bytes) in row.chunks_exact(PLANAR_BLOCK_BYTES).enumerate() {
+                for (blk, bytes) in row.as_chunks::<PLANAR_BLOCK_BYTES>().0.iter().enumerate() {
                     let base = blk * PLANAR_BLOCK;
                     if blk < full {
                         // Whole block: four contiguous runs of 32 weights.

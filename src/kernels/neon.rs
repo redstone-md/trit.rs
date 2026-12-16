@@ -147,7 +147,7 @@ macro_rules! planar2_tiles {
             pub unsafe fn sums<const T: usize>(row: &[u8], x: &[&[i8]; T]) -> [i32; T] {
                 let mut ptrs = x.map(|x| x.as_ptr());
                 let mut acc = [[vdupq_n_s32(0); 2]; T];
-                for bytes in row.chunks_exact(PLANAR_BLOCK_BYTES) {
+                for bytes in row.as_chunks::<PLANAR_BLOCK_BYTES>().0 {
                     $block!(bytes.as_ptr(), &ptrs, acc);
                     for p in &mut ptrs {
                         *p = p.add(PLANAR_BLOCK);

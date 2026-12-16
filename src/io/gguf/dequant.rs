@@ -22,20 +22,20 @@ pub fn dequantize_row(ty: u32, row: &[u8], out: &mut [f32]) -> Result<()> {
     let cols = out.len();
     match ty {
         0 => {
-            for (o, b) in out.iter_mut().zip(row.chunks_exact(4)) {
-                *o = f32::from_le_bytes(b.try_into().expect("4 bytes"));
+            for (o, &b) in out.iter_mut().zip(row.as_chunks::<4>().0) {
+                *o = f32::from_le_bytes(b);
             }
         }
         1 | 30 => {
             let half = if ty == 1 { Half::F16 } else { Half::BF16 };
-            for (o, b) in out.iter_mut().zip(row.chunks_exact(2)) {
-                *o = half.decode(u16::from_le_bytes([b[0], b[1]]));
+            for (o, &b) in out.iter_mut().zip(row.as_chunks::<2>().0) {
+                *o = half.decode(u16::from_le_bytes(b));
             }
         }
         2 | 3 | 6 | 7 | 8 | 9 | 20 => dequantize_legacy(ty, row, out)?,
         10 | 11 | 12 | 13 | 14 | 34 | 35 => {
             let (_, block_bytes, _) = type_spec(ty).expect("k-quant");
-            for (rb, ob) in row.chunks_exact(block_bytes).zip(out.chunks_exact_mut(256)) {
+            for (rb, ob) in row.chunks_exact(block_bytes).zip(out.as_chunks_mut::<256>().0) {
                 dequantize_superblock(ty, rb, ob)?;
             }
         }
@@ -123,7 +123,7 @@ fn dequantize_q2_k(row: &[u8], out: &mut [f32]) -> Result<()> {
     let min = h16(&row[82..84]);
     let mut is = 0;
     let mut pos = 0;
-    for q in qs.chunks_exact(32) {
+    for q in qs.as_chunks::<32>().0 {
         let mut shift = 0;
         for _ in 0..4 {
             let sc = scales[is];
@@ -169,7 +169,7 @@ fn dequantize_q3_k(row: &[u8], out: &mut [f32]) -> Result<()> {
     let mut is = 0;
     let mut m = 1u8;
     let mut pos = 0;
-    for q in qbase.chunks_exact(32) {
+    for q in qbase.as_chunks::<32>().0 {
         let mut shift = 0;
         for _ in 0..4 {
             for half in [0usize, 16] {
@@ -199,7 +199,7 @@ fn dequantize_q45_k(ty: u32, row: &[u8], out: &mut [f32]) -> Result<()> {
     let mut is = 0;
     let mut pos = 0;
     let (mut u1, mut u2) = (1u8, 2u8);
-    for q in qs.chunks_exact(32) {
+    for q in qs.as_chunks::<32>().0 {
         let (sc, m) = get_scale_min_k4(is, scales);
         let (d1, m1) = (d * sc as f32, min * m as f32);
         let (sc, m) = get_scale_min_k4(is + 1, scales);
@@ -254,7 +254,7 @@ fn dequantize_tq2(row: &[u8], out: &mut [f32]) -> Result<()> {
     }
     let d = h16(&row[64..66]);
     let mut pos = 0;
-    for q in row[..64].chunks_exact(32) {
+    for q in row[..64].as_chunks::<32>().0 {
         for shift in [0, 2, 4, 6] {
             for &b in q {
                 out[pos] = ((((b >> shift) & 3) as i32) - 1) as f32 * d;

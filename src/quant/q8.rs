@@ -53,7 +53,8 @@ impl Q8Matrix {
             || vec![0.0f32; cols],
             |values, (r, (codes, scales))| {
                 row(r, values);
-                for ((block, out), s) in values.chunks(Q8_BLOCK).zip(codes.chunks_mut(Q8_BLOCK)).zip(scales.chunks_exact_mut(HALF_BYTES)) {
+                let (scales, _) = scales.as_chunks_mut::<HALF_BYTES>();
+                for ((block, out), s) in values.chunks(Q8_BLOCK).zip(codes.chunks_mut(Q8_BLOCK)).zip(scales) {
                     let absmax = block.iter().fold(0.0f32, |m, v| m.max(v.abs()));
                     // The stored (rounded) scale is the one used for the codes.
                     let scale = Half::F16.decode(Half::F16.encode(absmax / ACT_QMAX));
@@ -61,7 +62,7 @@ impl Q8Matrix {
                     for (o, &v) in out.iter_mut().zip(block) {
                         *o = (v * inv).round().clamp(-ACT_QMAX, ACT_QMAX) as i8 as u8;
                     }
-                    s.copy_from_slice(&Half::F16.encode(scale).to_le_bytes());
+                    *s = Half::F16.encode(scale).to_le_bytes();
                 }
             },
         );

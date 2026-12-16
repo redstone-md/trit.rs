@@ -14,7 +14,7 @@ const TOKENS: [u32; 6] = [1, 5, 9, 2, 7, 3];
 fn reference_logits() -> Vec<f32> {
     let raw = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/mla_tiny/ref_logits.npy")).unwrap();
     let data = &raw[raw.len() - 6 * 80 * 4..];
-    data.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect()
+    data.as_chunks::<4>().0.iter().map(|&c| f32::from_le_bytes(c)).collect()
 }
 
 fn build_fixture() -> Transformer {
@@ -49,7 +49,7 @@ fn mla_yarn_forward_matches_the_reference() {
     let out = no_grad(|| model.forward(&Tokens::single(&TOKENS), None)).to_vec();
     let raw = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/mla_tiny_yarn/ref_logits.npy")).unwrap();
     let data = &raw[raw.len() - 6 * 80 * 4..];
-    let reference: Vec<f32> = data.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+    let reference: Vec<f32> = data.as_chunks::<4>().0.iter().map(|&c| f32::from_le_bytes(c)).collect();
     assert_eq!(out.len(), reference.len());
     let max = out.iter().zip(&reference).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
     assert!(max < 1e-4, "max logit difference {max}");
