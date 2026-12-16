@@ -100,7 +100,8 @@ gcc-aarch64-linux-gnu qemu-user`), as CI does: `QEMU_CPU=max` has `sdot`, `QEMU_
 
 ```bash
 export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
-export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER="qemu-aarch64 -L /usr/aarch64-linux-gnu"
+export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER=qemu-aarch64
+export QEMU_LD_PREFIX=/usr/aarch64-linux-gnu  # also for processes the tests start
 QEMU_CPU=max cargo test --target aarch64-unknown-linux-gnu --lib --tests
 ```
 

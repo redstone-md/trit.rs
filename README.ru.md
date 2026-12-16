@@ -99,7 +99,8 @@ NEON-ядра можно проверить на x86-машине под эму�
 
 ```bash
 export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
-export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER="qemu-aarch64 -L /usr/aarch64-linux-gnu"
+export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER=qemu-aarch64
+export QEMU_LD_PREFIX=/usr/aarch64-linux-gnu  # и для процессов, которые запускают тесты
 QEMU_CPU=max cargo test --target aarch64-unknown-linux-gnu --lib --tests
 ```
 
