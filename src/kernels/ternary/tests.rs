@@ -342,7 +342,7 @@ fn tiled_transposed_kernel_decodes_panels_for_every_micro_kernel() {
         let mut want = start.clone();
         matmul_transposed_rows(&dy, tokens, &w, &mut want);
         let peak = want.iter().fold(0.0f32, |m, v| m.max(v.abs()));
-        for kernel in [Kernel::Portable, Kernel::Best] {
+        for &kernel in Kernel::ALL {
             for &simd in &decoders {
                 let mut got = start.clone();
                 matmul_transposed_tiled(&dy, tokens, &w, &mut got, kernel, simd);

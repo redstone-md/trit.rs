@@ -9,12 +9,17 @@
 //! [`MR`] rows of `A` are multiplied against it in a register-blocked
 //! micro-kernel (`MR × NR` accumulators, as in BLIS). The kernel is written
 //! once in portable Rust; on x86-64 it is compiled a second time with AVX2 +
-//! FMA enabled and chosen at run time, on AArch64 it vectorises to NEON.
+//! FMA enabled, on AArch64 it vectorises to NEON. CPUs with AVX-512 run a
+//! kernel twice as wide over two panels at once. The best one available is
+//! chosen at run time; every kernel with fused multiply-adds (all but the
+//! portable one on x86-64) gives the same bits.
 //!
 //! Deep products (thousands of columns of `A`, as when a gradient flows back
 //! through a weight matrix) use [`matmul_add`], which walks the depth in its
 //! outer loop so that every panel of a task reuses one cached block of `A`.
 
+#[cfg(target_arch = "x86_64")]
+mod avx512;
 mod micro;
 mod sources;
 #[cfg(test)]
@@ -50,8 +55,42 @@ const DEEP_TASKS_PER_THREAD: usize = 4;
 pub enum Kernel {
     /// Portable Rust built for the baseline target (SSE2 on x86-64, NEON on AArch64).
     Portable,
-    /// The fastest one this CPU runs (AVX2 + FMA where available).
+    /// AVX2 + FMA where available (the portable kernel otherwise), even on
+    /// CPUs with AVX-512: to compare them.
+    #[cfg(target_arch = "x86_64")]
+    Avx2,
+    /// The fastest one this CPU runs: AVX-512, else AVX2 + FMA, else portable.
     Best,
+}
+
+impl Kernel {
+    /// Every kernel, from the most portable to the best.
+    #[cfg(target_arch = "x86_64")]
+    pub const ALL: &[Kernel] = &[Kernel::Portable, Kernel::Avx2, Kernel::Best];
+    /// Every kernel, from the most portable to the best.
+    #[cfg(not(target_arch = "x86_64"))]
+    pub const ALL: &[Kernel] = &[Kernel::Portable, Kernel::Best];
+
+    /// The micro-kernel this runs on this CPU.
+    fn micro(self) -> Micro {
+        #[cfg(target_arch = "x86_64")]
+        match self {
+            Kernel::Best if avx512::available() => return Micro::Avx512,
+            Kernel::Avx2 | Kernel::Best if half::has_simd() => return Micro::Avx2,
+            _ => {}
+        }
+        Micro::Portable
+    }
+}
+
+/// A micro-kernel built for one instruction set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Micro {
+    Portable,
+    #[cfg(target_arch = "x86_64")]
+    Avx2,
+    #[cfg(target_arch = "x86_64")]
+    Avx512,
 }
 
 /// Right operand `B` (`n × k`) of `C = A · Bᵀ`, widened to `f32` panel by panel.
@@ -88,8 +127,6 @@ impl Out {
 /// How [`gemm_into`] walks its block of `C`.
 #[derive(Clone, Copy)]
 struct Walk {
-    /// Only x86-64 has a second kernel (elsewhere the portable one is the best).
-    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     kernel: Kernel,
     /// Step through the depth in the outer loop, every panel of a step reusing
     /// the same columns of `A` from cache, instead of finishing one panel of
@@ -102,6 +139,14 @@ struct Walk {
 impl Walk {
     /// Panel by panel, overwriting `C` ([`gemm`], [`matmul`]).
     const PANELS: Self = Self { kernel: Kernel::Best, depth_first: false, accumulate: false };
+
+    /// `(group, depth step)` for every group of panels (of one width) and
+    /// depth step of a product, in the order of this walk.
+    #[inline(always)]
+    fn steps(self, groups: usize, depths: usize) -> impl Iterator<Item = (usize, usize)> {
+        let depth_first = self.depth_first;
+        (0..groups * depths).map(move |s| if depth_first { (s % groups, s / groups) } else { (s / depths, s % depths) })
+    }
 }
 
 /// `C[0..m][cols] = A · Bᵀ` for the output columns `cols` (a range of rows
@@ -173,9 +218,11 @@ pub fn matmul_add(a: &[f32], m: usize, b: &dyn PanelSource, c: &mut [f32], kerne
 /// `i < m`, `j ∈ cols`, with no other thread touching those elements during
 /// the call.
 unsafe fn gemm_into(product: &Product<'_>, cols: Range<usize>, walk: Walk) {
-    #[cfg(target_arch = "x86_64")]
-    if walk.kernel == Kernel::Best && half::has_simd() {
-        return micro::gemm_avx2(product, cols, walk);
+    match walk.kernel.micro() {
+        Micro::Portable => gemm_portable::<{ cfg!(target_arch = "aarch64") }>(product, cols, walk),
+        #[cfg(target_arch = "x86_64")]
+        Micro::Avx2 => micro::gemm_avx2(product, cols, walk),
+        #[cfg(target_arch = "x86_64")]
+        Micro::Avx512 => avx512::gemm(product, cols, walk),
     }
-    gemm_portable::<{ cfg!(target_arch = "aarch64") }>(product, cols, walk)
 }

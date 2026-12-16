@@ -1,6 +1,6 @@
 //! The blocked loops of [`super::gemm_into`] and their register-blocked
 //! micro-kernel: portable Rust, compiled a second time with AVX2 + FMA on
-//! x86-64, and NEON on AArch64.
+//! x86-64, and NEON on AArch64 (AVX-512 has its own, in `avx512.rs`).
 
 use std::ops::Range;
 
@@ -23,9 +23,7 @@ pub(super) unsafe fn gemm_portable<const FMA: bool>(product: &Product<'_>, cols:
     // the caller's target features) once.
     // An empty `k` still takes one (empty) block: its overwriting pass
     // writes the zeros of the empty sums.
-    let (panels, depths) = (cols.len().div_ceil(NR), k.div_ceil(KC).max(1));
-    for step in 0..panels * depths {
-        let (p, d) = if walk.depth_first { (step % panels, step / panels) } else { (step / depths, step % depths) };
+    for (p, d) in walk.steps(cols.len().div_ceil(NR), k.div_ceil(KC).max(1)) {
         let (j0, k0) = (cols.start + p * NR, d * KC);
         product.panel::<FMA>(&mut panel, j0, NR.min(cols.end - j0), k0, KC.min(k - k0), k0 == 0 && !walk.accumulate);
     }
@@ -44,6 +42,18 @@ pub(super) struct Product<'a> {
 }
 
 impl Product<'_> {
+    /// Pack the panel of `B` at `(j0, k0)`: `width ≤ NR` columns, zeros
+    /// past them (all zeros for a panel past the last column).
+    #[inline(always)]
+    pub(super) fn pack(&self, panel: &mut [f32; KC * NR], j0: usize, width: usize, k0: usize, depth: usize) {
+        if width < NR {
+            panel.fill(0.0);
+        }
+        if width > 0 && depth > 0 {
+            self.b.pack(j0, width, k0, depth, panel);
+        }
+    }
+
     /// Pack the panel of `B` at `(j0, k0)` and multiply every row of `A` with
     /// it: `C[0..m][j0 .. j0 + width] (=|+=) A[0..m][k0 .. k0 + depth] · panel`.
     ///
@@ -51,12 +61,7 @@ impl Product<'_> {
     /// As for [`super::gemm_into`], for the columns `j0 .. j0 + width`.
     #[inline(always)]
     unsafe fn panel<const FMA: bool>(&self, panel: &mut [f32; KC * NR], j0: usize, width: usize, k0: usize, depth: usize, overwrite: bool) {
-        if width < NR {
-            panel.fill(0.0);
-        }
-        if depth > 0 {
-            self.b.pack(j0, width, k0, depth, panel);
-        }
+        self.pack(panel, j0, width, k0, depth);
         let (lda, ldc) = (self.lda, self.out.stride);
         let mut i0 = 0;
         while i0 < self.m {
