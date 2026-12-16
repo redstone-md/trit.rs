@@ -32,7 +32,7 @@ fn main() -> trit::Result<()> {
         TrainEvent::Log(s) => println!("step {:>4}  loss {:.3}  {:.0} tok/s", s.step, s.loss, s.tokens_per_sec()),
         TrainEvent::Eval(e) => println!("eval       loss {:.3}  ppl {:.1}", e.loss, e.perplexity()),
         TrainEvent::Save { .. } => {}
-    });
+    })?;
 
     let out = std::env::temp_dir().join("tiny_lm.trit");
     export_trit(&out, &model, Some(&tokenizer), &ExportOptions::default())?;

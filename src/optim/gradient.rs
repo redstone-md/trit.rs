@@ -94,6 +94,10 @@ impl<R: UpdateRule> Optimizer for GradientOptimizer<R> {
         self.state.step()
     }
 
+    fn set_steps(&mut self, steps: u64) {
+        self.state.set_step(steps);
+    }
+
     fn state_dict(&self) -> StateDict {
         self.state.to_state_dict()
     }

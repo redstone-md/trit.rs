@@ -53,12 +53,12 @@ pub struct OptimArgs {
     pub min_lr: f32,
     #[arg(long, default_value_t = 100)]
     pub warmup: u64,
-    #[arg(long, default_value_t = AdamWConfig::DEFAULT.weight_decay)]
+    #[arg(long, default_value_t = AdamWConfig::DEFAULT.weight_decay, value_parser = non_negative)]
     pub weight_decay: f32,
     #[arg(long, default_value_t = TrainerConfig::DEFAULT.grad_accum, value_parser = positive)]
     pub grad_accum: usize,
     /// Max gradient norm (0 disables clipping).
-    #[arg(long, default_value_t = TrainerConfig::DEFAULT.grad_clip.unwrap_or(0.0))]
+    #[arg(long, default_value_t = TrainerConfig::DEFAULT.grad_clip.unwrap_or(0.0), value_parser = non_negative)]
     pub grad_clip: f32,
     #[arg(long, default_value_t = TrainerConfig::DEFAULT.log_every)]
     pub log_every: u64,
@@ -277,6 +277,6 @@ fn run_training(
                 failure.get_or_insert(e);
             }
         }
-    });
+    })?;
     failure.map_or(Ok(()), Err)
 }

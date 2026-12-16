@@ -55,6 +55,10 @@ pub trait Optimizer: Send {
     /// Number of updates performed so far.
     fn steps(&self) -> u64;
 
+    /// Set the update count without touching weights or moments: counts a
+    /// skipped update, or continues a run whose moments were not saved.
+    fn set_steps(&mut self, steps: u64);
+
     /// Serialisable optimiser state.
     fn state_dict(&self) -> StateDict;
 
@@ -78,6 +82,10 @@ impl SlotState {
 
     pub fn step(&self) -> u64 {
         self.step
+    }
+
+    pub fn set_step(&mut self, step: u64) {
+        self.step = step;
     }
 
     pub fn advance(&mut self) -> u64 {

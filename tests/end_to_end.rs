@@ -212,7 +212,7 @@ fn lora_finetuning_on_packed_base() {
         Box::new(ConstantLr(2e-2)),
         TrainerConfig { max_steps: 150, log_every: 0, ..Default::default() },
     );
-    trainer.fit(&mut train, None, |_| {});
+    trainer.fit(&mut train, None, |_| {}).unwrap();
     let after = evaluate(&model, &mut train, 4, 0).loss;
     assert!(after < 0.6 * before, "LoRA did not learn: {before} -> {after}");
 
