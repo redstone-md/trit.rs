@@ -217,6 +217,9 @@ trit convert path/to/hf-model model.trit
 trit convert path/to/hf-model latent.safetensors   # checkpoint with latent weights, for training
 ```
 
+A `.trit` file converts to another `.trit` but not to a latent checkpoint: its packed
+weights cannot be turned back into latent ones.
+
 Conversion streams tensors one row at a time — a 15.7B model converts in minutes without
 ever holding it wholly in RAM. Projections become packed 2-bit ternary with per-128-group
 scales; embeddings, norms and the output head stay dense (f16 by default, `--dense-dtype`,
@@ -381,8 +384,9 @@ the rustdoc (`cargo doc --open`) covers the full surface.
   projections transparently.
 * **Formats.** `.trit` (v5) is `TRIT` + version + a JSON header (config, tokenizer, tensor
   table) + 64-byte-aligned payloads, memory-mapped so that `ternary2` and 16-bit weights are
-  never copied. GGUF and safetensors import streaming; every source converts to `.trit` or
-  to a latent training checkpoint. The format is specified in
+  never copied. GGUF and safetensors import streaming; every source converts to `.trit`,
+  and every source but a `.trit` file (whose packed weights cannot be turned back into
+  latent ones) to a latent training checkpoint. The format is specified in
   [ARCHITECTURE.md](ARCHITECTURE.md#the-trit-file-format).
 
 ## How much can be trained
