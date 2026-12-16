@@ -93,13 +93,7 @@ impl TokenDataset {
     /// Fails when a token id is outside a vocabulary of `vocab_size` entries
     /// (scans the stream).
     pub fn check_vocab(&self, vocab_size: usize) -> Result<()> {
-        match self.max_token() {
-            Some(max) if max as usize >= vocab_size => bail!(
-                Config,
-                "data contains token {max} but the vocabulary has {vocab_size} entries (was it tokenized with another tokenizer?)"
-            ),
-            _ => Ok(()),
-        }
+        super::check_vocab(self.max_token(), vocab_size)
     }
 }
 

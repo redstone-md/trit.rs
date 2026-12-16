@@ -16,6 +16,18 @@ use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
 use rand::SeedableRng;
 
+/// Fails when `max`, the largest token id of some data, is outside a
+/// vocabulary of `vocab_size` entries.
+fn check_vocab(max: Option<u32>, vocab_size: usize) -> crate::Result<()> {
+    match max {
+        Some(max) if max as usize >= vocab_size => crate::bail!(
+            Config,
+            "data contains token {max} but the vocabulary has {vocab_size} entries (was it tokenized with another tokenizer?)"
+        ),
+        _ => Ok(()),
+    }
+}
+
 /// A `[batch, seq]` block of token ids.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Tokens {

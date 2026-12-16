@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use trit::data::{DataLoader, TokenDataset};
+use trit::data::{DataLoader, Dataset};
 use trit::io::{Checkpoint, SourceBuilder, TrainingState};
 use trit::models::Transformer;
 use trit::nn::{LoraConfig, Module};
@@ -23,14 +23,14 @@ impl Resume {
 
     /// Restore the optimiser and the position in the training data, then
     /// free the saved state (the optimiser holds its own copy).
-    pub fn restore(self, optimizer: &mut dyn Optimizer, train: &mut DataLoader<TokenDataset>) -> Result<()> {
+    pub fn restore<D: Dataset>(self, optimizer: &mut dyn Optimizer, train: &mut DataLoader<D>) -> Result<()> {
         let restored = self.state.restore_optimizer(optimizer)?;
         let fresh = if restored { "" } else { " (no optimizer state saved: fresh moments)" };
         println!("resuming {} at step {}{fresh}", self.path.display(), optimizer.steps());
         match &self.state.data {
             Some(pos) => match train.seek(pos) {
                 Ok(()) => {
-                    println!("data: continuing at epoch {}, sequence {} of {}", pos.epoch + 1, pos.cursor, pos.samples);
+                    println!("data: continuing at epoch {}, sample {} of {}", pos.epoch + 1, pos.cursor, pos.samples);
                     if pos.batch_size != train.batch_size() {
                         println!("note: batch size {} (the checkpoint was trained with {})", train.batch_size(), pos.batch_size);
                     }
@@ -52,7 +52,7 @@ fn data_mismatch(e: TritError) -> String {
         TritError::Config(m) => m,
         other => other.to_string(),
     };
-    format!("warning: {reason} (other --data, --seq-len, --val-fraction or --seed?); the data restarts from its beginning")
+    format!("warning: {reason} (other --data or --sft, --seq-len, --val-fraction or --seed?); the data restarts from its beginning")
 }
 
 /// The model of a `trit train` checkpoint, ready to train: a LoRA fine-tune
@@ -98,6 +98,7 @@ pub fn load_adapters(model: &Transformer, path: &Path, ckpt: &Checkpoint) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+    use trit::data::TokenDataset;
     use trit::io::{export_trit, load_model, ExportOptions, LoadOptions};
     use trit::models::TransformerConfig;
     use trit::testing::TempDir;

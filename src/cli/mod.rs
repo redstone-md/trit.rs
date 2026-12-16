@@ -5,6 +5,7 @@ mod chat;
 mod common;
 mod eval_tasks;
 mod images;
+mod loaders;
 mod model;
 mod parse;
 mod plan;

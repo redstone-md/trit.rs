@@ -6,9 +6,11 @@ use clap::builder::PossibleValuesParser;
 use clap::Args;
 
 use super::common::{describe, ModelArgs};
+use super::loaders::Loaders;
 use super::parse::{fraction, non_negative, positive};
 use super::resume::{checkpoint_lora, checkpoint_model, load_adapters, Resume};
-use trit::data::{DataLoader, Dataset, TokenDataset};
+use super::template::TemplateArgs;
+use trit::data::{Batch, Collate, Dataset, SftEncoder, TokenDataset};
 use trit::io::{export_trit, load_tokenizer, Checkpoint, ExportOptions, LoadOptions};
 use trit::memory::{format_bytes, MemoryBudget, TrainingFootprint, TrainingShape};
 use trit::models::{preset_names, Transformer, TransformerConfig};
@@ -19,17 +21,15 @@ use trit::tokenizer::{AnyTokenizer, Tokenizer};
 use trit::train::{TrainEvent, Trainer, TrainerConfig};
 use trit::{bail, Result};
 
+/// Batching and the validation split.
 #[derive(Args, Clone)]
 pub struct DataArgs {
-    /// Token stream produced by `trit tokenize`.
-    #[arg(short, long)]
-    pub data: PathBuf,
-    /// Training sequence length.
+    /// Training sequence length (`--sft` examples longer than it are skipped).
     #[arg(long, default_value_t = 256, value_parser = positive)]
     pub seq_len: usize,
     #[arg(short, long, default_value_t = 8, value_parser = positive)]
     pub batch_size: usize,
-    /// Fraction of tokens held out for validation.
+    /// Fraction of tokens (or `--sft` examples) held out for validation.
     #[arg(long, default_value_t = 0.05, value_parser = fraction)]
     pub val_fraction: f32,
     #[arg(long, default_value_t = 1234)]
@@ -73,8 +73,11 @@ pub struct OptimArgs {
 
 #[derive(Args)]
 pub struct TrainArgs {
+    /// Token stream produced by `trit tokenize`.
+    #[arg(short, long)]
+    pub data: PathBuf,
     #[command(flatten)]
-    pub data: DataArgs,
+    pub batching: DataArgs,
     #[command(flatten)]
     pub optim: OptimArgs,
     /// Size preset.
@@ -106,12 +109,33 @@ pub struct TrainArgs {
     pub out: PathBuf,
 }
 
+/// What `trit finetune` learns from.
+#[derive(Args)]
+#[group(required = true, multiple = false)]
+pub struct FinetuneData {
+    /// Token stream produced by `trit tokenize` (every token is learnt).
+    #[arg(short, long)]
+    pub data: Option<PathBuf>,
+    /// Supervised fine-tuning examples, one JSON object per line:
+    /// `{"messages": [..]}` (an OpenAI chat laid out with the chat template,
+    /// its last message the reply to learn), `{"prompt": "..",
+    /// "completion": ".."}` (text as it is) or `{"prompt_ids": [..],
+    /// "completion_ids": [..]}`. Only the completions are learnt.
+    #[arg(long)]
+    pub sft: Option<PathBuf>,
+}
+
 #[derive(Args)]
 pub struct FinetuneArgs {
     #[command(flatten)]
     pub model: ModelArgs,
     #[command(flatten)]
-    pub data: DataArgs,
+    pub source: FinetuneData,
+    #[command(flatten)]
+    pub batching: DataArgs,
+    /// Layout of `--sft` conversations.
+    #[command(flatten)]
+    pub template: TemplateArgs,
     #[command(flatten)]
     pub optim: OptimArgs,
     #[arg(long, default_value_t = LoraConfig::default().rank, conflicts_with = "resume")]
@@ -157,7 +181,7 @@ fn build_config(a: &TrainArgs, vocab: usize) -> Result<TransformerConfig> {
 }
 
 pub fn train(a: TrainArgs) -> Result<()> {
-    trit::manual_seed(a.data.seed);
+    trit::manual_seed(a.batching.seed);
     let (model, tokenizer, resume) = match &a.resume {
         Some(path) => {
             let ckpt = Checkpoint::open(path)?;
@@ -167,16 +191,18 @@ pub fn train(a: TrainArgs) -> Result<()> {
             let tokenizer = a.tokenizer.as_ref().map(load_tokenizer).transpose()?;
             let vocab = match &tokenizer {
                 Some(t) => t.vocab_size(),
-                None => TokenDataset::open(&a.data.data, 1)?.max_token().map_or(1, |m| m as usize + 1),
+                None => TokenDataset::open(&a.data, 1)?.max_token().map_or(1, |m| m as usize + 1),
             };
             (Transformer::new(build_config(&a, vocab)?)?, tokenizer, None)
         }
     };
-    run_training(&model, tokenizer.as_ref(), &a.data, &a.optim, &a.out, resume)
+    check_trainable(model.config())?;
+    let loaders = Loaders::tokens(&a.data, &a.batching, model.config())?;
+    run_training(&model, tokenizer.as_ref(), loaders, &a.batching, &a.optim, &a.out, resume)
 }
 
 pub fn finetune(a: FinetuneArgs) -> Result<()> {
-    trit::manual_seed(a.data.seed);
+    trit::manual_seed(a.batching.seed);
     let ckpt = a.resume.as_ref().map(|path| Checkpoint::open(path).map(|c| (path, c))).transpose()?;
     let lora = match &ckpt {
         Some((path, ckpt)) => checkpoint_lora(path, ckpt)?,
@@ -192,12 +218,23 @@ pub fn finetune(a: FinetuneArgs) -> Result<()> {
     };
     let (loaded, tokenizer) = a.model.load(&LoadOptions { lora: Some(lora), no_vision: true, ..Default::default() })?;
     let model = loaded.model;
+    check_trainable(model.config())?;
     let resume = ckpt.map(|(path, ckpt)| load_adapters(&model, path, &ckpt).and_then(|()| Resume::new(path, &ckpt))).transpose()?;
     model.freeze_except(&LoraConfig::is_adapter_param);
-    run_training(&model, tokenizer.as_ref(), &a.data, &a.optim, &a.out, resume)
+    let (tokenizer, cfg) = (tokenizer.as_ref(), model.config());
+    match (&a.source.data, &a.source.sft) {
+        (_, Some(path)) => {
+            let encoder = tokenizer.map(|t| SftEncoder::new(t, a.template.resolve(t)));
+            let loaders = Loaders::sft(path, &a.batching, cfg, encoder.as_ref())?;
+            run_training(&model, tokenizer, loaders, &a.batching, &a.optim, &a.out, resume)
+        }
+        (Some(path), None) => {
+            run_training(&model, tokenizer, Loaders::tokens(path, &a.batching, cfg)?, &a.batching, &a.optim, &a.out, resume)
+        }
+        (None, None) => bail!(Config, "pass --data or --sft"),
+    }
 }
 
-/// Shared optimisation loop of `train` and `finetune`.
 /// Fails for architectures that can only run inference.
 fn check_trainable(cfg: &TransformerConfig) -> Result<()> {
     if cfg.moe.is_some() {
@@ -206,39 +243,31 @@ fn check_trainable(cfg: &TransformerConfig) -> Result<()> {
     Ok(())
 }
 
-fn run_training(
+/// Shared optimisation loop of `train` and `finetune`.
+fn run_training<D: Dataset>(
     model: &Transformer,
     tokenizer: Option<&AnyTokenizer>,
+    loaders: Loaders<D>,
     data: &DataArgs,
     o: &OptimArgs,
     out: &Path,
     resume: Option<Resume>,
-) -> Result<()> {
-    check_trainable(model.config())?;
+) -> Result<()>
+where
+    Batch: Collate<D::Item, Output = Batch>,
+{
     std::fs::create_dir_all(out)?;
     let cfg = model.config();
-    let seq_len = data.seq_len.min(cfg.max_seq_len);
-    let dataset = TokenDataset::open(&data.data, seq_len)?;
-    dataset.check_vocab(cfg.vocab_size)?;
-    let (train_ds, val_ds) = dataset.split(data.val_fraction);
-    let mut train = DataLoader::new(train_ds, data.batch_size).shuffle(data.seed);
-    let mut val = DataLoader::new(val_ds, data.batch_size);
-    if train.is_empty() {
-        bail!(Config, "not enough tokens for one batch of {}×{}", data.batch_size, seq_len + 1);
-    }
-
+    let Loaders { mut train, mut val, seq, summary } = loaders;
     let budget = MemoryBudget::detect();
-    let shape = TrainingShape { batch: data.batch_size, seq: seq_len };
+    let shape = TrainingShape { batch: data.batch_size, seq };
     let latent = model.named_buffers().is_empty();
     let footprint = TrainingFootprint::estimate(cfg, shape, model.num_trainable_parameters(), latent, AdamWConfig::SLOTS.len());
     budget.check(footprint.total(), "training (weights, optimizer, activations)")?;
 
     println!("model: {}", describe(model));
     println!(
-        "data: {} train / {} val sequences of {} tokens, batch {}×{} (accum)\nmemory: {} of {}",
-        train.dataset().len(),
-        val.dataset().len(),
-        seq_len,
+        "data: {summary}, batch {}×{} (accum)\nmemory: {} of {}",
         data.batch_size,
         o.grad_accum,
         footprint.summary(),

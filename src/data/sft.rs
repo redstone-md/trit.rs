@@ -168,6 +168,11 @@ impl SftDataset {
         self.examples.iter().flat_map(|e| e.ids.iter().copied()).max()
     }
 
+    /// Fails when a token id is outside a vocabulary of `vocab_size` entries.
+    pub fn check_vocab(&self, vocab_size: usize) -> Result<()> {
+        super::check_vocab(self.max_token(), vocab_size)
+    }
+
     /// Tokens of all examples.
     pub fn num_tokens(&self) -> usize {
         self.examples.iter().map(|e| e.ids.len()).sum()
