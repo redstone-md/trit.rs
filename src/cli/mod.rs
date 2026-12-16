@@ -5,6 +5,8 @@ mod chat;
 mod common;
 mod eval_tasks;
 mod images;
+mod improve;
+mod improve_args;
 mod loaders;
 mod model;
 mod parse;
@@ -56,6 +58,9 @@ pub enum Command {
     Perplexity(run::PerplexityArgs),
     /// Measure accuracy on machine-checked tasks: pass@1, pass@k, maj@k, format.
     EvalTasks(eval_tasks::EvalTasksArgs),
+    /// Improve a model on task families by verified self-training: sample,
+    /// verify, train a LoRA adapter, keep it only if a paired test says it is better.
+    Improve(improve_args::ImproveArgs),
     /// Find the largest model that can be trained in a memory budget.
     Plan(plan::PlanArgs),
     /// Inspect a model file.
@@ -95,6 +100,7 @@ pub fn run(cli: Cli) -> Result<()> {
         Command::Serve(a) => serve::serve(a),
         Command::Perplexity(a) => run::perplexity(a),
         Command::EvalTasks(a) => eval_tasks::eval_tasks(a),
+        Command::Improve(a) => improve::improve(a),
         Command::Plan(a) => plan::plan(a),
         Command::Info(a) => model::info(a),
         Command::Bench(a) => bench::bench(a),

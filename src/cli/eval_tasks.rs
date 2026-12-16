@@ -10,8 +10,8 @@ use super::parse::positive;
 use super::template::LayoutArgs;
 use trit::improve::{EvalReport, Evaluation, Metrics, ReplyStats, RolloutConfig, RolloutSampler, TaskRollouts, TaskSpec};
 use trit::inference::SamplingConfig;
-use trit::storage::{check_writable, write_atomic};
-use trit::{Result, TritError};
+use trit::storage::{check_writable, write_json};
+use trit::Result;
 
 #[derive(Args)]
 pub struct EvalTasksArgs {
@@ -102,8 +102,7 @@ pub fn eval_tasks(a: EvalTasksArgs) -> Result<()> {
     let report = eval.run(&mut sampler, |i, label, r| progress(i, total, label, r, a.verbose))?;
     print_table(&report);
     if let Some(path) = &a.json {
-        // `write_atomic` names the path of I/O errors itself.
-        write_atomic(path, |w| serde_json::to_writer_pretty(w, &report).map_err(|e| TritError::from(e).at(path)))?;
+        write_json(path, &report)?;
         eprintln!("report written to {}", path.display());
     }
     Ok(())
@@ -145,7 +144,7 @@ fn progress(i: usize, total: usize, label: &str, r: &TaskRollouts, verbose: bool
 }
 
 /// Width of a table column.
-const W: usize = 7;
+pub(super) const W: usize = 7;
 
 /// The metrics per level (and overall with several levels) on stdout.
 fn print_table(report: &EvalReport) {
@@ -190,7 +189,7 @@ fn print_table(report: &EvalReport) {
 }
 
 /// Cells of a share in percent (`-` without a value).
-fn pct(x: Option<f64>) -> String {
+pub(super) fn pct(x: Option<f64>) -> String {
     match x {
         Some(x) => format!(" {:>W$.1}", 100.0 * x),
         None => format!(" {:>W$}", "-"),
