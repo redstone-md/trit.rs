@@ -1,0 +1,293 @@
+//! `trit improve` end to end on a `nano` model pretrained for a few seconds
+//! to repeat digit strings (the `repeat` family) so that it gets about a
+//! fifth of 3-digit strings right greedily and twice as many within 4
+//! samples: an honest run is accepted within two rounds, training on wrong
+//! answers or on shuffled rewards is rejected, and a round interrupted at
+//! any point (even by killing the process) resumes to the same result.
+//!
+//! Every run uses one thread, which makes training bit-exact and lets the
+//! tests run side by side.
+
+mod common;
+
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+use common::cli::{failure, trit, trit_ok};
+use common::models::qwen_like_tokenizer;
+use trit::data::{DataLoader, Example, SftDataset, SftEncoder};
+use trit::improve::ledger::files;
+use trit::improve::{families::Repeat, EvalSet, ImproveConfig, Ledger, RunDir, SelfTrainer, TaskFamily};
+use trit::inference::{ChatMessage, ChatTemplate, Role, Thinking};
+use trit::io::{export_trit, ExportOptions};
+use trit::optim::{AdamW, AdamWConfig, CosineWithWarmup};
+use trit::prelude::*;
+use trit::testing::TempDir;
+use trit::train::{Trainer, TrainerConfig};
+
+/// The family and level improved.
+const FAMILY: &str = "repeat:3";
+/// Seed of the pretraining conversations (the run's tasks use seed 1).
+const PRETRAIN_SEED: u64 = 100;
+
+/// Settings of every run besides the sets: small rounds of short replies
+/// and a small adapter with a fast learning rate. A gain must reach 5
+/// points, the smallest a 200-task gate set resolves (shuffled rewards can
+/// reach 2 or 3 points by luck).
+const SETTINGS: &[&str] = &[
+    "sampling.tasks=128",
+    "sampling.max_new_tokens=8",
+    "train.rank=8",
+    "train.alpha=16",
+    "train.lr=3e-3",
+    "train.min_lr=3e-4",
+    "train.warmup=2",
+    "train.grad_accum=4",
+    "guard.seq_len=128",
+    "gate.min_delta=0.05",
+];
+
+/// The pretrained model (`.trit` bytes) and the guard text: conversations
+/// of the same layout, so that its perplexity measures forgetting.
+struct Base {
+    model: Vec<u8>,
+    guard: String,
+}
+
+/// The base, trained once per test binary.
+fn base() -> &'static Base {
+    static BASE: OnceLock<Base> = OnceLock::new();
+    BASE.get_or_init(pretrain)
+}
+
+/// Run `f` on one thread (bit-exact training, no contention between tests).
+fn one_thread<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+    rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap().install(f)
+}
+
+/// A conversation asking to repeat a string of `level` digits, answered.
+fn conversation(level: u32, i: u64) -> Vec<ChatMessage> {
+    let task = Repeat.task(level, PRETRAIN_SEED, i);
+    let mut messages = task.messages.clone();
+    messages.push(ChatMessage::new(Role::Assistant, task.gold.as_str().unwrap()));
+    messages
+}
+
+/// 500 steps on 1- to 3-digit strings; every fourth conversation is learnt
+/// whole, which gives the guard text a meaningful perplexity.
+fn pretrain() -> Base {
+    let tok = qwen_like_tokenizer();
+    let template = ChatTemplate::ChatMl { think: Thinking::Unsupported };
+    let encoder = SftEncoder::new(&tok, template.clone());
+    let examples: Vec<Example> = (0..4000u64)
+        .map(|i| {
+            let e = encoder.encode_chat(&conversation(1 + (i % 3) as u32, i), &[]).unwrap();
+            if i % 4 == 0 {
+                Example::new(&[], &e.ids)
+            } else {
+                e
+            }
+        })
+        .collect();
+    let (steps, lr) = (500, 2e-2);
+    manual_seed(1);
+    let model = Transformer::new(TransformerConfig::preset("nano", tok.vocab_size()).unwrap()).unwrap();
+    let opt = AdamW::for_model(model.trainable_parameters(), AdamWConfig { lr, ..AdamWConfig::DEFAULT });
+    let schedule = CosineWithWarmup { max_lr: lr, min_lr: lr / 10.0, warmup_steps: 20, total_steps: steps };
+    let cfg = TrainerConfig { max_steps: steps, grad_accum: 1, log_every: steps, ..TrainerConfig::DEFAULT };
+    let mut trainer = Trainer::new(&model, Box::new(opt), Box::new(schedule), cfg);
+    let mut loader = DataLoader::new(SftDataset::from_examples(examples), 16).shuffle(3);
+    one_thread(|| trainer.fit::<SftDataset>(&mut loader, None, |_| {})).unwrap();
+    let dir = TempDir::new("improve-base");
+    let path = dir.file("base.trit");
+    export_trit(&path, &model, Some(&tok), &ExportOptions::default()).unwrap();
+    let guard = (0..300u64)
+        .map(|i| {
+            let messages = conversation(1 + (i % 3) as u32, 10_000 + i);
+            let answer = messages.last().unwrap().content.clone();
+            template.render(&messages[..messages.len() - 1]) + &answer + "<|im_end|>\n"
+        })
+        .collect();
+    Base { model: std::fs::read(&path).unwrap(), guard }
+}
+
+/// A directory holding the base model and the guard text.
+fn workspace(name: &str) -> TempDir {
+    let dir = TempDir::new(name);
+    std::fs::write(dir.file("base.trit"), &base().model).unwrap();
+    std::fs::write(dir.file("guard.txt"), &base().guard).unwrap();
+    dir
+}
+
+/// The test settings for a run in `dir` (see [`workspace`]), with `extra` ones.
+fn config(dir: &TempDir, extra: &[&str]) -> ImproveConfig {
+    let mut cfg = ImproveConfig::new(dir.file("base.trit"), vec![FAMILY.into()]);
+    cfg.seed = 1;
+    cfg.sets.gate = 200;
+    cfg.sets.test = 50;
+    cfg.sets.confirm = 60;
+    cfg.guard.path = Some(dir.file("guard.txt"));
+    let settings: Vec<String> = SETTINGS.iter().chain(extra).map(|s| s.to_string()).collect();
+    cfg.apply(&settings, true).unwrap();
+    cfg
+}
+
+/// Start a run in `dir/run` and run it.
+fn run(dir: &TempDir, extra: &[&str]) -> (SelfTrainer, trit::improve::Summary) {
+    let cfg = config(dir, extra);
+    one_thread(|| {
+        let mut trainer = SelfTrainer::init(dir.file("run"), cfg, |_| {}).unwrap();
+        let summary = trainer.run(false).unwrap();
+        (trainer, summary)
+    })
+}
+
+/// Copy the files of `from` into `to`, leaving out links (`best`, which a
+/// run restores).
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let kind = entry.file_type().unwrap();
+        if kind.is_dir() {
+            copy_dir(&entry.path(), &to.join(entry.file_name()));
+        } else if kind.is_file() {
+            std::fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
+        }
+    }
+}
+
+fn read(path: impl AsRef<Path>) -> Vec<u8> {
+    let path = path.as_ref();
+    std::fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+#[test]
+fn an_honest_run_improves_and_an_interrupted_round_resumes_exactly() {
+    let dir = workspace("improve-honest");
+    let t0 = Instant::now();
+    let (trainer, summary) = run(&dir, &["schedule.rounds=2"]);
+    let secs = t0.elapsed().as_secs_f64();
+    let rounds = &summary.rounds;
+    assert_eq!(rounds.len(), 2, "{}", summary.stopped);
+    let best = summary.best.unwrap_or_else(|| panic!("no round accepted: {:?}", rounds.iter().map(|r| &r.reasons).collect::<Vec<_>>()));
+    assert!(secs < 120.0, "two rounds took {secs:.0} s");
+    let first = &rounds[0];
+    assert!(first.examples > 0 && first.replayed == 0 && first.incumbent.is_none());
+    let gate = first.gate.as_ref().unwrap();
+    assert_eq!(gate.accept, gate.checks.iter().all(|c| c.passed));
+    if first.accepted {
+        let confirm = first.confirm.as_ref().expect("an accepted round was confirmed");
+        assert!(confirm.paired.delta > 0.0);
+        // Round 2 starts from round 1 and replays its data.
+        assert_eq!(rounds[1].incumbent, Some(1));
+        assert!(rounds[1].replayed > 0);
+    }
+
+    // `best` holds the last accepted adapter, which the sealed test set confirms.
+    let run = trainer.dir();
+    let adapter = |r: usize| run.round(r).file(files::ADAPTER);
+    assert_eq!(read(run.file(files::BEST).join(files::ADAPTER)), read(adapter(best)));
+    let fin = one_thread(|| trainer.evaluate(EvalSet::Final, best)).unwrap();
+    assert_eq!((fin.set.as_str(), fin.round, fin.tasks), ("final", best, 50));
+    assert!(fin.paired.delta > 0.0, "{:?}", fin.paired);
+    assert!(run.file(files::FINAL).is_file());
+
+    // Interrupt round 2 mid-sampling: half its rollouts, a torn line, no
+    // later phase, no ledger line; resuming gives the same files.
+    let copy = RunDir::new(dir.file("copy"));
+    copy_dir(run.root(), copy.root());
+    let ledger = std::fs::read_to_string(run.file(files::ROUNDS)).unwrap();
+    std::fs::write(copy.file(files::ROUNDS), ledger.lines().next().unwrap().to_string() + "\n").unwrap();
+    let round = copy.round(2);
+    for name in [files::TRAIN, files::TRAIN_LOG, files::TRAIN_REPORT, files::ADAPTER, files::GATE, files::CONFIRM] {
+        std::fs::remove_file(round.file(name)).ok();
+    }
+    let rollouts = std::fs::read_to_string(round.file(files::ROLLOUTS)).unwrap();
+    let lines: Vec<&str> = rollouts.lines().collect();
+    let torn = &lines[lines.len() / 2][..20];
+    std::fs::write(round.file(files::ROLLOUTS), lines[..lines.len() / 2].join("\n") + "\n" + torn).unwrap();
+
+    let mut resumed = SelfTrainer::open(copy.root()).unwrap();
+    let err = one_thread(|| resumed.run(false)).unwrap_err().to_string();
+    assert!(err.contains("round 2 was interrupted") && err.contains("--resume"), "{err}");
+    let again = one_thread(|| resumed.run(true)).unwrap();
+    assert_eq!(again.rounds.len(), 1);
+    for name in [files::ROLLOUTS, files::TRAIN, files::ADAPTER] {
+        assert!(read(round.file(name)) == read(run.round(2).file(name)), "{name} differs after resuming");
+    }
+    let (was, is) = (&rounds[1], &again.rounds[0]);
+    assert_eq!((&is.gate, &is.confirm, is.accepted), (&was.gate, &was.confirm, was.accepted));
+    assert_eq!(Ledger::open(copy.clone()).unwrap().best(), summary.best);
+}
+
+#[test]
+fn training_on_wrong_answers_is_rejected() {
+    let dir = workspace("improve-inverted");
+    let (trainer, summary) = run(&dir, &["select.reward=inverted", "schedule.rounds=1"]);
+    let round = &summary.rounds[0];
+    assert!(!round.accepted && summary.best.is_none(), "{round:?}");
+    assert!(round.gate.as_ref().unwrap().paired.delta < 0.05, "{round:?}");
+    assert!(!round.reasons.is_empty());
+    assert!(!trainer.dir().file(files::BEST).exists());
+}
+
+#[test]
+fn shuffled_rewards_are_rejected() {
+    let dir = workspace("improve-shuffled");
+    let (_, summary) = run(&dir, &["select.reward=shuffled", "schedule.rounds=1"]);
+    let round = &summary.rounds[0];
+    assert!(!round.accepted && summary.best.is_none(), "{round:?}");
+    assert!(round.reasons.iter().any(|r| r.starts_with("gain")), "{:?}", round.reasons);
+}
+
+#[test]
+fn a_killed_run_resumes_from_the_command_line() {
+    let dir = workspace("improve-cli");
+    let run = dir.file("run");
+    let run = run.to_str().unwrap();
+    let (base, guard) = (dir.file("base.trit"), dir.file("guard.txt"));
+    let mut init = vec!["improve", "init", "-m", base.to_str().unwrap(), "--family", FAMILY, "-o", run, "--seed", "1"];
+    init.extend(["--gate-n", "200", "--test-n", "50", "--confirm-n", "60", "--guard-text", guard.to_str().unwrap()]);
+    let settings = SETTINGS.join(",");
+    init.extend(["--set", &settings]);
+    let out = trit_ok(1, &init);
+    assert!(out.contains("repeat:3") && out.contains("repeat: go") && out.contains("trit improve run"), "{out}");
+    let (failed, err) = failure(trit(1, &init));
+    assert!(failed && err.contains("already holds a run"), "{err}");
+    let (failed, err) = failure(trit(1, &["improve", "run", run, "--set", "families=[\"repeat:2\"]"]));
+    assert!(failed && err.contains("fixed"), "{err}");
+
+    // Kill the run once it has answered some tasks of round 1.
+    let rollouts = Path::new(run).join("round-001").join(files::ROLLOUTS);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_trit"))
+        .args(["-t", "1", "improve", "run", run, "--rounds", "1"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while std::fs::read_to_string(&rollouts).map_or(0, |s| s.lines().count()) < 3 {
+        assert!(Instant::now() < deadline && child.try_wait().unwrap().is_none(), "the run ended before answering");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(Ledger::open(RunDir::new(run)).unwrap().rounds().is_empty(), "round 1 finished before the kill");
+
+    let (failed, err) = failure(trit(1, &["improve", "run", run]));
+    assert!(failed && err.contains("--resume"), "{err}");
+    let out = trit_ok(1, &["improve", "run", run, "--resume"]);
+    assert!(out.contains("Stopped: 1 round done"), "{out}");
+    assert_eq!(Ledger::open(RunDir::new(run)).unwrap().rounds().len(), 1);
+
+    let status = trit_ok(1, &["improve", "status", run, "--samples", "2"]);
+    assert!(status.contains("verdict") && status.contains("Best:"), "{status}");
+    let json = dir.file("final.json");
+    let out = trit_ok(1, &["improve", "eval", run, "--set", "final", "--adapter", "round-001", "--json", json.to_str().unwrap()]);
+    assert!(out.contains("final set, 50 tasks") && out.contains("greedy pass@1"), "{out}");
+    let report: serde_json::Value = serde_json::from_slice(&read(&json)).unwrap();
+    assert_eq!(report["round"], 1);
+}
