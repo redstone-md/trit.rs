@@ -14,12 +14,13 @@ guesses:
   needed; very effective for code edits, quotes and JSON, where the model rewrites parts
   of the prompt.
 * `--draft small.trit` — a draft model with **the same tokenizer** (checked at load: the
-  tokens the two vocabularies share and the end-of-text token must be spelled the same,
-  else the draft is refused; tokens appended to the end of one vocabulary, such as the
-  audio tokens of Bonsai 2.5 that Bonsai 2 lacks, do not matter). It runs a few tokens
-  ahead (greedily, or sampling when the model samples without constraints) and keeps its
-  cache in step with the model. If its context is shorter, it guesses while the
-  conversation fits and only lookup (or plain decoding) continues after that.
+  tokens the two vocabularies share must be spelled the same and the end-of-text token
+  must have the same id, else the draft is refused; tokens appended to the end of one
+  vocabulary, such as the audio tokens of Bonsai 2.5 that Bonsai 2 lacks, do not matter).
+  It runs a few tokens ahead (greedily, or sampling when the model samples without
+  constraints) and keeps its cache in step with the model. If its context is shorter, it
+  guesses while the conversation fits and only lookup (or plain decoding) continues after
+  that.
 * `--mtp` — the model's own multi-token prediction (MTP) head instead of a draft model (not
   together with `--draft`; with `--lookup` it combines). The head is one Qwen3.5 decoder
   layer with full attention and its own KV cache: from the model's final hidden state at
