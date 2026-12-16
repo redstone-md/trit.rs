@@ -19,7 +19,8 @@ pub enum TokenizerKind {
 
 #[derive(Args)]
 pub struct TokenizerArgs {
-    /// Text files or directories.
+    /// Text files, or directories searched for .txt, .md, .text, .csv, .json
+    /// and .jsonl files.
     #[arg(short, long, num_args = 1.., required = true)]
     pub input: Vec<PathBuf>,
     /// Output tokenizer JSON.
@@ -75,7 +76,8 @@ fn bytes_per_token(tok: &AnyTokenizer, text: &str) -> f64 {
 
 #[derive(Args)]
 pub struct TokenizeArgs {
-    /// Text files or directories.
+    /// Text files, or directories searched for .txt, .md, .text, .csv, .json
+    /// and .jsonl files.
     #[arg(short, long, num_args = 1.., required = true)]
     pub input: Vec<PathBuf>,
     /// Output token stream (u32 little-endian).

@@ -2,6 +2,7 @@
 
 use clap::Parser;
 
+use super::common::read_corpus;
 use super::model::ConvertArgs;
 use super::{Cli, Command};
 use trit::dtype::DType;
@@ -127,4 +128,36 @@ fn inputs_are_checked_before_the_model_loads() {
     let e = a.speculation.load_with(&a.model).err().unwrap().to_string();
     assert_eq!(e.matches("configuration error").count(), 1, "{e}");
     assert!(e.contains("draft.trit: the draft tokenizer"), "{e}");
+}
+
+#[test]
+fn tokenize_reads_a_models_tokenizer_and_every_named_file() {
+    let dir = TempDir::new("cli-tokenize");
+    let path = |name: &str| dir.file(name).display().to_string();
+    let model = tiny_trit(&dir, "m.trit", "abc");
+    std::fs::write(path("notes.log"), "abc").unwrap();
+    let out = path("tokens.bin");
+    let Command::Tokenize(a) = command(&["tokenize", "-i", &path("notes.log"), "-o", &out, "--tokenizer", &model]) else { unreachable!() };
+    super::tokens::tokenize(a).unwrap();
+    // Three characters and the end-of-text token.
+    assert_eq!(std::fs::metadata(&out).unwrap().len(), 4 * 4);
+}
+
+#[test]
+fn corpus_files_named_are_read_whatever_their_extension() {
+    let dir = TempDir::new("cli-corpus");
+    for (name, text) in [("a.txt", "a"), ("b.rs", "b"), ("index", "c"), (".git/d.txt", "d"), ("sub/e.MD", "e"), ("f.log", "f")] {
+        let path = dir.file(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    let corpus = read_corpus(&[dir.path().to_path_buf(), dir.file("f.log"), dir.file("b.rs")]).unwrap();
+    let texts: Vec<&str> = corpus.iter().map(|(_, t)| t.as_str()).collect();
+    assert_eq!(texts, ["a", "b", "f", "e"], "{corpus:?}");
+
+    std::fs::write(dir.file("bad.txt"), [0xff, 0xfe]).unwrap();
+    let e = read_corpus(&[dir.file("bad.txt")]).unwrap_err().to_string();
+    assert!(e.contains("bad.txt"), "{e}");
+    let e = read_corpus(&[dir.file("missing.txt")]).unwrap_err().to_string();
+    assert!(e.contains("missing.txt") && e.contains("does not exist"), "{e}");
 }

@@ -16,6 +16,7 @@ use trit::memory::format_bytes;
 use trit::models::{KvCache, Transformer};
 use trit::nn::Module;
 use trit::quant::ActQuant;
+use trit::storage::read_text;
 use trit::tokenizer::{AnyTokenizer, Tokenizer};
 use trit::{bail, Result, TritError};
 
@@ -322,34 +323,48 @@ pub fn print_draft_stats(s: &GenerationStats) {
     }
 }
 
-/// Read all text files given directly or found (recursively) in directories.
+/// Extensions of the files read from input directories.
+const TEXT_EXTENSIONS: [&str; 6] = ["txt", "md", "text", "csv", "json", "jsonl"];
+
+/// Read the text files named in `paths`, whatever their extension, and those
+/// found (recursively) in its directories.
 pub fn read_corpus(paths: &[PathBuf]) -> Result<Vec<(PathBuf, String)>> {
-    let mut files = Vec::new();
+    let (mut files, mut skipped) = (Vec::new(), 0);
     for p in paths {
-        collect_files(p, &mut files)?;
+        if p.is_dir() {
+            collect_text_files(p, &mut files, &mut skipped)?;
+        } else if p.is_file() {
+            files.push(p.clone());
+        } else {
+            bail!(Config, "{} does not exist", p.display());
+        }
+    }
+    if skipped > 0 {
+        eprintln!("note: skipped {skipped} files in the input directories without a text extension ({})", TEXT_EXTENSIONS.join(", "));
     }
     if files.is_empty() {
         bail!(Config, "no input text files found");
     }
     files.sort();
-    files.into_iter().map(|p| Ok((p.clone(), std::fs::read_to_string(&p)?))).collect()
+    files.dedup();
+    files.into_iter().map(|p| Ok((p.clone(), read_text(&p)?))).collect()
 }
 
-fn collect_files(path: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
-    if path.is_dir() {
-        for entry in std::fs::read_dir(path)? {
-            collect_files(&entry?.path(), out)?;
+/// Add the files with a text extension under `dir` to `out`, counting the
+/// others in `skipped`; hidden entries (`.git`, ...) are left out.
+fn collect_text_files(dir: &Path, out: &mut Vec<PathBuf>, skipped: &mut usize) -> Result<()> {
+    for entry in std::fs::read_dir(dir).map_err(|e| TritError::io_at(dir, e))? {
+        let path = entry.map_err(|e| TritError::io_at(dir, e))?.path();
+        if path.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')) {
+            continue;
         }
-    } else if path.is_file() {
-        let text_like = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_none_or(|e| matches!(e.to_ascii_lowercase().as_str(), "txt" | "md" | "text" | "csv" | "json" | "jsonl"));
-        if text_like {
-            out.push(path.to_path_buf());
+        if path.is_dir() {
+            collect_text_files(&path, out, skipped)?;
+        } else if path.extension().is_some_and(|e| TEXT_EXTENSIONS.iter().any(|t| e.eq_ignore_ascii_case(t))) {
+            out.push(path);
+        } else {
+            *skipped += 1;
         }
-    } else {
-        bail!(Config, "{} does not exist", path.display());
     }
     Ok(())
 }
