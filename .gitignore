@@ -11,3 +11,6 @@ runs/
 
 # Local research and working notes
 .knowledge/
+
+# Output of scripts/bench/compare.sh
+bench-results/
