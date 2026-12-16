@@ -17,42 +17,92 @@ fn kv_str(out: &mut Vec<u8>, k: &str, v: &str) {
     s(out, v);
 }
 
+/// A crafted GGUF file: metadata entries and tensor headers are counted as
+/// they are added, then written with zeroed, aligned tensor data.
+#[derive(Default)]
+struct Crafted {
+    kvs: Vec<u8>,
+    kv_count: u64,
+    infos: Vec<u8>,
+    tensor_count: u64,
+}
+
+impl Crafted {
+    /// `general.architecture` plus `<arch>.<key>` u32 entries.
+    fn arch(arch: &str, keys: &[(&str, u32)]) -> Self {
+        let mut g = Self::default().kv(|b| kv_str(b, "general.architecture", arch));
+        for &(k, v) in keys {
+            g = g.kv(|b| kv_u32(b, &format!("{arch}.{k}"), v));
+        }
+        g
+    }
+
+    /// Metadata of a two-layer llama (hidden 64, 4 heads, 2 KV heads, vocabulary 100).
+    fn llama() -> Self {
+        Self::arch(
+            "llama",
+            &[
+                ("embedding_length", 64),
+                ("block_count", 2),
+                ("feed_forward_length", 192),
+                ("attention.head_count", 4),
+                ("context_length", 2048),
+                ("vocab_size", 100),
+                ("attention.head_count_kv", 2),
+            ],
+        )
+    }
+
+    /// One more metadata entry, written by `write` (key, type and value).
+    fn kv(mut self, write: impl FnOnce(&mut Vec<u8>)) -> Self {
+        write(&mut self.kvs);
+        self.kv_count += 1;
+        self
+    }
+
+    fn tensor(mut self, name: &str, dims: &[u64], ty: u32, offset: u64) -> Self {
+        tensor_header(&mut self.infos, name, dims, ty, offset);
+        self.tensor_count += 1;
+        self
+    }
+
+    /// Write the file with `data_len` zero bytes of tensor data.
+    fn write(&self, path: &std::path::Path, data_len: usize) {
+        let mut b = b"GGUF".to_vec();
+        b.extend_from_slice(&3u32.to_le_bytes());
+        b.extend_from_slice(&self.tensor_count.to_le_bytes());
+        b.extend_from_slice(&self.kv_count.to_le_bytes());
+        b.extend_from_slice(&self.kvs);
+        b.extend_from_slice(&self.infos);
+        b.resize(b.len().div_ceil(32) * 32 + data_len, 0);
+        std::fs::write(path, b).unwrap();
+    }
+
+    /// What `GgufModel::open` makes of the file (`tag` names its directory).
+    fn open(&self, tag: &str, data_len: usize) -> trit::Result<GgufModel> {
+        let dir = temp_dir(tag);
+        let path = dir.join("crafted.gguf");
+        self.write(&path, data_len);
+        let model = GgufModel::open(&path);
+        std::fs::remove_dir_all(dir).ok();
+        model
+    }
+
+    /// The error `GgufModel::open` reports for the file.
+    fn open_error(&self, tag: &str, data_len: usize) -> String {
+        self.open(tag, data_len).err().expect("crafted GGUF must be rejected").to_string()
+    }
+}
+
 /// A two-layer llama GGUF with an f16 embedding table and, optionally, an f32
 /// `blk.0.attn_q.weight` — no bias tensors.
 fn write_minimal_llama(path: &std::path::Path, with_q: bool) {
-    write_llama(path, with_q, |_| 0);
-}
-
-/// [`write_minimal_llama`] with the metadata `extra` appends (returning how many entries).
-fn write_llama(path: &std::path::Path, with_q: bool, extra: impl Fn(&mut Vec<u8>) -> u64) {
-    let mut kvs = Vec::new();
-    kv_str(&mut kvs, "general.architecture", "llama");
-    for (k, v) in [
-        ("llama.embedding_length", 64),
-        ("llama.block_count", 2),
-        ("llama.feed_forward_length", 192),
-        ("llama.attention.head_count", 4),
-        ("llama.context_length", 2048),
-        ("llama.vocab_size", 100),
-        ("llama.attention.head_count_kv", 2),
-    ] {
-        kv_u32(&mut kvs, k, v as u32);
-    }
-    let count = 8 + extra(&mut kvs);
-    let mut b = Vec::new();
-    b.extend_from_slice(b"GGUF");
-    b.extend_from_slice(&3u32.to_le_bytes());
-    b.extend_from_slice(&(1 + with_q as u64).to_le_bytes());
-    b.extend_from_slice(&count.to_le_bytes());
-    b.extend_from_slice(&kvs);
     let embd_len = 64 * 100 * 2;
-    tensor_header(&mut b, "token_embd.weight", &[64, 100], 1, 0);
+    let mut g = Crafted::llama().tensor("token_embd.weight", &[64, 100], 1, 0);
     if with_q {
-        tensor_header(&mut b, "blk.0.attn_q.weight", &[64, 64], 0, embd_len);
+        g = g.tensor("blk.0.attn_q.weight", &[64, 64], 0, embd_len);
     }
-    b.resize(b.len().div_ceil(32) * 32, 0);
-    b.write_all(&vec![0u8; embd_len as usize + if with_q { 64 * 64 * 4 } else { 0 }]).unwrap();
-    std::fs::write(path, b).unwrap();
+    g.write(path, embd_len as usize + if with_q { 64 * 64 * 4 } else { 0 });
 }
 
 fn temp_dir(tag: &str) -> std::path::PathBuf {
@@ -229,19 +279,43 @@ fn the_tokenizer_keeps_the_chat_template() {
     let template = r"{%- if add_generation_prompt %}{{- '<|im_start|>assistant\n<think>\n\n</think>\n\n' }}{%- endif %}";
     let dir = temp_dir("template");
     let path = dir.join("tok.gguf");
-    write_llama(&path, false, |b| {
-        kv_strs(b, "tokenizer.ggml.tokens", &["a", "b", "<think>", "</think>"]);
+    let token_types = |b: &mut Vec<u8>| {
         s(b, "tokenizer.ggml.token_type");
         b.extend_from_slice(&9u32.to_le_bytes());
         b.extend_from_slice(&4u32.to_le_bytes());
         b.extend_from_slice(&4u64.to_le_bytes());
         [1u32, 1, 4, 4].iter().for_each(|t| b.extend_from_slice(&t.to_le_bytes()));
-        kv_str(b, "tokenizer.chat_template", template);
-        3
-    });
+    };
+    Crafted::llama()
+        .kv(|b| kv_strs(b, "tokenizer.ggml.tokens", &["a", "b", "<think>", "</think>"]))
+        .kv(token_types)
+        .kv(|b| kv_str(b, "tokenizer.chat_template", template))
+        .tensor("token_embd.weight", &[64, 100], 1, 0)
+        .write(&path, 64 * 100 * 2);
     let tok = GgufModel::open(&path).unwrap().tokenizer().unwrap().expect("embedded tokenizer");
     assert_eq!(tok.chat_template(), Some(template));
     // The template pre-fills an empty reasoning block, so chats skip reasoning.
     assert_eq!(Thinking::detect(&tok, true), Thinking::Skip);
     std::fs::remove_dir_all(dir).ok();
+}
+
+/// An array of arrays nested a million levels deep (12 bytes per level) is a
+/// format error, not a stack overflow; shallow nesting still parses.
+#[test]
+fn deeply_nested_metadata_arrays_are_rejected() {
+    let nested = |levels: usize| {
+        move |b: &mut Vec<u8>| {
+            s(b, "x.nested");
+            b.extend_from_slice(&9u32.to_le_bytes());
+            for _ in 0..levels {
+                b.extend_from_slice(&9u32.to_le_bytes());
+                b.extend_from_slice(&1u64.to_le_bytes());
+            }
+            b.extend_from_slice(&4u32.to_le_bytes());
+            b.extend_from_slice(&0u64.to_le_bytes());
+        }
+    };
+    let err = Crafted::llama().kv(nested(1_000_000)).open_error("nested-deep", 0);
+    assert!(err.contains("nested deeper"), "{err}");
+    assert!(Crafted::llama().kv(nested(3)).open("nested-shallow", 0).is_ok());
 }

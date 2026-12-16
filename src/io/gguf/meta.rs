@@ -1,7 +1,12 @@
 //! GGUF metadata values and the little-endian header cursor.
 
 use crate::storage::MappedFile;
-use crate::{Result, TritError};
+use crate::{bail, Result, TritError};
+
+/// Deepest nesting of metadata arrays accepted. Real files store arrays of
+/// scalars or strings; without a limit, every 12 header bytes of a crafted
+/// array of arrays cost one level of recursion until the stack overflows.
+const MAX_ARRAY_DEPTH: usize = 4;
 
 #[derive(Debug, Clone)]
 pub(super) enum MetaValue {
@@ -95,6 +100,11 @@ impl<'a> Cursor<'a> {
     }
 
     pub(super) fn value(&mut self, ty: u32) -> Result<MetaValue> {
+        self.value_at(ty, 0)
+    }
+
+    /// A value of type `ty` inside `depth` enclosing arrays.
+    fn value_at(&mut self, ty: u32, depth: usize) -> Result<MetaValue> {
         Ok(match ty {
             0 => MetaValue::U64(self.u8()? as u64),
             1 => MetaValue::I64(self.u8()? as i8 as i64),
@@ -106,11 +116,14 @@ impl<'a> Cursor<'a> {
             7 => MetaValue::Bool(self.u8()? != 0),
             8 => MetaValue::Str(self.string()?),
             9 => {
+                if depth >= MAX_ARRAY_DEPTH {
+                    bail!(Format, "GGUF metadata arrays nested deeper than {MAX_ARRAY_DEPTH} levels");
+                }
                 let item_ty = self.u32()?;
                 let len = self.u64()? as usize;
                 let mut items = Vec::with_capacity(len.min(1024));
                 for _ in 0..len {
-                    items.push(self.value(item_ty)?);
+                    items.push(self.value_at(item_ty, depth + 1)?);
                 }
                 MetaValue::Array(items)
             }
