@@ -53,8 +53,11 @@ impl fmt::Display for HttpError {
 
 impl From<io::Error> for HttpError {
     fn from(e: io::Error) -> Self {
-        let status = if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) { 408 } else { 400 };
-        Self::new(status, e.to_string())
+        match e.kind() {
+            // A read timeout shows as EAGAIN, whose own message means nothing to a client.
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => Self::new(408, "the request did not arrive in time"),
+            _ => Self::bad(e.to_string()),
+        }
     }
 }
 
@@ -355,6 +358,14 @@ mod tests {
         for size in ["ffffffffffffffff", "7fffffff", "2000001"] {
             let (r, _) = parse(&format!("POST / HTTP/1.1\nTransfer-Encoding: chunked\n\n1\r\na\r\n{size}\r\nb\r\n0\r\n\r\n"));
             assert_eq!(r.err().map(|e| e.status), Some(413), "{size}");
+        }
+    }
+
+    #[test]
+    fn timeouts_have_a_message_for_clients() {
+        for kind in [io::ErrorKind::WouldBlock, io::ErrorKind::TimedOut] {
+            let e = HttpError::from(io::Error::from(kind));
+            assert_eq!((e.status, e.message.as_str()), (408, "the request did not arrive in time"));
         }
     }
 

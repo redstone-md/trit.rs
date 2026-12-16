@@ -10,8 +10,10 @@
 //! * `POST /v1/completions` — OpenAI text completion, streamed or not
 //! * `POST /completion` — llama.cpp style (`prompt`, `n_predict`, ...)
 //!
-//! Requests are served one at a time by one persistent [`Generator`]: on a
-//! small CPU, decoding two requests in parallel would only slow both down.
+//! Every connection is read on its own thread, which also answers what needs
+//! no model; generation requests are served one at a time by one persistent
+//! [`Generator`]: on a small CPU, decoding two requests in parallel would
+//! only slow both down.
 //! Coding assistants resend the whole conversation every turn, so the KV
 //! cache of the longest common prefix with an earlier request is reused and
 //! only the new tail is processed: from the generator's live context, from
@@ -20,10 +22,10 @@
 //! reports the reused tokens.
 
 pub mod api;
+mod front;
 pub mod http;
 pub mod images;
 
-use std::io::BufReader;
 use std::net::{TcpListener, TcpStream};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -31,6 +33,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{json, Value};
 
 use self::api::{ChatDialect, ChatRequest, Dialect, Finished, LlamaDialect, Meta, Params, Prompt, TextDialect};
+use self::front::{Endpoint, Front, Incoming};
 use self::http::{EventStream, HttpError, Request};
 use self::images::ImageLimits;
 use crate::inference::tools::{ReplyConstraint, ReplySpec};
@@ -148,13 +151,6 @@ fn unix_time() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
-/// Route of a path: `/v1` prefix, duplicate and trailing slashes removed.
-fn route(path: &str) -> String {
-    let path = path.split('/').filter(|s| !s.is_empty()).collect::<Vec<_>>().join("/");
-    let path = path.strip_prefix("v1").filter(|r| r.is_empty() || r.starts_with('/')).unwrap_or(&path);
-    format!("/{}", path.trim_start_matches('/'))
-}
-
 impl<'m> Server<'m> {
     /// Serve with `generator`, whose context capacity bounds every request
     /// (fails for invalid default sampling settings or when the prompt cache
@@ -190,52 +186,45 @@ impl<'m> Server<'m> {
         self.generator.context_capacity()
     }
 
-    /// Accept and serve connections one at a time, forever.
+    /// Serve connections forever: each is read on its own thread, and
+    /// generation requests are answered here, one at a time.
     pub fn run(&mut self, listener: &TcpListener) -> Result<()> {
-        for conn in listener.incoming() {
-            match conn {
-                Ok(stream) => self.handle_connection(stream),
-                Err(e) => eprintln!("connection failed: {e}"),
+        let front = Front {
+            api_key: self.config.api_key.clone(),
+            io_timeout: self.config.io_timeout,
+            log: self.config.log,
+            model_card: self.model_card(),
+        };
+        // Unbuffered: a request waits on its own thread until it is taken.
+        let (requests, incoming) = std::sync::mpsc::sync_channel(0);
+        std::thread::scope(|s| {
+            s.spawn(move || front.accept(listener, requests));
+            for request in incoming {
+                self.handle(request);
             }
-        }
+        });
         Ok(())
     }
 
-    /// Read one request from `stream`, answer it and close the connection.
-    /// A panic anywhere (parser or generation) only drops this connection.
-    pub fn handle_connection(&mut self, stream: TcpStream) {
+    /// Answer a generation request and close its connection. A panic
+    /// anywhere (parser or generation) only drops this connection.
+    fn handle(&mut self, incoming: Incoming) {
         self.streaming = false;
-        if catch_unwind(AssertUnwindSafe(|| self.serve_connection(&stream))).is_err() {
+        let Incoming { stream, request, endpoint, since } = incoming;
+        let respond = AssertUnwindSafe(|| {
+            let status = self.respond(endpoint, &request, &stream);
+            front::log_request(self.config.log, &request, status, since);
+        });
+        if catch_unwind(respond).is_err() {
             // The cache may hold a half-processed prompt.
             self.generator.reset();
-            // Once an event stream has started, a second response would corrupt it;
-            // closing the connection mid-stream tells the client it failed.
+            // Once a response has started, a second one would corrupt it;
+            // closing the connection mid-response tells the client it failed.
             if !self.streaming {
-                Self::send_failure(&stream, &Failure(500, "server_error", "internal error while generating".into()));
+                front::send_failure(&stream, &Failure(500, "server_error", "internal error while generating".into()));
             }
             self.log(format_args!("request failed with an internal error"));
         }
-    }
-
-    fn serve_connection(&mut self, stream: &TcpStream) {
-        let t0 = Instant::now();
-        // Best effort: a socket without timeouts or Nagle tweaks still works.
-        let _ = stream.set_write_timeout(Some(self.config.io_timeout));
-        let _ = stream.set_nodelay(true);
-        // The whole request must arrive within one timeout.
-        let mut reader = BufReader::new(http::DeadlineReader::new(stream, self.config.io_timeout));
-        let req = match http::read_request(&mut reader, &mut &*stream) {
-            Ok(Some(req)) => req,
-            Ok(None) => return,
-            Err(e) => {
-                self.log(format_args!("bad request: {e}"));
-                Self::send_failure(stream, &e.into());
-                return;
-            }
-        };
-        let _ = stream.set_read_timeout(Some(self.config.io_timeout));
-        let status = self.respond(&req, stream);
-        self.log(format_args!("{} {} → {status} in {:.2}s", req.method, req.path, t0.elapsed().as_secs_f64()));
     }
 
     fn log(&self, line: std::fmt::Arguments<'_>) {
@@ -244,55 +233,24 @@ impl<'m> Server<'m> {
         }
     }
 
-    fn send_json(mut out: &TcpStream, status: Status, body: &Value) {
-        // A client that went away cannot be told anything.
-        let _ = http::write_response(&mut out, status, "application/json", body.to_string().as_bytes());
-    }
-
-    fn send_failure(out: &TcpStream, f: &Failure) {
-        Self::send_json(out, f.0, &api::error_body(&f.2, f.1));
-    }
-
-    /// Answer `req`, returning the status sent.
-    fn respond(&mut self, req: &Request, out: &TcpStream) -> Status {
-        if req.method == "OPTIONS" {
-            let _ = http::write_preflight(&mut { out }, req);
-            return 204;
-        }
-        let route = route(&req.path);
-        if route != "/health" && !self.authorized(req) {
-            Self::send_failure(out, &Failure(401, "authentication_error", "invalid or missing API key".into()));
-            return 401;
-        }
-        let result = match (req.method.as_str(), route.as_str()) {
-            ("GET", "/health") => Ok(Some(json!({ "status": "ok" }))),
-            ("GET", "/models") => Ok(Some(json!({ "object": "list", "data": [self.model_card()] }))),
-            ("GET", r) if r.starts_with("/models/") => Ok(Some(self.model_card())),
-            ("POST", "/chat/completions") => self.chat(req, out),
-            ("POST", "/completions") => self.text(req, out, false),
-            ("POST", "/completion") => self.text(req, out, true),
-            (_, "/health" | "/models" | "/chat/completions" | "/completions" | "/completion") => {
-                Err(Failure(405, "invalid_request_error", format!("{} is not supported on {}", req.method, req.path)))
-            }
-            _ => Err(Failure(404, "invalid_request_error", format!("no route for {} {}", req.method, req.path))),
+    /// Answer `req` to `endpoint`, returning the status sent.
+    fn respond(&mut self, endpoint: Endpoint, req: &Request, out: &TcpStream) -> Status {
+        let result = match endpoint {
+            Endpoint::Chat => self.chat(req, out),
+            Endpoint::Text => self.text(req, out, false),
+            Endpoint::Llama => self.text(req, out, true),
         };
         match result {
             Ok(Some(body)) => {
-                Self::send_json(out, 200, &body);
+                front::send_json(out, 200, &body);
                 200
             }
             Ok(None) => 200,
             Err(f) => {
-                Self::send_failure(out, &f);
+                front::send_failure(out, &f);
                 f.0
             }
         }
-    }
-
-    fn authorized(&self, req: &Request) -> bool {
-        let Some(key) = &self.config.api_key else { return true };
-        let bearer = req.header("authorization").and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")));
-        bearer.or_else(|| req.header("x-api-key")).is_some_and(|given| given.trim() == key)
     }
 
     fn model_card(&self) -> Value {
@@ -457,21 +415,5 @@ impl<'m> Server<'m> {
         }
         events.finish();
         Ok(None)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn routes_are_normalised() {
-        assert_eq!(route("/v1/chat/completions"), "/chat/completions");
-        assert_eq!(route("/v1//chat/completions/"), "/chat/completions");
-        assert_eq!(route("/chat/completions"), "/chat/completions");
-        assert_eq!(route("/v1"), "/");
-        assert_eq!(route("/v1models"), "/v1models");
-        assert_eq!(route("/completion"), "/completion");
-        assert_eq!(route("/"), "/");
     }
 }

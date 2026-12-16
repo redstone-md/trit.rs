@@ -7,6 +7,7 @@
 mod common;
 
 use std::io::{Read, Write};
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -139,4 +140,20 @@ fn http_protocol_details() {
     s.write_all(body.as_bytes()).unwrap();
     let reply = read_reply(s);
     assert_eq!((reply.status, reply.json()["usage"]["completion_tokens"].as_u64()), (200, Some(1)));
+}
+
+#[test]
+fn idle_connections_do_not_hold_up_other_clients() {
+    let addr = start();
+    // Connections that never send a request (browser preconnects, scans)
+    // wait for the 60 s request timeout on their own threads.
+    let idle: Vec<_> = (0..3).map(|_| connect(addr)).collect();
+    let mut half_sent = connect(addr);
+    half_sent.write_all(b"POST /v1/completions HTTP/1.1\r\nContent-Length: 100\r\n\r\n{").unwrap();
+    let t0 = Instant::now();
+    assert_eq!(get(addr, "/health").json()["status"], "ok");
+    let reply = post(addr, "/v1/completions", &json!({ "prompt": "ab", "max_tokens": 2, "temperature": 0 }));
+    assert_eq!((reply.status, reply.json()["usage"]["completion_tokens"].as_u64()), (200, Some(2)));
+    assert!(t0.elapsed() < Duration::from_secs(20), "took {:?}", t0.elapsed());
+    drop((idle, half_sent));
 }
