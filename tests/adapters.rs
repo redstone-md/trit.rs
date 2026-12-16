@@ -1,12 +1,14 @@
 //! LoRA adapter files on tiny random `.trit` models: a base with an adapter
 //! computes bit for bit what the adapted model exported as one `.trit` file
 //! does, an adapter whose `B` is zero changes nothing, and adapters of other
-//! bases are refused.
+//! bases are refused. `trit finetune --adapter-out` writes the adapter
+//! alone, and `--adapter` applies it in the inference commands.
 
 mod common;
 
 use std::path::{Path, PathBuf};
 
+use common::cli::{failure, trit, trit_ok};
 use common::models::{export_random, logits, tiny_chat_config, PROBE};
 use trit::data::Tokens;
 use trit::dtype::DType;
@@ -100,4 +102,67 @@ fn adapters_of_other_bases_are_refused() {
     let both = LoadOptions { lora: model.config().lora.clone(), adapter: Some(adapter), ..Default::default() };
     let err = load_model(&base, &both).err().unwrap().to_string();
     assert!(err.contains("not both"), "{err}");
+}
+
+/// Every reply is decided by the question it answers.
+const DATA: &str = r#"{"messages": [{"role": "user", "content": "color?"}, {"role": "assistant", "content": "red"}]}
+{"messages": [{"role": "user", "content": "size?"}, {"role": "assistant", "content": "big"}]}
+{"prompt": "Q: day?\nA:", "completion": " sun<|im_end|>"}
+"#;
+
+#[test]
+fn finetune_writes_the_adapter_alone_and_the_commands_apply_it() {
+    let dir = TempDir::new("adapter-cli");
+    let (base, other) = (base(&dir, "base.trit", 9), base(&dir, "other.trit", 10));
+    let data = dir.file("train.jsonl");
+    std::fs::write(&data, DATA).unwrap();
+    let (model_dir, adapter) = (dir.file("tuned"), dir.file("lora/a.safetensors"));
+    let path = |p: &Path| p.to_str().unwrap().to_string();
+    let (base_arg, data_arg, adapter_arg) = (path(&base), path(&data), path(&adapter));
+    let finetune = ["finetune", "-m", &base_arg, "--sft", &data_arg, "--targets", "all", "--rank", "4", "--lr", "1e-2"];
+    let schedule = ["--steps", "3", "--eval-every", "0", "--save-every", "2", "--val-fraction", "0"];
+    let run = |out: &[&str]| trit_ok(1, &[&finetune[..], &schedule, out].concat());
+
+    // Seeded on one thread, the two runs train the same adapter; the one
+    // with --adapter-out saves it alone, after step 2 and at the end.
+    run(&["-o", &path(&model_dir)]);
+    let stdout = run(&["--adapter-out", &adapter_arg]);
+    assert_eq!(stdout.matches("saved adapter").count(), 2, "{stdout}");
+    assert!(!stdout.contains("exported"), "{stdout}");
+    let tuned = model_dir.join("model.trit");
+    assert_eq!(outputs(&load(&base, Some(&adapter)).unwrap()), outputs(&load(&tuned, None).unwrap()));
+
+    // generate, perplexity and bench take --adapter (as do chat and serve).
+    let generate = |model: &Path, extra: &[&str]| {
+        let args = ["generate", "-m", &path(model), "-p", "color?", "-n", "8", "--temp", "0"];
+        trit_ok(1, &[&args[..], extra].concat())
+    };
+    assert_eq!(generate(&base, &["--adapter", &adapter_arg]), generate(&tuned, &[]));
+    let perplexity = |model: &Path, extra: &[&str]| {
+        let out = trit_ok(1, &[&["perplexity", "-m", &path(model), "--text", &data_arg, "--seq-len", "16"][..], extra].concat());
+        out.split(" | ").take(3).collect::<Vec<_>>().join(" | ")
+    };
+    assert_eq!(perplexity(&base, &["--adapter", &adapter_arg]), perplexity(&tuned, &[]));
+    let bench = ["bench", "-m", &base_arg, "--adapter", &adapter_arg, "--no-kernels", "--prompt-tokens", "4", "--gen-tokens", "2"];
+    assert!(trit_ok(1, &bench).contains("LoRA rank 4, alpha 16 on all projections"));
+    for command in ["chat", "serve"] {
+        assert!(trit_ok(1, &[command, "--help"]).contains("--adapter <FILE>"), "{command}");
+    }
+
+    // Applied to another base, the adapter is refused.
+    let (failed, err) = failure(trit(1, &["generate", "-m", &path(&other), "--adapter", &adapter_arg, "-p", "x", "-n", "1"]));
+    assert!(failed && err.contains("was trained on another base model"), "{err}");
+
+    // Fine-tuning with --adapter trains it further, in its own settings.
+    let further = dir.file("further.safetensors");
+    let stdout = trit_ok(
+        1,
+        &[&finetune[..3], &["--adapter", &adapter_arg, "--sft", &data_arg, "--adapter-out", &path(&further)], &schedule].concat(),
+    );
+    assert!(stdout.contains("LoRA rank 4, alpha 16 on all projections"), "{stdout}");
+    let (first, next) = (load_adapter(&adapter).unwrap(), load_adapter(&further).unwrap());
+    assert_eq!((first.config(), first.base_fingerprint()), (next.config(), next.base_fingerprint()));
+    assert_ne!(outputs(&load(&base, Some(&further)).unwrap()), outputs(&load(&base, Some(&adapter)).unwrap()));
+    let (failed, err) = failure(trit(1, &[&finetune[..], &["--adapter", &adapter_arg]].concat()));
+    assert!(failed && err.contains("cannot be used with"), "{err}");
 }

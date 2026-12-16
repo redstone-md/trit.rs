@@ -5,17 +5,17 @@ use std::path::{Path, PathBuf};
 use clap::builder::PossibleValuesParser;
 use clap::Args;
 
-use super::common::{describe, ModelArgs};
+use super::common::{describe, load_with_tokenizer, ModelArgs};
 use super::loaders::Loaders;
 use super::parse::{fraction, non_negative, positive};
 use super::resume::{checkpoint_lora, checkpoint_model, load_adapters, Resume};
 use super::template::TemplateArgs;
-use trit::data::{Batch, Collate, Dataset, SftEncoder, TokenDataset};
-use trit::io::{export_trit, load_tokenizer, Checkpoint, ExportOptions, LoadOptions};
+use trit::data::{Batch, Collate, DataPosition, Dataset, SftEncoder, TokenDataset};
+use trit::io::{export_trit, load_adapter, load_tokenizer, save_adapter, Checkpoint, ExportOptions, LoadOptions};
 use trit::memory::{format_bytes, MemoryBudget, TrainingFootprint, TrainingShape};
 use trit::models::{preset_names, Transformer, TransformerConfig};
 use trit::nn::{LayerRange, LoraConfig, Module, ProjectionKind};
-use trit::optim::{AdamW, AdamWConfig, CosineWithWarmup, UpdateRule};
+use trit::optim::{AdamW, AdamWConfig, CosineWithWarmup, Optimizer, UpdateRule};
 use trit::storage::read_json;
 use trit::tokenizer::{AnyTokenizer, Tokenizer};
 use trit::train::{TrainEvent, Trainer, TrainerConfig};
@@ -142,27 +142,34 @@ pub struct FinetuneArgs {
     pub template: TemplateArgs,
     #[command(flatten)]
     pub optim: OptimArgs,
-    #[arg(long, default_value_t = LoraConfig::default().rank, conflicts_with = "resume")]
+    /// Rank of new adapters (`--resume` and an `--adapter` keep their own
+    /// settings).
+    #[arg(long, default_value_t = LoraConfig::default().rank, conflicts_with_all = ["resume", "adapter"])]
     pub rank: usize,
-    #[arg(long, default_value_t = LoraConfig::default().alpha, conflicts_with = "resume")]
+    #[arg(long, default_value_t = LoraConfig::default().alpha, conflicts_with_all = ["resume", "adapter"])]
     pub alpha: f32,
     /// Projections to adapt, e.g. `q_proj,v_proj`, or `all` for every
     /// projection (default: the attention projections q/k/v/o_proj).
-    #[arg(long, value_delimiter = ',', conflicts_with = "resume")]
+    #[arg(long, value_delimiter = ',', conflicts_with_all = ["resume", "adapter"])]
     pub targets: Option<Vec<String>>,
     /// Continue a fine-tune of the same base model from its checkpoint
     /// (adapters, optimizer state, step and data position), with the
     /// checkpoint's rank, alpha, targets and layer range.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "adapter")]
     pub resume: Option<PathBuf>,
     /// Decoder layers to adapt, e.g. `14..` for the upper half of a 28-layer
     /// model (default: every layer). Back-propagation stops below the first
     /// adapted layer, so higher ranges train faster in less memory.
-    #[arg(long, value_name = "RANGE", conflicts_with = "resume")]
+    #[arg(long, value_name = "RANGE", conflicts_with_all = ["resume", "adapter"])]
     pub lora_layers: Option<LayerRange>,
     /// Output directory.
     #[arg(short, long, default_value = "runs/lora")]
     pub out: PathBuf,
+    /// Save the trained adapter alone to this file, at every save (megabytes,
+    /// applied to the model with `--adapter`), instead of the whole adapted
+    /// model to `--out`.
+    #[arg(long, value_name = "FILE", conflicts_with = "out")]
+    pub adapter_out: Option<PathBuf>,
 }
 
 fn build_config(a: &TrainArgs, vocab: usize) -> Result<TransformerConfig> {
@@ -203,19 +210,26 @@ pub fn train(a: TrainArgs) -> Result<()> {
     };
     check_trainable(model.config())?;
     let loaders = Loaders::tokens(&a.data, &a.batching, model.config())?;
-    run_training(&model, tokenizer.as_ref(), loaders, &a.batching, &a.optim, &a.out, resume)
+    run_training(&model, tokenizer.as_ref(), loaders, &a.batching, &a.optim, Saves::Model(&a.out), resume)
 }
 
 pub fn finetune(a: FinetuneArgs) -> Result<()> {
     trit::manual_seed(a.batching.seed);
     let ckpt = a.resume.as_ref().map(|path| Checkpoint::open(path).map(|c| (path, c))).transpose()?;
-    let lora = match &ckpt {
-        Some((path, ckpt)) => checkpoint_lora(path, ckpt)?,
-        None => LoraConfig { rank: a.rank, alpha: a.alpha, targets: lora_targets(a.targets.as_deref()), layers: a.lora_layers },
+    // An `--adapter` brings its settings along and is trained further.
+    let adapter = a.model.adapter.as_ref().map(load_adapter).transpose()?;
+    let lora = match (&ckpt, &adapter) {
+        (Some((path, ckpt)), _) => checkpoint_lora(path, ckpt)?,
+        (None, Some(adapter)) => adapter.config().clone(),
+        (None, None) => LoraConfig { rank: a.rank, alpha: a.alpha, targets: lora_targets(a.targets.as_deref()), layers: a.lora_layers },
     };
     let adapters = lora.to_string();
-    let (loaded, tokenizer) = a.model.load(&LoadOptions { lora: Some(lora), no_vision: true, ..Default::default() })?;
+    let opts = LoadOptions { lora: Some(lora), no_vision: true, ..Default::default() };
+    let (loaded, tokenizer) = load_with_tokenizer(&a.model.model, a.model.tokenizer.as_deref(), &opts)?;
     let model = loaded.model;
+    if let Some(adapter) = &adapter {
+        adapter.load_into(&model)?;
+    }
     check_trainable(model.config())?;
     let resume = ckpt.map(|(path, ckpt)| load_adapters(&model, path, &ckpt).and_then(|()| Resume::new(path, &ckpt))).transpose()?;
     model.freeze_except(&LoraConfig::is_adapter_param);
@@ -226,16 +240,79 @@ pub fn finetune(a: FinetuneArgs) -> Result<()> {
         );
     }
     let (tokenizer, cfg) = (tokenizer.as_ref(), model.config());
+    let saves = a.adapter_out.as_deref().map_or(Saves::Model(&a.out), Saves::Adapter);
     match (&a.source.data, &a.source.sft) {
         (_, Some(path)) => {
             let encoder = tokenizer.map(|t| SftEncoder::new(t, a.template.resolve(t)));
             let loaders = Loaders::sft(path, &a.batching, cfg, encoder.as_ref())?;
-            run_training(&model, tokenizer, loaders, &a.batching, &a.optim, &a.out, resume)
+            run_training(&model, tokenizer, loaders, &a.batching, &a.optim, saves, resume)
         }
         (Some(path), None) => {
-            run_training(&model, tokenizer, Loaders::tokens(path, &a.batching, cfg)?, &a.batching, &a.optim, &a.out, resume)
+            run_training(&model, tokenizer, Loaders::tokens(path, &a.batching, cfg)?, &a.batching, &a.optim, saves, resume)
         }
         (None, None) => bail!(Config, "pass --data or --sft"),
+    }
+}
+
+/// What a training run saves, and where.
+#[derive(Clone, Copy)]
+enum Saves<'a> {
+    /// The model to a directory: a checkpoint at every save (of a packed
+    /// base, its trained adapters only; see `Checkpoint::save_training`)
+    /// and a packed `model.trit` at the end.
+    Model(&'a Path),
+    /// The LoRA adapters alone to a file, at every save.
+    Adapter(&'a Path),
+}
+
+impl Saves<'_> {
+    /// Create the directory the saves go to.
+    fn prepare(self) -> Result<()> {
+        let dir = match self {
+            Self::Model(dir) => Some(dir),
+            Self::Adapter(file) => file.parent(),
+        };
+        match dir.filter(|d| !d.as_os_str().is_empty()) {
+            Some(dir) => Ok(std::fs::create_dir_all(dir)?),
+            None => Ok(()),
+        }
+    }
+
+    /// Persist `model` after `step` (`last`: the end of training), with the
+    /// position `data` of the training data.
+    fn save(
+        self,
+        model: &Transformer,
+        tokenizer: Option<&AnyTokenizer>,
+        optimizer: &dyn Optimizer,
+        step: u64,
+        data: &DataPosition,
+        last: bool,
+    ) -> Result<()> {
+        match self {
+            Self::Adapter(path) => {
+                let bytes = save_adapter(path, model, ExportOptions::DEFAULT_DENSE_DTYPE)?;
+                println!("saved adapter {} ({}, step {step})", path.display(), format_bytes(bytes));
+            }
+            Self::Model(dir) => {
+                let path = dir.join("checkpoint.safetensors");
+                Checkpoint::save_training(&path, model, Some(optimizer), step, Some(data), tokenizer)?;
+                let contents = if model.named_buffers().is_empty() { "" } else { ", LoRA adapters only" };
+                println!("saved checkpoint {} (step {step}{contents})", path.display());
+                if last {
+                    let path = dir.join("model.trit");
+                    let s = export_trit(&path, model, tokenizer, &ExportOptions::default())?;
+                    println!(
+                        "exported {} ({}, {} ternary / {} dense tensors)",
+                        path.display(),
+                        format_bytes(s.file_bytes),
+                        s.ternary_tensors,
+                        s.dense_tensors
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -264,13 +341,13 @@ fn run_training<D: Dataset>(
     loaders: Loaders<D>,
     data: &DataArgs,
     o: &OptimArgs,
-    out: &Path,
+    saves: Saves<'_>,
     resume: Option<Resume>,
 ) -> Result<()>
 where
     Batch: Collate<D::Item, Output = Batch>,
 {
-    std::fs::create_dir_all(out)?;
+    saves.prepare()?;
     let cfg = model.config();
     let Loaders { mut train, mut val, seq, summary } = loaders;
     let budget = MemoryBudget::detect();
@@ -305,10 +382,6 @@ where
     };
     let has_val = !val.is_empty();
     let mut trainer = Trainer::new(model, Box::new(optimizer), Box::new(scheduler), tc);
-    let ckpt_path = out.join("checkpoint.safetensors");
-    let trit_path = out.join("model.trit");
-    // A packed base keeps its trained adapters only (see `Checkpoint::save_training`).
-    let contents = if model.named_buffers().is_empty() { "" } else { ", LoRA adapters only" };
     let mut failure = None;
 
     let fitted = trainer.fit(&mut train, has_val.then_some(&mut val), |event| match event {
@@ -322,22 +395,7 @@ where
         ),
         TrainEvent::Eval(e) => println!("eval   {:>6} | loss {:.4} | ppl {:.2}", e.step, e.loss, e.perplexity()),
         TrainEvent::Save { step, optimizer, last, data } => {
-            let result = (|| -> Result<()> {
-                Checkpoint::save_training(&ckpt_path, model, Some(optimizer), step, Some(&data), tokenizer)?;
-                println!("saved checkpoint {} (step {step}{contents})", ckpt_path.display());
-                if last {
-                    let s = export_trit(&trit_path, model, tokenizer, &ExportOptions::default())?;
-                    println!(
-                        "exported {} ({}, {} ternary / {} dense tensors)",
-                        trit_path.display(),
-                        format_bytes(s.file_bytes),
-                        s.ternary_tensors,
-                        s.dense_tensors
-                    );
-                }
-                Ok(())
-            })();
-            if let Err(e) = result {
+            if let Err(e) = saves.save(model, tokenizer, optimizer, step, &data, last) {
                 if !last {
                     eprintln!("warning: saving at step {step} failed, training continues: {e}");
                 }
@@ -376,7 +434,9 @@ mod tests {
         let parse = |extra: &[&str]| Finetune::try_parse_from([&["finetune", "-m", "base.trit", "-d", "data.bin"], extra].concat());
         assert!(parse(&["--resume", "c.safetensors"]).is_ok());
         assert!(parse(&["--rank", "4", "--targets", "q_proj"]).is_ok());
-        for flag in [["--rank", "4"], ["--alpha", "8"], ["--targets", "q_proj"], ["--targets", "all"], ["--lora-layers", "1.."]] {
+        let settings = [["--rank", "4"], ["--alpha", "8"], ["--targets", "q_proj"], ["--targets", "all"], ["--lora-layers", "1.."]];
+        // The checkpoint holds the adapters to train: no --adapter either.
+        for flag in settings.into_iter().chain([["--adapter", "a.safetensors"]]) {
             let err = parse(&[&["--resume", "c.safetensors"], &flag[..]].concat()).err().expect("conflict");
             assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict, "{flag:?}");
         }
