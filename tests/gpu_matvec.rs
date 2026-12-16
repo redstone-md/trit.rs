@@ -116,3 +116,21 @@ fn layouts_widths_and_empty_batches() {
     assert!(gpu.matmul(&archived, &activations(1, 256, ActQuant::Block, 4)).is_err());
     assert!(gpu.upload(&matrix(0, 260, false, 3)).is_err(), "an empty matrix stays on the CPU");
 }
+
+#[test]
+fn threads_sharing_one_device_all_get_their_outputs() {
+    let Some(gpu) = gpu() else { return };
+    let w = matrix(16, 300, true, 11);
+    let m = gpu.upload(&w).expect("uploads");
+    let x = activations(3, 300, ActQuant::Block, 3);
+    let want = gpu.matmul(&m, &x).expect("dispatches");
+    std::thread::scope(|s| {
+        for _ in 0..8 {
+            s.spawn(|| {
+                for _ in 0..25 {
+                    assert_eq!(gpu.matmul(&m, &x).expect("dispatches"), want);
+                }
+            });
+        }
+    });
+}

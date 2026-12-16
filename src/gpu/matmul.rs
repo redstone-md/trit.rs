@@ -16,6 +16,7 @@
 
 use std::ops::Range;
 use std::sync::mpsc;
+use std::time::Duration;
 
 use super::context::{bytes_of, Gpu, ROWS, TILE};
 use crate::kernels::ternary::{QuantizedRows, RowOperands};
@@ -207,9 +208,20 @@ impl Gpu {
             });
         }
         drop(tx);
-        self.device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| TritError::config(format!("gpu: poll failed: {e}")))?;
-        if rx.try_iter().filter(|&ok| ok).count() != passes.len() {
-            return Err(TritError::config("gpu: an output buffer could not be mapped"));
+        let poll = |kind: wgpu::PollType| self.device.poll(kind).map(drop).map_err(|e| TritError::config(format!("gpu: poll failed: {e}")));
+        poll(wgpu::PollType::wait_indefinitely())?;
+        // A thread polling the same device can take these mappings and run
+        // their callbacks after this wait returns: wait for every callback.
+        for _ in passes {
+            loop {
+                match rx.recv_timeout(MAP_RETRY) {
+                    Ok(true) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => poll(wgpu::PollType::Poll)?,
+                    Ok(false) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        return Err(TritError::config("gpu: an output buffer could not be mapped"))
+                    }
+                }
+            }
         }
         let mut outs: Vec<Vec<f32>> = jobs.iter().map(|(m, x)| Vec::with_capacity(x.tokens() * m.rows)).collect();
         for pass in passes {
@@ -221,6 +233,9 @@ impl Gpu {
         Ok(outs)
     }
 }
+
+/// How long to wait for a mapping callback before polling the device again.
+const MAP_RETRY: Duration = Duration::from_millis(5);
 
 /// Runs of at most `chunk` of `tokens` tokens.
 fn token_chunks(tokens: usize, chunk: usize) -> impl Iterator<Item = Range<usize>> {
