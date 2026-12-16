@@ -157,3 +157,23 @@ fn idle_connections_do_not_hold_up_other_clients() {
     assert!(t0.elapsed() < Duration::from_secs(20), "took {:?}", t0.elapsed());
     drop((idle, half_sent));
 }
+
+#[test]
+fn half_closed_clients_get_the_whole_reply() {
+    let addr = start();
+    let request = json!({ "prompt": "Once upon a time", "max_tokens": 40, "temperature": 0 });
+    let whole = post(addr, "/v1/completions", &request).json();
+    assert_eq!((whole["usage"]["completion_tokens"].as_u64(), &whole["choices"][0]["finish_reason"]), (Some(40), &json!("length")));
+    // `nc -N`, socat and some proxies shut down their sending side after the
+    // request and keep reading: that is no disconnect.
+    let body = request.to_string();
+    let mut s = connect(addr);
+    let head = format!("POST /v1/completions HTTP/1.1\r\nAuthorization: Bearer {KEY}\r\nContent-Length: {}\r\n\r\n", body.len());
+    s.write_all(format!("{head}{body}").as_bytes()).unwrap();
+    s.shutdown(std::net::Shutdown::Write).unwrap();
+    let reply = read_reply(s);
+    assert_eq!(reply.status, 200);
+    let half = reply.json();
+    assert_eq!(half["choices"], whole["choices"]);
+    assert_eq!(half["usage"]["completion_tokens"], 40);
+}

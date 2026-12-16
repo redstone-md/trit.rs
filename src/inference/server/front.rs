@@ -5,7 +5,7 @@
 //! errors — is answered right there; generation requests are handed to the
 //! server's thread one at a time.
 
-use std::io::BufReader;
+use std::io::{self, BufReader};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::SyncSender;
@@ -180,6 +180,36 @@ pub(super) fn send_failure(out: &TcpStream, f: &Failure) {
     send_json(out, f.0, &api::error_body(&f.2, f.1));
 }
 
+/// What a look at a connection shows of its peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Peer {
+    /// Connected (extra pipelined bytes count as connected).
+    Open,
+    /// It shut down its sending side: it may still be reading the response
+    /// (a half-close, as `nc -N` does) or be gone; only a write tells.
+    HalfClosed,
+    /// The connection failed (e.g. was reset): nobody reads any more.
+    Gone,
+}
+
+/// The state of the peer of `stream`, checked without blocking.
+pub(super) fn peer(stream: &TcpStream) -> Peer {
+    if stream.set_nonblocking(true).is_err() {
+        return Peer::Open;
+    }
+    let peer = match stream.peek(&mut [0u8; 1]) {
+        // After the peer's FIN, reads keep returning 0; a later reset (a
+        // write reached a closed socket) shows only as a socket error.
+        Ok(0) if !matches!(stream.take_error(), Ok(None)) => Peer::Gone,
+        Ok(0) => Peer::HalfClosed,
+        Ok(_) => Peer::Open,
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => Peer::Open,
+        Err(_) => Peer::Gone,
+    };
+    let _ = stream.set_nonblocking(false);
+    peer
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -193,5 +223,49 @@ mod tests {
         assert_eq!(route("/v1models"), "/v1models");
         assert_eq!(route("/completion"), "/completion");
         assert_eq!(route("/"), "/");
+    }
+
+    #[test]
+    fn half_closed_peers_are_told_from_gone_ones() {
+        use std::io::{Read, Write};
+        use std::net::Shutdown;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let accept = |mut client: &TcpStream| {
+            let (server, _) = listener.accept().unwrap();
+            assert_eq!(peer(&server), Peer::Open);
+            client.write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
+            server
+        };
+        let wait_for = |server: &TcpStream, want: Peer| {
+            let t0 = std::time::Instant::now();
+            while peer(server) != want {
+                assert!(t0.elapsed().as_secs() < 5, "never {want:?}");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let server = accept(&client);
+        server.peek(&mut [0u8; 1]).unwrap();
+        let mut request = [0u8; 18];
+        (&server).read_exact(&mut request).unwrap();
+        // A half-close: the client still reads what the server writes.
+        client.shutdown(Shutdown::Write).unwrap();
+        wait_for(&server, Peer::HalfClosed);
+        let mut response = http::ChunkedResponse::start(&server, "application/json").unwrap();
+        assert!(response.send(b"{}") && response.finish());
+        assert_eq!(peer(&server), Peer::HalfClosed);
+        drop(server);
+        let mut got = String::new();
+        client.read_to_string(&mut got).unwrap();
+        assert!(got.starts_with("HTTP/1.1 200 OK\r\n") && got.ends_with("\r\n\r\n2\r\n{}\r\n0\r\n\r\n"), "{got:?}");
+
+        // A closed client answers the first write with a reset.
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let server = accept(&client);
+        (&server).read_exact(&mut request).unwrap();
+        drop(client);
+        wait_for(&server, Peer::HalfClosed);
+        assert!(http::ChunkedResponse::start(&server, "application/json").is_ok());
+        wait_for(&server, Peer::Gone);
     }
 }

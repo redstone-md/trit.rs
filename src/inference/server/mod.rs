@@ -34,7 +34,7 @@ use serde_json::{json, Value};
 
 use self::api::{ChatDialect, ChatRequest, Dialect, Finished, LlamaDialect, Meta, Params, Prompt, TextDialect};
 use self::front::{Endpoint, Front, Incoming};
-use self::http::{EventStream, HttpError, Request};
+use self::http::{ChunkedResponse, EventStream, HttpError, Request};
 use self::images::ImageLimits;
 use crate::inference::tools::{ReplyConstraint, ReplySpec};
 use crate::inference::{
@@ -101,11 +101,11 @@ pub struct Server<'m> {
     /// Start time, reported as the model's `created`.
     started: u64,
     requests: u64,
-    /// An event stream was started for the current request.
+    /// A response (an event stream or a chunked body) was started for the current request.
     streaming: bool,
 }
 
-/// Generated text pieces between checks that a non-streaming client is still connected.
+/// Generated text pieces between checks that a non-streaming client is still there.
 const PEER_CHECK_INTERVAL: usize = 16;
 
 /// A failed request: HTTP status, OpenAI error type and message.
@@ -247,7 +247,10 @@ impl<'m> Server<'m> {
             }
             Ok(None) => 200,
             Err(f) => {
-                front::send_failure(out, &f);
+                // Once a response has started, a failure can only cut it off.
+                if !self.streaming {
+                    front::send_failure(out, &f);
+                }
                 f.0
             }
         }
@@ -387,13 +390,7 @@ impl<'m> Server<'m> {
     /// written to `out` (then `Ok(None)`).
     fn execute(&mut self, job: &Job, dialect: &mut dyn Dialect, out: &TcpStream) -> Answer {
         if !job.stream {
-            // Stop work nobody waits for any more (the request is fully read).
-            let mut pieces = 0usize;
-            let done = self.generate(job, |_| {
-                pieces += 1;
-                !pieces.is_multiple_of(PEER_CHECK_INTERVAL) || !http::peer_closed(out)
-            })?;
-            return Ok(Some(dialect.body(&done)));
+            return self.execute_whole(job, dialect, out);
         }
         let Ok(mut events) = EventStream::start(out) else { return Ok(None) };
         self.streaming = true;
@@ -414,6 +411,37 @@ impl<'m> Server<'m> {
             events.send("[DONE]");
         }
         events.finish();
+        Ok(None)
+    }
+
+    /// Run `job` for a client that waits for the whole reply, and stop once
+    /// it is gone (the request is fully read, so nobody waits any more). A
+    /// client that only shut down its sending side may still be reading: the
+    /// response is then started at once, in chunked encoding, and a closed
+    /// socket answers that with a reset, which the next check sees.
+    fn execute_whole(&mut self, job: &Job, dialect: &mut dyn Dialect, out: &TcpStream) -> Answer {
+        let (mut pieces, mut started) = (0usize, None);
+        let result = self.generate(job, |_| {
+            pieces += 1;
+            if !pieces.is_multiple_of(PEER_CHECK_INTERVAL) {
+                return true;
+            }
+            match front::peer(out) {
+                front::Peer::Open => true,
+                front::Peer::HalfClosed => {
+                    let response = started.get_or_insert_with(|| ChunkedResponse::start(out, "application/json"));
+                    response.as_ref().is_ok_and(ChunkedResponse::is_open)
+                }
+                front::Peer::Gone => false,
+            }
+        });
+        self.streaming = started.is_some();
+        let body = dialect.body(&result?);
+        let Some(started) = started else { return Ok(Some(body)) };
+        if let Ok(mut response) = started {
+            response.send(body.to_string().as_bytes());
+            response.finish();
+        }
         Ok(None)
     }
 }

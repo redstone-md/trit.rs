@@ -85,21 +85,6 @@ impl Read for DeadlineReader<'_> {
     }
 }
 
-/// Whether the peer of `stream` has closed the connection (checked without
-/// blocking; extra pipelined bytes count as alive).
-pub fn peer_closed(stream: &std::net::TcpStream) -> bool {
-    if stream.set_nonblocking(true).is_err() {
-        return false;
-    }
-    let closed = match stream.peek(&mut [0u8; 1]) {
-        Ok(0) => true,
-        Ok(_) => false,
-        Err(e) => e.kind() != std::io::ErrorKind::WouldBlock,
-    };
-    let _ = stream.set_nonblocking(false);
-    closed
-}
-
 /// Read one request. `interim` receives the `100 Continue` answer to
 /// `Expect: 100-continue`. Returns `None` when the peer closed the
 /// connection without sending anything.
@@ -267,28 +252,35 @@ pub fn write_preflight(out: &mut impl Write, req: &Request) -> io::Result<()> {
     out.flush()
 }
 
-/// A `text/event-stream` response sent with chunked transfer encoding.
+/// A `200` response whose body is sent in chunks (chunked transfer
+/// encoding) as it is produced.
 ///
 /// Write errors (the client went away) are remembered: later sends are
 /// skipped and report `false`, so generation can stop.
-pub struct EventStream<W: Write> {
+pub struct ChunkedResponse<W: Write> {
     out: W,
     open: bool,
 }
 
-impl<W: Write> EventStream<W> {
+impl<W: Write> ChunkedResponse<W> {
     /// Send the response head.
-    pub fn start(mut out: W) -> io::Result<Self> {
-        let headers = [("Content-Type", "text/event-stream"), ("Cache-Control", "no-cache"), ("Transfer-Encoding", "chunked")];
+    pub fn start(mut out: W, content_type: &str) -> io::Result<Self> {
+        let headers = [("Content-Type", content_type), ("Cache-Control", "no-cache"), ("Transfer-Encoding", "chunked")];
         out.write_all(head(200, &headers).as_bytes())?;
         out.flush()?;
         Ok(Self { out, open: true })
     }
 
-    /// Send one `data:` event; returns whether the client is still there.
-    pub fn send(&mut self, data: &str) -> bool {
-        let event = format!("data: {data}\n\n");
-        self.write(format!("{:X}\r\n{event}\r\n", event.len()).as_bytes())
+    /// Send `bytes` as one chunk; returns whether the client is still there.
+    pub fn send(&mut self, bytes: &[u8]) -> bool {
+        // An empty chunk would end the body.
+        if bytes.is_empty() {
+            return self.open;
+        }
+        let mut chunk = format!("{:X}\r\n", bytes.len()).into_bytes();
+        chunk.extend_from_slice(bytes);
+        chunk.extend_from_slice(b"\r\n");
+        self.write(&chunk)
     }
 
     /// Whether every write so far succeeded.
@@ -304,6 +296,31 @@ impl<W: Write> EventStream<W> {
     fn write(&mut self, bytes: &[u8]) -> bool {
         self.open = self.open && self.out.write_all(bytes).and_then(|_| self.out.flush()).is_ok();
         self.open
+    }
+}
+
+/// A `text/event-stream` response (Server-Sent Events).
+pub struct EventStream<W: Write>(ChunkedResponse<W>);
+
+impl<W: Write> EventStream<W> {
+    /// Send the response head.
+    pub fn start(out: W) -> io::Result<Self> {
+        ChunkedResponse::start(out, "text/event-stream").map(Self)
+    }
+
+    /// Send one `data:` event; returns whether the client is still there.
+    pub fn send(&mut self, data: &str) -> bool {
+        self.0.send(format!("data: {data}\n\n").as_bytes())
+    }
+
+    /// Whether every write so far succeeded.
+    pub fn is_open(&self) -> bool {
+        self.0.is_open()
+    }
+
+    /// End the response (the terminating zero-length chunk).
+    pub fn finish(self) -> bool {
+        self.0.finish()
     }
 }
 
@@ -406,7 +423,7 @@ mod tests {
             }
         }
         assert!(EventStream::start(Broken).is_err());
-        let mut events = EventStream { out: Broken, open: true };
+        let mut events = EventStream(ChunkedResponse { out: Broken, open: true });
         assert!(!events.send("x"));
         assert!(!events.is_open());
     }
