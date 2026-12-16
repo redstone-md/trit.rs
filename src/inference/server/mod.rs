@@ -33,9 +33,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
-use self::api::{CallStyle, ChatDialect, ChatRequest, Dialect, LlamaDialect, Meta, Params, Prompt, TextDialect};
+use self::api::{CallStyle, ChatDialect, ChatRequest, Dialect, Endpoint, LlamaDialect, Meta, Params, Prompt, TextDialect};
 use self::choices::Choices;
-use self::front::{Endpoint, Front, Incoming};
+use self::front::{Front, Incoming};
 use self::http::{HttpError, Request};
 use self::images::ImageLimits;
 use crate::inference::tools::{Body, ReplyConstraint, ReplySpec};
@@ -246,8 +246,7 @@ impl<'m> Server<'m> {
     fn respond(&mut self, endpoint: Endpoint, req: &Request, out: &TcpStream) -> Status {
         let result = match endpoint {
             Endpoint::Chat => self.chat(req, out),
-            Endpoint::Text => self.text(req, out, false),
-            Endpoint::Llama => self.text(req, out, true),
+            text => self.text(req, out, text),
         };
         match result {
             Ok(Some(body)) => {
@@ -295,7 +294,7 @@ impl<'m> Server<'m> {
     /// whether it asks for usage when streaming.
     fn chat_job(&self, raw: &[u8]) -> std::result::Result<(Job, (CallStyle, bool)), Failure> {
         let body: Value = serde_json::from_slice(raw).map_err(TritError::from)?;
-        let params = Params::parse(&body, &self.config.sampling, true)?;
+        let params = Params::parse(&body, &self.config.sampling, Endpoint::Chat)?;
         let mut chat = ChatRequest::parse(raw, &body)?;
         chat.add_format_instruction();
         let template = &self.config.template;
@@ -348,10 +347,10 @@ impl<'m> Server<'m> {
         }
     }
 
-    /// `/v1/completions`, or llama.cpp's `/completion` when `llama`.
-    fn text(&mut self, req: &Request, out: &TcpStream, llama: bool) -> Answer {
+    /// `/v1/completions` or llama.cpp's `/completion` (`endpoint`).
+    fn text(&mut self, req: &Request, out: &TcpStream, endpoint: Endpoint) -> Answer {
         let body: Value = serde_json::from_slice(&req.body).map_err(TritError::from)?;
-        let params = Params::parse(&body, &self.config.sampling, false)?;
+        let params = Params::parse(&body, &self.config.sampling, endpoint)?;
         let ids = match api::parse_prompt(&body)? {
             Prompt::Text(text) => self.tokenizer.encode_prompt(&text)?,
             Prompt::Tokens(ids) => ids,
@@ -361,7 +360,7 @@ impl<'m> Server<'m> {
             return Err(Failure::bad(format!("prompt token ids must be non-empty and below the vocabulary size {vocab}")));
         }
         let job = self.job(ids, &params, self.config.max_tokens)?;
-        if llama {
+        if endpoint == Endpoint::Llama {
             if job.n > 1 {
                 return Err(Failure::bad("/completion answers with one choice; use /v1/completions for several ('n')"));
             }

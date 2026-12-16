@@ -14,8 +14,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
+use super::api::{self, Endpoint};
 use super::http::{self, Request};
-use super::{api, Failure, Status};
+use super::{Failure, Status};
 
 /// Connections served at once (being read, or waiting for the generator);
 /// more are answered with 503 right away.
@@ -52,17 +53,6 @@ impl Drop for Share {
     fn drop(&mut self) {
         self.used.fetch_sub(self.mine, Ordering::SeqCst);
     }
-}
-
-/// An endpoint that generates.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Endpoint {
-    /// `/v1/chat/completions`
-    Chat,
-    /// `/v1/completions`
-    Text,
-    /// llama.cpp's `/completion`
-    Llama,
 }
 
 /// A generation request, with the connection to answer on.

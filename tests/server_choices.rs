@@ -94,6 +94,12 @@ fn text_completions_take_choices_and_logprob_counts() {
     assert_eq!(plain["choices"][0]["logprobs"], Value::Null);
     let llama = post(addr, "/completion", &json!({ "prompt": "Once upon", "n": 2 }));
     assert_eq!(llama.status, 400);
+    // llama.cpp's endpoint reports no log-probabilities and ignores the field, as it always did.
+    for logprobs in [json!(true), json!(50)] {
+        let llama = post(addr, "/completion", &json!({ "prompt": "Once upon", "logprobs": logprobs }));
+        assert_eq!(llama.status, 200, "{}", llama.body);
+        assert!(llama.json().get("logprobs").is_none(), "{}", llama.body);
+    }
     // No choice, too many, or the flag of chat completions are invalid requests.
     for (key, bad) in [("n", json!(0)), ("n", json!(65)), ("logprobs", json!(true))] {
         let reply = post(addr, "/v1/completions", &json!({ "prompt": "Once upon", key: bad }));

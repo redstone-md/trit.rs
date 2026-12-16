@@ -12,12 +12,12 @@ mod choices;
 
 /// The options of a chat completion request `body`.
 fn params(body: Value) -> Result<Params> {
-    Params::parse(&body, &SamplingConfig::DEFAULT, true)
+    Params::parse(&body, &SamplingConfig::DEFAULT, Endpoint::Chat)
 }
 
 /// The options of a text completion request `body`.
 fn text_params(body: Value) -> Result<Params> {
-    Params::parse(&body, &SamplingConfig::DEFAULT, false)
+    Params::parse(&body, &SamplingConfig::DEFAULT, Endpoint::Text)
 }
 
 fn finished(text: &str) -> Finished {
@@ -72,6 +72,11 @@ fn params_defaults_and_overrides() {
     assert_eq!(text_params(json!({ "logprobs": 4, "n": 2.0 })).unwrap().logprobs, Some(4));
     assert_eq!(params(json!({ "logprobs": false, "top_logprobs": 0, "n": null })).unwrap(), defaults);
     assert_eq!(text_params(json!({ "logprobs": null })).unwrap(), defaults);
+    // llama.cpp's `/completion` has no such option: it ignores the field, of any value.
+    for value in [json!(true), json!(5), json!(50), json!("2")] {
+        let p = Params::parse(&json!({ "logprobs": value }), &SamplingConfig::DEFAULT, Endpoint::Llama).unwrap();
+        assert_eq!(p, defaults, "{value}");
+    }
 }
 
 #[test]

@@ -19,6 +19,17 @@ const MAX_TOKEN_KEYS: [&str; 3] = ["max_completion_tokens", "max_tokens", "n_pre
 /// Most choices a request may ask for (`n`).
 pub const MAX_CHOICES: usize = 64;
 
+/// An endpoint that generates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Endpoint {
+    /// `/v1/chat/completions`
+    Chat,
+    /// `/v1/completions`
+    Text,
+    /// llama.cpp's `/completion`
+    Llama,
+}
+
 /// Generation options shared by every completion endpoint.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Params {
@@ -36,16 +47,15 @@ pub struct Params {
     /// Report the log-probability of every generated token and of this
     /// many most likely tokens at its position (`None`: no log-probabilities):
     /// `logprobs: true` and `top_logprobs` in chat completions, the count
-    /// as `logprobs` in text completions.
+    /// as `logprobs` in text completions; llama.cpp's `/completion` reports none.
     pub logprobs: Option<usize>,
 }
 
 impl Params {
-    /// Read the options of a request body; sampling fields override `defaults`.
-    /// Unknown fields are ignored; known ones of the wrong type are errors.
-    /// `chat`: a chat completion, which asks for log-probabilities in its
-    /// own way (see [`Params::logprobs`]).
-    pub fn parse(body: &Value, defaults: &SamplingConfig, chat: bool) -> Result<Self> {
+    /// Read the options of a request body to `endpoint`; sampling fields
+    /// override `defaults`. Unknown fields are ignored; known ones of the
+    /// wrong type are errors.
+    pub fn parse(body: &Value, defaults: &SamplingConfig, endpoint: Endpoint) -> Result<Self> {
         if !body.is_object() {
             bail!(Config, "the request body must be a JSON object");
         }
@@ -79,21 +89,26 @@ impl Params {
             include_usage: flag(options, "include_usage")?,
             sampling: defaults.with_overrides(body)?,
             n,
-            logprobs: parse_logprobs(body, chat)?,
+            logprobs: parse_logprobs(body, endpoint)?,
         })
     }
 }
 
-/// [`Params::logprobs`] of a chat (`chat`) or text completion request.
-fn parse_logprobs(body: &Value, chat: bool) -> Result<Option<usize>> {
-    let key = if chat { "top_logprobs" } else { "logprobs" };
+/// [`Params::logprobs`] of a request to `endpoint`.
+fn parse_logprobs(body: &Value, endpoint: Endpoint) -> Result<Option<usize>> {
+    let key = match endpoint {
+        Endpoint::Chat => "top_logprobs",
+        Endpoint::Text => "logprobs",
+        // Not an option of llama.cpp's endpoint (which has `n_probs`), and ignored as before.
+        Endpoint::Llama => return Ok(None),
+    };
     let top = match count(body, key, false)? {
         Some(top) if top > MAX_TOP_LOGPROBS as u64 => {
             bail!(Config, "at most {MAX_TOP_LOGPROBS} log-probabilities per token are supported ('{key}' is {top})")
         }
         top => top.map(|top| top as usize),
     };
-    if !chat {
+    if endpoint == Endpoint::Text {
         return Ok(top);
     }
     match (flag(body, "logprobs")?, top) {
