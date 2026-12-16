@@ -102,7 +102,7 @@ pub fn peer_closed(stream: &std::net::TcpStream) -> bool {
 /// connection without sending anything.
 pub fn read_request(reader: &mut impl BufRead, interim: &mut impl Write) -> Result<Option<Request>, HttpError> {
     let mut budget = MAX_HEAD;
-    let Some(line) = read_line(reader, &mut budget)? else { return Ok(None) };
+    let Some(line) = head_line(reader, &mut budget)? else { return Ok(None) };
     let mut parts = line.split_whitespace();
     let (Some(method), Some(target)) = (parts.next(), parts.next()) else {
         return Err(HttpError::bad(format!("malformed request line '{line}'")));
@@ -111,7 +111,7 @@ pub fn read_request(reader: &mut impl BufRead, interim: &mut impl Write) -> Resu
     let method = method.to_ascii_uppercase();
     let mut headers = Vec::new();
     loop {
-        let line = read_line(reader, &mut budget)?.ok_or_else(|| HttpError::bad("connection closed inside the headers"))?;
+        let line = head_line(reader, &mut budget)?.ok_or_else(|| HttpError::bad("connection closed inside the headers"))?;
         if line.is_empty() {
             break;
         }
@@ -131,23 +131,29 @@ pub fn read_request(reader: &mut impl BufRead, interim: &mut impl Write) -> Resu
         interim.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
         interim.flush()?;
     }
-    req.body = if chunked { read_chunked(reader)? } else { read_exact(reader, length)? };
+    req.body = if chunked { read_chunked(reader, MAX_BODY)? } else { read_exact(reader, length)? };
     Ok(Some(req))
 }
 
-/// One CRLF- (or LF-) terminated line without its terminator, charged to `budget`.
-fn read_line(reader: &mut impl BufRead, budget: &mut usize) -> Result<Option<String>, HttpError> {
+/// One CRLF- (or LF-) terminated line without its terminator, charged to
+/// `budget`; `overflow` is the error once the budget is spent.
+fn read_line(reader: &mut impl BufRead, budget: &mut usize, overflow: impl Fn() -> HttpError) -> Result<Option<String>, HttpError> {
     let mut buf = Vec::new();
     let n = reader.by_ref().take(*budget as u64).read_until(b'\n', &mut buf)?;
     if n == 0 {
-        return if *budget == 0 { Err(HttpError::new(431, "request headers too large")) } else { Ok(None) };
+        return if *budget == 0 { Err(overflow()) } else { Ok(None) };
     }
     *budget -= n;
     if buf.last() != Some(&b'\n') {
-        return Err(if *budget == 0 { HttpError::new(431, "request headers too large") } else { HttpError::bad("truncated request") });
+        return Err(if *budget == 0 { overflow() } else { HttpError::bad("truncated request") });
     }
     let line = String::from_utf8(buf).map_err(|_| HttpError::bad("request head is not UTF-8"))?;
     Ok(Some(line.trim_end_matches(['\r', '\n']).to_string()))
+}
+
+/// A line of the request head, charged to `budget`.
+fn head_line(reader: &mut impl BufRead, budget: &mut usize) -> Result<Option<String>, HttpError> {
+    read_line(reader, budget, || HttpError::new(431, "request headers too large"))
 }
 
 fn read_exact(reader: &mut impl Read, length: usize) -> Result<Vec<u8>, HttpError> {
@@ -156,29 +162,47 @@ fn read_exact(reader: &mut impl Read, length: usize) -> Result<Vec<u8>, HttpErro
     Ok(body)
 }
 
-/// Body sent with `Transfer-Encoding: chunked`.
-fn read_chunked(reader: &mut impl BufRead) -> Result<Vec<u8>, HttpError> {
+/// Longest line (chunk size and extensions) of a chunked body's framing.
+const MAX_CHUNK_LINE: usize = 1024;
+
+/// Body sent with `Transfer-Encoding: chunked`, of at most `limit` bytes.
+/// Its framing (chunk-size lines, line ends, trailers) may take as many
+/// bytes again, so that a body sent in tiny chunks still arrives.
+fn read_chunked(reader: &mut impl BufRead, limit: usize) -> Result<Vec<u8>, HttpError> {
+    let too_large = || HttpError::new(413, format!("request body exceeds the limit of {limit} bytes"));
     let mut body = Vec::new();
-    let mut budget = MAX_HEAD;
+    let mut framing = limit;
     loop {
-        let line = read_line(reader, &mut budget)?.ok_or_else(|| HttpError::bad("connection closed inside the body"))?;
+        let line = framing_line(reader, &mut framing, limit)?.ok_or_else(|| HttpError::bad("connection closed inside the body"))?;
         let size = line.split(';').next().unwrap_or("").trim();
         // Longer sizes cannot fit the body limit (and could overflow).
         if size.len() > 8 {
-            return Err(HttpError::new(413, format!("request body exceeds the limit of {MAX_BODY} bytes")));
+            return Err(too_large());
         }
         let size = usize::from_str_radix(size, 16).map_err(|_| HttpError::bad(format!("invalid chunk size '{size}'")))?;
         if size == 0 {
             // Skip trailers up to the blank line.
-            while read_line(reader, &mut budget)?.is_some_and(|l| !l.is_empty()) {}
+            while framing_line(reader, &mut framing, limit)?.is_some_and(|l| !l.is_empty()) {}
             return Ok(body);
         }
-        if size > MAX_BODY - body.len() {
-            return Err(HttpError::new(413, format!("request body exceeds the limit of {MAX_BODY} bytes")));
+        if size > limit - body.len() {
+            return Err(too_large());
         }
         body.extend(read_exact(reader, size)?);
-        read_line(reader, &mut budget)?;
+        framing_line(reader, &mut framing, limit)?;
     }
+}
+
+/// A line of a chunked body's framing, charged to `framing` (bytes left of `limit`).
+fn framing_line(reader: &mut impl BufRead, framing: &mut usize, limit: usize) -> Result<Option<String>, HttpError> {
+    let allowed = MAX_CHUNK_LINE.min(*framing);
+    let mut budget = allowed;
+    let line = read_line(reader, &mut budget, || match allowed < MAX_CHUNK_LINE {
+        true => HttpError::new(413, format!("the chunk framing of the request body exceeds {limit} bytes")),
+        false => HttpError::bad(format!("a chunk line of the request body is longer than {MAX_CHUNK_LINE} bytes")),
+    });
+    *framing -= allowed - budget;
+    line
 }
 
 /// Standard reason phrase of the status codes the server uses.
@@ -307,6 +331,23 @@ mod tests {
             parse("POST / HTTP/1.1\nExpect: 100-continue\nTransfer-Encoding: chunked\n\n3;x=y\r\nabc\r\n2\r\nde\r\n0\r\n\r\n");
         assert_eq!(r.unwrap().unwrap().body, b"abcde");
         assert_eq!(interim, "HTTP/1.1 100 Continue\r\n\r\n");
+    }
+
+    #[test]
+    fn tiny_chunks_are_body_not_headers() {
+        // 20 000 one-byte chunks: far more framing than a request head may have.
+        let body = format!("{{\"prompt\":\"Hi\"{}}}", " ".repeat(20_000));
+        let chunks: String = body.chars().map(|c| format!("1\r\n{c}\r\n")).collect();
+        let (r, _) = parse(&format!("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n{chunks}0\r\n\r\n"));
+        assert_eq!(r.unwrap().unwrap().body, body.as_bytes());
+        // The framing has its own limit, reported as a body error.
+        let framed = |limit, raw: &str| read_chunked(&mut Cursor::new(raw.as_bytes().to_vec()), limit).unwrap_err();
+        let e = framed(64, &"1\r\na\r\n".repeat(20));
+        assert_eq!(e.status, 413, "{e}");
+        assert!(e.message.contains("framing"), "{e}");
+        let e = framed(MAX_BODY, &format!("1;{}\r\na\r\n0\r\n\r\n", "x".repeat(MAX_CHUNK_LINE)));
+        assert_eq!(e.status, 400, "{e}");
+        assert!(e.message.contains("chunk line"), "{e}");
     }
 
     #[test]
