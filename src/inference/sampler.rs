@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::kernels::softmax::softmax_inplace;
-use crate::{bail, Result};
+use crate::{bail, Result, TritError};
 
 /// Sampling hyper-parameters (`temperature = 0` means greedy).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -46,53 +46,80 @@ impl SamplingConfig {
         Self { temperature: 0.0, ..Self::UNFILTERED }
     }
 
-    /// Fails unless the temperature is finite (at most 0: greedy), `top_p`
-    /// and `min_p` lie within [0, 1] and the repetition penalty is finite and
-    /// positive.
+    /// Copy with fields replaced by the matching keys of a JSON object.
+    ///
+    /// Unknown keys are ignored, and so are `null` and the `-1` that clients
+    /// send as "unset" for `seed`, `top_k` and `repeat_last_n`. llama.cpp
+    /// spellings (`repeat_penalty`, `repeat_last_n`) take precedence over the
+    /// canonical ones. Fails for a value of the wrong type or out of range
+    /// (see [`SamplingConfig::validate`]).
+    pub fn with_overrides(&self, overrides: &Value) -> Result<Self> {
+        let Some(obj) = overrides.as_object() else { return Ok(self.clone()) };
+        // The first of `keys` that is set, with its value.
+        let set = |keys: &[&'static str]| keys.iter().find_map(|&k| obj.get(k).filter(|v| !v.is_null()).map(|v| (k, v)));
+        let mut c = self.clone();
+        for (keys, field) in [
+            (&["temperature"][..], &mut c.temperature),
+            (&["top_p"], &mut c.top_p),
+            (&["min_p"], &mut c.min_p),
+            (&["repeat_penalty", "repetition_penalty"], &mut c.repetition_penalty),
+        ] {
+            if let Some((key, v)) = set(keys) {
+                *field = v.as_f64().ok_or_else(|| TritError::config(format!("'{key}' must be a number")))? as f32;
+            }
+        }
+        for (keys, field) in [(&["top_k"][..], &mut c.top_k), (&["repeat_last_n", "repetition_window"], &mut c.repetition_window)] {
+            if let Some(n) = set(keys).map(|(key, v)| json_count(key, v, true)).transpose()?.flatten() {
+                *field = n as usize;
+            }
+        }
+        if let Some(seed) = set(&["seed"]).map(|(key, v)| json_count(key, v, true)).transpose()?.flatten() {
+            c.seed = Some(seed);
+        }
+        c.validate()?;
+        Ok(c)
+    }
+
+    /// Fails for values sampling is not defined for: a negative or
+    /// non-finite temperature, `top_p` or `min_p` outside `[0, 1]`, a
+    /// repetition penalty that is not positive.
     pub fn validate(&self) -> Result<()> {
-        let (unit, penalty) = (0.0..=1.0, self.repetition_penalty);
-        let fields = [
-            ("temperature", self.temperature, self.temperature.is_finite(), "finite"),
-            ("top_p", self.top_p, unit.contains(&self.top_p), "within [0, 1]"),
-            ("min_p", self.min_p, unit.contains(&self.min_p), "within [0, 1]"),
-            ("repetition_penalty", penalty, penalty.is_finite() && penalty > 0.0, "finite and above 0"),
+        let (t, r) = (self.temperature, self.repetition_penalty);
+        let checks = [
+            ("temperature", t, t.is_finite() && t >= 0.0, "a number >= 0"),
+            ("top_p", self.top_p, (0.0..=1.0).contains(&self.top_p), "between 0 and 1"),
+            ("min_p", self.min_p, (0.0..=1.0).contains(&self.min_p), "between 0 and 1"),
+            ("repetition_penalty", r, r.is_finite() && r > 0.0, "a number > 0"),
         ];
-        match fields.iter().find(|(_, _, valid, _)| !valid) {
-            Some((name, value, _, range)) => bail!(Config, "sampling: {name} must be {range}, got {value}"),
+        match checks.into_iter().find(|c| !c.2) {
+            Some((name, value, _, range)) => bail!(Config, "'{name}' must be {range}, not {value}"),
             None => Ok(()),
         }
     }
 
-    /// Copy with fields replaced by the matching keys of a JSON object;
-    /// fails when the result is not [valid](Self::validate).
-    ///
-    /// Unknown keys and values that do not fit a field (`null`, wrong types,
-    /// and `-1`, which clients send as "unset", for the integer fields
-    /// `top_k`, `repetition_window` and `seed`) are ignored; a value that
-    /// fits but is out of range, such as a `top_p` of `-1`, is refused.
-    /// llama.cpp spellings (`repeat_penalty`, `repeat_last_n`) take
-    /// precedence over the canonical ones.
-    pub fn with_overrides(&self, overrides: &Value) -> Result<Self> {
-        const ALIASES: [(&str, &str); 2] = [("repeat_penalty", "repetition_penalty"), ("repeat_last_n", "repetition_window")];
-        let Some(obj) = overrides.as_object() else { return Ok(self.clone()) };
-        let canonical = obj.iter().filter(|(k, _)| !ALIASES.iter().any(|(a, _)| a == k)).map(|(k, v)| (k.as_str(), v));
-        let aliased = ALIASES.iter().filter_map(|(alias, field)| obj.get(*alias).map(|v| (*field, v)));
-        let mut current = self.clone();
-        for (key, value) in canonical.chain(aliased) {
-            let mut fields = match serde_json::to_value(&current)? {
-                Value::Object(m) => m,
-                _ => unreachable!("a struct serialises to an object"),
-            };
-            match fields.get_mut(key) {
-                Some(slot) if !value.is_null() => *slot = value.clone(),
-                _ => continue,
-            }
-            if let Ok(updated) = serde_json::from_value(Value::Object(fields)) {
-                current = updated;
-            }
-        }
-        current.validate()?;
-        Ok(current)
+    /// Whether the most likely token is always picked: at temperature 0, or
+    /// one so small that dividing logits by it would overflow.
+    pub fn is_greedy(&self) -> bool {
+        self.temperature.is_nan() || self.temperature < MIN_TEMPERATURE
+    }
+}
+
+/// Temperatures below this sample greedily (see [`SamplingConfig::is_greedy`]).
+pub const MIN_TEMPERATURE: f32 = 1e-6;
+
+/// A non-negative integer JSON value `v` of `key` (integral floats such as
+/// `5.0` too, huge ones saturated), or `None` for `-1` where `minus_one_unset`;
+/// fails for anything else.
+pub fn json_count(key: &str, v: &Value, minus_one_unset: bool) -> Result<Option<u64>> {
+    let whole = v.as_i64().map(i128::from).or_else(|| v.as_u64().map(i128::from)).or_else(|| {
+        let f = v.as_f64()?;
+        (f.is_finite() && f.fract() == 0.0).then_some(f as i128)
+    });
+    match whole {
+        Some(-1) if minus_one_unset => Ok(None),
+        Some(n) if n >= 0 => Ok(Some(u64::try_from(n).unwrap_or(u64::MAX))),
+        _ if minus_one_unset => bail!(Config, "'{key}' must be a non-negative integer (or -1 for the default)"),
+        _ => bail!(Config, "'{key}' must be a non-negative integer"),
     }
 }
 
@@ -121,10 +148,10 @@ impl Sampler {
     /// Pick the next token among those that `accept` approves, or `None`
     /// when it approves none.
     ///
-    /// The sampled token is usually acceptable, so up to `SAMPLE_TRIES`
+    /// The sampled token is usually acceptable, so up to [`SAMPLE_TRIES`]
     /// samples are drawn, each time without the tokens rejected before.
     /// Then the most likely remaining tokens are checked in order (at most
-    /// `SCAN_LIMIT` of them) and the first `SCAN_KEEP` acceptable ones
+    /// [`SCAN_LIMIT`] of them) and the first [`SCAN_KEEP`] acceptable ones
     /// are sampled from; only if none of them is acceptable is the rest of
     /// the vocabulary scanned for the most likely acceptable token.
     pub fn sample_where(&mut self, logits: &[f32], history: &[u32], mut accept: impl FnMut(u32) -> bool) -> Option<u32> {
@@ -160,7 +187,7 @@ impl Sampler {
             rest.sort_unstable_by(by_logit);
             return rest.into_iter().find(|&t| accept(t));
         }
-        if self.cfg.temperature <= 0.0 {
+        if self.cfg.is_greedy() {
             return Some(found[0]);
         }
         let mut probs: Vec<f32> = found.iter().map(|&t| logits[t as usize] / self.cfg.temperature).collect();
@@ -178,7 +205,7 @@ impl Sampler {
     /// The distribution [`Sampler::sample`] draws from (one-hot when greedy).
     pub fn distribution(&self, logits: &[f32], history: &[u32]) -> Distribution {
         let logits = self.penalized(logits, history);
-        if self.cfg.temperature <= 0.0 {
+        if self.cfg.is_greedy() {
             return Distribution::one_hot(argmax(&logits));
         }
         self.filtered(&logits)
@@ -223,7 +250,7 @@ impl Sampler {
 
     /// Sample from (penalised) `logits` with temperature, top-k, min-p and top-p.
     fn pick(&mut self, logits: &[f32]) -> u32 {
-        if self.cfg.temperature <= 0.0 {
+        if self.cfg.is_greedy() {
             return argmax(logits);
         }
         let candidates = self.filtered(logits);
@@ -382,9 +409,51 @@ mod tests {
     #[test]
     fn json_overrides_ignore_unset_values() {
         let d = SamplingConfig::DEFAULT;
-        assert_eq!(d.with_overrides(&serde_json::json!({ "seed": -1, "top_k": -1, "temperature": null, "top_p": "x" })).unwrap(), d);
+        let unset = serde_json::json!({ "seed": -1, "top_k": -1, "repeat_last_n": -1, "temperature": null, "foo": "x" });
+        assert_eq!(d.with_overrides(&unset).unwrap(), d);
         let c = d.with_overrides(&serde_json::json!({ "repetition_penalty": 1.2, "repeat_penalty": 1.5, "seed": 7 })).unwrap();
         assert_eq!((c.repetition_penalty, c.seed), (1.5, Some(7)));
+        let c = d.with_overrides(&serde_json::json!({ "top_k": 5.0, "repeat_last_n": 0, "seed": 1e3 })).unwrap();
+        assert_eq!((c.top_k, c.repetition_window, c.seed), (5, 0, Some(1000)));
+    }
+
+    #[test]
+    fn json_overrides_reject_wrong_types_and_ranges() {
+        for bad in [
+            serde_json::json!({ "temperature": "0" }),
+            serde_json::json!({ "top_p": "x" }),
+            serde_json::json!({ "top_k": 2.5 }),
+            serde_json::json!({ "top_k": -2 }),
+            serde_json::json!({ "seed": "7" }),
+            serde_json::json!({ "repeat_last_n": true }),
+            serde_json::json!({ "temperature": -0.5 }),
+            serde_json::json!({ "temperature": 1e39 }),
+            serde_json::json!({ "top_p": -1 }),
+            serde_json::json!({ "min_p": 7 }),
+            serde_json::json!({ "repeat_penalty": 0 }),
+            serde_json::json!({ "repetition_penalty": -1 }),
+        ] {
+            let e = SamplingConfig::DEFAULT.with_overrides(&bad).unwrap_err().to_string();
+            let key = bad.as_object().unwrap().keys().next().unwrap().replace("repeat_penalty", "repetition_penalty");
+            assert!(e.contains(&key), "{bad}: {e}");
+        }
+        assert!(SamplingConfig::DEFAULT.validate().is_ok() && SamplingConfig::greedy().validate().is_ok());
+    }
+
+    #[test]
+    fn tiny_temperatures_sample_greedily() {
+        // Dividing these logits by 1e-38 overflows; the pick must still be the most likely token.
+        let logits = [3.0, 40.0, 39.5, -2.0];
+        for temperature in [1e-38, 1e-40, 1e-7] {
+            let mut s = Sampler::new(SamplingConfig { temperature, seed: Some(1), ..SamplingConfig::UNFILTERED });
+            assert!(s.config().is_greedy());
+            for _ in 0..10 {
+                assert_eq!(s.sample(&logits, &[]), 1, "{temperature}");
+            }
+            assert_eq!(s.sample_where(&logits, &[], |t| t != 1), Some(2));
+            assert_eq!(s.distribution(&logits, &[]).prob(1), 1.0);
+        }
+        assert!(!SamplingConfig { temperature: 1e-3, ..SamplingConfig::UNFILTERED }.is_greedy());
     }
 
     #[test]
@@ -392,33 +461,6 @@ mod tests {
         let c =
             SamplingConfig::DEFAULT.with_overrides(&serde_json::json!({ "temperature": 0.1, "repeat_penalty": 1.3, "foo": 1 })).unwrap();
         assert_eq!((c.temperature, c.repetition_penalty, c.top_k), (0.1, 1.3, SamplingConfig::DEFAULT.top_k));
-    }
-
-    #[test]
-    fn invalid_settings_are_refused() {
-        let d = SamplingConfig::DEFAULT;
-        d.validate().unwrap();
-        SamplingConfig { temperature: -1.0, top_p: 0.0, min_p: 1.0, ..SamplingConfig::greedy() }.validate().unwrap();
-        for bad in [
-            SamplingConfig { temperature: f32::NAN, ..d.clone() },
-            SamplingConfig { temperature: f32::INFINITY, ..d.clone() },
-            SamplingConfig { top_p: 1.5, ..d.clone() },
-            SamplingConfig { top_p: f32::NAN, ..d.clone() },
-            SamplingConfig { min_p: -0.1, ..d.clone() },
-            SamplingConfig { repetition_penalty: 0.0, ..d.clone() },
-            SamplingConfig { repetition_penalty: f32::NAN, ..d.clone() },
-            SamplingConfig { repetition_penalty: f32::INFINITY, ..d.clone() },
-        ] {
-            assert!(bad.validate().is_err(), "{bad:?}");
-        }
-        let err = d.with_overrides(&serde_json::json!({ "repeat_penalty": 0 })).unwrap_err().to_string();
-        assert!(err.contains("repetition_penalty must be finite and above 0, got 0"), "{err}");
-        assert!(d.with_overrides(&serde_json::json!({ "top_p": 5 })).is_err());
-        // -1 means "unset" only where it cannot be a value: not for top_p or min_p.
-        for key in ["top_p", "min_p"] {
-            let err = d.with_overrides(&serde_json::json!({ key: -1 })).unwrap_err().to_string();
-            assert!(err.contains(&format!("{key} must be within [0, 1], got -1")), "{err}");
-        }
     }
 
     #[test]

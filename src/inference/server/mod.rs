@@ -157,8 +157,11 @@ fn route(path: &str) -> String {
 
 impl<'m> Server<'m> {
     /// Serve with `generator`, whose context capacity bounds every request
-    /// (fails when the prompt cache directory cannot be opened).
+    /// (fails for invalid default sampling settings or when the prompt cache
+    /// directory cannot be opened).
     pub fn new(generator: Generator<'m>, tokenizer: &'m dyn Tokenizer, config: ServerConfig) -> Result<Self> {
+        // Requests override these defaults; they could not fix an invalid one.
+        config.sampling.validate()?;
         let cache = PromptCache::new(config.cache.clone(), &generator)?;
         Ok(Self { generator, cache, tokenizer, config, started: unix_time(), requests: 0, streaming: false })
     }

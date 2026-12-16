@@ -23,7 +23,7 @@ pub use guide::Guide;
 pub use mtp::MtpDrafter;
 pub use multimodal::{no_vision, rope_positions, ImageSpan, MultimodalPrompt, IMAGE_PLACEHOLDER};
 pub use prompt_cache::{CacheHit, DiskConfig, PromptCache, PromptCacheConfig, SavedContext};
-pub use sampler::{argmax, Distribution, Sampler, SamplingConfig};
+pub use sampler::{argmax, json_count, Distribution, Sampler, SamplingConfig};
 pub use speculative::{check_same_vocabulary, Drafter, SpeculationConfig, Speculator};
 
 /// Prompt tokens processed per forward pass during prefill.
