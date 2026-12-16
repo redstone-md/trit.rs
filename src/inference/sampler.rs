@@ -66,9 +66,12 @@ impl SamplingConfig {
     /// Copy with fields replaced by the matching keys of a JSON object;
     /// fails when the result is not [valid](Self::validate).
     ///
-    /// Unknown keys and values that do not fit a field (`null`, `-1` used by
-    /// clients as "unset", wrong types) are ignored. llama.cpp spellings
-    /// (`repeat_penalty`, `repeat_last_n`) take precedence over the canonical ones.
+    /// Unknown keys and values that do not fit a field (`null`, wrong types,
+    /// and `-1`, which clients send as "unset", for the integer fields
+    /// `top_k`, `repetition_window` and `seed`) are ignored; a value that
+    /// fits but is out of range, such as a `top_p` of `-1`, is refused.
+    /// llama.cpp spellings (`repeat_penalty`, `repeat_last_n`) take
+    /// precedence over the canonical ones.
     pub fn with_overrides(&self, overrides: &Value) -> Result<Self> {
         const ALIASES: [(&str, &str); 2] = [("repeat_penalty", "repetition_penalty"), ("repeat_last_n", "repetition_window")];
         let Some(obj) = overrides.as_object() else { return Ok(self.clone()) };
@@ -411,6 +414,11 @@ mod tests {
         let err = d.with_overrides(&serde_json::json!({ "repeat_penalty": 0 })).unwrap_err().to_string();
         assert!(err.contains("repetition_penalty must be finite and above 0, got 0"), "{err}");
         assert!(d.with_overrides(&serde_json::json!({ "top_p": 5 })).is_err());
+        // -1 means "unset" only where it cannot be a value: not for top_p or min_p.
+        for key in ["top_p", "min_p"] {
+            let err = d.with_overrides(&serde_json::json!({ key: -1 })).unwrap_err().to_string();
+            assert!(err.contains(&format!("{key} must be within [0, 1], got -1")), "{err}");
+        }
     }
 
     #[test]
