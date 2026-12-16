@@ -109,15 +109,23 @@ fn invalid_mla_widths_are_rejected() {
     }
 }
 
-/// `max_seq_len` sizes the rotary tables built up front: zero, or more than
-/// the supported maximum, is a config error before anything is allocated.
+/// `max_seq_len` sizes the rotary tables built up front and `num_layers` the
+/// per-layer scans of the build: zero, or more than the supported maximum, is
+/// a config error before anything is allocated or built.
 #[test]
-fn max_seq_len_is_bounded() {
-    let mut c = TransformerConfig::new(10, 64, 1, 4, 4, TransformerConfig::MAX_SEQ_LEN);
-    c.validate().unwrap();
-    for len in [0, TransformerConfig::MAX_SEQ_LEN + 1, 1 << 40, usize::MAX] {
-        c.max_seq_len = len;
-        assert!(c.validate().unwrap_err().to_string().contains(&format!("max_seq_len {len} ")), "{len}");
-        assert!(crate::models::Transformer::new(c.clone()).is_err(), "{len}");
+fn max_seq_len_and_num_layers_are_bounded() {
+    let base = TransformerConfig::new(10, 64, 1, 4, 4, TransformerConfig::MAX_SEQ_LEN);
+    base.validate().unwrap();
+    TransformerConfig { num_layers: TransformerConfig::MAX_LAYERS, ..base.clone() }.validate().unwrap();
+    let rejected = |c: TransformerConfig, needle: String| {
+        assert!(c.validate().unwrap_err().to_string().contains(&needle), "{needle}");
+        assert!(crate::models::Transformer::new(c).is_err(), "{needle}");
+    };
+    let out_of_range = |max: usize| [0, max + 1, 1 << 40, usize::MAX];
+    for value in out_of_range(TransformerConfig::MAX_SEQ_LEN) {
+        rejected(TransformerConfig { max_seq_len: value, ..base.clone() }, format!("max_seq_len {value} "));
+    }
+    for value in out_of_range(TransformerConfig::MAX_LAYERS) {
+        rejected(TransformerConfig { num_layers: value, ..base.clone() }, format!("num_layers {value} "));
     }
 }

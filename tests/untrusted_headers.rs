@@ -39,26 +39,29 @@ fn load_error(path: &Path) -> String {
     load_model(path, &LoadOptions::default()).err().expect("crafted header accepted").to_string()
 }
 
-/// A tiny `.trit` and a checkpoint whose configs claim 2^40 positions: the
-/// rotary tables would need hundreds of terabytes, so loading reports the
-/// context limit instead of aborting on the allocation.
+/// A tiny `.trit` and a checkpoint whose configs claim 2^40 positions or
+/// layers: the rotary tables would need hundreds of terabytes, and building
+/// the first layer scanned every later one (effectively forever), so loading
+/// reports the limit instead of aborting on the allocation or hanging.
 #[test]
-fn huge_context_lengths_are_config_errors() {
+fn huge_context_lengths_and_depths_are_config_errors() {
     let dir = TempDir::new("untrusted-context");
     let model = Transformer::new(tiny_config(16)).unwrap();
-    let trit = dir.file("m.trit");
-    export_trit(&trit, &model, None, &ExportOptions::default()).unwrap();
-    rewrite_trit_header(&trit, |h| h["config"]["max_seq_len"] = (1u64 << 40).into());
-    let ckpt = dir.file("c.safetensors");
-    Checkpoint::save(&ckpt, &model, None, 0, None).unwrap();
-    rewrite_header(&ckpt, 0, 1, |h| {
-        let mut config: Value = serde_json::from_str(h["__metadata__"]["config"].as_str().unwrap()).unwrap();
-        config["max_seq_len"] = (1u64 << 40).into();
-        h["__metadata__"]["config"] = config.to_string().into();
-    });
-    for path in [&trit, &ckpt] {
-        let err = load_error(path);
-        assert!(err.contains("max_seq_len 1099511627776 must be between 1 and"), "{}: {err}", path.display());
+    for key in ["max_seq_len", "num_layers"] {
+        let trit = dir.file("m.trit");
+        export_trit(&trit, &model, None, &ExportOptions::default()).unwrap();
+        rewrite_trit_header(&trit, |h| h["config"][key] = (1u64 << 40).into());
+        let ckpt = dir.file("c.safetensors");
+        Checkpoint::save(&ckpt, &model, None, 0, None).unwrap();
+        rewrite_header(&ckpt, 0, 1, |h| {
+            let mut config: Value = serde_json::from_str(h["__metadata__"]["config"].as_str().unwrap()).unwrap();
+            config[key] = (1u64 << 40).into();
+            h["__metadata__"]["config"] = config.to_string().into();
+        });
+        for path in [&trit, &ckpt] {
+            let err = load_error(path);
+            assert!(err.contains(&format!("{key} 1099511627776 must be between 1 and")), "{}: {err}", path.display());
+        }
     }
 }
 

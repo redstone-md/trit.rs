@@ -14,9 +14,17 @@ impl TransformerConfig {
     /// that no tensor data in the file bounds.
     pub const MAX_SEQ_LEN: usize = 1 << 20;
 
+    /// Deepest supported stack (real models have a few hundred layers at
+    /// most): building a layer looks over the layers after it, so a header's
+    /// `num_layers` must not decide that cost before any tensor is read.
+    pub const MAX_LAYERS: usize = 1 << 16;
+
     pub fn validate(&self) -> Result<()> {
-        if self.max_seq_len == 0 || self.max_seq_len > Self::MAX_SEQ_LEN {
-            bail!(Config, "max_seq_len {} must be between 1 and {}", self.max_seq_len, Self::MAX_SEQ_LEN);
+        for (name, value, max) in [("max_seq_len", self.max_seq_len, Self::MAX_SEQ_LEN), ("num_layers", self.num_layers, Self::MAX_LAYERS)]
+        {
+            if value == 0 || value > max {
+                bail!(Config, "{name} {value} must be between 1 and {max}");
+            }
         }
         if self.indexer.is_some() {
             match &self.mla {
@@ -34,8 +42,8 @@ impl TransformerConfig {
                 bail!(Config, "MLA ranks and head widths must not exceed {MAX_MLA_WIDTH}: {m:?}");
             }
         }
-        if self.vocab_size == 0 || self.hidden_size == 0 || self.num_layers == 0 {
-            bail!(Config, "vocab_size, hidden_size and num_layers must be positive");
+        if self.vocab_size == 0 || self.hidden_size == 0 {
+            bail!(Config, "vocab_size and hidden_size must be positive");
         }
         if self.num_heads == 0 || self.num_kv_heads == 0 || !self.num_heads.is_multiple_of(self.num_kv_heads) {
             bail!(Config, "num_heads ({}) must be a positive multiple of num_kv_heads ({})", self.num_heads, self.num_kv_heads);
