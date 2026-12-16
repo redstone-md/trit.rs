@@ -17,9 +17,15 @@ fn get_scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
     }
 }
 
-/// Dequantise one contiguous row of a supported GGUF tensor type.
+/// Dequantise one contiguous row of a supported GGUF tensor type: `row` must
+/// hold exactly the blocks that encode `out.len()` values.
 pub fn dequantize_row(ty: u32, row: &[u8], out: &mut [f32]) -> Result<()> {
-    let cols = out.len();
+    let Some((block, block_bytes, name)) = type_spec(ty) else {
+        bail!(Format, "GGUF type {ty} ({}) is not supported", type_name(ty));
+    };
+    if !out.len().is_multiple_of(block) || row.len() != out.len() / block * block_bytes {
+        bail!(Shape, "a {name} row of {} bytes does not encode {} values", row.len(), out.len());
+    }
     match ty {
         0 => {
             for (o, &b) in out.iter_mut().zip(row.as_chunks::<4>().0) {
@@ -32,21 +38,19 @@ pub fn dequantize_row(ty: u32, row: &[u8], out: &mut [f32]) -> Result<()> {
                 *o = half.decode(u16::from_le_bytes(b));
             }
         }
-        2 | 3 | 6 | 7 | 8 | 9 | 20 => dequantize_legacy(ty, row, out)?,
+        2 | 3 | 6 | 7 | 8 | 9 | 20 => dequantize_legacy(ty, row, out),
         10 | 11 | 12 | 13 | 14 | 34 | 35 => {
-            let (_, block_bytes, _) = type_spec(ty).expect("k-quant");
             for (rb, ob) in row.chunks_exact(block_bytes).zip(out.as_chunks_mut::<256>().0) {
-                dequantize_superblock(ty, rb, ob)?;
+                dequantize_superblock(ty, rb, ob);
             }
         }
-        _ => bail!(Format, "GGUF type {ty} ({}) is not supported", type_name(ty)),
+        _ => unreachable!("type_spec covers the supported types"),
     }
-    debug_assert_eq!(cols, out.len());
     Ok(())
 }
 
 /// Dequantise one 256-value superblock of a K-quant or ternary type.
-fn dequantize_superblock(ty: u32, row: &[u8], out: &mut [f32]) -> Result<()> {
+fn dequantize_superblock(ty: u32, row: &[u8], out: &mut [f32; 256]) {
     match ty {
         10 => dequantize_q2_k(row, out),
         11 => dequantize_q3_k(row, out),
@@ -58,10 +62,10 @@ fn dequantize_superblock(ty: u32, row: &[u8], out: &mut [f32]) -> Result<()> {
     }
 }
 
-fn dequantize_legacy(ty: u32, row: &[u8], out: &mut [f32]) -> Result<()> {
-    for (bi, chunk) in out.chunks_mut(32).enumerate() {
-        let block_size = type_spec(ty).expect("legacy type").1;
-        let b = &row[bi * block_size..(bi + 1) * block_size];
+/// Dequantise the 32-value blocks of a legacy (or iq4_nl) type.
+fn dequantize_legacy(ty: u32, row: &[u8], out: &mut [f32]) {
+    let block_size = type_spec(ty).expect("legacy type").1;
+    for (b, chunk) in row.chunks_exact(block_size).zip(out.as_chunks_mut::<32>().0) {
         match ty {
             2 | 3 | 6 | 7 => {
                 let d = h16(&b[0..2]);
@@ -110,13 +114,9 @@ fn dequantize_legacy(ty: u32, row: &[u8], out: &mut [f32]) -> Result<()> {
             _ => unreachable!(),
         }
     }
-    Ok(())
 }
 
-fn dequantize_q2_k(row: &[u8], out: &mut [f32]) -> Result<()> {
-    if out.len() != 256 {
-        bail!(Shape, "q2_k rows must have 256 values per superblock");
-    }
+fn dequantize_q2_k(row: &[u8], out: &mut [f32; 256]) {
     let scales = &row[..16];
     let qs = &row[16..80];
     let d = h16(&row[80..82]);
@@ -143,13 +143,9 @@ fn dequantize_q2_k(row: &[u8], out: &mut [f32]) -> Result<()> {
             shift += 2;
         }
     }
-    Ok(())
 }
 
-fn dequantize_q3_k(row: &[u8], out: &mut [f32]) -> Result<()> {
-    if out.len() != 256 {
-        bail!(Shape, "q3_k rows must have 256 values per superblock");
-    }
+fn dequantize_q3_k(row: &[u8], out: &mut [f32; 256]) {
     let hm = &row[..32];
     let qbase = &row[32..96];
     let packed = &row[96..108];
@@ -185,13 +181,9 @@ fn dequantize_q3_k(row: &[u8], out: &mut [f32]) -> Result<()> {
             m = m.wrapping_shl(1);
         }
     }
-    Ok(())
 }
 
-fn dequantize_q45_k(ty: u32, row: &[u8], out: &mut [f32]) -> Result<()> {
-    if out.len() != 256 {
-        bail!(Shape, "q4_k/q5_k rows must have 256 values per superblock");
-    }
+fn dequantize_q45_k(ty: u32, row: &[u8], out: &mut [f32; 256]) {
     let d = h16(&row[0..2]);
     let min = h16(&row[2..4]);
     let scales = &row[4..16];
@@ -218,13 +210,9 @@ fn dequantize_q45_k(ty: u32, row: &[u8], out: &mut [f32]) -> Result<()> {
         u1 = u1.wrapping_shl(2);
         u2 = u2.wrapping_shl(2);
     }
-    Ok(())
 }
 
-fn dequantize_q6_k(row: &[u8], out: &mut [f32]) -> Result<()> {
-    if out.len() != 256 {
-        bail!(Shape, "q6_k rows must have 256 values per superblock");
-    }
+fn dequantize_q6_k(row: &[u8], out: &mut [f32; 256]) {
     let d = h16(&row[208..210]);
     let scales = &row[192..208];
     let mut pos = 0;
@@ -245,13 +233,9 @@ fn dequantize_q6_k(row: &[u8], out: &mut [f32]) -> Result<()> {
         }
         pos += 128;
     }
-    Ok(())
 }
 
-fn dequantize_tq2(row: &[u8], out: &mut [f32]) -> Result<()> {
-    if out.len() != 256 {
-        bail!(Shape, "tq2_0 rows must have 256 values per block");
-    }
+fn dequantize_tq2(row: &[u8], out: &mut [f32; 256]) {
     let d = h16(&row[64..66]);
     let mut pos = 0;
     for q in row[..64].as_chunks::<32>().0 {
@@ -262,13 +246,9 @@ fn dequantize_tq2(row: &[u8], out: &mut [f32]) -> Result<()> {
             }
         }
     }
-    Ok(())
 }
 
-fn dequantize_tq1(row: &[u8], out: &mut [f32]) -> Result<()> {
-    if out.len() != 256 {
-        bail!(Shape, "tq1_0 rows must have 256 values per block");
-    }
+fn dequantize_tq1(row: &[u8], out: &mut [f32; 256]) {
     let d = h16(&row[52..54]);
     let pow3 = [1u8, 3, 9, 27, 81, 243];
     let qs = &row[..48];
@@ -297,5 +277,4 @@ fn dequantize_tq1(row: &[u8], out: &mut [f32]) -> Result<()> {
             pos += 1;
         }
     }
-    Ok(())
 }

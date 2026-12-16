@@ -60,3 +60,24 @@ fn dequantize_tq2_preserves_ternary_codes() {
     dequantize_row(35, &row, &mut out).unwrap();
     assert!(out.iter().all(|&x| x == 1.0));
 }
+
+/// The row must hold exactly the blocks of the requested values: short and
+/// long rows, partial blocks and unknown types are errors, never a slicing
+/// panic or an output tail left unwritten.
+#[test]
+fn dequantize_row_rejects_mismatched_lengths() {
+    for (ty, row_bytes, values) in [
+        (2, 18, 64),   // one q4_0 block for two
+        (2, 54, 64),   // three q4_0 blocks for two
+        (2, 18, 16),   // half a q4_0 block
+        (0, 4, 8),     // one f32 for eight
+        (1, 18, 8),    // nine f16 for eight
+        (35, 66, 300), // a tq2_0 superblock and a partial one
+        (12, 144, 0),  // a q4_k superblock for nothing
+        (99, 4, 1),    // unknown type
+    ] {
+        let mut out = vec![7.0; values];
+        let r = dequantize_row(ty, &vec![0u8; row_bytes], &mut out);
+        assert!(r.is_err(), "type {ty}: {row_bytes} bytes for {values} values accepted");
+    }
+}
