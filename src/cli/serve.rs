@@ -95,11 +95,22 @@ pub struct ServeArgs {
     pub prompt_cache: PromptCacheArgs,
 }
 
+/// Binds the server's address, naming it if that fails.
+fn listen(host: &str, port: u16) -> Result<TcpListener> {
+    TcpListener::bind((host, port)).map_err(|e| TritError::config(format!("cannot listen on {host}:{port}: {e}")))
+}
+
+/// Checks that the address can be listened on without holding it, so that
+/// connections are refused until the server can answer them rather than left
+/// waiting in the backlog while the model loads.
+pub(super) fn check_address(host: &str, port: u16) -> Result<()> {
+    listen(host, port).map(drop)
+}
+
 pub fn serve(a: ServeArgs) -> Result<()> {
     let sampling = a.sampling.config()?;
     // The address and the warm-up request are checked before the slow model load.
-    let listener = TcpListener::bind((a.host.as_str(), a.port))
-        .map_err(|e| TritError::config(format!("cannot listen on {}:{}: {e}", a.host, a.port)))?;
+    check_address(&a.host, a.port)?;
     let warm = a.prompt_cache.cache_warm.as_deref().map(|p| read_file(p).map(|body| (p, body))).transpose()?;
     let (model, tok, draft) = a.speculation.load_with(&a.model)?;
     let template = a.template.resolve(&tok);
@@ -133,7 +144,8 @@ pub fn serve(a: ServeArgs) -> Result<()> {
         let (tokens, cached) = server.warm(body).map_err(|e| e.at(path))?;
         eprintln!("warmed {}: {tokens} tokens ({cached} cached) in {:.1}s", path.display(), t0.elapsed().as_secs_f64());
     }
-    // Announced once everything that can fail at startup has succeeded.
+    // Listened on and announced once everything else at startup has succeeded.
+    let listener = listen(&a.host, a.port)?;
     eprintln!("OpenAI API at http://{}/v1", listener.local_addr()?);
     server.run(&listener)
 }

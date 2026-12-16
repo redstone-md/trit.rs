@@ -141,6 +141,11 @@ fn serve_names_what_fails_at_startup() {
     let e = super::serve::serve(a).unwrap_err().to_string();
     assert!(e.contains(&format!("cannot listen on 127.0.0.1:{port}")), "{e}");
     drop(busy);
+    // The check before the model load does not hold the port: until the server
+    // can answer, connections are refused rather than left waiting.
+    let free = port.parse().unwrap();
+    super::serve::check_address("127.0.0.1", free).unwrap();
+    assert!(std::net::TcpStream::connect(("127.0.0.1", free)).is_err(), "port {port} is still held");
 
     let warm = dir.file("warm.json").display().to_string();
     let Command::Serve(a) = command(&["serve", "-m", &model, "--port", "0", "--cache-warm", &warm]) else { unreachable!() };
