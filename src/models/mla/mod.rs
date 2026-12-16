@@ -17,16 +17,16 @@
 //!
 //! Inference-only: the imperative per-head matvecs record no gradients.
 //! Rotation uses the interleaved (GPT-J) pair layout and applies only to the
-//! `qk_rope_head_dim` slice; scaling is `qk_head_dim^-0.5` (YaRN mscale of
-//! DeepSeek/Kimi K2 is not yet applied — their no-YaRN configurations, e.g.
-//! GLM-5, are exact).
+//! `qk_rope_head_dim` slice; scaling is `qk_head_dim^-0.5` times the squared
+//! YaRN attention gain. Kimi Linear's MLA layers rotate nothing
+//! (`mla_use_nope`): the slice is then an ordinary shared key part.
 
 mod forward;
 mod indexer;
 
 pub use indexer::Indexer;
 
-use super::config::MlaConfig;
+use super::config::{LayerAttention, MlaConfig};
 use super::transformer::LayerFactory;
 use crate::nn::{join_path, Init, Module, Projection, RMSNorm, RotaryEmbedding};
 use crate::tensor::Tensor;
@@ -61,6 +61,8 @@ pub struct Mla {
     /// threaded from the most recent full-indexer layer.
     shared_indexer: bool,
     rope: RotaryEmbedding,
+    /// Whether the `qk_rope_head_dim` slice is rotated (not on NoPE layers).
+    rotary: bool,
     cfg: MlaConfig,
     heads: usize,
     /// Squared YaRN attention gain folded into the softmax scale (1.0 without scaling).
@@ -108,6 +110,7 @@ impl Mla {
             shared_indexer: f.cfg.indexer.is_some() && indexer.is_none(),
             indexer,
             rope: RotaryEmbedding::interleaved_scaled(cfg.qk_rope_head_dim, c.max_seq_len, c.rope_theta, c.rope_scaling.as_ref()),
+            rotary: !(c.nope_full_attention && c.layer_attention(layer) == LayerAttention::Full),
             cfg: *cfg,
             heads,
             gain_sq: {

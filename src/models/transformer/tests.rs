@@ -1,4 +1,5 @@
 use super::*;
+use crate::models::config::{LinearAttentionConfig, LinearKind};
 use crate::models::kv_cache::LayerState;
 use crate::nn::{LoraConfig, ParamKind};
 use crate::tensor::no_grad;
@@ -24,21 +25,28 @@ fn tiny_moe() -> TransformerConfig {
     c
 }
 
-/// Qwen3.5-like hybrid: Gated DeltaNet layers, gated full attention.
-fn tiny_hybrid() -> TransformerConfig {
+/// Qwen3.5-like hybrid: delta-rule layers of `kind`, gated full attention.
+fn tiny_hybrid(kind: LinearKind) -> TransformerConfig {
     let mut c = TransformerConfig::new(17, 32, 4, 4, 2, 32);
     c.head_dim = 16;
     c.layer_types = vec![LayerAttention::Linear, LayerAttention::Linear, LayerAttention::Full, LayerAttention::Linear];
-    c.linear_attention =
-        Some(super::super::LinearAttentionConfig { key_heads: 2, value_heads: 4, key_dim: 8, value_dim: 6, conv_kernel: 4 });
+    c.linear_attention = Some(LinearAttentionConfig { key_heads: 2, value_heads: 4, key_dim: 8, value_dim: 6, conv_kernel: 4, kind });
     (c.attn_output_gate, c.qk_norm, c.rotary_fraction) = (true, true, 0.5);
     c
 }
 
+const KINDS: [LinearKind; 2] = [LinearKind::GatedDeltaNet, LinearKind::Kda];
+
 #[test]
 fn hybrid_cache_matches_full_forward_and_rewinds_to_checkpoints() {
+    for kind in KINDS {
+        hybrid_cache_matches_full_forward(kind);
+    }
+}
+
+fn hybrid_cache_matches_full_forward(kind: LinearKind) {
     crate::rng::manual_seed(17);
-    let m = Transformer::new(tiny_hybrid()).unwrap();
+    let m = Transformer::new(tiny_hybrid(kind)).unwrap();
     let ids = [1u32, 5, 9, 3, 7, 2, 11, 4, 6];
     no_grad(|| {
         let full = m.forward(&Tokens::single(&ids), None);
@@ -73,8 +81,14 @@ fn linear_states(cache: &mut KvCache, cfg: &TransformerConfig) -> Vec<Vec<f32>> 
 
 #[test]
 fn hybrid_speculation_rewinds_exactly() {
+    for kind in KINDS {
+        hybrid_speculation_rewinds(kind);
+    }
+}
+
+fn hybrid_speculation_rewinds(kind: LinearKind) {
     crate::rng::manual_seed(19);
-    let cfg = tiny_hybrid();
+    let cfg = tiny_hybrid(kind);
     let m = Transformer::new(cfg.clone()).unwrap();
     let (prefix, guesses, next) = ([1u32, 5, 9, 3, 7], [2u32, 11, 4, 6, 8, 13], 10u32);
     no_grad(|| {

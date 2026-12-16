@@ -56,6 +56,7 @@ fn kv_sharing_sources_and_validation() {
     c.kv_shared_layers = 6;
     assert!(c.validate().is_err());
     (c.layer_types, c.kv_shared_layers) = (vec![LayerAttention::Linear, f, s, f, s, f], 2);
-    c.linear_attention = Some(LinearAttentionConfig { key_heads: 2, value_heads: 2, key_dim: 8, value_dim: 8, conv_kernel: 4 });
+    c.linear_attention =
+        Some(LinearAttentionConfig { key_heads: 2, value_heads: 2, key_dim: 8, value_dim: 8, conv_kernel: 4, kind: Default::default() });
     assert!(c.validate().unwrap_err().to_string().contains("softmax attention"));
 }

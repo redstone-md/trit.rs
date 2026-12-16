@@ -25,7 +25,8 @@ fn hybrid_config(vocab: usize) -> TransformerConfig {
     let mut c = TransformerConfig::new(vocab, 32, 3, 4, 2, 128);
     c.head_dim = 8;
     c.layer_types = vec![LayerAttention::Linear, LayerAttention::Full, LayerAttention::Linear];
-    c.linear_attention = Some(LinearAttentionConfig { key_heads: 2, value_heads: 4, key_dim: 8, value_dim: 6, conv_kernel: 4 });
+    c.linear_attention =
+        Some(LinearAttentionConfig { key_heads: 2, value_heads: 4, key_dim: 8, value_dim: 6, conv_kernel: 4, kind: Default::default() });
     (c.attn_output_gate, c.qk_norm, c.mtp_layers) = (true, true, 1);
     c
 }

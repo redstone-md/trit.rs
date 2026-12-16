@@ -9,7 +9,8 @@ mod validate;
 use serde::{Deserialize, Serialize};
 
 pub use parts::{
-    ActivationKind, AttentionOverride, IndexerConfig, LayerAttention, LinearAttentionConfig, MlaConfig, MoeConfig, PerLayerInputs, Routing,
+    ActivationKind, AttentionOverride, IndexerConfig, LayerAttention, LinearAttentionConfig, LinearKind, MlaConfig, MoeConfig,
+    PerLayerInputs, Routing,
 };
 
 use super::vision::VisionConfig;
@@ -104,7 +105,8 @@ pub struct TransformerConfig {
     /// Window of [`LayerAttention::Sliding`] layers (keys before the query).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sliding_window: Option<usize>,
-    /// Full-attention layers use no positional encoding (Maple's NoPE layers).
+    /// Full-attention layers use no positional encoding (Maple's NoPE layers,
+    /// the MLA layers of Kimi Linear).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub nope_full_attention: bool,
     /// Clamp the gate (`≤ c`) and up (`|·| ≤ c`) projections of SwiGLU (Maple).

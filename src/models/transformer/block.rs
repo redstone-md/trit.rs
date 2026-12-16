@@ -7,7 +7,7 @@ use super::names::*;
 use super::per_layer::LayerInput;
 use super::Ropes;
 use crate::models::config::LayerAttention;
-use crate::models::deltanet::GatedDeltaNet;
+use crate::models::deltanet::DeltaRule;
 use crate::models::kv_cache::{AttentionKv, KvCache, SharedKv};
 use crate::models::mla::Mla;
 use crate::models::moe::MoeMlp;
@@ -16,10 +16,11 @@ use crate::nn::{Dropout, Forward, Init, Module, ModuleList, Positions, RMSNorm};
 use crate::tensor::Tensor;
 use crate::Result;
 
-/// Token mixer of a block: softmax attention, Gated DeltaNet or MLA.
+/// Token mixer of a block: softmax attention, a delta rule (Gated DeltaNet
+/// or KDA) or MLA.
 pub enum Mixer {
     Attention(Attention),
-    Linear(GatedDeltaNet),
+    Linear(DeltaRule),
     Mla(Mla),
 }
 
@@ -75,7 +76,7 @@ impl Block {
         Ok(Self {
             input_layernorm: f.norm(&join_path(path, INPUT_LAYERNORM))?,
             mixer: match (f.cfg.layer_attention(layer), f.cfg.linear_attention, f.cfg.mla) {
-                (LayerAttention::Linear, Some(cfg), _) => Mixer::Linear(GatedDeltaNet::build(f, &join_path(path, LINEAR_ATTN), cfg)?),
+                (LayerAttention::Linear, Some(cfg), _) => Mixer::Linear(DeltaRule::build(f, path, cfg)?),
                 (_, _, Some(mla)) => Mixer::Mla(Mla::build(f, &join_path(path, SELF_ATTN), &mla, layer)?),
                 _ => Mixer::Attention(Attention::build(f, &join_path(path, SELF_ATTN), layer)?),
             },
@@ -140,7 +141,7 @@ impl Module for Block {
             (INPUT_LAYERNORM.into(), &self.input_layernorm as &dyn Module),
             match &self.mixer {
                 Mixer::Attention(a) => (SELF_ATTN.into(), a as &dyn Module),
-                Mixer::Linear(l) => (LINEAR_ATTN.into(), l as &dyn Module),
+                Mixer::Linear(l) => (l.name().into(), l as &dyn Module),
                 Mixer::Mla(m) => (SELF_ATTN.into(), m as &dyn Module),
             },
             ((if sandwich { PRE_FFN_NORM } else { POST_ATTENTION_LAYERNORM }).into(), &self.post_attention_layernorm as &dyn Module),

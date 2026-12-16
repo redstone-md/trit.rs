@@ -48,12 +48,14 @@ impl Mla {
         }
         let c_kv = self.kv_a_norm.forward(&Tensor::from_vec(latents, [rows, vl])).to_vec();
 
-        // Rotary: interleaved over the rope slice only. k_rot is one shared head.
+        // Rotary: interleaved over the rope slice only (none on NoPE layers). k_rot is one shared head.
         let mut k_rot = Tensor::from_vec(
             (0..rows).flat_map(|r| compressed[r * (vl + rd) + vl..(r + 1) * (vl + rd)].to_vec()).collect::<Vec<_>>(),
             [b, t, 1, rd],
         );
-        k_rot = self.rope.apply_interleaved(&k_rot, start);
+        if self.rotary {
+            k_rot = self.rope.apply_interleaved(&k_rot, start);
+        }
 
         // q rope slice: per head, after the nope part.
         let mut q_rot = vec![0.0f32; rows * heads * rd];
@@ -63,7 +65,8 @@ impl Mla {
                 q_rot[(r * heads + hh) * rd..(r * heads + hh + 1) * rd].copy_from_slice(&q[src..src + rd]);
             }
         }
-        let q_rot = self.rope.apply_interleaved(&Tensor::from_vec(q_rot, [b, t, heads, rd]), start).to_vec();
+        let q_rot =
+            if self.rotary { self.rope.apply_interleaved(&Tensor::from_vec(q_rot, [b, t, heads, rd]), start).to_vec() } else { q_rot };
 
         // ── cache rows: cat(c_kv, k_rot) ────────────────────────────────
         let width = cfg.cache_width();

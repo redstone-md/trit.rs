@@ -64,12 +64,33 @@ pub enum LayerAttention {
     Full,
     /// Only the last `sliding_window` positions.
     Sliding,
-    /// Gated DeltaNet linear attention (Qwen3.5 / Qwen3-Next hybrids): a
-    /// fixed-size recurrent state instead of a KV cache.
+    /// Delta-rule linear attention (Gated DeltaNet of Qwen3.5 / Qwen3-Next,
+    /// Kimi Delta Attention of Kimi Linear): a fixed-size recurrent state
+    /// instead of a KV cache.
     Linear,
 }
 
-/// Gated DeltaNet layers of hybrid models.
+/// Recurrence of the [`LayerAttention::Linear`] layers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinearKind {
+    /// Gated DeltaNet (Qwen3.5 / Qwen3-Next): one decay rate per head and
+    /// token, fused `in_proj_*` projections, `silu`-gated output norm.
+    #[default]
+    GatedDeltaNet,
+    /// Kimi Delta Attention (Kimi Linear): one decay rate per key channel,
+    /// separate `q`/`k`/`v` projections and convolutions, low-rank decay and
+    /// output gates, `sigmoid`-gated output norm.
+    Kda,
+}
+
+impl LinearKind {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Delta-rule linear-attention layers of hybrid models.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LinearAttentionConfig {
     pub key_heads: usize,
@@ -78,9 +99,26 @@ pub struct LinearAttentionConfig {
     pub value_dim: usize,
     /// Width of the causal depthwise convolution over `q`, `k` and `v`.
     pub conv_kernel: usize,
+    #[serde(default, skip_serializing_if = "LinearKind::is_default")]
+    pub kind: LinearKind,
 }
 
 impl LinearAttentionConfig {
+    /// Decay rates of one head at one position: one for the whole state
+    /// (Gated DeltaNet) or one per key channel, i.e. per state row (KDA).
+    pub fn decay_width(&self) -> usize {
+        match self.kind {
+            LinearKind::GatedDeltaNet => 1,
+            LinearKind::Kda => self.key_dim,
+        }
+    }
+
+    /// Gate values of one head at one position: the decay rates, then the
+    /// write strength `β`.
+    pub fn gate_stride(&self) -> usize {
+        self.decay_width() + 1
+    }
+
     pub fn key_size(&self) -> usize {
         self.key_heads * self.key_dim
     }

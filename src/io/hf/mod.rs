@@ -173,7 +173,7 @@ impl HfModel {
         }
         // Some architectures (Maple) call the token embedding `word_embeddings`.
         let aliases = [self.full_name(name), self.full_name(&name.replacen(EMBED_TOKENS, "word_embeddings", 1))];
-        aliases.into_iter().find_map(find)
+        aliases.into_iter().chain(kimi_expert_name(name).map(|n| self.full_name(&n))).find_map(find)
     }
 
     /// The patch embedding's `Conv3d` kernel as an `[out, channels · temporal · patch · patch]`
@@ -221,6 +221,24 @@ impl HfModel {
             format!("{MODEL_PREFIX}{name}")
         }
     }
+}
+
+/// Kimi Linear's name of an expert-layer parameter: the layer is
+/// `block_sparse_moe` and its routed experts are Mixtral-style `w1` (gate),
+/// `w2` (down) and `w3` (up); the router and the shared experts keep their names.
+fn kimi_expert_name(name: &str) -> Option<String> {
+    let (layer, rest) = name.split_once(".mlp.")?;
+    let rest = match rest.strip_prefix("experts.") {
+        Some(post) => {
+            let (expert, part) = post.split_once('.')?;
+            let part = [("gate_proj.", "w1."), ("down_proj.", "w2."), ("up_proj.", "w3.")]
+                .iter()
+                .find_map(|(from, to)| part.strip_prefix(from).map(|tail| format!("{to}{tail}")))?;
+            format!("experts.{expert}.{part}")
+        }
+        None => rest.to_string(),
+    };
+    Some(format!("{layer}.block_sparse_moe.{rest}"))
 }
 
 impl TensorSource for HfModel {

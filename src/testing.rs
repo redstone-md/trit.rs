@@ -102,7 +102,8 @@ pub fn tiny_hybrid_config(vocab: usize, max_seq_len: usize) -> crate::models::Tr
     let mut c = TransformerConfig::new(vocab, 32, 4, 4, 2, max_seq_len);
     c.head_dim = 16;
     c.layer_types = vec![LayerAttention::Linear, LayerAttention::Full, LayerAttention::Linear, LayerAttention::Linear];
-    c.linear_attention = Some(LinearAttentionConfig { key_heads: 2, value_heads: 4, key_dim: 8, value_dim: 6, conv_kernel: 4 });
+    c.linear_attention =
+        Some(LinearAttentionConfig { key_heads: 2, value_heads: 4, key_dim: 8, value_dim: 6, conv_kernel: 4, kind: Default::default() });
     c
 }
 
@@ -118,7 +119,14 @@ pub fn tiny_vision_config(hybrid: bool) -> crate::models::TransformerConfig {
     c.mrope = Some(crate::nn::Mrope { section: [2, 1, 1], interleaved: true });
     if hybrid {
         c.layer_types = vec![LayerAttention::Linear, LayerAttention::Full, LayerAttention::Linear, LayerAttention::Full];
-        c.linear_attention = Some(LinearAttentionConfig { key_heads: 2, value_heads: 4, key_dim: 8, value_dim: 6, conv_kernel: 4 });
+        c.linear_attention = Some(LinearAttentionConfig {
+            key_heads: 2,
+            value_heads: 4,
+            key_dim: 8,
+            value_dim: 6,
+            conv_kernel: 4,
+            kind: Default::default(),
+        });
     }
     let token = |t: &str| 256 + QWEN_SPECIAL_TOKENS.iter().position(|s| *s == t).expect("special token") as u32;
     c.vision = Some(VisionConfig {

@@ -1,10 +1,10 @@
-//! Recurrent state of the Gated DeltaNet (linear-attention) layers.
+//! Recurrent state of the delta-rule (linear-attention) layers.
 
 use crate::kernels::pool;
 use crate::models::config::LinearAttentionConfig;
 use crate::models::deltanet::scan_head;
 
-/// Recurrent state of one Gated DeltaNet layer, `[batch, ...]`.
+/// Recurrent state of one delta-rule layer, `[batch, ...]`.
 ///
 /// Every value head has two state slots. Normally the recurrence updates the
 /// live slot in place. After [`LinearState::speculate`] the first pass writes
@@ -41,8 +41,8 @@ struct Trail {
     inputs: Vec<Vec<f32>>,
     /// Per batch entry: convolved inputs `[n, conv_dim]`.
     mixed: Vec<Vec<f32>>,
-    /// Per batch entry: `(decay, beta)` gates `[n, value_heads]`.
-    gates: Vec<Vec<(f32, f32)>>,
+    /// Per batch entry: gates `[n, value_heads, gate_stride]`.
+    gates: Vec<Vec<f32>>,
 }
 
 /// Copy of the current state of a [`LinearState`] (see [`super::KvCache::checkpoint`]).
@@ -118,7 +118,7 @@ impl LinearState {
 
     /// Record the inputs of the positions a pass processed for batch entry `b`
     /// (no-op unless speculating).
-    pub(in crate::models) fn record(&mut self, b: usize, inputs: &[f32], mixed: &[f32], gates: &[(f32, f32)]) {
+    pub(in crate::models) fn record(&mut self, b: usize, inputs: &[f32], mixed: &[f32], gates: &[f32]) {
         if self.trail.base.is_some() {
             self.trail.inputs[b].extend_from_slice(inputs);
             self.trail.mixed[b].extend_from_slice(mixed);
@@ -135,13 +135,12 @@ impl LinearState {
         t.inputs.resize_with(self.batch, Vec::new);
         t.mixed.resize_with(self.batch, Vec::new);
         t.gates.resize_with(self.batch, Vec::new);
-        t.inputs.iter_mut().chain(&mut t.mixed).for_each(Vec::clear);
-        t.gates.iter_mut().for_each(Vec::clear);
+        t.inputs.iter_mut().chain(&mut t.mixed).chain(&mut t.gates).for_each(Vec::clear);
     }
 
     /// Positions processed since [`LinearState::speculate`], if speculating.
     pub fn speculated(&self) -> Option<usize> {
-        self.trail.base.map(|_| self.trail.gates.first().map_or(0, |g| g.len() / self.cfg.value_heads))
+        self.trail.base.map(|_| self.trail.gates.first().map_or(0, |g| g.len() / (self.cfg.value_heads * self.cfg.gate_stride())))
     }
 
     /// Keep everything processed and stop recording.
@@ -165,7 +164,7 @@ impl LinearState {
         let c = self.cfg;
         let (dim, hist) = (c.conv_dim(), c.conv_kernel - 1);
         for b in 0..self.batch {
-            let (mixed, gates) = (&self.trail.mixed[b][..keep * dim], &self.trail.gates[b][..keep * c.value_heads]);
+            let (mixed, gates) = (&self.trail.mixed[b][..keep * dim], &self.trail.gates[b][..keep * c.value_heads * c.gate_stride()]);
             let n = 2 * c.value_heads * Self::head_len(&c);
             pool::for_each_chunk(&mut self.slots[b * n..(b + 1) * n], 2 * Self::head_len(&c), |h, s| {
                 scan_head(&c, h, mixed, gates, keep, Self::work_slot(s, base, base), None)

@@ -7,8 +7,8 @@ use serde_json::Value;
 use super::{MAX_IMPORTED_CONTEXT, PREPROCESSOR_CONFIG_FILE};
 use crate::image::ImageProcessorConfig;
 use crate::models::{
-    ActivationKind, AttentionOverride, LayerAttention, LinearAttentionConfig, MoeConfig, PerLayerInputs, Routing, TransformerConfig,
-    VisionActivation, VisionConfig,
+    ActivationKind, AttentionOverride, LayerAttention, LinearAttentionConfig, LinearKind, MoeConfig, PerLayerInputs, Routing,
+    TransformerConfig, VisionActivation, VisionConfig,
 };
 use crate::nn::{Mrope, RopeScaling};
 use crate::{bail, Result, TritError};
@@ -24,18 +24,21 @@ pub fn config_from_hf(v: &Value, has_lm_head: bool) -> Result<TransformerConfig>
     if v["mlp_bias"].as_bool() == Some(true) {
         bail!(Config, "models with MLP biases are not supported");
     }
-    let layer_types = v["layer_types"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .map(|t| match t {
-            "full_attention" => Ok(LayerAttention::Full),
-            "sliding_attention" => Ok(LayerAttention::Sliding),
-            "linear_attention" if v["linear_num_key_heads"].is_u64() => Ok(LayerAttention::Linear),
-            other => Err(TritError::config(format!("layers of type '{other}' are not supported"))),
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let layer_types = match kimi_layer_types(v)? {
+        Some(types) => types,
+        None => v["layer_types"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(|t| match t {
+                "full_attention" => Ok(LayerAttention::Full),
+                "sliding_attention" => Ok(LayerAttention::Sliding),
+                "linear_attention" if v["linear_num_key_heads"].is_u64() => Ok(LayerAttention::Linear),
+                other => Err(TritError::config(format!("layers of type '{other}' are not supported"))),
+            })
+            .collect::<Result<Vec<_>>>()?,
+    };
     let sliding = layer_types.contains(&LayerAttention::Sliding);
     let linear = layer_types.contains(&LayerAttention::Linear);
     let architectures: Vec<&str> = v["architectures"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
@@ -76,7 +79,8 @@ pub fn config_from_hf(v: &Value, has_lm_head: bool) -> Result<TransformerConfig>
         num_heads: heads,
         num_kv_heads: kv_heads,
         head_dim: opt("head_dim").unwrap_or_else(|| TransformerConfig::default_head_dim(hidden, heads)),
-        max_seq_len: opt("max_position_embeddings").unwrap_or(2048).min(MAX_IMPORTED_CONTEXT),
+        // Kimi Linear only gives the tokenizer's `model_max_length`.
+        max_seq_len: opt("max_position_embeddings").or(opt("model_max_length")).unwrap_or(2048).min(MAX_IMPORTED_CONTEXT),
         activation: if v["hidden_activation"].as_str().is_some_and(|a| a.starts_with("gelu")) {
             ActivationKind::Gelu
         } else {
@@ -144,7 +148,7 @@ pub fn config_from_hf(v: &Value, has_lm_head: bool) -> Result<TransformerConfig>
             .transpose()?,
         linear_attention: if linear { Some(linear_attention_from_hf(v)?) } else { None },
         attn_output_gate: v["attn_output_gate"].as_bool() == Some(true),
-        nope_full_attention: v["nope_on_global_attention"].as_bool() == Some(true),
+        nope_full_attention: v["nope_on_global_attention"].as_bool() == Some(true) || v["mla_use_nope"].as_bool() == Some(true),
         // Maple's experts clamp their gate and up projections to ±7 (fixed in its modelling code).
         mlp_clamp: is("Maple").then_some(7.0),
         moe: moe_from_hf(v)?,
@@ -209,49 +213,90 @@ fn per_layer_inputs_from_hf(v: &Value) -> Option<PerLayerInputs> {
     (width > 0).then_some(PerLayerInputs { width, vocab_size })
 }
 
-/// Gated DeltaNet shape (Qwen3.5 / Qwen3-Next naming).
+/// Attention of every layer of a Kimi Linear `config.json`: KDA on the
+/// layers listed (counting from one) in `linear_attn_config.kda_layers`,
+/// MLA on the others. `None` for other models.
+fn kimi_layer_types(v: &Value) -> Result<Option<Vec<LayerAttention>>> {
+    let Some(kda) = v["linear_attn_config"]["kda_layers"].as_array() else { return Ok(None) };
+    let kda: Vec<u64> = kda.iter().filter_map(Value::as_u64).collect();
+    let layers = v["num_hidden_layers"].as_u64().ok_or_else(|| TritError::format("config.json: missing 'num_hidden_layers'"))?;
+    if kda.iter().any(|&l| l == 0 || l > layers) {
+        bail!(Config, "linear_attn_config.kda_layers {kda:?} must count layers from 1 to {layers}");
+    }
+    Ok(Some((1..=layers).map(|l| if kda.contains(&l) { LayerAttention::Linear } else { LayerAttention::Full }).collect()))
+}
+
+/// Shape of the linear-attention layers: Gated DeltaNet (Qwen3.5 /
+/// Qwen3-Next naming) or KDA (Kimi Linear's `linear_attn_config`).
 fn linear_attention_from_hf(v: &Value) -> Result<LinearAttentionConfig> {
-    let field = |k: &str| v[k].as_u64().map(|x| x as usize).ok_or_else(|| TritError::format(format!("config.json: missing '{k}'")));
+    let field =
+        |v: &Value, k: &str| v[k].as_u64().map(|x| x as usize).ok_or_else(|| TritError::format(format!("config.json: missing '{k}'")));
     if v["hidden_act"].as_str().is_some_and(|a| a != "silu") {
         bail!(Config, "linear attention with activation '{}' is not supported", v["hidden_act"]);
     }
+    let kimi = &v["linear_attn_config"];
+    if kimi.is_object() {
+        // One head count and width for queries, keys and values alike.
+        let (heads, dim) = (field(kimi, "num_heads")?, field(kimi, "head_dim")?);
+        return Ok(LinearAttentionConfig {
+            key_heads: heads,
+            value_heads: heads,
+            key_dim: dim,
+            value_dim: dim,
+            conv_kernel: field(kimi, "short_conv_kernel_size")?,
+            kind: LinearKind::Kda,
+        });
+    }
     Ok(LinearAttentionConfig {
-        key_heads: field("linear_num_key_heads")?,
-        value_heads: field("linear_num_value_heads")?,
-        key_dim: field("linear_key_head_dim")?,
-        value_dim: field("linear_value_head_dim")?,
-        conv_kernel: field("linear_conv_kernel_dim")?,
+        key_heads: field(v, "linear_num_key_heads")?,
+        value_heads: field(v, "linear_num_value_heads")?,
+        key_dim: field(v, "linear_key_head_dim")?,
+        value_dim: field(v, "linear_value_head_dim")?,
+        conv_kernel: field(v, "linear_conv_kernel_dim")?,
+        kind: LinearKind::GatedDeltaNet,
     })
 }
 
-/// Mixture-of-experts settings (Qwen3-MoE / Maple / DeepSeek-GLM naming), if the model has experts.
+/// Mixture-of-experts settings (Qwen3-MoE / Maple / DeepSeek-GLM / Kimi
+/// naming), if the model has experts.
 fn moe_from_hf(v: &Value) -> Result<Option<MoeConfig>> {
     // DeepSeek/GLM-5 name the routed experts `n_routed_experts`; Qwen/GLM-4.x use `num_experts`.
     let count = v["num_experts"].as_u64().or(v["n_routed_experts"].as_u64());
     let Some(num_experts) = count.filter(|&n| n > 0) else { return Ok(None) };
-    if v["decoder_sparse_step"].as_u64().unwrap_or(1) != 1 || v["mlp_only_layers"].as_array().is_some_and(|l| !l.is_empty()) {
+    if v["decoder_sparse_step"].as_u64().unwrap_or(1) != 1
+        || v["moe_layer_freq"].as_u64().unwrap_or(1) != 1
+        || v["mlp_only_layers"].as_array().is_some_and(|l| !l.is_empty())
+    {
         bail!(Config, "mixing dense and expert layers within the stack is not supported (only dense first layers)");
     }
+    // Kimi spells most settings its own way: the first name found wins.
+    let any = |keys: &[&str]| keys.iter().map(|k| &v[*k]).find(|x| !x.is_null()).unwrap_or(&Value::Null);
     let field = |k: &str| v[k].as_u64().map(|x| x as usize).ok_or_else(|| TritError::format(format!("config.json: missing '{k}'")));
     // DeepSeek/GLM: `n_shared_experts` expert-sized MLPs always on; sigmoid
     // scoring with the aux-loss-free correction bias.
-    let shared = v["n_shared_experts"].as_u64().unwrap_or(0) as usize * field("moe_intermediate_size")?;
+    let shared = any(&["n_shared_experts", "num_shared_experts"]).as_u64().unwrap_or(0) as usize * field("moe_intermediate_size")?;
     // DeepSeek-V3 writes scoring_func explicitly; GLM-4.7/5 imply the same
     // aux-loss-free sigmoid routing through `topk_method = "noaux_tc"`.
-    let sigmoid = v["scoring_func"].as_str() == Some("sigmoid") || v["topk_method"].as_str() == Some("noaux_tc");
+    let scoring = any(&["scoring_func", "moe_router_activation_func"]).as_str();
+    let sigmoid = scoring == Some("sigmoid") || v["topk_method"].as_str() == Some("noaux_tc");
     if sigmoid && v["moe_router_enable_expert_bias"].as_bool() == Some(false) {
         bail!(Config, "sigmoid routing without a correction bias is not supported");
     }
+    // Kimi's router ranks by the corrected scores whatever its activation.
+    if !sigmoid && v["moe_router_activation_func"].is_string() {
+        bail!(Config, "Kimi softmax routing (with a correction bias) is not supported");
+    }
+    let top_k = any(&["num_experts_per_tok", "num_experts_per_token"]).as_u64().map(|x| x as usize);
     Ok(Some(MoeConfig {
         num_experts: num_experts as usize,
-        experts_per_token: field("num_experts_per_tok")?,
+        experts_per_token: top_k.ok_or_else(|| TritError::format("config.json: missing 'num_experts_per_tok'"))?,
         expert_intermediate_size: field("moe_intermediate_size")?,
-        normalize_weights: v["norm_topk_prob"].as_bool().unwrap_or(false),
+        normalize_weights: any(&["norm_topk_prob", "moe_renormalize"]).as_bool().unwrap_or(false),
         routing: if sigmoid { Routing::Sigmoid } else { Routing::Softmax },
         dense_layers: v["first_k_dense_replace"].as_u64().map_or(0, |x| x as usize),
         shared_intermediate_size: shared,
         routed_scaling_factor: v["routed_scaling_factor"].as_f64().map_or(1.0, |x| x as f32),
-        n_group: v["n_group"].as_u64().unwrap_or(0) as usize,
+        n_group: any(&["n_group", "num_expert_group"]).as_u64().unwrap_or(0) as usize,
         topk_group: v["topk_group"].as_u64().unwrap_or(0) as usize,
     }))
 }
