@@ -28,6 +28,9 @@ fn logprobs_take_the_openai_shapes() {
             "top_logprobs": [{ "Hé": -0.5, "Ho": -1.5 }, { "!": -0.25, ".": -2.0 }], "text_offset": [0, 2],
         })
     );
+    // Alternatives spelled alike (pieces of characters) keep the most likely one's log-probability.
+    let pieces = [spelled("\u{FFFD}", -0.25, &[("\u{FFFD}", -0.25), ("b", -0.5), ("\u{FFFD}", -3.0)])];
+    assert_eq!(text_logprobs(Some(&pieces))["top_logprobs"], json!([{ "\u{FFFD}": -0.25, "b": -0.5 }]));
 }
 
 #[test]

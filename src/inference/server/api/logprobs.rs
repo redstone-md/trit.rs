@@ -105,12 +105,23 @@ pub fn text_logprobs(tokens: Option<&[SpelledToken]>) -> Value {
             Some(start)
         })
         .collect();
-    let top: Vec<Value> =
-        tokens.iter().map(|t| Value::Object(t.top.iter().map(|a| (a.text.clone(), json!(a.logprob))).collect::<Map<_, _>>())).collect();
+    let top: Vec<Value> = tokens.iter().map(|t| top_by_text(&t.top)).collect();
     json!({
         "tokens": tokens.iter().map(|t| &t.text).collect::<Vec<_>>(),
         "token_logprobs": tokens.iter().map(|t| t.logprob).collect::<Vec<_>>(),
         "top_logprobs": top,
         "text_offset": offsets,
     })
+}
+
+/// The alternatives `top` (most likely first) of a token in a text
+/// completion: an object of their log-probabilities by their text, where
+/// alternatives spelled alike (such as pieces of characters, each a U+FFFD)
+/// keep the most likely one's.
+fn top_by_text(top: &[SpelledToken]) -> Value {
+    let mut by_text = Map::new();
+    for alternative in top {
+        by_text.entry(alternative.text.clone()).or_insert_with(|| json!(alternative.logprob));
+    }
+    Value::Object(by_text)
 }
