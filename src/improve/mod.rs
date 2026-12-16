@@ -1,0 +1,38 @@
+//! Machine-checked tasks for measuring (and later improving) a model.
+//!
+//! A [`TaskFamily`] generates problems of increasing difficulty whose answers
+//! a deterministic verifier checks, such as multiplying numbers
+//! ([`families::Arith`]). A [`RolloutSampler`] answers each [`Task`] greedily
+//! and with `K` seeded samples from one prefill; [`Metrics`] turns the
+//! verdicts into pass@1, per-sample accuracy, pass@k, maj@k, the share of
+//! well-formed replies, a lenient accuracy, reply lengths and truncations;
+//! an [`Evaluation`] runs a whole task set and reports per level.
+//!
+//! Every task and every sample has a seed derived from one run seed, so the
+//! same command gives the same numbers.
+//!
+//! ```
+//! use trit::improve::{families::Arith, TaskFamily};
+//!
+//! let task = Arith.task(3, 7, 0); // level 3 (3×2 digits), seed 7, task 0
+//! assert_eq!(task, Arith.task(3, 7, 0));
+//! let gold = task.gold.as_u64().unwrap();
+//! let reply = format!("Some work.\nAnswer: {gold}");
+//! assert!(Arith.verify(&task, &reply).passed);
+//! assert!(!Arith.verify(&task, &format!("Answer: {gold}.")).passed);
+//! ```
+
+mod eval;
+pub mod families;
+mod metrics;
+mod rollout;
+mod seed;
+mod task;
+mod verify;
+
+pub use eval::{EvalReport, EvalSettings, Evaluation, LevelReport};
+pub use metrics::{majority, pass_at_k, report_ks, Metrics, ReplyStats};
+pub use rollout::{Rollout, RolloutConfig, RolloutSampler, TaskRollouts, Throughput};
+pub use seed::{derive_seed, name_hash};
+pub use task::{Problem, Task, TaskFamily, TaskSpec};
+pub use verify::{answer_line, last_integer, parse_integer, verify_integer, Verdict, ANSWER_MARKER};

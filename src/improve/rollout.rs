@@ -1,0 +1,271 @@
+//! Answering tasks: a greedy reply and `K` seeded samples from one prefill.
+
+use serde::{Deserialize, Serialize};
+
+use super::seed::derive_seed;
+use super::task::{Task, TaskFamily};
+use super::verify::Verdict;
+use crate::dtype::DType;
+use crate::inference::{ChatTemplate, GenerationConfig, GenerationStats, Generator, SamplingConfig, StopReason};
+use crate::models::{KvCache, Transformer};
+use crate::stats::per_second;
+use crate::tokenizer::Tokenizer;
+use crate::Result;
+
+/// How tasks are answered.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RolloutConfig {
+    /// Also answer greedily (for pass@1).
+    pub greedy: bool,
+    /// Sampled replies per task (`K`).
+    pub samples: usize,
+    /// Sampling of the samples; its seed is ignored (see [`RolloutConfig::sample_seed`]).
+    pub sampling: SamplingConfig,
+    /// Most tokens per reply; longer replies are truncated and fail.
+    pub max_new_tokens: usize,
+    /// Seed the samples' seeds derive from.
+    pub seed: u64,
+}
+
+impl RolloutConfig {
+    /// Default sampling: temperature 0.7 with top-p 0.95 and min-p 0.05.
+    pub const SAMPLING: SamplingConfig = SamplingConfig { temperature: 0.7, top_p: 0.95, min_p: 0.05, ..SamplingConfig::UNFILTERED };
+    /// Default number of samples per task (`K`).
+    pub const DEFAULT_SAMPLES: usize = 4;
+    /// Default limit of tokens per reply.
+    pub const DEFAULT_MAX_NEW_TOKENS: usize = 384;
+
+    /// Seed of sample `k` of `task`: it depends only on the run seed, the
+    /// task and `k`, so a sample is the same whatever else is answered.
+    pub fn sample_seed(&self, task: &Task, k: usize) -> u64 {
+        derive_seed(self.seed, &[task.id, k as u64])
+    }
+}
+
+impl Default for RolloutConfig {
+    fn default() -> Self {
+        Self {
+            greedy: true,
+            samples: Self::DEFAULT_SAMPLES,
+            sampling: Self::SAMPLING,
+            max_new_tokens: Self::DEFAULT_MAX_NEW_TOKENS,
+            seed: 0,
+        }
+    }
+}
+
+/// One reply to a task and its verdict.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Rollout {
+    /// Seed of a sampled reply; `None` for the greedy one.
+    pub seed: Option<u64>,
+    /// The reply as generated (reasoning included), without stop strings.
+    pub text: String,
+    /// Generated token ids, exactly; the stop token that ended the reply included.
+    pub tokens: Vec<u32>,
+    /// Cut short by the token limit or a full context.
+    pub truncated: bool,
+    /// What the task's family made of the reply (failed when truncated).
+    pub verdict: Verdict,
+}
+
+/// The replies to one task.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TaskRollouts {
+    /// The task answered.
+    pub task: Task,
+    /// Length of the prompt in tokens.
+    pub prompt_tokens: usize,
+    /// The greedy reply, if configured.
+    pub greedy: Option<Rollout>,
+    /// The sampled replies, sample `k` drawn with [`RolloutConfig::sample_seed`].
+    pub samples: Vec<Rollout>,
+}
+
+impl TaskRollouts {
+    /// Every reply: the greedy one (if any), then the samples.
+    pub fn replies(&self) -> impl Iterator<Item = &Rollout> {
+        self.greedy.iter().chain(&self.samples)
+    }
+
+    /// Number of samples that passed.
+    pub fn passed_samples(&self) -> usize {
+        self.samples.iter().filter(|r| r.verdict.passed).count()
+    }
+}
+
+/// Tokens processed and the time it took.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Throughput {
+    /// Prompt tokens fed to the model (a resumed reply feeds just one).
+    pub prefill_tokens: usize,
+    /// Time spent feeding prompts.
+    pub prefill_secs: f64,
+    /// Tokens generated.
+    pub generated_tokens: usize,
+    /// Time spent generating.
+    pub decode_secs: f64,
+}
+
+impl Throughput {
+    fn add(&mut self, s: &GenerationStats) {
+        self.prefill_tokens += s.prompt_tokens;
+        self.prefill_secs += s.prefill_secs;
+        self.generated_tokens += s.generated_tokens;
+        self.decode_secs += s.decode_secs;
+    }
+
+    /// What was processed since `earlier` (a copy of these totals).
+    pub fn since(&self, earlier: &Self) -> Self {
+        Self {
+            prefill_tokens: self.prefill_tokens - earlier.prefill_tokens,
+            prefill_secs: self.prefill_secs - earlier.prefill_secs,
+            generated_tokens: self.generated_tokens - earlier.generated_tokens,
+            decode_secs: self.decode_secs - earlier.decode_secs,
+        }
+    }
+
+    /// Prompt tokens fed per second.
+    pub fn prefill_tokens_per_sec(&self) -> f64 {
+        per_second(self.prefill_tokens, self.prefill_secs)
+    }
+
+    /// Tokens generated per second.
+    pub fn decode_tokens_per_sec(&self) -> f64 {
+        per_second(self.generated_tokens, self.decode_secs)
+    }
+}
+
+/// Answers tasks with a model: the prompt of a task is processed once, then
+/// before each reply the cache goes back to the prompt
+/// ([`Generator::resume_from`]), so only its last token is fed again.
+///
+/// Every reply of a task is computed the same way from a cache holding the
+/// rest of the prompt, so a reply depends only on the model, the task and
+/// its seed: not on the other tasks or on how many samples are drawn.
+pub struct RolloutSampler<'m> {
+    model: &'m Transformer,
+    tokenizer: &'m dyn Tokenizer,
+    template: ChatTemplate,
+    cfg: RolloutConfig,
+    cache: DType,
+    /// Allocated for the longest prompt so far.
+    generator: Option<Generator<'m>>,
+    /// Tokens ending a reply: end-of-text and the template's stop tokens.
+    stop_tokens: Vec<u32>,
+    /// The template's stop strings, which end a reply too.
+    stops: Vec<String>,
+    throughput: Throughput,
+}
+
+impl<'m> RolloutSampler<'m> {
+    /// A sampler laying out tasks with `template` (whose stop tokens and
+    /// strings end replies), its KV cache of the default type.
+    pub fn new(model: &'m Transformer, tokenizer: &'m dyn Tokenizer, template: ChatTemplate, cfg: RolloutConfig) -> Self {
+        let mut stop_tokens = template.stop_tokens(tokenizer);
+        stop_tokens.extend(tokenizer.eos_id().filter(|e| !stop_tokens.contains(e)));
+        let stops = template.stop_strings();
+        let cache = KvCache::default_dtype();
+        Self { model, tokenizer, template, cfg, cache, generator: None, stop_tokens, stops, throughput: Throughput::default() }
+    }
+
+    /// Store keys and values as `dtype` (`f32`, `f16` or `bf16`).
+    pub fn with_cache(mut self, dtype: DType) -> Result<Self> {
+        KvCache::check_dtype(dtype)?;
+        (self.cache, self.generator) = (dtype, None);
+        Ok(self)
+    }
+
+    /// How tasks are answered.
+    pub fn config(&self) -> &RolloutConfig {
+        &self.cfg
+    }
+
+    /// The template laying out the tasks.
+    pub fn template(&self) -> &ChatTemplate {
+        &self.template
+    }
+
+    /// Tokens processed so far and the time it took.
+    pub fn throughput(&self) -> &Throughput {
+        &self.throughput
+    }
+
+    /// Prompt ids of `task`: its messages laid out by the template, ready for the reply.
+    pub fn prompt(&self, task: &Task) -> Result<Vec<u32>> {
+        self.tokenizer.encode_prompt(&self.template.render(&task.messages))
+    }
+
+    /// Answer `task` greedily (if configured) and with `K` samples, each
+    /// verified by `family`.
+    pub fn rollouts(&mut self, family: &dyn TaskFamily, task: &Task) -> Result<TaskRollouts> {
+        let ids = self.prompt(task)?;
+        self.generator_for(ids.len())?.reset();
+        let greedy = if self.cfg.greedy { Some(self.rollout(family, task, &ids, None)?) } else { None };
+        let samples =
+            (0..self.cfg.samples).map(|k| self.rollout(family, task, &ids, Some(self.cfg.sample_seed(task, k)))).collect::<Result<_>>()?;
+        Ok(TaskRollouts { task: task.clone(), prompt_tokens: ids.len(), greedy, samples })
+    }
+
+    /// One reply to the prompt `ids` of `task`: greedy without a `seed`.
+    fn rollout(&mut self, family: &dyn TaskFamily, task: &Task, ids: &[u32], seed: Option<u64>) -> Result<Rollout> {
+        let sampling = match seed {
+            Some(s) => SamplingConfig { seed: Some(s), ..self.cfg.sampling.clone() },
+            None => SamplingConfig::greedy(),
+        };
+        let cfg = GenerationConfig {
+            max_new_tokens: self.cfg.max_new_tokens,
+            sampling,
+            eos_id: None,
+            stop_tokens: self.stop_tokens.clone(),
+            // Without a turn marker the prompt is fed as all but its last
+            // token, then that token, where later replies resume.
+            checkpoint_before: None,
+        };
+        let (tokenizer, stops) = (self.tokenizer, self.stops.clone());
+        let generator = self.generator_for(ids.len())?;
+        // 0 after a reset; then everything but the last prompt token is kept.
+        let start = generator.resume_from(ids);
+        let out = generator.generate_text(tokenizer, &ids[start..], &cfg, &stops, |_| {})?;
+        self.throughput.add(&out.generation.stats);
+        let truncated = matches!(out.generation.stop, StopReason::MaxTokens | StopReason::ContextFull);
+        let verdict = family.verify(task, &self.answer(&out.text));
+        let verdict = if truncated { verdict.truncated() } else { verdict };
+        Ok(Rollout { seed, text: out.text, tokens: out.generation.tokens, truncated, verdict })
+    }
+
+    /// The visible answer of a reply: what follows its reasoning, if any.
+    fn answer(&self, reply: &str) -> String {
+        let mut splitter = self.template.splitter();
+        let mut parts = splitter.push(reply);
+        parts.extend(splitter.finish());
+        parts.content
+    }
+
+    /// The generator, with room for a `prompt_len`-token prompt and a reply
+    /// (as far as the model allows).
+    fn generator_for(&mut self, prompt_len: usize) -> Result<&mut Generator<'m>> {
+        let limit = self.model.config().max_seq_len;
+        let needed = (prompt_len + self.cfg.max_new_tokens).min(limit);
+        if self.generator.as_ref().is_none_or(|g| g.context_capacity() < needed) {
+            // Room for somewhat longer prompts too, to reallocate rarely.
+            let context = (needed + needed / 4).next_multiple_of(64).min(limit);
+            self.generator = Some(Generator::with_cache(self.model, context, self.cache)?);
+        }
+        Ok(self.generator.as_mut().expect("allocated above"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::improve::families::Arith;
+
+    #[test]
+    fn sample_seeds_are_pinned() {
+        let cfg = RolloutConfig { seed: 1, ..RolloutConfig::default() };
+        let task = Arith.task(3, 1, 0);
+        assert_eq!([cfg.sample_seed(&task, 0), cfg.sample_seed(&task, 1)], [12_282_068_402_884_435_170, 16_314_040_243_430_906_565]);
+        assert_eq!(cfg.sampling, SamplingConfig { temperature: 0.7, top_k: 0, top_p: 0.95, min_p: 0.05, ..SamplingConfig::default() });
+    }
+}

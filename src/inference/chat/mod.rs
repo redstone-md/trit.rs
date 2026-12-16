@@ -42,6 +42,16 @@ impl Role {
             _ => None,
         }
     }
+
+    /// The OpenAI name of the role ([`Role::parse`] reads it back).
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::User => "user",
+            Self::Assistant => "assistant",
+            Self::Tool => "tool",
+        }
+    }
 }
 
 /// A function call made by an assistant message.

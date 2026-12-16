@@ -16,6 +16,7 @@
 //!   HuggingFace import.
 //! * [`image`] — PNG/JPEG decoding and the image preprocessing of vision-language models.
 //! * [`inference`] / [`train`] — text generation (also with images) and the training loop.
+//! * [`improve`] — machine-checked task families and their evaluation (pass@k, maj@k).
 //!
 //! ```
 //! use trit::prelude::*;
@@ -33,6 +34,7 @@ pub mod error;
 #[cfg(feature = "gpu")]
 pub mod gpu;
 pub mod image;
+pub mod improve;
 pub mod inference;
 pub mod io;
 pub mod kernels;
