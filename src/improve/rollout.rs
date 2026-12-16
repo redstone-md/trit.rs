@@ -246,7 +246,7 @@ impl<'m> RolloutSampler<'m> {
     /// (as far as the model allows).
     fn generator_for(&mut self, prompt_len: usize) -> Result<&mut Generator<'m>> {
         let limit = self.model.config().max_seq_len;
-        let needed = (prompt_len + self.cfg.max_new_tokens).min(limit);
+        let needed = prompt_len.saturating_add(self.cfg.max_new_tokens).min(limit);
         if self.generator.as_ref().is_none_or(|g| g.context_capacity() < needed) {
             // Room for somewhat longer prompts too, to reallocate rarely.
             let context = (needed + needed / 4).next_multiple_of(64).min(limit);

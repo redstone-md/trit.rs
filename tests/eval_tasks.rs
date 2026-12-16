@@ -95,6 +95,26 @@ fn a_resumed_sample_is_the_one_a_fresh_generator_draws() {
 }
 
 #[test]
+fn replies_without_a_token_limit_run_to_the_end_of_the_context() {
+    let dir = TempDir::new("eval-tasks-unlimited");
+    let (model, tok) = (load_tiny(&dir), tokenizer());
+    let task = Arith.task(1, 3, 0);
+    let answer = |max_new_tokens| {
+        let cfg = RolloutConfig { max_new_tokens, ..config(2) };
+        RolloutSampler::new(&model, &tok, template(), cfg).rollouts(&Arith, &task).unwrap()
+    };
+    let unlimited = answer(usize::MAX);
+    let max_seq_len = model.config().max_seq_len;
+    assert_eq!(unlimited, answer(max_seq_len));
+    let room = max_seq_len - unlimited.prompt_tokens;
+    assert!(unlimited.replies().any(|r| r.truncated), "some reply reaches the end of the context");
+    for r in unlimited.replies() {
+        assert!(r.tokens.len() <= room);
+        assert_eq!(r.truncated, r.tokens.len() == room, "{} of {room} tokens", r.tokens.len());
+    }
+}
+
+#[test]
 fn evaluation_reports_levels_and_recomputable_verdicts() {
     let dir = TempDir::new("eval-tasks-report");
     let (model, tok) = (load_tiny(&dir), tokenizer());
