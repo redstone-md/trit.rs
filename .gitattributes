@@ -1,0 +1,5 @@
+# Text is checked out with LF line endings on every platform (Windows
+# included), so files read by tests and scripts match the repository bytes.
+* text=auto eol=lf
+*.safetensors binary
+*.npy binary
