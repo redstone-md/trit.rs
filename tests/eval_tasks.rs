@@ -132,6 +132,9 @@ fn evaluation_reports_levels_and_recomputable_verdicts() {
     assert_eq!((report.overall.tasks, report.overall.samples), (6, 2));
     let generated: usize = report.tasks.iter().flat_map(|t| t.replies()).map(|r| r.tokens.len()).sum();
     assert_eq!(report.throughput.generated_tokens, generated);
+    // Each prompt is prefilled once; the two later replies of a task feed its last token again.
+    let prompts: usize = report.tasks.iter().map(|t| t.prompt_tokens).sum();
+    assert_eq!((report.throughput.prefill_tokens, report.throughput.resumed_tokens), (prompts, 6 * 2));
     assert_verdicts_recompute(&report, &template());
     // Timings aside (serde_json may read arbitrary floats back off by an ulp), the report survives JSON.
     let untimed = EvalReport { throughput: Default::default(), secs: 0.0, ..report };

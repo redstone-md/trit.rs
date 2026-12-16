@@ -97,10 +97,17 @@ impl TaskRollouts {
 /// Tokens processed and the time it took.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Throughput {
-    /// Prompt tokens fed to the model (a resumed reply feeds just one).
+    /// Prompt tokens prefilled: each task's prompt once.
     pub prefill_tokens: usize,
-    /// Time spent feeding prompts.
+    /// Time spent prefilling prompts.
     pub prefill_secs: f64,
+    /// Last prompt tokens fed again to resume a task's later replies (one
+    /// per reply, at the cost of a decoded token; not part of the prefill).
+    #[serde(default)]
+    pub resumed_tokens: usize,
+    /// Time spent feeding them.
+    #[serde(default)]
+    pub resumed_secs: f64,
     /// Tokens generated.
     pub generated_tokens: usize,
     /// Time spent generating.
@@ -108,9 +115,15 @@ pub struct Throughput {
 }
 
 impl Throughput {
-    fn add(&mut self, s: &GenerationStats) {
-        self.prefill_tokens += s.prompt_tokens;
-        self.prefill_secs += s.prefill_secs;
+    /// Count a reply whose prompt was `resumed` (only its last token fed) or prefilled.
+    fn add(&mut self, s: &GenerationStats, resumed: bool) {
+        if resumed {
+            self.resumed_tokens += s.prompt_tokens;
+            self.resumed_secs += s.prefill_secs;
+        } else {
+            self.prefill_tokens += s.prompt_tokens;
+            self.prefill_secs += s.prefill_secs;
+        }
         self.generated_tokens += s.generated_tokens;
         self.decode_secs += s.decode_secs;
     }
@@ -120,6 +133,8 @@ impl Throughput {
         Self {
             prefill_tokens: self.prefill_tokens - earlier.prefill_tokens,
             prefill_secs: self.prefill_secs - earlier.prefill_secs,
+            resumed_tokens: self.resumed_tokens - earlier.resumed_tokens,
+            resumed_secs: self.resumed_secs - earlier.resumed_secs,
             generated_tokens: self.generated_tokens - earlier.generated_tokens,
             decode_secs: self.decode_secs - earlier.decode_secs,
         }
@@ -227,7 +242,7 @@ impl<'m> RolloutSampler<'m> {
         // 0 after a reset; then everything but the last prompt token is kept.
         let start = generator.resume_from(ids);
         let out = generator.generate_text(tokenizer, &ids[start..], &cfg, &stops, |_| {})?;
-        self.throughput.add(&out.generation.stats);
+        self.throughput.add(&out.generation.stats, start > 0);
         let truncated = matches!(out.generation.stop, StopReason::MaxTokens | StopReason::ContextFull);
         let verdict = judge(family, task, &self.template, &out.text, truncated);
         Ok(Rollout { seed, text: out.text, tokens: out.generation.tokens, truncated, verdict })
