@@ -10,9 +10,9 @@ use super::common::{
 };
 use super::images::{with_images, ImageArgs};
 use super::parse::positive;
-use super::run::stream;
+use super::run::print_piece;
 use trit::image::ImagePatches;
-use trit::inference::{ChatTemplate, Generation, GenerationConfig, Generator, MultimodalPrompt, StopReason};
+use trit::inference::{ChatSession, Generation, GenerationConfig, Generator, MultimodalPrompt};
 use trit::tokenizer::AnyTokenizer;
 use trit::{bail, Result};
 
@@ -52,14 +52,13 @@ pub fn chat(a: ChatArgs) -> Result<()> {
     a.speculation.attach(&mut gen, draft.as_ref(), a.cache.cache_type)?;
     let mut cfg = GenerationConfig::for_tokenizer(a.n_predict, sampling, &tok, false);
     cfg.stop_tokens = template.stop_tokens(&tok);
-    let stops = template.stop_strings();
     let commands = if model.vision().is_some() { "/image <path>, /reset, /exit" } else { "/reset, /exit" };
     eprintln!("model: {}\ncontext: {} tokens. Commands: {commands}", describe(&model), gen.context_capacity());
     if let Some(line) = describe_speculation(&gen) {
         eprintln!("{line}");
     }
     let images = a.images.load_all(&model)?;
-    let mut chat = Conversation { gen, tok: &tok, template, system: &a.system, cfg, stops, images, first: true, after_reply: false };
+    let mut chat = Conversation { gen, tok: &tok, session: ChatSession::new(template, a.system.clone()), cfg, images };
     let mut input = std::io::stdin().lock();
     loop {
         print!("\n> ");
@@ -108,22 +107,17 @@ fn read_message(input: &mut impl BufRead) -> Result<Option<String>> {
 struct Conversation<'a, 'm> {
     gen: Generator<'m>,
     tok: &'a AnyTokenizer,
-    template: ChatTemplate,
-    system: &'a str,
+    /// The turns the context holds.
+    session: ChatSession,
     cfg: GenerationConfig,
-    stops: Vec<String>,
     /// Images shown with the next message.
     images: Vec<Arc<ImagePatches>>,
-    /// No turn was sent since the start or the last reset.
-    first: bool,
-    /// The last reply still needs its end-of-turn marker.
-    after_reply: bool,
 }
 
 impl Conversation<'_, '_> {
     fn reset(&mut self) {
         self.gen.reset();
-        (self.first, self.after_reply) = (true, false);
+        self.session.reset();
     }
 
     /// Send `message` with the attached images (detaching them) and stream
@@ -140,14 +134,9 @@ impl Conversation<'_, '_> {
                 return None;
             }
         };
-        self.first = false;
         self.gen.attach_images(&prompt.images);
-        match stream(&mut self.gen, self.tok, &prompt.ids, &self.cfg, &self.stops) {
-            Ok(out) => {
-                // Every reply that was not cut by a full context still needs its end-of-turn marker.
-                self.after_reply = out.stop != StopReason::ContextFull;
-                Some(out)
-            }
+        match self.session.reply(&mut self.gen, self.tok, &prompt.ids, &self.cfg, print_piece) {
+            Ok(out) => Some(out.generation),
             Err(e) => {
                 self.reset();
                 eprintln!("({e}; context cleared)");
@@ -162,16 +151,16 @@ impl Conversation<'_, '_> {
     /// even an empty context.
     fn next_turn(&mut self, message: &str, images: &[Arc<ImagePatches>]) -> Result<MultimodalPrompt> {
         let vision = self.gen.vision_config();
-        let render = |first: bool, after_reply: bool| {
-            let text = self.template.turn(self.system, first, after_reply, &with_images(images.len(), message));
-            MultimodalPrompt::from_text(self.tok, &text, images, vision)
-        };
+        let message = with_images(images.len(), message);
+        let render = |session: &ChatSession| MultimodalPrompt::from_text(self.tok, &session.turn(&message), images, vision);
         let capacity = self.gen.context_capacity();
-        let prompt = render(self.first, self.after_reply)?;
+        let prompt = render(&self.session)?;
         if prompt.ids.len() < capacity - self.gen.history().len() {
             return Ok(prompt);
         }
-        let fresh = render(true, false)?;
+        let mut restart = self.session.clone();
+        restart.reset();
+        let fresh = render(&restart)?;
         if fresh.ids.len() >= capacity {
             bail!(Config, "message of {} tokens does not fit the context of {capacity} tokens; not sent", fresh.ids.len());
         }
@@ -186,7 +175,7 @@ mod tests {
     use super::*;
     use crate::cli::common::check_context;
     use trit::dtype::DType;
-    use trit::inference::SamplingConfig;
+    use trit::inference::{ChatTemplate, SamplingConfig};
     use trit::models::{Transformer, TransformerConfig};
     use trit::tokenizer::CharTokenizer;
     use trit::tokenizer::Tokenizer;
@@ -207,17 +196,7 @@ mod tests {
     fn conversation<'a, 'm>(model: &'m Transformer, tok: &'a AnyTokenizer, context: usize) -> Conversation<'a, 'm> {
         let cfg = GenerationConfig { max_new_tokens: 3, sampling: SamplingConfig::greedy(), ..Default::default() };
         let gen = Generator::with_cache(model, context, DType::F32).unwrap();
-        Conversation {
-            gen,
-            tok,
-            template: plain(),
-            system: "",
-            cfg,
-            stops: Vec::new(),
-            images: Vec::new(),
-            first: true,
-            after_reply: false,
-        }
+        Conversation { gen, tok, session: ChatSession::new(plain(), ""), cfg, images: Vec::new() }
     }
 
     #[test]
@@ -229,7 +208,6 @@ mod tests {
         let history = chat.gen.history().to_vec();
         assert!(chat.send(&"word ".repeat(20)).is_none());
         assert_eq!(chat.gen.history(), history);
-        assert!(!chat.first);
         // The next message continues the conversation.
         assert!(chat.send("still there?").is_some());
         assert!(chat.gen.history().starts_with(&history));

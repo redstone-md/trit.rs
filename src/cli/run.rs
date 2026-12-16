@@ -111,19 +111,15 @@ fn lays_out_chat_turn(a: &GenerateArgs, prompt: &str) -> Result<bool> {
 
 /// Generate while printing decoded text to stdout as it arrives; generation
 /// ends at any of `stops`, which are never printed.
-pub(super) fn stream(
-    gen: &mut Generator<'_>,
-    tok: &AnyTokenizer,
-    prompt: &[u32],
-    cfg: &GenerationConfig,
-    stops: &[String],
-) -> Result<Generation> {
-    let out = gen.generate_text(tok, prompt, cfg, stops, |piece| {
-        let mut stdout = std::io::stdout().lock();
-        let _ = write!(stdout, "{piece}");
-        let _ = stdout.flush();
-    })?;
-    Ok(out.generation)
+fn stream(gen: &mut Generator<'_>, tok: &AnyTokenizer, prompt: &[u32], cfg: &GenerationConfig, stops: &[String]) -> Result<Generation> {
+    Ok(gen.generate_text(tok, prompt, cfg, stops, print_piece)?.generation)
+}
+
+/// Print generated text as it arrives.
+pub(super) fn print_piece(piece: &str) {
+    let mut stdout = std::io::stdout().lock();
+    let _ = write!(stdout, "{piece}");
+    let _ = stdout.flush();
 }
 
 #[derive(Args)]

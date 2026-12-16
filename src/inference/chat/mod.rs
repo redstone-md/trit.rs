@@ -1,11 +1,13 @@
 //! Chat prompt templates, tool calls and reasoning (`<think>`) extraction.
 
 mod reasoning;
+mod session;
 mod template;
 #[cfg(test)]
 mod tests;
 
 pub use reasoning::{ReasoningSplitter, ReplyParts};
+pub use session::ChatSession;
 pub use template::{ChatTemplate, Thinking};
 
 const IM_START: &str = "<|im_start|>";

@@ -101,6 +101,22 @@ impl Generator<'_> {
         keep
     }
 
+    /// Go back to the first `len` tokens of the history (with their images),
+    /// as if the rest had never been fed. With recurrent layers, which can
+    /// only return to a checkpoint, the tokens after it are fed again.
+    pub fn rewind(&mut self, len: usize) -> Result<()> {
+        if len >= self.history.len() {
+            return Ok(());
+        }
+        let ids = self.history[..len].to_vec();
+        let images: Vec<ImageSpan> = self.vision.history.iter().filter(|s| s.end() <= len).cloned().collect();
+        let keep = self.resume_with_images(&ids, &images);
+        if keep < len {
+            self.feed(&ids[keep..])?;
+        }
+        Ok(())
+    }
+
     /// Length of the prefix [`Generator::resume_with_images`] would keep.
     pub fn reusable(&self, ids: &[u32], images: &[ImageSpan]) -> usize {
         reusable_prefix(&self.history, self.vision.history(), ids, images, |n| self.cache.reachable(n))

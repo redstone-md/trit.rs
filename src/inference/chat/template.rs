@@ -85,11 +85,12 @@ impl ChatTemplate {
 
     /// Text of one user turn and the start of the reply. `system` is only
     /// used on the first turn; `after_reply` closes the previous reply (its
-    /// end-of-turn token, if generated, is not fed back).
+    /// end-of-turn token, if generated, is not fed back), which the context
+    /// must hold as it was shown, without the stop string that ended it.
     pub fn turn(&self, system: &str, first: bool, after_reply: bool, message: &str) -> String {
         let mut out = String::new();
-        if after_reply && matches!(self, Self::ChatMl { .. }) {
-            out.push_str(&format!("{IM_END}\n"));
+        if after_reply {
+            out.push_str(&self.reply_end());
         }
         if first && !system.is_empty() {
             self.push_turn(&mut out, Role::System, system);
@@ -197,7 +198,7 @@ impl ChatTemplate {
             Self::Plain { assistant, .. } => {
                 out.push_str(&format!("{assistant}{}", m.content));
                 push_tool_calls(out, &m.content, &m.tool_calls);
-                out.push('\n');
+                out.push_str(&self.reply_end());
                 return;
             }
             Self::ChatMl { think } => *think,
@@ -218,7 +219,15 @@ impl ChatTemplate {
             out.push_str(&content);
         }
         push_tool_calls(out, &content, &m.tool_calls);
-        out.push_str(&format!("{IM_END}\n"));
+        out.push_str(&self.reply_end());
+    }
+
+    /// Text that closes an assistant reply.
+    fn reply_end(&self) -> String {
+        match self {
+            Self::Plain { .. } => "\n".to_string(),
+            Self::ChatMl { .. } => format!("{IM_END}\n"),
+        }
     }
 
     /// Append the text that starts an assistant reply.

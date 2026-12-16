@@ -200,6 +200,28 @@ fn text_generation_stops_when_callback_declines() {
     assert_eq!(streamed.chars().count(), 10);
 }
 
+#[test]
+fn rewinding_gives_the_context_of_a_fresh_generator() {
+    for hybrid in [false, true] {
+        crate::rng::manual_seed(12);
+        let config = if hybrid { crate::testing::tiny_hybrid_config(20, 64) } else { TransformerConfig::new(20, 16, 2, 2, 1, 64) };
+        let m = Transformer::new(config).unwrap();
+        let cfg = GenerationConfig { max_new_tokens: 6, sampling: SamplingConfig::greedy(), ..Default::default() };
+        let prompt = [3, 1, 4, 1, 5];
+        let fresh = |ids: &[u32]| Generator::with_cache(&m, 64, DType::F32).unwrap().generate(ids, &cfg, |_| true).unwrap().tokens;
+        // Into the reply, to its start, into the prompt, and nowhere.
+        for len in [8, 5, 2, 11] {
+            let mut g = Generator::with_cache(&m, 64, DType::F32).unwrap();
+            g.generate(&prompt, &cfg, |_| true).unwrap();
+            let full = g.history().to_vec();
+            g.rewind(len).unwrap();
+            assert_eq!(g.history(), &full[..len]);
+            let next = g.generate(&[7, 2], &cfg, |_| true).unwrap().tokens;
+            assert_eq!(next, fresh(&[&full[..len], &[7, 2]].concat()), "hybrid {hybrid}, length {len}");
+        }
+    }
+}
+
 /// Lowercase letters, with no known completion.
 struct Letters;
 

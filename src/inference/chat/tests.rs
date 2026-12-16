@@ -22,6 +22,7 @@ fn chatml_turns() {
     assert!(t.turn("Be brief.", false, true, "next").starts_with("<|im_end|>\n<|im_start|>user\nnext"));
     let plain = ChatTemplate::Plain { user: "User: ".into(), assistant: "Assistant:".into() };
     assert_eq!(plain.turn("", true, false, "hi"), "User: hi\nAssistant:");
+    assert_eq!(plain.turn("", false, true, "next"), "\nUser: next\nAssistant:", "the reply is closed");
     assert_eq!(plain.stop_strings(), ["\nUser:"]);
 }
 
@@ -41,6 +42,8 @@ fn render_matches_turns() {
     let plain = ChatTemplate::Plain { user: "User: ".into(), assistant: "Assistant:".into() };
     assert_eq!(plain.render(&msgs[..2]), plain.turn("Be brief.", true, false, "hi"));
     assert_eq!(plain.render(&msgs), "Be brief.\nUser: hi\nAssistant:Hello!\nUser: next\nAssistant:");
+    let replayed = plain.turn("Be brief.", true, false, "hi") + "Hello!" + &plain.turn("Be brief.", false, true, "next");
+    assert_eq!(plain.render(&msgs), replayed);
 }
 
 #[test]
