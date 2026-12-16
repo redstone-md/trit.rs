@@ -19,14 +19,28 @@ pub enum Thinking {
 }
 
 impl Thinking {
-    /// `Open` (or `Skip` unless `think`) when the tokenizer knows `<think>`.
+    /// When the tokenizer knows `<think>`: `Open`, or `Skip` unless `think`
+    /// or when the model's own chat template always pre-fills an empty
+    /// reasoning block (Ternary-Bonsai's: the model was trained to answer
+    /// straight away, and an open block makes it write even its tool calls
+    /// into the reasoning).
     pub fn detect(tokenizer: &dyn Tokenizer, think: bool) -> Self {
-        match (tokenizer.token_id(THINK_OPEN).is_some(), think) {
+        let skips = tokenizer.chat_template().is_some_and(prefills_empty_think);
+        match (tokenizer.token_id(THINK_OPEN).is_some(), think && !skips) {
             (false, _) => Self::Unsupported,
             (true, true) => Self::Open,
             (true, false) => Self::Skip,
         }
     }
+}
+
+/// Whether a chat template starts every reply with an empty reasoning block
+/// (`<|im_start|>assistant\n<think>\n\n</think>`, in one piece rather than
+/// behind a condition such as Qwen3's `enable_thinking`).
+fn prefills_empty_think(template: &str) -> bool {
+    // Jinja string literals spell newlines as `\n`.
+    let template = template.replace("\\n", "\n");
+    template.contains(&format!("{IM_START}assistant\n{}", EMPTY_THINK.trim_end()))
 }
 
 /// How a conversation is laid out as text.

@@ -289,13 +289,14 @@ impl HfModel {
 
     /// The directory's `tokenizer.json`, if any, ending text at the model's
     /// end-of-sequence token (`generation_config.json`, else `config.json`;
-    /// the first of a list).
+    /// the first of a list), with the chat template (see [`chat_template`]).
     pub fn tokenizer(&self) -> Result<Option<AnyTokenizer>> {
         let path = self.dir.join(TOKENIZER_FILE);
         if !path.exists() {
             return Ok(None);
         }
-        let tok = HfBpeTokenizer::from_tokenizer_json(&read_text(&path)?).map_err(|e| e.at(&path))?;
+        let tok =
+            HfBpeTokenizer::from_tokenizer_json(&read_text(&path)?).map_err(|e| e.at(&path))?.with_chat_template(chat_template(&self.dir));
         let read = |file: &str| -> Option<Value> { serde_json::from_str(&std::fs::read_to_string(self.dir.join(file)).ok()?).ok() };
         let eos = [GENERATION_CONFIG_FILE, CONFIG_FILE].iter().filter_map(|f| read(f)).find_map(|v| {
             let e = &v["eos_token_id"];
@@ -308,5 +309,19 @@ impl HfModel {
             }
             .into(),
         ))
+    }
+}
+
+/// The chat template of a model directory: `chat_template.jinja`, else the
+/// `chat_template` of `tokenizer_config.json` (the `default` one of a list).
+pub fn chat_template(dir: &Path) -> Option<String> {
+    if let Ok(template) = std::fs::read_to_string(dir.join("chat_template.jinja")) {
+        return Some(template);
+    }
+    let config: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("tokenizer_config.json")).ok()?).ok()?;
+    match &config["chat_template"] {
+        Value::String(t) => Some(t.clone()),
+        Value::Array(named) => named.iter().find(|t| t["name"] == "default")?["template"].as_str().map(String::from),
+        _ => None,
     }
 }

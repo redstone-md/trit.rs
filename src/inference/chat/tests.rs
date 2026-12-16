@@ -1,5 +1,6 @@
 use super::template::split_reasoning;
 use super::*;
+use crate::tokenizer::Tokenizer;
 
 fn conversation() -> Vec<ChatMessage> {
     vec![
@@ -115,4 +116,41 @@ fn reasoning_split_edge_cases() {
     assert_eq!(s.push("nk>c").content, "c");
     assert_eq!(partial_suffix("ab</th", THINK_CLOSE), 4);
     assert_eq!(partial_suffix("x", THINK_CLOSE), 0);
+}
+
+#[test]
+fn thinking_follows_the_models_own_template() {
+    /// A tokenizer that knows `<think>`, with a chat template.
+    struct Tok(Option<&'static str>);
+    impl Tokenizer for Tok {
+        fn encode(&self, _: &str) -> Vec<u32> {
+            Vec::new()
+        }
+        fn decode_bytes(&self, _: &[u32]) -> Vec<u8> {
+            Vec::new()
+        }
+        fn vocab_size(&self) -> usize {
+            1
+        }
+        fn eos_id(&self) -> Option<u32> {
+            None
+        }
+        fn token_id(&self, token: &str) -> Option<u32> {
+            (token == THINK_OPEN).then_some(0)
+        }
+        fn chat_template(&self) -> Option<&str> {
+            self.0
+        }
+    }
+    // Ternary-Bonsai's template always pre-fills an empty block; Qwen3's only
+    // when thinking is switched off, Maple's opens one.
+    let bonsai = r"{%- if add_generation_prompt %}{{- '<|im_start|>assistant\n<think>\n\n</think>\n\n' }}{%- endif %}";
+    let qwen3 = r"{{- '<|im_start|>assistant\n' }}{%- if enable_thinking is false %}{{- '<think>\n\n</think>\n\n' }}{%- endif %}";
+    let maple = r"{{- '<|im_start|>assistant\n<think>\n' }}";
+    assert_eq!(Thinking::detect(&Tok(Some(bonsai)), true), Thinking::Skip);
+    assert_eq!(Thinking::detect(&Tok(Some("<|im_start|>assistant\n<think>\n\n</think>\n\n")), true), Thinking::Skip);
+    for template in [None, Some(qwen3), Some(maple)] {
+        assert_eq!(Thinking::detect(&Tok(template), true), Thinking::Open, "{template:?}");
+        assert_eq!(Thinking::detect(&Tok(template), false), Thinking::Skip, "{template:?}");
+    }
 }

@@ -75,7 +75,7 @@ impl TokenizerFile {
         let added_tokens = self.added_tokens.into_iter().map(AddedTokenEntry::into_token).collect::<Result<_>>()?;
         let ignore_merges = self.model.ignore_merges;
         let (vocab, merges) = self.model.into_tables()?;
-        Ok(Spec { vocab, merges, added_tokens, pre_tokenizer, ignore_merges, eos: None })
+        Ok(Spec { vocab, merges, added_tokens, pre_tokenizer, ignore_merges, eos: None, chat_template: None })
     }
 }
 

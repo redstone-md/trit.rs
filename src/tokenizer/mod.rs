@@ -36,6 +36,11 @@ pub trait Tokenizer: Send + Sync {
         None
     }
 
+    /// The model's chat template (Jinja source), if it came with the tokenizer.
+    fn chat_template(&self) -> Option<&str> {
+        None
+    }
+
     fn decode(&self, ids: &[u32]) -> String {
         String::from_utf8_lossy(&self.decode_bytes(ids)).into_owned()
     }
@@ -84,6 +89,13 @@ impl Tokenizer for AnyTokenizer {
 
     fn eos_id(&self) -> Option<u32> {
         dispatch!(self, t => t.eos_id())
+    }
+
+    fn chat_template(&self) -> Option<&str> {
+        match self {
+            Self::Hf(t) => t.chat_template(),
+            _ => None,
+        }
     }
 
     fn token_id(&self, token: &str) -> Option<u32> {

@@ -236,9 +236,10 @@ pub struct TemplateArgs {
     #[arg(long, value_enum, default_value_t = TemplateArg::Auto)]
     pub template: TemplateArg,
     /// Skip Qwen3-style reasoning: pre-fill an empty `<think>` block (the
-    /// layout of Ternary-Bonsai's chat template). By default models whose
-    /// tokenizer knows `<think>` reason first (`<think>\n` is pre-filled, the
-    /// layout of Maple's chat template).
+    /// layout of Ternary-Bonsai's chat template, also chosen by default when
+    /// the model's own template, kept from its GGUF or HuggingFace source,
+    /// does so). Otherwise models whose tokenizer knows `<think>` reason first
+    /// (`<think>\n` is pre-filled, the layout of Maple's chat template).
     #[arg(long)]
     pub no_think: bool,
 }

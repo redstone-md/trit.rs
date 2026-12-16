@@ -20,12 +20,13 @@ fn kv_str(out: &mut Vec<u8>, k: &str, v: &str) {
 /// A two-layer llama GGUF with an f16 embedding table and, optionally, an f32
 /// `blk.0.attn_q.weight` — no bias tensors.
 fn write_minimal_llama(path: &std::path::Path, with_q: bool) {
-    let mut b = Vec::new();
-    b.extend_from_slice(b"GGUF");
-    b.extend_from_slice(&3u32.to_le_bytes());
-    b.extend_from_slice(&(1 + with_q as u64).to_le_bytes());
-    b.extend_from_slice(&8u64.to_le_bytes());
-    kv_str(&mut b, "general.architecture", "llama");
+    write_llama(path, with_q, |_| 0);
+}
+
+/// [`write_minimal_llama`] with the metadata `extra` appends (returning how many entries).
+fn write_llama(path: &std::path::Path, with_q: bool, extra: impl Fn(&mut Vec<u8>) -> u64) {
+    let mut kvs = Vec::new();
+    kv_str(&mut kvs, "general.architecture", "llama");
     for (k, v) in [
         ("llama.embedding_length", 64),
         ("llama.block_count", 2),
@@ -35,8 +36,15 @@ fn write_minimal_llama(path: &std::path::Path, with_q: bool) {
         ("llama.vocab_size", 100),
         ("llama.attention.head_count_kv", 2),
     ] {
-        kv_u32(&mut b, k, v as u32);
+        kv_u32(&mut kvs, k, v as u32);
     }
+    let count = 8 + extra(&mut kvs);
+    let mut b = Vec::new();
+    b.extend_from_slice(b"GGUF");
+    b.extend_from_slice(&3u32.to_le_bytes());
+    b.extend_from_slice(&(1 + with_q as u64).to_le_bytes());
+    b.extend_from_slice(&count.to_le_bytes());
+    b.extend_from_slice(&kvs);
     let embd_len = 64 * 100 * 2;
     tensor_header(&mut b, "token_embd.weight", &[64, 100], 1, 0);
     if with_q {
@@ -203,5 +211,37 @@ fn tensors_are_listed() {
             ("token_embd.weight".to_string(), "f16".to_string(), vec![100, 64], Some(100 * 64 * 2)),
         ]
     );
+    std::fs::remove_dir_all(dir).ok();
+}
+
+fn kv_strs(out: &mut Vec<u8>, k: &str, items: &[&str]) {
+    s(out, k);
+    out.extend_from_slice(&9u32.to_le_bytes());
+    out.extend_from_slice(&8u32.to_le_bytes());
+    out.extend_from_slice(&(items.len() as u64).to_le_bytes());
+    items.iter().for_each(|v| s(out, v));
+}
+
+#[test]
+fn the_tokenizer_keeps_the_chat_template() {
+    use trit::inference::Thinking;
+    use trit::tokenizer::Tokenizer;
+    let template = r"{%- if add_generation_prompt %}{{- '<|im_start|>assistant\n<think>\n\n</think>\n\n' }}{%- endif %}";
+    let dir = temp_dir("template");
+    let path = dir.join("tok.gguf");
+    write_llama(&path, false, |b| {
+        kv_strs(b, "tokenizer.ggml.tokens", &["a", "b", "<think>", "</think>"]);
+        s(b, "tokenizer.ggml.token_type");
+        b.extend_from_slice(&9u32.to_le_bytes());
+        b.extend_from_slice(&4u32.to_le_bytes());
+        b.extend_from_slice(&4u64.to_le_bytes());
+        [1u32, 1, 4, 4].iter().for_each(|t| b.extend_from_slice(&t.to_le_bytes()));
+        kv_str(b, "tokenizer.chat_template", template);
+        3
+    });
+    let tok = GgufModel::open(&path).unwrap().tokenizer().unwrap().expect("embedded tokenizer");
+    assert_eq!(tok.chat_template(), Some(template));
+    // The template pre-fills an empty reasoning block, so chats skip reasoning.
+    assert_eq!(Thinking::detect(&tok, true), Thinking::Skip);
     std::fs::remove_dir_all(dir).ok();
 }

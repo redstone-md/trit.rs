@@ -63,6 +63,9 @@ struct Spec {
     #[serde(default)]
     ignore_merges: bool,
     eos: Option<u32>,
+    /// The model's chat template (Jinja source), if it came with the tokenizer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    chat_template: Option<String>,
 }
 
 fn format_err(msg: impl Display) -> TritError {
@@ -127,7 +130,7 @@ impl HfBpeTokenizer {
         let vocab = vocab.into_iter().map(Some).collect();
         let added_tokens =
             added_tokens.into_iter().map(|(content, id)| AddedToken { content, id, special: true, normalized: false }).collect();
-        Self::from_spec(Spec { vocab, merges, added_tokens, pre_tokenizer, ignore_merges: false, eos })
+        Self::from_spec(Spec { vocab, merges, added_tokens, pre_tokenizer, ignore_merges: false, eos, chat_template: None })
     }
 
     /// Whether `json` looks like a HuggingFace `tokenizer.json` (it has a
@@ -153,6 +156,12 @@ impl HfBpeTokenizer {
     /// Use `eos` as the end-of-text token (e.g. `<|im_end|>` for chat models).
     pub fn with_eos(mut self, eos: Option<u32>) -> Self {
         Arc::make_mut(&mut self.core).spec.eos = eos;
+        self
+    }
+
+    /// Keep the model's chat template (Jinja source) with the tokenizer.
+    pub fn with_chat_template(mut self, template: Option<String>) -> Self {
+        Arc::make_mut(&mut self.core).spec.chat_template = template;
         self
     }
 
@@ -184,6 +193,10 @@ impl Tokenizer for HfBpeTokenizer {
 
     fn eos_id(&self) -> Option<u32> {
         self.core.spec.eos
+    }
+
+    fn chat_template(&self) -> Option<&str> {
+        self.core.spec.chat_template.as_deref()
     }
 
     /// Id of an added token (e.g. `<|im_start|>`) or of a vocabulary entry

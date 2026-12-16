@@ -147,7 +147,9 @@ impl GgufModel {
             bail!(Config, "GGUF tokenizer pre-tokeniser '{pre}' is not supported; pass --tokenizer");
         };
         let eos = gmeta("tokenizer.ggml.eos_token_id").and_then(MetaValue::as_u64).map(|x| x as u32);
-        Ok(Some(AnyTokenizer::Hf(crate::tokenizer::HfBpeTokenizer::from_parts(tokens, &merges, added, pattern, eos)?)))
+        let template = gmeta("tokenizer.chat_template").and_then(MetaValue::as_str).map(String::from);
+        let tok = crate::tokenizer::HfBpeTokenizer::from_parts(tokens, &merges, added, pattern, eos)?;
+        Ok(Some(AnyTokenizer::Hf(tok.with_chat_template(template))))
     }
 
     pub fn config(&self) -> &TransformerConfig {

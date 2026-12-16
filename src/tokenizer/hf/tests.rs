@@ -123,6 +123,11 @@ fn serde_roundtrip_and_load() {
     // `.trit` headers embed the tokenizer as a JSON value.
     let value: AnyTokenizer = serde_json::from_value(serde_json::to_value(&back).unwrap()).unwrap();
     assert_eq!(value.to_json().unwrap(), json);
+    // The chat template travels with the tokenizer (into `.trit` files), only when there is one.
+    assert!(back.chat_template().is_none() && !json.contains("chat_template"));
+    let with_template = AnyTokenizer::from(t.clone().with_chat_template(Some("{{ messages }}".into())));
+    let back = AnyTokenizer::from_json(&with_template.to_json().unwrap()).unwrap();
+    assert_eq!(back.chat_template(), Some("{{ messages }}"));
 
     let dir = TempDir::new("hf-tokenizer");
     let path = dir.file("tokenizer.json");

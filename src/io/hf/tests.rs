@@ -149,3 +149,18 @@ fn glm_moe_config_mapping() {
     assert_eq!(c.rotary_fraction, 0.5);
     c.validate().unwrap();
 }
+
+#[test]
+fn chat_templates_of_model_directories() {
+    let dir = crate::testing::TempDir::new("hf-chat-template");
+    assert_eq!(super::chat_template(dir.path()), None);
+    let config =
+        |template: Value| std::fs::write(dir.file("tokenizer_config.json"), serde_json::json!({ "chat_template": template }).to_string());
+    config(Value::from("plain")).unwrap();
+    assert_eq!(super::chat_template(dir.path()).as_deref(), Some("plain"));
+    config(serde_json::json!([{ "name": "tool_use", "template": "tools" }, { "name": "default", "template": "chat" }])).unwrap();
+    assert_eq!(super::chat_template(dir.path()).as_deref(), Some("chat"));
+    // Newer models keep it in a file of its own.
+    std::fs::write(dir.file("chat_template.jinja"), "jinja").unwrap();
+    assert_eq!(super::chat_template(dir.path()).as_deref(), Some("jinja"));
+}
