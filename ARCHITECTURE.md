@@ -193,18 +193,17 @@ state as `optim.*`, and metadata `format = trit-checkpoint`, `config`, `step` an
 
 ## I/O and conversion economics
 
-`.trit` is mmap-first: ternary tensors are used in place without copying, per-tensor
-CRC-32 (IEEE 802.3, the zlib polynomial) is validated once at open. GGUF and HuggingFace imports stream row-by-row — a
-15.7B model converts without ever being wholly resident in RAM. Expert tensors stored
-fused in GGUF slice at row granularity during streaming.
-
-The format versions independently of the crate (writes v5, reads v2–v5).
+`.trit` is mmap-first: ternary tensors are used in place without copying, and the
+per-tensor CRC-32 (IEEE 802.3, the zlib polynomial) is validated once at open. GGUF and
+HuggingFace imports stream row-by-row — a 15.7B model converts without ever being wholly
+resident in RAM. Expert tensors stored fused in GGUF slice at row granularity during
+streaming. The format versions independently of the crate (writes v5, reads v2–v5).
 
 ## Verification methodology
 
-Every parity-tested architecture family is pinned by a *parity test*: an independent NumPy reference
-implementation of the same math (written from the HuggingFace modeling source, not from
-trit) produces fixtures — config, weights, inputs, expected logits — and the test
+Every parity-tested architecture family is pinned by a *parity test*: an independent NumPy
+reference implementation of the same math (written from the HuggingFace modeling source, not
+from trit) produces fixtures — config, weights, inputs, expected logits — and the test
 compares logits through dense loading, per layer and end-to-end, including cached decode
 against uncached prefill. This method caught real bugs during development (routing-group
 semantics, fixture naming) precisely because reference and implementation share no code.
@@ -226,10 +225,11 @@ at these sizes); data-parallel work like conversion and prefill batches uses ray
   `vcvtph2ps`, so frozen dense weights stay in whichever 16-bit format they arrived in.
   Training runs in f32.
 * **A contiguous KV cache allocated up front** rather than a paged one: the whole context
-  (at most the model's maximum) is allocated when generation starts, after a pre-flight
-  check that refuses a context whose cache does not fit in RAM.
-* **Inference first.** The engine came before trained models: any BitNet-style checkpoint
-  can be served, and training reuses the same graph.
+  (at most the model's maximum) is allocated as zeroed memory when generation starts, after
+  a pre-flight check that refuses a context whose cache does not fit in RAM; the OS commits
+  the pages as the context fills.
+* **Inference first.** Existing ternary checkpoints (BitNet b1.58, Bonsai) run without
+  training anything; training reuses the same model graph.
 * **Dense embeddings and head by default**, as in BitNet b1.58: every attention and MLP
   projection is ternary, the head type is set in the config (`lm_head`; `--head-dtype` at
   conversion), and tables that are already ternary in groups are packed.

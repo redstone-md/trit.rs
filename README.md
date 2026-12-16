@@ -220,8 +220,8 @@ ever holding it wholly in RAM. Projections become packed 2-bit ternary with per-
 scales; embeddings, norms and the output head stay dense (f16 by default, `--dense-dtype`,
 or 8-bit `--head-dtype q8` for bandwidth-starved machines). Weights that are already
 ternary in groups (Bonsai, ternary MLX packs) carry over losslessly; embedding and output
-head tables that are ternary in groups are packed to 2 bits too. `--ternary-dtype ternary3` stores the archival
-3-bit layout instead (repacked to 2 bits on load).
+head tables that are ternary in groups are packed to 2 bits too. `--ternary-dtype ternary3`
+stores the archival 3-bit layout instead (repacked to 2 bits on load).
 
 The model's `tokenizer.json` is embedded in the `.trit` file in a compact form; wherever
 `--tokenizer` is accepted, a HuggingFace `tokenizer.json` works too. Only byte-level BPE
