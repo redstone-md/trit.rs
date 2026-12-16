@@ -21,6 +21,39 @@ use super::{api, Failure, Status};
 /// more are answered with 503 right away.
 const MAX_CONNECTIONS: usize = 64;
 
+/// Bytes of request bodies held at once by all connections (being read, or
+/// waiting for the generator), where each may have [`http::MAX_BODY`]:
+/// what does not fit waits for the client to retry (503).
+const MAX_BODIES: usize = 2 * http::MAX_BODY;
+
+/// A share of a resource counted by all connections, given back when dropped.
+pub(super) struct Share {
+    used: Arc<AtomicUsize>,
+    mine: usize,
+}
+
+impl Share {
+    fn new(used: &Arc<AtomicUsize>) -> Self {
+        Self { used: Arc::clone(used), mine: 0 }
+    }
+
+    /// Take `n` more, unless that would use more than `limit` in all.
+    fn take(&mut self, n: usize, limit: usize) -> bool {
+        if self.used.fetch_add(n, Ordering::SeqCst) + n > limit {
+            self.used.fetch_sub(n, Ordering::SeqCst);
+            return false;
+        }
+        self.mine += n;
+        true
+    }
+}
+
+impl Drop for Share {
+    fn drop(&mut self) {
+        self.used.fetch_sub(self.mine, Ordering::SeqCst);
+    }
+}
+
 /// An endpoint that generates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Endpoint {
@@ -39,6 +72,8 @@ pub(super) struct Incoming {
     pub endpoint: Endpoint,
     /// When the connection was accepted.
     pub since: Instant,
+    /// The memory of the request's body.
+    pub body_bytes: Share,
 }
 
 /// What the front answers by itself.
@@ -54,7 +89,7 @@ impl Front {
     /// Accept connections forever, passing generation requests to `generator`.
     pub fn accept(self, listener: &TcpListener, generator: SyncSender<Incoming>) {
         let front = Arc::new(self);
-        let open = Arc::new(AtomicUsize::new(0));
+        let (open, bodies) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
         for conn in listener.incoming() {
             let stream = match conn {
                 Ok(stream) => stream,
@@ -63,50 +98,69 @@ impl Front {
                     continue;
                 }
             };
-            if open.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
-                open.fetch_sub(1, Ordering::SeqCst);
+            let mut slot = Share::new(&open);
+            if !slot.take(1, MAX_CONNECTIONS) {
                 front.log(format_args!("refused a connection: {MAX_CONNECTIONS} are open"));
                 send_failure(&stream, &Failure(503, "server_error", "too many open connections; retry later".into()));
                 continue;
             }
-            let (front, done, generator) = (Arc::clone(&front), Arc::clone(&open), generator.clone());
+            let (front, bodies, generator) = (Arc::clone(&front), Arc::clone(&bodies), generator.clone());
+            // The slot is given back when the thread ends, even by a panic.
             let spawned = std::thread::Builder::new().name("trit-connection".into()).spawn(move || {
-                front.serve(stream, &generator);
-                done.fetch_sub(1, Ordering::SeqCst);
+                let _slot = slot;
+                front.serve(stream, Share::new(&bodies), &generator);
             });
             if let Err(e) = spawned {
-                open.fetch_sub(1, Ordering::SeqCst);
                 eprintln!("connection dropped: cannot start a thread: {e}");
             }
         }
     }
 
-    /// Read the request of `stream` and answer it, or pass it to `generator`
-    /// (and wait until the generator takes it).
-    fn serve(&self, stream: TcpStream, generator: &SyncSender<Incoming>) {
+    /// Read the request of `stream`, its body into `body_bytes`, and answer
+    /// it, or pass it to `generator` (and wait until the generator takes it).
+    fn serve(&self, stream: TcpStream, mut body_bytes: Share, generator: &SyncSender<Incoming>) {
         let since = Instant::now();
         // Best effort: a socket without timeouts or Nagle tweaks still works.
         let _ = stream.set_write_timeout(Some(self.io_timeout));
         let _ = stream.set_nodelay(true);
         // The whole request must arrive within one timeout.
         let mut reader = BufReader::new(http::DeadlineReader::new(&stream, self.io_timeout));
-        let request = match http::read_request(&mut reader, &mut &stream) {
+        let mut request = match http::read_head(&mut reader) {
             Ok(Some(request)) => request,
             Ok(None) => return,
-            Err(e) => {
-                self.log(format_args!("bad request: {e}"));
-                send_failure(&stream, &e.into());
-                return;
-            }
+            Err(e) => return self.refuse(&stream, None, e.into(), since),
         };
+        // Strangers get no memory for their bodies.
+        if let Some(f) = self.unauthorized(&request) {
+            return self.refuse(&stream, Some(&request), f, since);
+        }
+        if let Err(e) = http::read_body(&mut reader, &mut &stream, &mut request, &mut |n| body_bytes.take(n, MAX_BODIES)) {
+            return self.refuse(&stream, Some(&request), e.into(), since);
+        }
         let _ = stream.set_read_timeout(Some(self.io_timeout));
         match self.answer(&request, &stream) {
             Ok(status) => log_request(self.log, &request, status, since),
             Err(endpoint) => {
                 // The server's thread only stops taking requests when the process ends.
-                let _ = generator.send(Incoming { stream, request, endpoint, since });
+                let _ = generator.send(Incoming { stream, request, endpoint, since, body_bytes });
             }
         }
+    }
+
+    /// Answer a request (`req`, if its head was read) with failure `f`.
+    fn refuse(&self, out: &TcpStream, req: Option<&Request>, f: Failure, since: Instant) {
+        send_failure(out, &f);
+        match req {
+            Some(req) => log_request(self.log, req, f.0, since),
+            None => self.log(format_args!("bad request: {} {}", f.0, f.2)),
+        }
+    }
+
+    /// The 401 failure of a request without the API key, if one is required
+    /// (but for `/health` and CORS preflights).
+    fn unauthorized(&self, req: &Request) -> Option<Failure> {
+        let open = req.method == "OPTIONS" || route(&req.path) == "/health" || self.authorized(req);
+        (!open).then(|| Failure(401, "authentication_error", "invalid or missing API key".into()))
     }
 
     /// Answer `req` unless it is for a generation endpoint, returning the status sent.
@@ -116,10 +170,6 @@ impl Front {
             return Ok(204);
         }
         let route = route(&req.path);
-        if route != "/health" && !self.authorized(req) {
-            send_failure(out, &Failure(401, "authentication_error", "invalid or missing API key".into()));
-            return Ok(401);
-        }
         let result = match (req.method.as_str(), route.as_str()) {
             ("GET", "/health") => Ok(json!({ "status": "ok" })),
             ("GET", "/models") => Ok(json!({ "object": "list", "data": [self.model_card] })),
@@ -223,6 +273,40 @@ mod tests {
         assert_eq!(route("/v1models"), "/v1models");
         assert_eq!(route("/completion"), "/completion");
         assert_eq!(route("/"), "/");
+    }
+
+    #[test]
+    fn shares_are_bounded_and_given_back() {
+        let used = Arc::new(AtomicUsize::new(0));
+        let mut a = Share::new(&used);
+        assert!(a.take(6, 10) && a.take(4, 10) && !a.take(1, 10));
+        let mut b = Share::new(&used);
+        assert!(!b.take(1, 10));
+        drop(a);
+        assert!(b.take(10, 10) && used.load(Ordering::SeqCst) == 10);
+        drop(b);
+        assert_eq!(used.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn request_bodies_take_their_memory_as_they_arrive() {
+        let body = "x".repeat(100_000);
+        let chunked = format!("Transfer-Encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n", body.len());
+        for framing in [format!("Content-Length: {}\r\n\r\n{body}", body.len()), chunked] {
+            let read = |limit: usize| {
+                let used = Arc::new(AtomicUsize::new(0));
+                let mut share = Share::new(&used);
+                let mut reader = std::io::Cursor::new(format!("POST / HTTP/1.1\r\n{framing}").into_bytes());
+                let mut req = http::read_head(&mut reader).unwrap().unwrap();
+                let read = http::read_body(&mut reader, &mut Vec::new(), &mut req, &mut |n| share.take(n, limit));
+                (read.map(|()| req.body.len()), share.mine)
+            };
+            assert_eq!(read(body.len()), (Ok(body.len()), body.len()));
+            // Past the budget the request fails, holding what had arrived.
+            let (refused, held) = read(body.len() - 1);
+            assert_eq!(refused.unwrap_err().status, 503);
+            assert!(held > 0 && held < body.len(), "{held}");
+        }
     }
 
     #[test]

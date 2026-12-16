@@ -89,6 +89,15 @@ impl Read for DeadlineReader<'_> {
 /// `Expect: 100-continue`. Returns `None` when the peer closed the
 /// connection without sending anything.
 pub fn read_request(reader: &mut impl BufRead, interim: &mut impl Write) -> Result<Option<Request>, HttpError> {
+    let Some(mut req) = read_head(reader)? else { return Ok(None) };
+    read_body(reader, interim, &mut req, &mut |_| true)?;
+    Ok(Some(req))
+}
+
+/// Read the request line and headers of one request, leaving its body
+/// unread. Returns `None` when the peer closed the connection without
+/// sending anything.
+pub fn read_head(reader: &mut impl BufRead) -> Result<Option<Request>, HttpError> {
     let mut budget = MAX_HEAD;
     let Some(line) = head_line(reader, &mut budget)? else { return Ok(None) };
     let mut parts = line.split_whitespace();
@@ -106,7 +115,19 @@ pub fn read_request(reader: &mut impl BufRead, interim: &mut impl Write) -> Resu
         let (name, value) = line.split_once(':').ok_or_else(|| HttpError::bad(format!("malformed header '{line}'")))?;
         headers.push((name.trim().to_ascii_lowercase(), value.trim().to_string()));
     }
-    let mut req = Request { method, path, headers, body: Vec::new() };
+    Ok(Some(Request { method, path, headers, body: Vec::new() }))
+}
+
+/// Read the body of `req`, whose head was read with [`read_head`]. `interim`
+/// receives the `100 Continue` answer to `Expect: 100-continue`. Every
+/// block of the body is first taken from `budget`, the bytes that may still
+/// be held; once it refuses, the request fails with 503.
+pub fn read_body(
+    reader: &mut impl BufRead,
+    interim: &mut impl Write,
+    req: &mut Request,
+    budget: &mut dyn FnMut(usize) -> bool,
+) -> Result<(), HttpError> {
     let chunked = req.header("transfer-encoding").is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
     let length = match req.header("content-length") {
         Some(v) => v.parse::<usize>().map_err(|_| HttpError::bad(format!("invalid Content-Length '{v}'")))?,
@@ -119,8 +140,8 @@ pub fn read_request(reader: &mut impl BufRead, interim: &mut impl Write) -> Resu
         interim.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
         interim.flush()?;
     }
-    req.body = if chunked { read_chunked(reader, MAX_BODY)? } else { read_exact(reader, length)? };
-    Ok(Some(req))
+    req.body = if chunked { read_chunked(reader, MAX_BODY, budget)? } else { read_exact(reader, length, budget)? };
+    Ok(())
 }
 
 /// One CRLF- (or LF-) terminated line without its terminator, charged to
@@ -144,9 +165,21 @@ fn head_line(reader: &mut impl BufRead, budget: &mut usize) -> Result<Option<Str
     read_line(reader, budget, || HttpError::new(431, "request headers too large"))
 }
 
-fn read_exact(reader: &mut impl Read, length: usize) -> Result<Vec<u8>, HttpError> {
-    let mut body = vec![0; length];
-    reader.read_exact(&mut body)?;
+/// Bytes of a body taken from the budget and read at a time.
+const BODY_BLOCK: usize = 64 << 10;
+
+/// `length` bytes, each block taken from `budget` before it is read (so a
+/// client holds only the memory of what it sent).
+fn read_exact(reader: &mut impl Read, length: usize, budget: &mut dyn FnMut(usize) -> bool) -> Result<Vec<u8>, HttpError> {
+    let mut body = Vec::new();
+    while body.len() < length {
+        let (start, block) = (body.len(), (length - body.len()).min(BODY_BLOCK));
+        if !budget(block) {
+            return Err(HttpError::new(503, "the bodies of other requests fill the memory set aside for them; retry later"));
+        }
+        body.resize(start + block, 0);
+        reader.read_exact(&mut body[start..])?;
+    }
     Ok(body)
 }
 
@@ -156,7 +189,7 @@ const MAX_CHUNK_LINE: usize = 1024;
 /// Body sent with `Transfer-Encoding: chunked`, of at most `limit` bytes.
 /// Its framing (chunk-size lines, line ends, trailers) may take as many
 /// bytes again, so that a body sent in tiny chunks still arrives.
-fn read_chunked(reader: &mut impl BufRead, limit: usize) -> Result<Vec<u8>, HttpError> {
+fn read_chunked(reader: &mut impl BufRead, limit: usize, budget: &mut dyn FnMut(usize) -> bool) -> Result<Vec<u8>, HttpError> {
     let too_large = || HttpError::new(413, format!("request body exceeds the limit of {limit} bytes"));
     let mut body = Vec::new();
     let mut framing = limit;
@@ -176,7 +209,7 @@ fn read_chunked(reader: &mut impl BufRead, limit: usize) -> Result<Vec<u8>, Http
         if size > limit - body.len() {
             return Err(too_large());
         }
-        body.extend(read_exact(reader, size)?);
+        body.extend(read_exact(reader, size, budget)?);
         framing_line(reader, &mut framing, limit)?;
     }
 }
@@ -207,6 +240,7 @@ fn reason(status: u16) -> &'static str {
         413 => "Payload Too Large",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
+        503 => "Service Unavailable",
         _ => "Unknown",
     }
 }
@@ -361,7 +395,7 @@ mod tests {
         let (r, _) = parse(&format!("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n{chunks}0\r\n\r\n"));
         assert_eq!(r.unwrap().unwrap().body, body.as_bytes());
         // The framing has its own limit, reported as a body error.
-        let framed = |limit, raw: &str| read_chunked(&mut Cursor::new(raw.as_bytes().to_vec()), limit).unwrap_err();
+        let framed = |limit, raw: &str| read_chunked(&mut Cursor::new(raw.as_bytes().to_vec()), limit, &mut |_| true).unwrap_err();
         let e = framed(64, &"1\r\na\r\n".repeat(20));
         assert_eq!(e.status, 413, "{e}");
         assert!(e.message.contains("framing"), "{e}");

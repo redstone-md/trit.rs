@@ -177,3 +177,15 @@ fn half_closed_clients_get_the_whole_reply() {
     assert_eq!(half["choices"], whole["choices"]);
     assert_eq!(half["usage"]["completion_tokens"], 40);
 }
+
+#[test]
+fn strangers_get_no_memory_for_their_bodies() {
+    let addr = start();
+    // The key is checked before the body is read: no `100 Continue`, but a
+    // 401 right away, however large the body was going to be.
+    let mut s = connect(addr);
+    let head = "POST /v1/completions HTTP/1.1\r\nAuthorization: Bearer wrong\r\nExpect: 100-continue\r\nContent-Length: 30000000\r\n\r\n";
+    s.write_all(head.as_bytes()).unwrap();
+    let denied = read_reply(s);
+    assert_eq!((denied.status, denied.json()["error"]["type"].as_str()), (401, Some("authentication_error")));
+}

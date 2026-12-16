@@ -129,7 +129,8 @@ impl From<TritError> for Failure {
 
 impl From<HttpError> for Failure {
     fn from(e: HttpError) -> Self {
-        Self(e.status, "invalid_request_error", e.message)
+        let kind = if e.status >= 500 { "server_error" } else { "invalid_request_error" };
+        Self(e.status, kind, e.message)
     }
 }
 
@@ -210,7 +211,8 @@ impl<'m> Server<'m> {
     /// anywhere (parser or generation) only drops this connection.
     fn handle(&mut self, incoming: Incoming) {
         self.streaming = false;
-        let Incoming { stream, request, endpoint, since } = incoming;
+        // The body's memory is given back once the request is answered.
+        let Incoming { stream, request, endpoint, since, body_bytes: _body_bytes } = incoming;
         let respond = AssertUnwindSafe(|| {
             let status = self.respond(endpoint, &request, &stream);
             front::log_request(self.config.log, &request, status, since);
