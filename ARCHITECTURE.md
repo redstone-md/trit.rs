@@ -218,7 +218,8 @@ at these sizes); data-parallel work like conversion and prefill batches uses ray
 * **2-bit compute layout plus CRC over 3-bit one-hot codes.** One-token decoding is bound by
   memory bandwidth, so computation uses `ternary2` and integrity comes from a per-tensor
   CRC-32 checked at open. The 3-bit layout detects any single bit flip by popcount, but
-  costs 50% more traffic and a decode step; it remains as an archival format.
+  it stores 2 weights per byte instead of 4, so it doubles the traffic and needs a decode
+  step; it remains as an archival format.
 * **mmap over pre-loading.** Weights are used in place: no load-time copy, the OS pages them,
   and a model can exceed free RAM at the cost of page faults.
 * **f16 and bf16 both.** Widening bf16 is a 16-bit shift (`vpslld`), as cheap as F16C's
