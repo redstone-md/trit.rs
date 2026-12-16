@@ -189,3 +189,12 @@ fn cli_writes_the_same_report_twice() {
     let err = eval_tasks(&["-m", m, "--family", "arith", "--n", "0"]).unwrap_err();
     assert!(err.contains("--n must be at least 1"), "{err}");
 }
+
+#[test]
+fn cli_rejects_uncountable_task_sets_before_loading_the_model() {
+    let dir = TempDir::new("eval-tasks-huge");
+    let missing = dir.file("missing.trit");
+    let n = usize::MAX.to_string();
+    let err = eval_tasks(&["-m", missing.to_str().unwrap(), "--family", "arith", "--n", &n]).unwrap_err();
+    assert!(err.contains("makes more tasks than can be counted"), "{err}");
+}

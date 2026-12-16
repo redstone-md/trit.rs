@@ -73,19 +73,20 @@ pub fn eval_tasks(a: EvalTasksArgs) -> Result<()> {
     }
     let specs = a.family.iter().map(|s| TaskSpec::parse(s)).collect::<Result<Vec<_>>>()?;
     let eval = Evaluation { specs, tasks_per_level: a.n, seed: a.seed };
+    let Some(total) = eval.checked_len() else {
+        bail!(Config, "--n {} makes more tasks than can be counted", a.n);
+    };
     let (model, tok) = a.model.load_for_inference()?;
     let template = ChatTemplate::detect(&tok, a.think, ChatTemplate::Plain { user: "User: ".into(), assistant: "Assistant:".into() });
     let mut sampler = RolloutSampler::new(&model, &tok, template, a.rollout_config()).with_cache(a.cache.cache_type)?;
     eprintln!("model: {}", describe(&model));
     eprintln!(
-        "{} tasks: greedy + {} samples each (temperature {}), at most {} new tokens; {:?}",
-        eval.len(),
+        "{total} tasks: greedy + {} samples each (temperature {}), at most {} new tokens; {:?}",
         a.samples,
         a.temperature,
         a.max_new,
         sampler.template()
     );
-    let total = eval.len();
     let report = eval.run(&mut sampler, |i, label, r| progress(i, total, label, r, a.verbose))?;
     print_table(&report);
     if let Some(path) = &a.json {

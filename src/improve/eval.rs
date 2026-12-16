@@ -64,9 +64,15 @@ pub struct EvalReport {
 }
 
 impl Evaluation {
-    /// Tasks in the set.
+    /// Tasks in the set, or `None` if there are more than `usize::MAX`.
+    pub fn checked_len(&self) -> Option<usize> {
+        let levels = self.specs.iter().try_fold(0usize, |n, s| n.checked_add(s.levels.len()))?;
+        levels.checked_mul(self.tasks_per_level)
+    }
+
+    /// Tasks in the set (`usize::MAX` if there are more).
     pub fn len(&self) -> usize {
-        self.specs.iter().map(|s| s.levels.len()).sum::<usize>() * self.tasks_per_level
+        self.checked_len().unwrap_or(usize::MAX)
     }
 
     /// Whether the set has no tasks.
@@ -79,7 +85,9 @@ impl Evaluation {
     /// the `family:level` label of its level.
     pub fn run(&self, sampler: &mut RolloutSampler<'_>, mut on_task: impl FnMut(usize, &str, &TaskRollouts)) -> Result<EvalReport> {
         let (t0, before) = (Instant::now(), sampler.throughput().clone());
-        let (mut levels, mut tasks) = (Vec::new(), Vec::with_capacity(self.len()));
+        // Nothing is reserved up front: a set can be larger than memory,
+        // and answering a task takes far longer than growing the list.
+        let (mut levels, mut tasks) = (Vec::new(), Vec::new());
         for spec in &self.specs {
             for &level in &spec.levels {
                 let (first, label) = (tasks.len(), spec.label(level));
@@ -106,5 +114,25 @@ impl Evaluation {
             secs: t0.elapsed().as_secs_f64(),
             tasks,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn eval(specs: &[&str], tasks_per_level: usize) -> Evaluation {
+        Evaluation { specs: specs.iter().map(|s| TaskSpec::parse(s).unwrap()).collect(), tasks_per_level, seed: 0 }
+    }
+
+    #[test]
+    fn sets_of_any_size_are_counted_without_overflow() {
+        assert_eq!(eval(&["arith", "arith:2x2-3x3"], 5).len(), 55);
+        assert!(eval(&["arith"], 0).is_empty());
+        let one_level = eval(&["arith:2x1"], usize::MAX);
+        assert_eq!((one_level.checked_len(), one_level.len()), (Some(usize::MAX), usize::MAX));
+        let levels = eval(&["arith"], usize::MAX);
+        assert_eq!((levels.checked_len(), levels.len()), (None, usize::MAX));
+        assert!(!levels.is_empty());
     }
 }
