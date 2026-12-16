@@ -26,6 +26,10 @@ pub struct CacheShape {
     pub attention_layers: usize,
     /// Floats of the keys (and of the values) of one position in one layer.
     pub kv_dim: usize,
+    /// The same per attention layer when they differ (Gemma 4 hybrids);
+    /// empty when every layer has `kv_dim`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kv_dims: Vec<usize>,
     pub linear_layers: usize,
     /// Floats of a recurrent layer's convolution history and of its state.
     pub conv_floats: usize,
@@ -33,14 +37,14 @@ pub struct CacheShape {
 }
 
 impl CacheShape {
-    /// Bytes of the keys (or of the values) of one position in one layer.
-    fn layer_row_bytes(&self) -> usize {
-        self.kv_dim * self.dtype.float_size().expect("KV cache dtype is a float type")
+    /// Bytes of the keys (or of the values) of one position in attention layer `l`.
+    fn layer_row_bytes(&self, l: usize) -> usize {
+        self.kv_dims.get(l).copied().unwrap_or(self.kv_dim) * self.dtype.float_size().expect("KV cache dtype is a float type")
     }
 
     /// Bytes of the keys and values of one position in all attention layers.
     pub fn row_bytes(&self) -> usize {
-        2 * self.attention_layers * self.layer_row_bytes()
+        2 * (0..self.attention_layers).map(|l| self.layer_row_bytes(l)).sum::<usize>()
     }
 
     /// Bytes of the recurrent states of one checkpoint.
@@ -128,9 +132,9 @@ impl CacheState {
     /// Keys and values of the positions `range`: for every attention layer
     /// its keys, then its values, `[range.len(), kv_dim]` each.
     pub fn rows(&self, range: std::ops::Range<usize>) -> Vec<u8> {
-        let row = self.shape.layer_row_bytes();
         let mut out = Vec::with_capacity(range.len() * self.shape.row_bytes());
-        for (k, v) in self.keys.iter().zip(&self.values) {
+        for (l, (k, v)) in self.keys.iter().zip(&self.values).enumerate() {
+            let row = self.shape.layer_row_bytes(l);
             out.extend_from_slice(&k[range.start * row..range.end * row]);
             out.extend_from_slice(&v[range.start * row..range.end * row]);
         }
@@ -142,10 +146,12 @@ impl CacheState {
         if bytes.len() != count * self.shape.row_bytes() || take > count {
             bail!(Format, "{} bytes do not hold {count} cached positions", bytes.len());
         }
-        let row = self.shape.layer_row_bytes();
-        for (l, block) in bytes.chunks_exact((count * row).max(1)).take(2 * self.shape.attention_layers).enumerate() {
+        let mut at = 0;
+        for l in 0..2 * self.shape.attention_layers {
+            let row = self.shape.layer_row_bytes(l / 2);
             let dst = if l % 2 == 0 { &mut self.keys[l / 2] } else { &mut self.values[l / 2] };
-            dst.extend_from_slice(&block[..take * row]);
+            dst.extend_from_slice(&bytes[at..at + take * row]);
+            at += count * row;
         }
         self.len += take;
         Ok(())
@@ -194,13 +200,22 @@ impl KvCache {
     /// The shape saved states of this cache have. Only single-sequence
     /// caches can be saved.
     pub fn shape(&self) -> CacheShape {
-        let mut shape = CacheShape { dtype: self.dtype, attention_layers: 0, kv_dim: 0, linear_layers: 0, conv_floats: 0, state_floats: 0 };
+        let mut shape = CacheShape {
+            dtype: self.dtype,
+            attention_layers: 0,
+            kv_dim: 0,
+            kv_dims: Vec::new(),
+            linear_layers: 0,
+            conv_floats: 0,
+            state_floats: 0,
+        };
         for layer in &self.layers {
             match layer {
                 LayerState::Attention(c) => {
                     assert_eq!(c.batch, 1, "only single-sequence caches are saved");
                     shape.attention_layers += 1;
                     shape.kv_dim = c.kv_dim;
+                    shape.kv_dims.push(c.kv_dim);
                 }
                 LayerState::Linear(s) => {
                     assert_eq!(s.batch, 1, "only single-sequence caches are saved");
@@ -208,6 +223,9 @@ impl KvCache {
                     (shape.conv_floats, shape.state_floats) = (s.conv.len(), s.floats() - s.conv.len());
                 }
             }
+        }
+        if shape.kv_dims.iter().all(|&d| d == shape.kv_dim) {
+            shape.kv_dims.clear();
         }
         shape
     }
@@ -252,7 +270,7 @@ impl KvCache {
         }
         self.clear();
         for (i, c) in self.attention_mut().enumerate() {
-            let n = keep * state.shape.layer_row_bytes();
+            let n = keep * state.shape.layer_row_bytes(i);
             c.keys.write_raw(0, &state.keys[i][..n]);
             c.values.write_raw(0, &state.values[i][..n]);
             c.len = keep;
