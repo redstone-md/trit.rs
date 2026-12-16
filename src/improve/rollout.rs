@@ -229,17 +229,8 @@ impl<'m> RolloutSampler<'m> {
         let out = generator.generate_text(tokenizer, &ids[start..], &cfg, &stops, |_| {})?;
         self.throughput.add(&out.generation.stats);
         let truncated = matches!(out.generation.stop, StopReason::MaxTokens | StopReason::ContextFull);
-        let verdict = family.verify(task, &self.answer(&out.text));
-        let verdict = if truncated { verdict.truncated() } else { verdict };
+        let verdict = judge(family, task, &self.template, &out.text, truncated);
         Ok(Rollout { seed, text: out.text, tokens: out.generation.tokens, truncated, verdict })
-    }
-
-    /// The visible answer of a reply: what follows its reasoning, if any.
-    fn answer(&self, reply: &str) -> String {
-        let mut splitter = self.template.splitter();
-        let mut parts = splitter.push(reply);
-        parts.extend(splitter.finish());
-        parts.content
     }
 
     /// The generator, with room for a `prompt_len`-token prompt and a reply
@@ -256,10 +247,50 @@ impl<'m> RolloutSampler<'m> {
     }
 }
 
+/// What `family` makes of `reply` to `task` prompted with `template`: only
+/// the visible answer is verified (what follows the reasoning, when the
+/// template opens a reasoning block), and a `truncated` reply fails.
+fn judge(family: &dyn TaskFamily, task: &Task, template: &ChatTemplate, reply: &str, truncated: bool) -> Verdict {
+    let mut splitter = template.splitter();
+    let mut parts = splitter.push(reply);
+    parts.extend(splitter.finish());
+    let verdict = family.verify(task, &parts.content);
+    if truncated {
+        verdict.truncated()
+    } else {
+        verdict
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::improve::families::Arith;
+    use crate::inference::Thinking;
+
+    #[test]
+    fn only_the_answer_after_the_reasoning_is_verified() {
+        let task = Arith.task(1, 0, 0);
+        let gold = task.gold.as_u64().unwrap();
+        let thinking = ChatTemplate::ChatMl { think: Thinking::Open };
+        let reply = format!("x Answer: 1</think>\nwork\nAnswer: {gold}");
+        let verdict = judge(&Arith, &task, &thinking, &reply, false);
+        assert!(verdict.passed, "{verdict:?}");
+        assert_eq!(verdict, Arith.verify(&task, &format!("work\nAnswer: {gold}")));
+        // Without an opened reasoning block, the marker in it counts too.
+        let plain = ChatTemplate::Plain { user: "User: ".into(), assistant: "Assistant:".into() };
+        for template in [ChatTemplate::ChatMl { think: Thinking::Skip }, ChatTemplate::ChatMl { think: Thinking::Unsupported }, plain] {
+            assert!(!judge(&Arith, &task, &template, &reply, false).well_formed, "{template:?}");
+        }
+        // A reply that never leaves its reasoning has no answer, cut or not.
+        for truncated in [false, true] {
+            let verdict = judge(&Arith, &task, &thinking, &format!("so Answer: {gold}"), truncated);
+            assert_eq!(verdict, Verdict::default(), "truncated: {truncated}");
+        }
+        // A cut reply fails even when its answer is right.
+        let verdict = judge(&Arith, &task, &thinking, &format!("x</think>\nAnswer: {gold}"), true);
+        assert!(!verdict.passed && !verdict.well_formed && verdict.lenient, "{verdict:?}");
+    }
 
     #[test]
     fn sample_seeds_are_pinned() {

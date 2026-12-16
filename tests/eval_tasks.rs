@@ -132,16 +132,45 @@ fn evaluation_reports_levels_and_recomputable_verdicts() {
     assert_eq!((report.overall.tasks, report.overall.samples), (6, 2));
     let generated: usize = report.tasks.iter().flat_map(|t| t.replies()).map(|r| r.tokens.len()).sum();
     assert_eq!(report.throughput.generated_tokens, generated);
-    for t in &report.tasks {
-        for r in t.replies() {
-            let verdict = Arith.verify(&t.task, &r.text);
-            assert_eq!(r.verdict, if r.truncated { verdict.truncated() } else { verdict });
-        }
-    }
+    assert_verdicts_recompute(&report, &template());
     // Timings aside (serde_json may read arbitrary floats back off by an ulp), the report survives JSON.
     let untimed = EvalReport { throughput: Default::default(), secs: 0.0, ..report };
     let json = serde_json::to_string(&untimed).unwrap();
     assert_eq!(serde_json::from_str::<EvalReport>(&json).unwrap(), untimed);
+}
+
+/// Check every stored verdict against the family's verdict on the reply's
+/// answer: what follows `</think>` (nothing without it) when the template
+/// opens a reasoning block, else the whole reply; failed when cut.
+fn assert_verdicts_recompute(report: &EvalReport, template: &ChatTemplate) {
+    for t in &report.tasks {
+        for r in t.replies() {
+            let answer = if template.reasoning() {
+                r.text.split_once("</think>").map_or("", |(_, answer)| answer.trim_start())
+            } else {
+                r.text.as_str()
+            };
+            let verdict = Arith.verify(&t.task, answer);
+            assert_eq!(r.verdict, if r.truncated { verdict.truncated() } else { verdict }, "{:?}", r.text);
+        }
+    }
+}
+
+#[test]
+fn replies_of_reasoning_templates_are_verified_after_the_reasoning() {
+    let dir = TempDir::new("eval-tasks-think");
+    let (model, tok) = (load_tiny(&dir), tokenizer());
+    let eval = Evaluation { specs: vec![TaskSpec::parse("arith:2x1").unwrap()], tasks_per_level: 2, seed: 4 };
+    for (think, reply_start) in [(Thinking::Skip, "<think>\n\n</think>\n\n"), (Thinking::Open, "<think>\n")] {
+        let template = ChatTemplate::ChatMl { think };
+        let mut sampler = RolloutSampler::new(&model, &tok, template.clone(), config(2));
+        let report = eval.run(&mut sampler, |_, _, _| {}).unwrap();
+        let prompt = template.render(&report.tasks[0].task.messages);
+        assert!(prompt.ends_with(&format!("<|im_start|>assistant\n{reply_start}")), "{prompt:?}");
+        assert_eq!(sampler.prompt(&report.tasks[0].task).unwrap(), tok.encode(&prompt));
+        assert_eq!(report.settings.template, format!("{template:?}"));
+        assert_verdicts_recompute(&report, &template);
+    }
 }
 
 /// Run `trit eval-tasks` with `args`, returning its stdout (or its stderr as the error).
