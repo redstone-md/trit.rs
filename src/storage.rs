@@ -143,6 +143,13 @@ pub fn read_json<T: serde::de::DeserializeOwned>(path: impl AsRef<Path>) -> Resu
     serde_json::from_str(&read_text(path)?).map_err(|e| TritError::from(e).at(path))
 }
 
+/// Write `value` as pretty-printed JSON through [`write_atomic`]; errors name `path`.
+pub fn write_json<T: serde::Serialize + ?Sized>(path: impl AsRef<Path>, value: &T) -> Result<()> {
+    let path = path.as_ref();
+    // `write_atomic` names the path of I/O errors itself.
+    write_atomic(path, |w| serde_json::to_writer_pretty(w, value).map_err(|e| TritError::from(e).at(path)))
+}
+
 /// Check, before a long computation whose result goes to `path`, that
 /// [`write_atomic`] will be able to write it there: `path` is not a
 /// directory and a file can be created beside it (one is created and
