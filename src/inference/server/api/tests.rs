@@ -152,7 +152,7 @@ fn prompts() {
 #[test]
 fn chat_body_splits_reasoning() {
     let done = finished("<think>hmm</think>\n\nYes.");
-    let body = ChatDialect::new(meta(), ReasoningSplitter::new(true), false, false).body(&done);
+    let body = ChatDialect::new(meta(), ReasoningSplitter::new(true), CallStyle::None, false).body(&done);
     assert_eq!(body["object"], "chat.completion");
     assert_eq!(body["choices"][0]["message"], json!({ "role": "assistant", "content": "Yes.", "reasoning_content": "hmm" }));
     assert_eq!(body["choices"][0]["finish_reason"], "stop");
@@ -161,13 +161,13 @@ fn chat_body_splits_reasoning() {
         json!({ "prompt_tokens": 10, "completion_tokens": 3, "total_tokens": 13, "prompt_tokens_details": { "cached_tokens": 4 } })
     );
     assert_eq!(body["timings"]["cache_n"], 4);
-    let plain = ChatDialect::new(meta(), ReasoningSplitter::new(false), false, false).body(&done);
+    let plain = ChatDialect::new(meta(), ReasoningSplitter::new(false), CallStyle::None, false).body(&done);
     assert_eq!(plain["choices"][0]["message"], json!({ "role": "assistant", "content": done.text }));
 }
 
 #[test]
 fn chat_chunks() {
-    let mut d = ChatDialect::new(meta(), ReasoningSplitter::new(true), false, true);
+    let mut d = ChatDialect::new(meta(), ReasoningSplitter::new(true), CallStyle::None, true);
     let head = d.head();
     assert_eq!(head[0]["object"], "chat.completion.chunk");
     assert_eq!(head[0]["choices"][0]["delta"], json!({ "role": "assistant", "content": "" }));
@@ -210,6 +210,10 @@ fn chat_requests_with_tools() {
     assert_eq!(legacy.tool_choice, ToolChoice::Function("f".into()));
     assert_eq!(legacy.tools[0].rendered, r#"{"type": "function", "function": {"name": "f"}}"#);
     assert_eq!(legacy.tools[0].parameters, json!({ "type": "object", "properties": {} }));
+    // The legacy API makes one call per reply, reported as `function_call`.
+    assert_eq!((legacy.call_style(), legacy.parallel_tool_calls), (CallStyle::Functions, false));
+    assert_eq!(r.call_style(), CallStyle::Tools);
+    assert_eq!(chat(json!({ "messages": user })).unwrap().call_style(), CallStyle::None);
     let formats = |f: Value| chat(json!({ "messages": user, "response_format": f })).map(|r| r.response_format);
     assert_eq!(formats(json!({ "type": "json_object" })).unwrap(), ResponseFormat::Json { schema: None });
     let schema = json!({ "type": "object", "properties": { "a": { "type": "integer" } } });
@@ -285,7 +289,7 @@ const CALL_REPLY: &str = "Checking.\n<tool_call>\n{\"name\": \"get_weather\", \"
 
 #[test]
 fn chat_body_with_tool_calls() {
-    let body = ChatDialect::new(meta(), ReasoningSplitter::new(false), true, false).body(&finished(CALL_REPLY));
+    let body = ChatDialect::new(meta(), ReasoningSplitter::new(false), CallStyle::Tools, false).body(&finished(CALL_REPLY));
     let choice = &body["choices"][0];
     assert_eq!(choice["finish_reason"], "tool_calls");
     assert_eq!(choice["message"]["content"], "Checking.");
@@ -295,10 +299,10 @@ fn chat_body_with_tool_calls() {
         (&call["type"], &call["function"]),
         (&json!("function"), &json!({ "name": "get_weather", "arguments": "{\"city\": \"Paris\"}" }))
     );
-    let only_call = ChatDialect::new(meta(), ReasoningSplitter::new(false), true, false).body(&finished(&CALL_REPLY[10..]));
+    let only_call = ChatDialect::new(meta(), ReasoningSplitter::new(false), CallStyle::Tools, false).body(&finished(&CALL_REPLY[10..]));
     assert_eq!(only_call["choices"][0]["message"]["content"], Value::Null);
     // Without tools in the request, the text is not parsed.
-    let no_tools = ChatDialect::new(meta(), ReasoningSplitter::new(false), false, false).body(&finished(CALL_REPLY));
+    let no_tools = ChatDialect::new(meta(), ReasoningSplitter::new(false), CallStyle::None, false).body(&finished(CALL_REPLY));
     assert_eq!(
         (&no_tools["choices"][0]["message"]["content"], &no_tools["choices"][0]["finish_reason"]),
         (&json!(CALL_REPLY), &json!("stop"))
@@ -307,7 +311,7 @@ fn chat_body_with_tool_calls() {
 
 #[test]
 fn chat_chunks_with_tool_calls() {
-    let mut d = ChatDialect::new(meta(), ReasoningSplitter::new(false), true, false);
+    let mut d = ChatDialect::new(meta(), ReasoningSplitter::new(false), CallStyle::Tools, false);
     let mut chunks: Vec<Value> = CALL_REPLY.as_bytes().chunks(3).flat_map(|p| d.delta(std::str::from_utf8(p).unwrap())).collect();
     chunks.extend(d.tail(&finished("")));
     let deltas: Vec<&Value> = chunks.iter().map(|c| &c["choices"][0]["delta"]).collect();
@@ -340,4 +344,27 @@ fn text_and_llama_formats() {
     assert_eq!(l.delta("x")[0], json!({ "content": "x", "stop": false }));
     assert_eq!((l.body(&done)["content"].as_str(), l.done_marker()), (Some("abc"), false));
     assert_eq!(error_body("no", "invalid_request_error")["error"]["type"], "invalid_request_error");
+}
+
+#[test]
+fn legacy_function_calls() {
+    let two_calls = format!("{CALL_REPLY}\n{}", &CALL_REPLY[10..]);
+    let body = ChatDialect::new(meta(), ReasoningSplitter::new(false), CallStyle::Functions, false).body(&finished(&two_calls));
+    let choice = &body["choices"][0];
+    assert_eq!(choice["finish_reason"], "function_call");
+    assert_eq!(
+        choice["message"],
+        json!({ "role": "assistant", "content": "Checking.", "function_call": { "name": "get_weather", "arguments": "{\"city\": \"Paris\"}" } })
+    );
+    let mut d = ChatDialect::new(meta(), ReasoningSplitter::new(false), CallStyle::Functions, false);
+    let mut chunks: Vec<Value> = two_calls.as_bytes().chunks(3).flat_map(|p| d.delta(std::str::from_utf8(p).unwrap())).collect();
+    chunks.extend(d.tail(&finished("")));
+    let deltas: Vec<&Value> = chunks.iter().map(|c| &c["choices"][0]["delta"]).collect();
+    assert!(deltas.iter().all(|d| d["tool_calls"].is_null()));
+    let calls: Vec<&Value> = deltas.iter().map(|d| &d["function_call"]).filter(|c| !c.is_null()).collect();
+    assert_eq!(calls[0], &json!({ "name": "get_weather", "arguments": "" }));
+    assert!(calls[1..].iter().all(|c| c["name"].is_null()));
+    let args: String = calls.iter().filter_map(|c| c["arguments"].as_str()).collect();
+    assert_eq!(args, "{\"city\": \"Paris\"}");
+    assert_eq!(chunks.last().unwrap()["choices"][0]["finish_reason"], "function_call");
 }

@@ -9,7 +9,7 @@ use crate::inference::{json_count, SamplingConfig, StopReason};
 use crate::{bail, Result, TritError};
 
 pub use request::{parse_conversation, parse_messages, ChatRequest};
-pub use response::{ChatDialect, Dialect, Finished, LlamaDialect, Meta, TextDialect};
+pub use response::{CallStyle, ChatDialect, Dialect, Finished, LlamaDialect, Meta, TextDialect};
 
 /// Keys that may hold the generation limit, most specific first.
 const MAX_TOKEN_KEYS: [&str; 3] = ["max_completion_tokens", "max_tokens", "n_predict"];

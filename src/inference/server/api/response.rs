@@ -79,6 +79,17 @@ pub trait Dialect {
     }
 }
 
+/// How a chat reply reports the tool calls it makes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallStyle {
+    /// No tools were offered: all text is content.
+    None,
+    /// `tool_calls`, finishing with `tool_calls`.
+    Tools,
+    /// The deprecated `function_call` (one call), finishing with `function_call`.
+    Functions,
+}
+
 /// `/v1/chat/completions`: `chat.completion` / `chat.completion.chunk`.
 pub struct ChatDialect {
     meta: Meta,
@@ -87,16 +98,17 @@ pub struct ChatDialect {
     fresh: ReplyParser,
     /// Report `reasoning_content`.
     reasoning: bool,
+    calls: CallStyle,
     include_usage: bool,
 }
 
 impl ChatDialect {
     /// `splitter` separates the reasoning of a reply (`reasoning_content`);
-    /// `tools`: take tool calls out of replies (`tool_calls`).
-    pub fn new(meta: Meta, splitter: ReasoningSplitter, tools: bool, include_usage: bool) -> Self {
+    /// `calls` says whether and how tool calls are taken out of replies.
+    pub fn new(meta: Meta, splitter: ReasoningSplitter, calls: CallStyle, include_usage: bool) -> Self {
         let reasoning = splitter.enabled();
-        let parser = ReplyParser::new(splitter, tools);
-        Self { meta, fresh: parser.clone(), parser, reasoning, include_usage }
+        let parser = ReplyParser::new(splitter, calls != CallStyle::None);
+        Self { meta, fresh: parser.clone(), parser, reasoning, calls, include_usage }
     }
 
     fn chunk(&self, delta: Value, finish: Option<&str>) -> Value {
@@ -104,28 +116,32 @@ impl ChatDialect {
     }
 
     fn event_chunks(&self, events: Vec<ReplyEvent>) -> Vec<Value> {
-        events.into_iter().map(|e| self.chunk(event_delta(e), None)).collect()
+        events.into_iter().filter_map(|e| self.event_delta(e)).map(|d| self.chunk(d, None)).collect()
     }
 
-    /// `finish_reason`: `tool_calls` when a reply that ended normally made calls.
-    fn finish_reason(done: &Finished, calls: usize) -> &'static str {
-        if calls > 0 && done.finish == "stop" {
-            "tool_calls"
-        } else {
-            done.finish
-        }
+    /// Delta of a streamed chat chunk carrying `event` (none for a second legacy call).
+    fn event_delta(&self, event: ReplyEvent) -> Option<Value> {
+        let legacy = self.calls == CallStyle::Functions;
+        Some(match event {
+            ReplyEvent::Reasoning(r) => json!({ "reasoning_content": r }),
+            ReplyEvent::Text(t) => json!({ "content": t }),
+            ReplyEvent::CallStart { index, .. } | ReplyEvent::CallArguments { index, .. } if legacy && index > 0 => return None,
+            ReplyEvent::CallStart { name, .. } if legacy => json!({ "function_call": { "name": name, "arguments": "" } }),
+            ReplyEvent::CallArguments { text, .. } if legacy => json!({ "function_call": { "arguments": text } }),
+            ReplyEvent::CallStart { index, id, name } => {
+                json!({ "tool_calls": [{ "index": index, "id": id, "type": "function", "function": { "name": name, "arguments": "" } }] })
+            }
+            ReplyEvent::CallArguments { index, text } => json!({ "tool_calls": [{ "index": index, "function": { "arguments": text } }] }),
+        })
     }
-}
 
-/// Delta of a streamed chat chunk carrying `event`.
-fn event_delta(event: ReplyEvent) -> Value {
-    match event {
-        ReplyEvent::Reasoning(r) => json!({ "reasoning_content": r }),
-        ReplyEvent::Text(t) => json!({ "content": t }),
-        ReplyEvent::CallStart { index, id, name } => {
-            json!({ "tool_calls": [{ "index": index, "id": id, "type": "function", "function": { "name": name, "arguments": "" } }] })
+    /// `finish_reason`: `tool_calls` (or `function_call`) when a reply that ended normally made calls.
+    fn finish_reason(&self, done: &Finished, calls: usize) -> &'static str {
+        match self.calls {
+            _ if calls == 0 || done.finish != "stop" => done.finish,
+            CallStyle::Functions => "function_call",
+            _ => "tool_calls",
         }
-        ReplyEvent::CallArguments { index, text } => json!({ "tool_calls": [{ "index": index, "function": { "arguments": text } }] }),
     }
 }
 
@@ -142,7 +158,7 @@ impl Dialect for ChatDialect {
     fn tail(&mut self, done: &Finished) -> Vec<Value> {
         let events = self.parser.finish();
         let mut events = self.event_chunks(events);
-        let mut last = self.chunk(json!({}), Some(Self::finish_reason(done, self.parser.calls())));
+        let mut last = self.chunk(json!({}), Some(self.finish_reason(done, self.parser.calls())));
         last["timings"] = done.timings();
         events.push(last);
         if self.include_usage {
@@ -163,14 +179,17 @@ impl Dialect for ChatDialect {
             if message["content"] == "" {
                 message["content"] = Value::Null;
             }
-            let calls: Vec<Value> = reply
-                .calls
-                .iter()
-                .map(|(id, name, args)| json!({ "id": id, "type": "function", "function": { "name": name, "arguments": args } }))
-                .collect();
-            message["tool_calls"] = calls.into();
+            let function = |name: &str, args: &str| json!({ "name": name, "arguments": args });
+            if self.calls == CallStyle::Functions {
+                let (_, name, args) = &reply.calls[0];
+                message["function_call"] = function(name, args);
+            } else {
+                let calls =
+                    reply.calls.iter().map(|(id, name, args)| json!({ "id": id, "type": "function", "function": function(name, args) }));
+                message["tool_calls"] = calls.collect::<Vec<_>>().into();
+            }
         }
-        let finish = Self::finish_reason(done, reply.calls.len());
+        let finish = self.finish_reason(done, reply.calls.len());
         let choices = json!([{ "index": 0, "message": message, "logprobs": null, "finish_reason": finish }]);
         let mut body = self.meta.envelope("chat.completion", choices);
         body["usage"] = done.usage();

@@ -124,6 +124,29 @@ fn auto_and_none_tool_choices() {
 }
 
 #[test]
+fn legacy_functions_get_a_function_call() {
+    let addr = start_tools();
+    let functions: Vec<Value> = tools().as_array().unwrap().iter().map(|t| t["function"].clone()).collect();
+    let mut body = tool_request(json!({ "function_call": { "name": "get_weather" }, "temperature": 0 }));
+    body.as_object_mut().unwrap().remove("tools");
+    body["functions"] = functions.into();
+    let v = post(addr, "/v1/chat/completions", &body).json();
+    let (message, finish) = (&v["choices"][0]["message"], &v["choices"][0]["finish_reason"]);
+    assert!(message["tool_calls"].is_null() && ["function_call", "length"].contains(&finish.as_str().unwrap()), "{v}");
+    let call = json!({ "id": "call_x", "type": "function", "function": message["function_call"] });
+    assert_eq!(check_call(&call).0, "get_weather");
+    // Streamed: `function_call` deltas, the name first.
+    body["stream"] = json!(true);
+    let chunks = stream_chunks(&post(addr, "/v1/chat/completions", &body));
+    let parts: Vec<&Value> = chunks.iter().map(|c| &c["choices"][0]["delta"]["function_call"]).filter(|p| !p.is_null()).collect();
+    assert_eq!(parts[0]["name"], "get_weather");
+    let args: String = parts.iter().filter_map(|p| p["arguments"].as_str()).collect();
+    assert_eq!(args, message["function_call"]["arguments"].as_str().unwrap());
+    assert!(chunks.iter().all(|c| c["choices"][0]["delta"]["tool_calls"].is_null()));
+    assert_eq!(chunks.iter().rev().find_map(|c| c["choices"][0]["finish_reason"].as_str()), finish.as_str());
+}
+
+#[test]
 fn json_response_formats_always_parse() {
     let addr = start_tools();
     let schema = json!({ "type": "object", "properties": { "answer": { "type": "string" }, "score": { "type": "number" } }, "required": ["score"], "additionalProperties": false });

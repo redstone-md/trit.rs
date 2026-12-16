@@ -32,7 +32,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
-use self::api::{ChatDialect, ChatRequest, Dialect, Finished, LlamaDialect, Meta, Params, Prompt, TextDialect};
+use self::api::{CallStyle, ChatDialect, ChatRequest, Dialect, Finished, LlamaDialect, Meta, Params, Prompt, TextDialect};
 use self::front::{Endpoint, Front, Incoming};
 use self::http::{ChunkedResponse, EventStream, HttpError, Request};
 use self::images::ImageLimits;
@@ -275,13 +275,14 @@ impl<'m> Server<'m> {
 
     /// `/v1/chat/completions`. `Ok(None)` means the response was streamed.
     fn chat(&mut self, req: &Request, out: &TcpStream) -> Answer {
-        let (job, (tools, include_usage)) = self.chat_job(&req.body)?;
-        let mut dialect = ChatDialect::new(self.meta("chatcmpl"), self.config.template.splitter(), tools, include_usage);
+        let (job, (calls, include_usage)) = self.chat_job(&req.body)?;
+        let mut dialect = ChatDialect::new(self.meta("chatcmpl"), self.config.template.splitter(), calls, include_usage);
         self.execute(&job, &mut dialect, out)
     }
 
-    /// The job of a chat request `raw`, and whether it offers tools and asks for usage when streaming.
-    fn chat_job(&self, raw: &[u8]) -> std::result::Result<(Job, (bool, bool)), Failure> {
+    /// The job of a chat request `raw`, how its reply reports tool calls and
+    /// whether it asks for usage when streaming.
+    fn chat_job(&self, raw: &[u8]) -> std::result::Result<(Job, (CallStyle, bool)), Failure> {
         let body: Value = serde_json::from_slice(raw).map_err(TritError::from)?;
         let params = Params::parse(&body, &self.config.sampling)?;
         let mut chat = ChatRequest::parse(raw, &body)?;
@@ -311,7 +312,7 @@ impl<'m> Server<'m> {
             c
         });
         job.prefill = prefill;
-        Ok((job, (!chat.tools.is_empty(), params.include_usage)))
+        Ok((job, (chat.call_style(), params.include_usage)))
     }
 
     /// `/v1/completions`, or llama.cpp's `/completion` when `llama`.

@@ -4,6 +4,7 @@
 use serde_json::Value;
 
 use super::super::images::{self, ImageRef};
+use super::CallStyle;
 use crate::inference::json::Json;
 use crate::inference::tools::{ResponseFormat, Tool, ToolChoice};
 use crate::inference::{ChatMessage, Role, Schema, ToolCall, IMAGE_PLACEHOLDER};
@@ -17,6 +18,9 @@ pub struct ChatRequest {
     pub tool_choice: ToolChoice,
     /// `parallel_tool_calls` (default true): more than one call per reply.
     pub parallel_tool_calls: bool,
+    /// The tools came as the deprecated `functions`: the reply makes at
+    /// most one call, reported as `function_call`.
+    pub legacy_functions: bool,
     pub response_format: ResponseFormat,
     /// Images of all messages in order; each is an [`IMAGE_PLACEHOLDER`] in its message's content.
     pub images: Vec<ImageRef>,
@@ -33,17 +37,27 @@ impl ChatRequest {
             false => None,
         };
         let (messages, images) = parse_conversation(body, ordered.as_ref())?;
-        let tools = parse_tools(body, ordered.as_ref())?;
+        let (tools, legacy_functions) = parse_tools(body, ordered.as_ref())?;
         let tool_choice = parse_tool_choice(body, &tools)?;
         let response_format = parse_response_format(&body["response_format"])?;
         Ok(Self {
             messages,
             tools,
             tool_choice,
-            parallel_tool_calls: body["parallel_tool_calls"].as_bool().unwrap_or(true),
+            parallel_tool_calls: !legacy_functions && body["parallel_tool_calls"].as_bool().unwrap_or(true),
+            legacy_functions,
             response_format,
             images,
         })
+    }
+
+    /// How the reply reports its tool calls.
+    pub fn call_style(&self) -> CallStyle {
+        match (self.tools.is_empty(), self.legacy_functions) {
+            (true, _) => CallStyle::None,
+            (false, false) => CallStyle::Tools,
+            (false, true) => CallStyle::Functions,
+        }
     }
 
     /// The tool definitions to show the model (as the chat template writes them).
@@ -142,10 +156,10 @@ fn parse_tool_calls(m: &Value, ordered: Option<&Json>) -> std::result::Result<Ve
         .collect()
 }
 
-/// The `tools` (or legacy `functions`) of a request.
-fn parse_tools(body: &Value, ordered: Option<&Json>) -> Result<Vec<Tool>> {
+/// The `tools` (or legacy `functions`) of a request, and whether they were `functions`.
+fn parse_tools(body: &Value, ordered: Option<&Json>) -> Result<(Vec<Tool>, bool)> {
     let (key, legacy) = match (&body["tools"], &body["functions"]) {
-        (Value::Null, Value::Null) => return Ok(Vec::new()),
+        (Value::Null, Value::Null) => return Ok((Vec::new(), false)),
         (Value::Null, _) => ("functions", true),
         _ => ("tools", false),
     };
@@ -176,7 +190,7 @@ fn parse_tools(body: &Value, ordered: Option<&Json>) -> Result<Vec<Tool>> {
             if legacy { Json::Object(vec![("type".into(), Json::String("function".into())), ("function".into(), tool)]) } else { tool };
         tools.push(Tool { name: name.to_string(), parameters, rendered: tool.python() });
     }
-    Ok(tools)
+    Ok((tools, legacy))
 }
 
 /// The `tool_choice` (or legacy `function_call`) of a request.
