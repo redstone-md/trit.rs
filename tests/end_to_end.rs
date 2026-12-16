@@ -1,14 +1,15 @@
 //! Cross-module scenarios: export/import round trips of `.trit` files and
-//! checkpoints, corruption detection, LoRA on packed weights and generation
-//! from an exported model.
+//! checkpoints, corruption detection, LoRA on packed weights, generation
+//! from an exported model and the logs of a seeded `trit train` run.
 //!
 //! HuggingFace and sidecar imports are in `end_to_end_import`, model
 //! architectures in `end_to_end_architectures`.
 
 mod common;
 
+use common::cli::{logged, trit_ok};
 use common::models::{assert_same_logits, lossless, tiny_config};
-use trit::data::{Batch, DataLoader, TokenDataset};
+use trit::data::{write_token_file, Batch, DataLoader, TokenDataset};
 use trit::dtype::DType;
 use trit::io::{export_trit, load_model, Checkpoint, ExportOptions, LoadOptions, ModelFormat, TritFile};
 use trit::nn::{LoraConfig, Module};
@@ -291,4 +292,30 @@ fn generator_streams_from_exported_model() {
     assert_eq!(out.tokens.len(), 10);
     assert_eq!(seen, 10);
     assert!(out.stats.decode_tokens_per_sec() > 0.0);
+}
+
+/// Step losses and gradient norms, then evaluation losses, that `trit -t 1
+/// train` logs for the run of `trit_train_logs_its_seeded_curve`, recorded
+/// before it learnt to train on fine-tuning examples.
+const TRAIN_CLI_STEPS: [(f32, f32); 6] =
+    [(4.0577, 2.739), (3.7284, 2.522), (3.3549, 2.171), (3.2038, 2.555), (3.0227, 3.780), (2.8322, 3.851)];
+const TRAIN_CLI_EVALS: [f32; 2] = [3.2543, 2.8159];
+
+#[test]
+fn trit_train_logs_its_seeded_curve() {
+    let dir = TempDir::new("train-cli");
+    let (data, out) = (dir.file("tokens.bin"), dir.file("run"));
+    write_token_file(&data, &(0..4000u32).map(|i| (i * 7 + i / 5 + i / 31) % 50).collect::<Vec<_>>()).unwrap();
+    let (data, out) = (data.to_str().unwrap(), out.to_str().unwrap());
+    let schedule = ["--steps", "6", "--warmup", "2", "-b", "4", "--grad-accum", "2", "--seq-len", "32", "--log-every", "1"];
+    let evals = ["--eval-every", "3", "--eval-batches", "2", "--save-every", "0"];
+    let stdout = trit_ok(1, &[&["train", "--data", data, "--preset", "tiny", "-o", out][..], &schedule, &evals].concat());
+    assert!(stdout.contains("data: 118 train / 6 val sequences of 32 tokens, batch 4×2 (accum)"), "{stdout}");
+    // The logs round losses to 4 decimals and norms to 3; kernels of other
+    // instruction sets may round the last digit the other way.
+    let close = |got: &[f32], want: &[f32], tol: f32| got.len() == want.len() && got.iter().zip(want).all(|(a, b)| (a - b).abs() <= tol);
+    let (losses, norms): (Vec<f32>, Vec<f32>) = TRAIN_CLI_STEPS.into_iter().unzip();
+    assert!(close(&logged(&stdout, "step", "loss"), &losses, 1.5e-4), "{stdout}");
+    assert!(close(&logged(&stdout, "step", "grad"), &norms, 1.5e-3), "{stdout}");
+    assert!(close(&logged(&stdout, "eval", "loss"), &TRAIN_CLI_EVALS, 1.5e-4), "{stdout}");
 }
