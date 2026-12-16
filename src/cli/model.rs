@@ -108,7 +108,7 @@ impl ConvertArgs {
 
 pub fn convert(a: ConvertArgs) -> Result<()> {
     let to_trit = a.to_trit()?;
-    let opts = LoadOptions { trainable: !to_trit, latent: !to_trit, lora: None, no_vision: a.no_vision };
+    let opts = LoadOptions { trainable: !to_trit, latent: !to_trit, lora: None, adapter: None, no_vision: a.no_vision };
     let (mut loaded, tokenizer) = load_with_tokenizer(&a.input, a.tokenizer.as_deref(), &opts)?;
     if let Some(path) = &a.mtp {
         let head = MtpSidecar::open(path)?;

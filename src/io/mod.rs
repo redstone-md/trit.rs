@@ -5,6 +5,7 @@
 //! [`SourceBuilder`] turns any source into a [`Transformer`], so loading logic
 //! is written once for every format.
 
+pub mod adapter;
 pub mod checkpoint;
 pub mod gguf;
 pub mod hf;
@@ -13,9 +14,10 @@ pub mod mtp;
 pub mod safetensors;
 pub mod trit_file;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+pub use adapter::{load_adapter, save_adapter, Adapter};
 pub use checkpoint::{Checkpoint, TrainingState};
 pub use gguf::GgufModel;
 pub use hf::HfModel;
@@ -305,6 +307,10 @@ pub struct LoadOptions {
     /// has adapters only takes the same configuration (its trained adapters
     /// are loaded), since any other would drop them.
     pub lora: Option<LoraConfig>,
+    /// Apply the adapter file at this path (see [`adapter`]), which must
+    /// have been trained on the model; it replaces any adapters stored in
+    /// the model and cannot be combined with `lora`.
+    pub adapter: Option<PathBuf>,
     /// For HuggingFace sources: keep latent weights instead of packing.
     pub latent: bool,
     /// Leave out the vision tower of a vision-language model (it is never
@@ -325,6 +331,10 @@ pub struct LoadedModel {
 pub fn load_model(path: impl AsRef<Path>, opts: &LoadOptions) -> Result<LoadedModel> {
     let path = path.as_ref();
     let format = ModelFormat::detect(path)?;
+    if opts.lora.is_some() && opts.adapter.is_some() {
+        bail!(Config, "an adapter brings its own LoRA settings: load with a LoRA config or an adapter, not both");
+    }
+    let adapter = opts.adapter.as_ref().map(Adapter::open).transpose()?;
     let with_lora = |mut cfg: TransformerConfig| -> Result<TransformerConfig> {
         if let Some(lora) = &opts.lora {
             if let Some(stored) = cfg.lora.as_ref().filter(|s| !s.same_adapters(lora)) {
@@ -345,13 +355,19 @@ pub fn load_model(path: impl AsRef<Path>, opts: &LoadOptions) -> Result<LoadedMo
         Ok(cfg)
     };
     let build = |source: &dyn TensorSource, cfg: TransformerConfig, mode: TernaryMode| -> Result<Transformer> {
+        let build = |source: &dyn TensorSource, cfg: TransformerConfig| -> Result<Transformer> {
+            let mut b = SourceBuilder::new(source).trainable(opts.trainable).ternary_mode(mode).init_missing_adapters(opts.lora.is_some());
+            let model = Transformer::build(cfg, &mut b)?;
+            if let Some(lora) = &opts.lora {
+                lora.check_targets(&b.projections)?;
+            }
+            Ok(model)
+        };
         let cfg = with_lora(cfg)?;
-        let mut b = SourceBuilder::new(source).trainable(opts.trainable).ternary_mode(mode).init_missing_adapters(opts.lora.is_some());
-        let model = Transformer::build(cfg, &mut b)?;
-        if let Some(lora) = &opts.lora {
-            lora.check_targets(&b.projections)?;
+        match &adapter {
+            Some(adapter) => adapter.build(source, cfg, build),
+            None => build(source, cfg),
         }
-        Ok(model)
     };
     match format {
         ModelFormat::Trit => {
