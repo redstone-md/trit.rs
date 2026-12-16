@@ -320,10 +320,12 @@ impl<'m> Server<'m> {
     }
 
     /// Fail when the reply to `job`, which must be a tool call or JSON value,
-    /// cannot be completed within its token limit, so that it never ends cut off.
+    /// cannot be completed and ended within its token limit, so that it never
+    /// ends cut off.
     fn check_room(&self, job: &Job) -> std::result::Result<(), Failure> {
         let Some(completion) = job.constraint.as_ref().and_then(Constraint::completion) else { return Ok(()) };
-        let needed = self.tokenizer.encode(&String::from_utf8_lossy(&completion)).len();
+        // The shortest completion, then the end-of-turn token.
+        let needed = self.tokenizer.encode(&String::from_utf8_lossy(&completion)).len() + 1;
         let room = self.generator.context_capacity() - job.ids.len();
         let what = format!("the reply must be a tool call or JSON value of at least {needed} tokens");
         match job.cfg.max_new_tokens {

@@ -146,6 +146,10 @@ fn small_limits_give_whole_calls_or_an_error() {
             calls.iter().for_each(|c| drop(check_call(c)));
             assert!(message["content"].as_str().is_none_or(|c| !c.contains("tool_call")), "{v}");
             assert!(v["usage"]["completion_tokens"].as_u64().unwrap() <= limit);
+            // The shortest limit leaves room to end the turn: the reply is not cut off.
+            if limit == needed {
+                assert_eq!(v["choices"][0]["finish_reason"], "tool_calls", "{v}");
+            }
         }
     }
     let schema = json!({ "type": "json_schema", "json_schema": { "name": "s", "schema": {
