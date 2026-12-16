@@ -36,8 +36,7 @@ pub(super) fn matmul_i8_with(isa: Isa, x: &QuantizedRows, w: &PackedTernary, y: 
     match w.layout() {
         TernaryLayout::Planar2 => {
             let tiles = Planar2Tiles::new(x, w);
-            let scratch = || tiles.scratch();
-            for_each_output_run(w.rows(), w.cols(), x.tokens(), y, scratch, |scratch, first, out| tiles.outputs(isa, first, out, scratch))
+            for_each_output_run(w.rows(), w.cols(), x.tokens(), y, || (), |_, first, out| tiles.outputs(isa, first, out))
         }
         TernaryLayout::OneHot3 => for_each_output(
             w.rows(),
@@ -95,7 +94,7 @@ pub(super) fn matmul_i8_grouped_with(isa: Isa, pairs: &[(&QuantizedRows, &Packed
     pool::run(tasks.len(), |i| {
         let (p, first, n) = tasks[i];
         // SAFETY: task `i` alone writes these rows of pair `p`.
-        unsafe { runs[p].fill(first, n, |out| tiles[p].outputs(isa, first, out, &mut tiles[p].scratch())) };
+        unsafe { runs[p].fill(first, n, |out| tiles[p].outputs(isa, first, out)) };
     });
     drop(runs);
     outs

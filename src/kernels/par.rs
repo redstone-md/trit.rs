@@ -2,6 +2,7 @@
 
 use rayon::prelude::*;
 
+use std::cell::Cell;
 use std::marker::PhantomData;
 
 use super::pool;
@@ -149,7 +150,11 @@ impl<'a> RowRuns<'a> {
             // caller's guarantee, written by this call alone.
             return f(unsafe { std::slice::from_raw_parts_mut(self.ptr.add(first), n) });
         }
-        let mut block = vec![0.0; n * self.tokens];
+        // The thread's buffer, reused from task to task (taken, so that a
+        // nested call would get a fresh one).
+        let mut block = BLOCK.take();
+        block.clear();
+        block.resize(n * self.tokens, 0.0);
         f(&mut block);
         for t in 0..self.tokens {
             for (r, &v) in block[t..].iter().step_by(self.tokens).enumerate() {
@@ -157,5 +162,11 @@ impl<'a> RowRuns<'a> {
                 unsafe { *self.ptr.add(t * self.rows + first + r) = v };
             }
         }
+        BLOCK.set(block);
     }
+}
+
+thread_local! {
+    /// Columns of [`RowRuns::fill`] before they are transposed into place.
+    static BLOCK: Cell<Vec<f32>> = const { Cell::new(Vec::new()) };
 }

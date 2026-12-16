@@ -1,6 +1,7 @@
 //! Operands and outputs of the [`planar2`] tile kernels for one activation
 //! batch and one matrix.
 
+use std::cell::RefCell;
 use std::ops::Range;
 
 use super::quantized::blockwise;
@@ -39,9 +40,11 @@ enum TileTokens<'a> {
     Scaled(Vec<Vec<ScaledToken<'a>>>),
 }
 
-/// Per-task scratch of [`Planar2Tiles::outputs`].
+/// Scratch of [`Planar2Tiles::outputs`], one per thread and reused from task
+/// to task: small batches split a matrix into thousands of short tasks, for
+/// which allocating it every time was a measurable share of the work.
 #[derive(Default)]
-pub(super) struct TileScratch {
+struct TileScratch {
     /// Integer sums of every output (`Levels`).
     sums: Vec<i32>,
     /// Partial sums of every output (`Scaled`).
@@ -53,6 +56,10 @@ pub(super) struct TileScratch {
     ///
     /// [`SCALE_PAD`]: planar2::SCALE_PAD
     w_scales: Vec<f32>,
+}
+
+thread_local! {
+    static SCRATCH: RefCell<TileScratch> = RefCell::default();
 }
 
 impl<'a> Planar2Tiles<'a> {
@@ -73,21 +80,15 @@ impl<'a> Planar2Tiles<'a> {
         Self { x, w, tiles: planar2::tiles(x.tokens()).collect(), chunks, tokens }
     }
 
-    /// Scratch for one task.
-    pub(super) fn scratch(&self) -> TileScratch {
-        let mut scratch = TileScratch::default();
-        if let TileTokens::Scaled(_) = self.tokens {
-            // The tensor scale; rows with block scales overwrite it.
-            scratch.w_scales.resize(self.x.scale_stride, 0.0);
-            scratch.w_scales[..self.w.blocks()].fill(self.w.scale());
-        }
-        scratch
-    }
-
     /// Outputs of rows `first..` for every token (one `tokens`-long column
     /// per row), in tiles of tokens that share each unpacked block of a row:
     /// `y[j, t] = Σ_b s_x(t, b) · s_w(j, b) · Σ_{i ∈ b} q[t, i] · W[j, i]`.
-    pub(super) fn outputs(&self, isa: Isa, first: usize, out: &mut [f32], scratch: &mut TileScratch) {
+    pub(super) fn outputs(&self, isa: Isa, first: usize, out: &mut [f32]) {
+        // A task never runs another one inside, so the scratch is free.
+        SCRATCH.with_borrow_mut(|scratch| self.outputs_with(isa, first, out, scratch))
+    }
+
+    fn outputs_with(&self, isa: Isa, first: usize, out: &mut [f32], scratch: &mut TileScratch) {
         let (x, w, tokens) = (self.x, self.w, self.x.tokens());
         let row = |r: usize, blocks: &Range<usize>| &w.row(first + r)[blocks.start * PLANAR_BLOCK_BYTES..blocks.end * PLANAR_BLOCK_BYTES];
         match &self.tokens {
@@ -124,6 +125,7 @@ impl<'a> Planar2Tiles<'a> {
                 // tensor scale of the first row's slot for all of them.
                 let rows = out.len() / tokens;
                 let stride = self.x.scale_stride;
+                w_scales.clear();
                 let stride = if w.row_block_scales(first).is_some() {
                     w_scales.resize(rows * stride, 0.0);
                     for (r, scales) in w_scales.chunks_mut(stride).take(rows).enumerate() {
@@ -132,6 +134,9 @@ impl<'a> Planar2Tiles<'a> {
                     }
                     stride
                 } else {
+                    // The tensor scale, zero padded.
+                    w_scales.resize(stride, 0.0);
+                    w_scales[..w.blocks()].fill(w.scale());
                     0
                 };
                 // Tiles outside rows: a tile's activations over one chunk stay
