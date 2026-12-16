@@ -216,12 +216,16 @@ unsafe fn gemm_portable<const FMA: bool>(a: &[f32], lda: usize, m: usize, k: usi
     let mut panel = [0.0f32; KC * NR];
     for j0 in cols.clone().step_by(NR) {
         let width = NR.min(cols.end - j0);
-        for k0 in (0..k).step_by(KC) {
+        // An empty `k` still takes one (empty) block: its overwriting pass
+        // writes the zeros of the empty sums.
+        for k0 in (0..k.max(1)).step_by(KC) {
             let depth = KC.min(k - k0);
             if width < NR {
                 panel.fill(0.0);
             }
-            b.pack(j0, width, k0, depth, &mut panel);
+            if depth > 0 {
+                b.pack(j0, width, k0, depth, &mut panel);
+            }
             let first = k0 == 0;
             let mut i0 = 0;
             while i0 < m {
@@ -361,6 +365,20 @@ mod tests {
                 let want = if (3..19).contains(&j) { (0..k).map(|p| a[i * lda + p] * w[j * k + p]).sum() } else { 7.0 };
                 assert!((c[i * ldc + j] - want).abs() < 1e-4 * (1.0 + want.abs()), "({i}, {j})");
             }
+        }
+    }
+
+    #[test]
+    fn an_empty_shared_dimension_gives_zeros() {
+        let (m, n) = (3, 37);
+        let mut c = vec![f32::NAN; m * n];
+        matmul(&[], m, &Rows::new(&[], n, 0), &mut c);
+        assert!(c.iter().all(|&v| v == 0.0), "A[3×0] · B[37×0]ᵀ: {c:?}");
+        // `gemm` zeroes only its columns.
+        let mut c = vec![7.0; m * n];
+        gemm(&[], 0, m, &Rows::new(&[], n, 0), 2..20, &mut c, n);
+        for (i, &v) in c.iter().enumerate() {
+            assert_eq!(v, if (2..20).contains(&(i % n)) { 0.0 } else { 7.0 }, "C[{}][{}]", i / n, i % n);
         }
     }
 
