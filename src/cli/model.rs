@@ -17,7 +17,7 @@ use trit::{bail, Result, TritError};
 
 #[derive(Args)]
 pub struct ConvertArgs {
-    /// Source: HuggingFace directory, checkpoint or `.trit` file.
+    /// Source: HuggingFace directory, GGUF file, checkpoint or `.trit` file.
     pub input: PathBuf,
     /// Destination: `*.trit` (packed inference model) or `*.safetensors`
     /// (training checkpoint with latent weights).

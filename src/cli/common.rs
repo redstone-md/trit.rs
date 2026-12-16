@@ -20,7 +20,7 @@ use trit::{bail, Result, TritError};
 /// Model location and tokenizer override.
 #[derive(Args, Clone)]
 pub struct ModelArgs {
-    /// Model: `.trit` file, training checkpoint or HuggingFace directory.
+    /// Model: `.trit` file, GGUF file, training checkpoint or HuggingFace directory.
     #[arg(short, long)]
     pub model: PathBuf,
     /// Tokenizer JSON (overrides the one embedded in the model).
@@ -59,7 +59,8 @@ impl ModelArgs {
 #[derive(Args, Clone)]
 pub struct CacheArgs {
     /// KV cache element type: f16, bf16 or f32 (16-bit halves memory and
-    /// attention bandwidth; default f16 on CPUs with F16C, else f32).
+    /// attention bandwidth; default f16 where the 16-bit kernels are
+    /// vectorised: x86-64 with AVX2, FMA and F16C, or AArch64; else f32).
     #[arg(long = "cache-type", visible_alias = "ctk", default_value_t = KvCache::default_dtype(), value_parser = parse_cache_type)]
     pub cache_type: DType,
 }
@@ -81,8 +82,9 @@ impl CacheArgs {
 #[derive(Args, Clone)]
 pub struct SpeculationArgs {
     /// Draft model (`.trit`) with the same tokenizer: it guesses the next
-    /// tokens, which the model checks all in one pass (same output, faster
-    /// when the guesses are good).
+    /// tokens, which the model checks all in one pass (faster when the
+    /// guesses are good; greedy output is unchanged, sampled output keeps the
+    /// model's distribution).
     #[arg(long)]
     pub draft: Option<PathBuf>,
     /// Guess with the model's own multi-token prediction head (added to a

@@ -36,7 +36,7 @@ pub enum Command {
     Train(train::TrainArgs),
     /// Fine-tune any model with LoRA adapters on frozen ternary weights.
     Finetune(train::FinetuneArgs),
-    /// Convert between formats: HuggingFace dir / checkpoint → .trit or checkpoint.
+    /// Convert between formats: HuggingFace dir / GGUF / checkpoint / .trit → .trit or checkpoint.
     Convert(model::ConvertArgs),
     /// Generate text from a prompt (and images: `--image`).
     #[command(visible_alias = "run")]
