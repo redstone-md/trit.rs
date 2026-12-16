@@ -1,6 +1,7 @@
 use super::*;
 use crate::dtype::DType;
 use crate::kernels::gemm::transpose;
+use crate::quant::{HalfMatrix, Q8Matrix};
 use crate::testing::{assert_close, naive_matmul, panic_message, randn_vec};
 
 #[test]
