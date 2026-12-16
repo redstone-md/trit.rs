@@ -148,6 +148,17 @@ pub struct AttentionOverride {
     pub rope_proportional: bool,
 }
 
+/// Per-layer embeddings of Gemma 4 E2B/E4B: every decoder layer adds a gated
+/// signal built from its own slice of a second token embedding table and of a
+/// projection of the input embeddings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PerLayerInputs {
+    /// Width of every layer's input (`hidden_size_per_layer_input`).
+    pub width: usize,
+    /// Rows of the per-layer embedding table (`vocab_size_per_layer_input`).
+    pub vocab_size: usize,
+}
+
 /// Multi-head latent attention (DeepSeek-V2/V3, GLM-5, Kimi, GLM-4.7-Flash):
 /// keys and values share a compressed latent cache of `kv_lora_rank + qk_rope_head_dim`
 /// elements per token instead of per-head K/V.

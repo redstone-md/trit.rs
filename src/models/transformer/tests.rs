@@ -66,7 +66,7 @@ fn linear_states(cache: &mut KvCache, cfg: &TransformerConfig) -> Vec<Vec<f32>> 
     (0..cfg.num_layers)
         .filter_map(|i| match cache.layer_mut(i) {
             LayerState::Linear(s) => Some(s.conv.iter().chain((0..heads).flat_map(|h| s.recurrent(0, h))).copied().collect()),
-            LayerState::Attention(_) => None,
+            LayerState::Attention(_) | LayerState::Shared(_) => None,
         })
         .collect()
 }

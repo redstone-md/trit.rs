@@ -32,10 +32,11 @@ pub struct ConvertArgs {
     /// or ternary3 (3-bit one-hot archival layout with per-bit error detection).
     #[arg(long, default_value_t = TernaryLayout::COMPUTE.dtype())]
     pub ternary_dtype: DType,
-    /// Storage of a dense token embedding table, output head and
-    /// multi-token prediction head in `.trit` output: q8 (8-bit codes, f16
-    /// scale per 32 values; half the memory traffic of f16, recommended for
-    /// Raspberry Pi) or the --dense-dtype (default). Ternary heads stay ternary.
+    /// Storage of dense token embedding tables (the per-layer one of Gemma 4
+    /// E2B/E4B too), output head and multi-token prediction head in `.trit`
+    /// output: q8 (8-bit codes, f16 scale per 32 values; half the memory
+    /// traffic of f16, recommended for Raspberry Pi) or the --dense-dtype
+    /// (default). Ternary heads stay ternary.
     #[arg(long)]
     pub head_dtype: Option<DType>,
     /// Storage of the vision tower's matrices in `.trit` output: q8 halves

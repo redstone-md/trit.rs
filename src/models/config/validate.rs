@@ -71,6 +71,28 @@ impl TransformerConfig {
                 }
             }
         }
+        if self.kv_shared_layers > 0 {
+            if self.kv_shared_layers >= self.num_layers {
+                bail!(
+                    Config,
+                    "{} KV-shared layers leave no layer of {} to compute keys and values",
+                    self.kv_shared_layers,
+                    self.num_layers
+                );
+            }
+            if self.mla.is_some() || self.layer_types.contains(&LayerAttention::Linear) {
+                bail!(Config, "KV sharing is only supported between softmax attention layers");
+            }
+            if let Some(i) = (self.first_kv_shared_layer()..self.num_layers).find(|&i| self.kv_source(i).is_none()) {
+                bail!(Config, "KV-shared layer {i} has no earlier {:?} layer to take keys and values from", self.layer_attention(i));
+            }
+        }
+        if self.double_wide_shared_mlp && self.moe.is_some() {
+            bail!(Config, "double-wide MLPs of KV-shared layers are only supported with dense MLPs");
+        }
+        if self.per_layer_inputs.is_some_and(|p| p.width == 0 || p.vocab_size == 0) {
+            bail!(Config, "per-layer inputs need a positive width and vocabulary");
+        }
         if self.attention_scale.is_some_and(|x| !(x > 0.0 && x.is_finite())) {
             bail!(Config, "attention_scale must be positive");
         }

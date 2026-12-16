@@ -2,6 +2,7 @@
 
 use super::factory::LayerFactory;
 use super::names::*;
+use crate::models::config::ActivationKind;
 use crate::models::moe::MoeMlp;
 use crate::nn::join_path;
 use crate::nn::{project_all, Forward, Module, Projection};
@@ -15,7 +16,7 @@ pub struct Mlp {
     up_proj: Box<dyn Projection>,
     down_proj: Box<dyn Projection>,
     clamp: Option<f32>,
-    activation: crate::models::config::ActivationKind,
+    activation: ActivationKind,
 }
 
 impl Mlp {
@@ -32,7 +33,7 @@ impl Mlp {
 
     /// The gated product `act(gate) · up` (after clamping) as raw values.
     /// [`Self::activate`] with the model's activation kind.
-    pub(crate) fn activate_as(kind: crate::models::config::ActivationKind, clamp: Option<f32>, gate: f32, up: f32) -> f32 {
+    pub(crate) fn activate_as(kind: ActivationKind, clamp: Option<f32>, gate: f32, up: f32) -> f32 {
         let (gate, up) = match clamp {
             Some(c) => (gate.min(c), up.clamp(-c, c)),
             None => (gate, up),
@@ -51,7 +52,7 @@ impl Mlp {
         self.clamp
     }
 
-    pub(crate) fn activation(&self) -> crate::models::config::ActivationKind {
+    pub(crate) fn activation(&self) -> ActivationKind {
         self.activation
     }
 }
@@ -68,7 +69,6 @@ impl Module for Mlp {
 
 impl Forward for Mlp {
     fn forward(&self, x: &Tensor) -> Tensor {
-        use crate::models::config::ActivationKind;
         let [gate, up] = project_all(x, [&*self.gate_proj, &*self.up_proj]);
         let gate = match self.clamp {
             Some(c) => gate.clamp(f32::NEG_INFINITY, c),
@@ -78,11 +78,15 @@ impl Forward for Mlp {
             Some(c) => up.clamp(-c, c),
             None => up,
         };
-        let hidden = match self.activation {
-            ActivationKind::Silu => gate.silu().mul(&up),
-            ActivationKind::Gelu => gate.gelu().mul(&up),
-        };
-        self.down_proj.forward(&hidden)
+        self.down_proj.forward(&gated(self.activation, &gate, &up))
+    }
+}
+
+/// The gated product `act(gate) · up`, elementwise.
+pub(super) fn gated(activation: ActivationKind, gate: &Tensor, up: &Tensor) -> Tensor {
+    match activation {
+        ActivationKind::Silu => gate.silu().mul(up),
+        ActivationKind::Gelu => gate.gelu().mul(up),
     }
 }
 

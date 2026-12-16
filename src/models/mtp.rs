@@ -56,7 +56,7 @@ impl MtpHead {
         cache: Option<&mut KvCache>,
     ) -> Tensor {
         let x = Tensor::cat(&[self.pre_fc_norm_embedding.forward(embedded), self.pre_fc_norm_hidden.forward(hidden)], -1);
-        self.norm.forward(&forward_blocks(&self.layers, self.fc.forward(&x), ropes, positions, cache))
+        self.norm.forward(&forward_blocks(&self.layers, self.fc.forward(&x), ropes, positions, cache, None))
     }
 }
 

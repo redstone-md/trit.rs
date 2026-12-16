@@ -8,7 +8,9 @@ mod validate;
 
 use serde::{Deserialize, Serialize};
 
-pub use parts::{ActivationKind, AttentionOverride, IndexerConfig, LayerAttention, LinearAttentionConfig, MlaConfig, MoeConfig, Routing};
+pub use parts::{
+    ActivationKind, AttentionOverride, IndexerConfig, LayerAttention, LinearAttentionConfig, MlaConfig, MoeConfig, PerLayerInputs, Routing,
+};
 
 use super::vision::VisionConfig;
 use crate::nn::{LoraConfig, Mrope, ProjectionKind, RopeScaling};
@@ -129,6 +131,18 @@ pub struct TransformerConfig {
     /// rest (Gemma 4 hybrids); the base fields describe the other layers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub full_attention: Option<AttentionOverride>,
+    /// The last `kv_shared_layers` layers compute no keys and values: each
+    /// attends over those of the last earlier layer of its attention span and
+    /// caches nothing itself (Gemma 4 E2B/E4B `num_kv_shared_layers`).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub kv_shared_layers: usize,
+    /// The MLPs of the KV-shared layers are twice as wide (Gemma 4 E2B
+    /// `use_double_wide_mlp`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub double_wide_shared_mlp: bool,
+    /// Per-layer embeddings (Gemma 4 E2B/E4B).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub per_layer_inputs: Option<PerLayerInputs>,
     /// Multi-head latent attention on every layer (GLM-5, DeepSeek, Kimi).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mla: Option<MlaConfig>,
@@ -223,6 +237,9 @@ impl TransformerConfig {
         attn_output_gate: false,
         activation: ActivationKind::Silu,
         full_attention: None,
+        kv_shared_layers: 0,
+        double_wide_shared_mlp: false,
+        per_layer_inputs: None,
         mla: None,
         indexer: None,
         indexer_types: None,
@@ -301,6 +318,9 @@ impl TransformerConfig {
             num_layers: self.mtp_layers,
             layer_types: Vec::new(),
             linear_attention: None,
+            kv_shared_layers: 0,
+            double_wide_shared_mlp: false,
+            per_layer_inputs: None,
             projection: ProjectionKind::Dense,
             hadamard_block: None,
             lora: None,

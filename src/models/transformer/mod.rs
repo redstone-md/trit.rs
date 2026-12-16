@@ -7,6 +7,7 @@ mod attention;
 mod block;
 mod factory;
 mod mlp;
+mod per_layer;
 #[cfg(test)]
 mod tests;
 
@@ -15,6 +16,7 @@ pub(super) use block::forward_blocks;
 pub use block::Block;
 pub(super) use factory::LayerFactory;
 pub use mlp::{FeedForward, Mlp};
+use per_layer::PerLayerEmbeddings;
 
 use super::config::{LayerAttention, TransformerConfig};
 use super::kv_cache::KvCache;
@@ -58,6 +60,15 @@ pub mod names {
     pub const FC: &str = "fc";
     pub const PRE_FC_NORM_EMBEDDING: &str = "pre_fc_norm_embedding";
     pub const PRE_FC_NORM_HIDDEN: &str = "pre_fc_norm_hidden";
+    /// Per-layer inputs (Gemma 4 E2B/E4B): embedding table `[vocab, layers ·
+    /// width]`, projection of the input embeddings to them and its norm.
+    pub const EMBED_TOKENS_PER_LAYER: &str = "embed_tokens_per_layer";
+    pub const PER_LAYER_MODEL_PROJECTION: &str = "per_layer_model_projection";
+    pub const PER_LAYER_PROJECTION_NORM: &str = "per_layer_projection_norm";
+    /// Parts of every layer: gate, projection back to the hidden size, norm.
+    pub const PER_LAYER_INPUT_GATE: &str = "per_layer_input_gate";
+    pub const PER_LAYER_PROJECTION: &str = "per_layer_projection";
+    pub const POST_PER_LAYER_INPUT_NORM: &str = "post_per_layer_input_norm";
 }
 
 use names::*;
@@ -94,6 +105,8 @@ pub struct Transformer {
     visual: Option<VisionModel>,
     /// Multi-token prediction head (`mtp.*`).
     mtp: Option<MtpHead>,
+    /// Per-layer inputs (Gemma 4 E2B/E4B).
+    per_layer: Option<PerLayerEmbeddings>,
 }
 
 impl Transformer {
@@ -113,6 +126,7 @@ impl Transformer {
         let norm = f.norm(NORM)?;
         let embed_rotation = f.rotation(EMBED_TOKENS, h)?;
         let lm_head = if config.tie_embeddings { None } else { Some(f.projection(LM_HEAD, h, v, config.lm_head, INIT_STD)?) };
+        let per_layer = config.per_layer_inputs.map(|p| PerLayerEmbeddings::build(&mut f, p)).transpose()?;
         let rope = RotaryEmbedding::with_scaling(config.rotary_dim(), config.max_seq_len, config.rope_theta, config.rope_scaling.as_ref())
             .with_mrope(config.mrope.as_ref());
         let rope_full = if config.heterogeneous_attention() {
@@ -145,6 +159,7 @@ impl Transformer {
             rope_full,
             visual,
             mtp,
+            per_layer,
             config,
         })
     }
@@ -176,7 +191,9 @@ impl Transformer {
             start + tokens.seq,
             self.config.max_seq_len
         );
-        self.forward_embedded(self.embed(tokens), &Positions::From(start), cache)
+        let x = self.embed(tokens);
+        let per_layer = self.per_layer.as_ref().map(|p| p.forward(tokens, &x));
+        self.run_blocks(x, &Positions::From(start), cache, per_layer.as_ref())
     }
 
     /// Input embeddings `[B, T, H]` of `tokens`.
@@ -191,8 +208,18 @@ impl Transformer {
     /// Final hidden states for input embeddings `x: [B, T, H]` (e.g. token
     /// embeddings with image features in place of image tokens) at rotary
     /// `positions`.
+    ///
+    /// # Panics
+    /// For models with per-layer inputs, which need the token ids
+    /// ([`Self::forward_hidden`]).
     pub fn forward_embedded(&self, x: Tensor, positions: &Positions<'_>, cache: Option<&mut KvCache>) -> Tensor {
-        self.norm.forward(&forward_blocks(&self.layers, x, self.ropes(), positions, cache))
+        assert!(self.per_layer.is_none(), "per-layer inputs are computed from token ids, not embeddings");
+        self.run_blocks(x, positions, cache, None)
+    }
+
+    /// Final hidden states for input embeddings `x` and per-layer inputs.
+    fn run_blocks(&self, x: Tensor, positions: &Positions<'_>, cache: Option<&mut KvCache>, per_layer: Option<&Tensor>) -> Tensor {
+        self.norm.forward(&forward_blocks(&self.layers, x, self.ropes(), positions, cache, per_layer))
     }
 
     /// The rotary embeddings, for submodules running blocks of their own (MTP).
@@ -309,6 +336,9 @@ impl Module for Transformer {
         }
         if let Some(mtp) = &self.mtp {
             c.push((MTP.into(), mtp));
+        }
+        if let Some(per_layer) = &self.per_layer {
+            c.extend(per_layer.children());
         }
         c
     }

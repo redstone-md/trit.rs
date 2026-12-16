@@ -56,7 +56,7 @@ fn gemma4_config_mapping() {
             "head_dim": 256, "global_head_dim": 512, "vocab_size": 262144,
             "max_position_embeddings": 262144, "rms_norm_eps": 1e-6,
             "hidden_activation": "gelu_pytorch_tanh", "final_logit_softcapping": 30.0,
-            "attention_k_eq_v": true, "tie_word_embeddings": true,
+            "attention_k_eq_v": true, "tie_word_embeddings": true, "hidden_size_per_layer_input": 0,
             "sliding_window": 1024, "layer_types": layer_types,
             "rope_parameters": {
                 "full_attention": {"partial_rotary_factor": 0.25, "rope_theta": 1000000.0, "rope_type": "proportional"},
@@ -84,6 +84,48 @@ fn gemma4_config_mapping() {
     assert_eq!(c.layer_kv_dim(4), 16 * 256);
     assert_eq!(c.sliding_window, Some(1023));
     c.validate().unwrap();
+}
+
+/// The text config of `google/gemma-4-E2B-it`: the last 20 of 35 layers
+/// share keys and values (and have double-wide MLPs), per-layer inputs of
+/// width 256, global layers without K=V or a KV head count of their own.
+#[test]
+fn gemma4_e2b_config_mapping() {
+    let layer_types: Vec<&str> = (0..35).map(|i| if i % 5 == 4 { "full_attention" } else { "sliding_attention" }).collect();
+    let mut v: serde_json::Value = serde_json::json!({
+        "model_type": "gemma4_text", "hidden_size": 1536, "intermediate_size": 6144, "num_hidden_layers": 35,
+        "num_attention_heads": 8, "num_key_value_heads": 1, "num_global_key_value_heads": null,
+        "head_dim": 256, "global_head_dim": 512, "vocab_size": 262144, "max_position_embeddings": 131072,
+        "hidden_activation": "gelu_pytorch_tanh", "final_logit_softcapping": 30.0, "attention_k_eq_v": false,
+        "hidden_size_per_layer_input": 256, "vocab_size_per_layer_input": 262144, "num_kv_shared_layers": 20,
+        "use_double_wide_mlp": true, "use_bidirectional_attention": null, "tie_word_embeddings": true,
+        "sliding_window": 512, "layer_types": layer_types,
+        "rope_parameters": {
+            "full_attention": {"partial_rotary_factor": 0.25, "rope_theta": 1000000.0, "rope_type": "proportional"},
+            "sliding_attention": {"rope_theta": 10000.0, "rope_type": "default"}
+        }
+    });
+    let c = config_from_hf(&v, false).unwrap();
+    assert_eq!((c.kv_shared_layers, c.first_kv_shared_layer()), (20, 15));
+    // Sliding layers reuse layer 13 (the last sliding one before 15), global layers layer 14.
+    assert_eq!([15, 18, 19, 34].map(|i| c.kv_source(i)), [Some(13), Some(13), Some(14), Some(14)]);
+    assert_eq!([c.layer_intermediate_size(14), c.layer_intermediate_size(15)], [6144, 12288]);
+    assert_eq!(c.per_layer_inputs.map(|p| (p.width, p.vocab_size)), Some((256, 262144)));
+    // Checkpoint shapes: k_proj [256, 1536] on sliding, [512, 1536] on global layers.
+    assert_eq!((c.layer_kv_dim(13), c.layer_kv_dim(14)), (256, 512));
+    // Only 15 layers cache keys and values: 12 sliding + 3 global, K and V, f16.
+    assert_eq!(c.kv_cache_bytes(1, 1, crate::dtype::DType::F16, 0), 2 * (12 * 256 + 3 * 512) * 2);
+    // E4B leaves out the double-wide MLPs; without the key transformers uses
+    // per-layer inputs of width 256.
+    v["use_double_wide_mlp"] = false.into();
+    v.as_object_mut().unwrap().remove("hidden_size_per_layer_input");
+    let c = config_from_hf(&v, false).unwrap();
+    assert_eq!((c.layer_intermediate_size(15), c.per_layer_inputs.map(|p| p.width)), (6144, Some(256)));
+    v["use_bidirectional_attention"] = "all".into();
+    assert!(config_from_hf(&v, false).is_err());
+    v["use_bidirectional_attention"] = serde_json::Value::Null;
+    v["enable_moe_block"] = true.into();
+    assert!(config_from_hf(&v, false).unwrap_err().to_string().contains("mixture-of-experts"));
 }
 
 #[test]

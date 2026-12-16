@@ -222,6 +222,8 @@ impl KvCache {
                     shape.linear_layers += 1;
                     (shape.conv_floats, shape.state_floats) = (s.conv.len(), s.floats() - s.conv.len());
                 }
+                // KV-shared layers store nothing of their own.
+                LayerState::Shared(_) => {}
             }
         }
         if shape.kv_dims.iter().all(|&d| d == shape.kv_dim) {

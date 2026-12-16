@@ -11,7 +11,7 @@ mod state;
 
 use std::sync::Arc;
 
-pub use layer::LayerCache;
+pub use layer::{AttentionKv, LayerCache, SharedKv};
 pub use linear::LinearState;
 pub use state::{CacheShape, CacheState, StateLayout};
 
@@ -46,6 +46,9 @@ fn reachable(cached: usize, linear: bool, mut checkpoints: impl DoubleEndedItera
 pub enum LayerState {
     Attention(LayerCache),
     Linear(LinearState),
+    /// A KV-shared layer (Gemma 4 E2B/E4B): it attends over the cache of
+    /// the given earlier layer and stores nothing itself.
+    Shared(usize),
 }
 
 /// Per-layer caches of a whole model.
@@ -93,6 +96,7 @@ impl KvCache {
         Self::check_dtype(dtype)?;
         let layers = (0..config.num_layers)
             .map(|i| match (config.layer_attention(i), &config.linear_attention) {
+                _ if config.kv_shared(i) => LayerState::Shared(config.kv_source(i).expect("validated configs share with a source")),
                 (LayerAttention::Linear, Some(l)) => LayerState::Linear(LinearState::for_config(batch, l)),
                 // MLA rows are their own values: the compressed latent serves both
                 // sides of the attention, so the values store is not allocated.
@@ -149,6 +153,43 @@ impl KvCache {
 
     pub fn layer_mut(&mut self, i: usize) -> &mut LayerState {
         &mut self.layers[i]
+    }
+
+    /// The cache attention layer `i` works with: its own, or a KV-shared
+    /// layer's source's.
+    ///
+    /// # Panics
+    /// If layer `i` is a recurrent layer.
+    pub fn attention_kv(&mut self, i: usize) -> AttentionKv<'_> {
+        match self.layers[i] {
+            LayerState::Shared(source) => AttentionKv::Shared(match &self.layers[source] {
+                LayerState::Attention(c) => c,
+                _ => unreachable!("KV-sharing sources are attention layers"),
+            }),
+            _ => AttentionKv::Cache(self.attention_cache(i)),
+        }
+    }
+
+    /// The own cache of attention layer `i`.
+    ///
+    /// # Panics
+    /// If layer `i` has none (a recurrent or KV-shared layer).
+    pub fn attention_cache(&mut self, i: usize) -> &mut LayerCache {
+        match &mut self.layers[i] {
+            LayerState::Attention(c) => c,
+            _ => panic!("cache layout does not match the model: layer {i} has no KV cache"),
+        }
+    }
+
+    /// The recurrent state of linear-attention layer `i`.
+    ///
+    /// # Panics
+    /// If layer `i` is not recurrent.
+    pub fn linear_state(&mut self, i: usize) -> &mut LinearState {
+        match &mut self.layers[i] {
+            LayerState::Linear(s) => s,
+            _ => panic!("cache layout does not match the model: layer {i} has no recurrent state"),
+        }
     }
 
     /// Record that `tokens` more positions were processed by every layer.
@@ -313,6 +354,7 @@ impl KvCache {
             match layer {
                 LayerState::Attention(c) => c.len = 0,
                 LayerState::Linear(s) => s.reset(),
+                LayerState::Shared(_) => {}
             }
         }
         self.len = 0;
@@ -330,6 +372,7 @@ impl KvCache {
             .map(|l| match l {
                 LayerState::Attention(c) => c.keys.bytes() + c.values.bytes(),
                 LayerState::Linear(s) => (2 + self.max_checkpoints) * s.bytes(),
+                LayerState::Shared(_) => 0,
             })
             .sum()
     }

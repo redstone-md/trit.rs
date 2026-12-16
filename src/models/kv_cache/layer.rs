@@ -1,7 +1,26 @@
 //! Cached keys and values of one attention layer.
 
+use std::collections::BTreeMap;
+
 use crate::dtype::{DType, Half};
 use crate::kernels::attention::{self, AttentionShape, HalfBuffer};
+use crate::tensor::Tensor;
+
+/// Keys and values `[B, T, kv_heads, head_dim]` that the sources of KV
+/// sharing computed in a forward pass without a cache, by layer.
+pub type SharedKv = BTreeMap<usize, (Tensor, Tensor)>;
+
+/// Where an attention layer finds the keys and values of a forward pass.
+pub enum AttentionKv<'a> {
+    /// No cache (a pass over whole sequences): the layer computes its own,
+    /// and sources of KV sharing leave theirs here for the layers reusing them.
+    Pass(&'a mut SharedKv),
+    /// The layer's cache, which the pass's keys and values are appended to.
+    Cache(&'a mut LayerCache),
+    /// The cache of the layer a KV-shared layer takes its keys and values
+    /// from, which already holds the pass's positions.
+    Shared(&'a LayerCache),
+}
 
 /// Element storage of one cached tensor.
 pub(super) enum Store {

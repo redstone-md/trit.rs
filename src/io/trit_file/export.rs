@@ -7,7 +7,7 @@ use std::path::Path;
 
 use super::{Header, TensorRecord, ALIGN, BLOCK_SCALES_SUFFIX, MAGIC, PREAMBLE, VERSION};
 use crate::dtype::DType;
-use crate::models::names::{EMBED_TOKENS, LM_HEAD, MTP};
+use crate::models::names::{EMBED_TOKENS, EMBED_TOKENS_PER_LAYER, LM_HEAD, MTP};
 use crate::models::vision_names::{POS_EMBED, VISUAL};
 use crate::models::Transformer;
 use crate::nn::names::WEIGHT;
@@ -24,7 +24,7 @@ pub struct ExportOptions {
     pub dense_dtype: DType,
     /// Bit layout of ternary tensors.
     pub ternary_layout: TernaryLayout,
-    /// Storage of the token embedding table, the output head and the
+    /// Storage of the token embedding tables, the output head and the
     /// matrices of a multi-token prediction head when they are dense: `None`
     /// keeps them like other dense tensors, `Some(DType::Q8)` stores 8-bit
     /// codes (half the memory traffic of `f16`).
@@ -64,11 +64,13 @@ pub struct ExportSummary {
 }
 
 /// One tensor waiting to be written.
-/// Whether `name` is stored as 8-bit codes: an embedding table, output head
+/// Whether `name` is stored as 8-bit codes: an embedding table (per-layer
+/// inputs' included), output head
 /// or prediction-head matrix with `head_dtype` q8, or a vision-tower weight
 /// with `vision_dtype` q8.
 fn q8_head(name: &str, opts: &ExportOptions) -> bool {
-    let is_head = [EMBED_TOKENS, LM_HEAD].iter().any(|h| name == join_path(h, WEIGHT)) || name.starts_with(&format!("{MTP}."));
+    let is_head = [EMBED_TOKENS, EMBED_TOKENS_PER_LAYER, LM_HEAD].iter().any(|h| name == join_path(h, WEIGHT))
+        || name.starts_with(&format!("{MTP}."));
     let is_vision = name.starts_with(&format!("{VISUAL}.")) && name.ends_with(&format!(".{WEIGHT}")) && !name.contains(POS_EMBED);
     (is_head && opts.head_dtype == Some(DType::Q8)) || (is_vision && opts.vision_dtype == Some(DType::Q8))
 }

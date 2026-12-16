@@ -38,6 +38,7 @@
     "rope_theta": 10000.0,
     "rope_type": "default"
    }
-  }
+  },
+  "hidden_size_per_layer_input": 0
  }
 }

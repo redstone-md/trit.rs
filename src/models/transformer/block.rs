@@ -4,10 +4,11 @@ use super::attention::Attention;
 use super::factory::LayerFactory;
 use super::mlp::{FeedForward, Mlp};
 use super::names::*;
+use super::per_layer::LayerInput;
 use super::Ropes;
 use crate::models::config::LayerAttention;
 use crate::models::deltanet::GatedDeltaNet;
-use crate::models::kv_cache::{KvCache, LayerState};
+use crate::models::kv_cache::{AttentionKv, KvCache, SharedKv};
 use crate::models::mla::Mla;
 use crate::models::moe::MoeMlp;
 use crate::nn::join_path;
@@ -37,6 +38,22 @@ pub struct Block {
     /// Trained scalar the whole residual stream is multiplied by at the end of
     /// the layer (Gemma 4 `layer_scalar`); absent in other architectures.
     layer_scalar: Option<Tensor>,
+    /// Adds the layer's per-layer input (Gemma 4 E2B/E4B).
+    per_layer_input: Option<LayerInput>,
+    /// Index of the layer in its stack (and its cache).
+    index: usize,
+}
+
+/// What the layers of one forward pass share besides the hidden states.
+#[derive(Default)]
+pub(crate) struct Pass<'a> {
+    /// Per-layer inputs `[B, T, layers, width]` (Gemma 4 E2B/E4B).
+    pub per_layer: Option<&'a Tensor>,
+    /// DSA top-k indices of the latest full-indexer layer, reused by the
+    /// shared-indexer layers after it (GLM-5.2/5.3).
+    pub link: Option<Vec<Vec<u32>>>,
+    /// Keys and values of the sources of KV sharing, without a cache.
+    pub kv: SharedKv,
 }
 
 /// Gemma sandwich-norm names (HuggingFace `post_attention_layernorm` /
@@ -65,13 +82,15 @@ impl Block {
             post_attention_layernorm: f.norm(&join_path(path, pre_ffn))?,
             mlp: match f.cfg.moe {
                 Some(moe) if layer >= moe.dense_layers => FeedForward::Experts(MoeMlp::build(f, &mlp_path, &moe)?),
-                _ => FeedForward::Dense(Mlp::build(f, &mlp_path, f.cfg.intermediate_size)?),
+                _ => FeedForward::Dense(Mlp::build(f, &mlp_path, f.cfg.layer_intermediate_size(layer))?),
             },
             dropout: Dropout::new(f.cfg.dropout),
             span: f.cfg.layer_attention(layer),
             post_mixer_norm: sandwich.then(|| f.norm(&join_path(path, POST_MIXER_NORM))).transpose()?,
             post_mlp_norm: sandwich.then(|| f.norm(&join_path(path, POST_FFN_NORM))).transpose()?,
             layer_scalar: f.cfg.layer_scalar.then(|| f.builder.tensor(&join_path(path, LAYER_SCALAR), &[1], Init::Ones)).transpose()?,
+            per_layer_input: f.cfg.per_layer_inputs.map(|p| LayerInput::build(f, path, layer, p.width)).transpose()?,
+            index: layer,
         })
     }
 
@@ -80,19 +99,17 @@ impl Block {
         x: &Tensor,
         ropes: Ropes<'_>,
         positions: &Positions<'_>,
-        cache: Option<&mut LayerState>,
-        link: &mut Option<Vec<Vec<u32>>>,
+        cache: Option<&mut KvCache>,
+        pass: &mut Pass<'_>,
     ) -> Tensor {
         let normed = self.input_layernorm.forward(x);
         let rope = ropes.for_layer(self.span);
+        let i = self.index;
         let attn = match (&self.mixer, cache) {
-            (Mixer::Attention(a), Some(LayerState::Attention(c))) => a.forward(&normed, rope, positions, Some(c)),
-            (Mixer::Attention(a), None) => a.forward(&normed, rope, positions, None),
-            (Mixer::Linear(l), Some(LayerState::Linear(s))) => l.forward(&normed, Some(s)),
-            (Mixer::Linear(l), None) => l.forward(&normed, None),
-            (Mixer::Mla(m), Some(LayerState::Attention(c))) => m.forward(&normed, positions, Some(c), link),
-            (Mixer::Mla(m), None) => m.forward(&normed, positions, None, link),
-            _ => panic!("cache layout does not match the model"),
+            (Mixer::Attention(a), Some(c)) => a.forward(&normed, rope, positions, c.attention_kv(i)),
+            (Mixer::Attention(a), None) => a.forward(&normed, rope, positions, AttentionKv::Pass(&mut pass.kv)),
+            (Mixer::Linear(l), c) => l.forward(&normed, c.map(|c| c.linear_state(i))),
+            (Mixer::Mla(m), c) => m.forward(&normed, positions, c.map(|c| c.attention_cache(i)), &mut pass.link),
         };
         let attn = match &self.post_mixer_norm {
             Some(norm) => norm.forward(&attn),
@@ -105,6 +122,10 @@ impl Block {
             None => mlp,
         };
         let out = x.add(&self.dropout.forward(&mlp));
+        let out = match &self.per_layer_input {
+            Some(input) => input.forward(&out, pass.per_layer.expect("per-layer inputs of the pass")),
+            None => out,
+        };
         match &self.layer_scalar {
             Some(scalar) => out.mul(scalar),
             None => out,
@@ -132,6 +153,9 @@ impl Module for Block {
         if let Some(norm) = &self.post_mlp_norm {
             children.push((POST_FFN_NORM.into(), norm as &dyn Module));
         }
+        if let Some(input) = &self.per_layer_input {
+            children.extend(input.children());
+        }
         children
     }
 
@@ -143,20 +167,20 @@ impl Module for Block {
     }
 }
 
-/// Run `x` through `layers` (and their caches), recording the new positions in `cache`.
+/// Run `x` through `layers` (and their caches) with the per-layer inputs
+/// `per_layer`, recording the new positions in `cache`.
 pub(in crate::models) fn forward_blocks(
     layers: &ModuleList<Block>,
     mut x: Tensor,
     ropes: Ropes<'_>,
     positions: &Positions<'_>,
     mut cache: Option<&mut KvCache>,
+    per_layer: Option<&Tensor>,
 ) -> Tensor {
     let seq = x.size(1);
-    // DSA indices computed by the most recent full-indexer layer, reused by
-    // the shared-indexer layers after it (GLM-5.2/5.3).
-    let mut link = None;
-    for (i, layer) in layers.iter().enumerate() {
-        x = layer.forward(&x, ropes, positions, cache.as_deref_mut().map(|c| c.layer_mut(i)), &mut link);
+    let mut pass = Pass { per_layer, ..Pass::default() };
+    for layer in layers.iter() {
+        x = layer.forward(&x, ropes, positions, cache.as_deref_mut(), &mut pass);
     }
     if let Some(c) = cache {
         c.advance(seq);

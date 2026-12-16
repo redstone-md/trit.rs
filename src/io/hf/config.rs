@@ -7,8 +7,8 @@ use serde_json::Value;
 use super::{MAX_IMPORTED_CONTEXT, PREPROCESSOR_CONFIG_FILE};
 use crate::image::ImageProcessorConfig;
 use crate::models::{
-    ActivationKind, AttentionOverride, LayerAttention, LinearAttentionConfig, MoeConfig, Routing, TransformerConfig, VisionActivation,
-    VisionConfig,
+    ActivationKind, AttentionOverride, LayerAttention, LinearAttentionConfig, MoeConfig, PerLayerInputs, Routing, TransformerConfig,
+    VisionActivation, VisionConfig,
 };
 use crate::nn::{Mrope, RopeScaling};
 use crate::{bail, Result, TritError};
@@ -61,16 +61,20 @@ pub fn config_from_hf(v: &Value, has_lm_head: bool) -> Result<TransformerConfig>
     let bitnet = v["quantization_config"]["quant_method"].as_str() == Some("bitnet")
         || architectures.iter().chain([&model_type]).any(|a| a.to_ascii_lowercase().contains("bitnet"))
         || v["input_bits"].as_u64() == Some(8);
-    if gemma4 && v["use_double_wide_mlp"].as_bool() == Some(true) {
-        bail!(Config, "double-wide MLP is not supported");
+    if v["use_bidirectional_attention"].as_str() == Some("all") {
+        bail!(Config, "bidirectional attention is not supported");
     }
+    if gemma4 && v["enable_moe_block"].as_bool() == Some(true) {
+        bail!(Config, "Gemma 4 mixture-of-experts blocks (dense MLP plus routed experts, e.g. 26B-A4B) are not supported");
+    }
+    let kv_heads = opt("num_key_value_heads").unwrap_or(heads);
     let cfg = TransformerConfig {
         vocab_size: req("vocab_size")?,
         hidden_size: hidden,
         intermediate_size: req("intermediate_size")?,
         num_layers: req("num_hidden_layers")?,
         num_heads: heads,
-        num_kv_heads: opt("num_key_value_heads").unwrap_or(heads),
+        num_kv_heads: kv_heads,
         head_dim: opt("head_dim").unwrap_or_else(|| TransformerConfig::default_head_dim(hidden, heads)),
         max_seq_len: opt("max_position_embeddings").unwrap_or(2048).min(MAX_IMPORTED_CONTEXT),
         activation: if v["hidden_activation"].as_str().is_some_and(|a| a.starts_with("gelu")) {
@@ -99,10 +103,13 @@ pub fn config_from_hf(v: &Value, has_lm_head: bool) -> Result<TransformerConfig>
         }),
         full_attention: if gemma4 {
             let full_rope = &rope["full_attention"];
+            // Global layers have their own KV head count only with K=V (the
+            // E2B/E4B configs leave `num_global_key_value_heads` null).
+            let k_eq_v = v["attention_k_eq_v"].as_bool().unwrap_or(false);
             Some(AttentionOverride {
-                num_kv_heads: opt("num_global_key_value_heads").unwrap_or(heads),
+                num_kv_heads: k_eq_v.then(|| opt("num_global_key_value_heads")).flatten().unwrap_or(kv_heads),
                 head_dim: opt("global_head_dim").unwrap_or_else(|| TransformerConfig::default_head_dim(hidden, heads)),
-                k_eq_v: v["attention_k_eq_v"].as_bool().unwrap_or(false),
+                k_eq_v,
                 rope_theta: full_rope["rope_theta"].as_f64().map(|x| x as f32),
                 rotary_fraction: full_rope["partial_rotary_factor"].as_f64().map(|x| x as f32),
                 rope_proportional: full_rope["rope_type"].as_str() == Some("proportional"),
@@ -110,6 +117,9 @@ pub fn config_from_hf(v: &Value, has_lm_head: bool) -> Result<TransformerConfig>
         } else {
             None
         },
+        kv_shared_layers: opt("num_kv_shared_layers").unwrap_or(0),
+        double_wide_shared_mlp: gemma4 && v["use_double_wide_mlp"].as_bool() == Some(true),
+        per_layer_inputs: if gemma4 { per_layer_inputs_from_hf(v) } else { None },
         rope_theta: theta.map_or(TransformerConfig::DEFAULTS.rope_theta, |x| x as f32),
         rope_scaling: rope_scaling_from_hf(rope, v["max_position_embeddings"].as_u64())?,
         qk_norm: is("Qwen3") || gemma4 || v["use_qk_norm"].as_bool() == Some(true),
@@ -189,6 +199,14 @@ pub(super) fn vision_from_hf(raw: &Value, dir: &Path) -> Result<Option<VisionCon
     };
     config.validate()?;
     Ok(Some(config))
+}
+
+/// Per-layer inputs of Gemma 4 (E2B/E4B), with `transformers`' defaults for
+/// absent keys: a width of 256 and a vocabulary of 262144.
+fn per_layer_inputs_from_hf(v: &Value) -> Option<PerLayerInputs> {
+    let width = v.get("hidden_size_per_layer_input").map_or(Some(256), Value::as_u64).unwrap_or(0) as usize;
+    let vocab_size = v["vocab_size_per_layer_input"].as_u64().unwrap_or(262_144) as usize;
+    (width > 0).then_some(PerLayerInputs { width, vocab_size })
 }
 
 /// Gated DeltaNet shape (Qwen3.5 / Qwen3-Next naming).

@@ -17,12 +17,15 @@ impl TransformerConfig {
     pub fn layer_projection_shapes(&self, i: usize) -> Vec<(usize, usize)> {
         let h = self.hidden_size;
         let (q, kv) = (self.layer_q_dim(i), self.layer_kv_dim(i));
-        let (f, mlps) = self.moe.map_or((self.intermediate_size, 1), |m| (m.expert_intermediate_size, m.num_experts));
+        let (f, mlps) = self.moe.map_or((self.layer_intermediate_size(i), 1), |m| (m.expert_intermediate_size, m.num_experts));
         let q_out = if self.attn_output_gate { 2 * q } else { q };
-        let k_eq_v = matches!((&self.full_attention, self.layer_attention(i)), (Some(o), LayerAttention::Full) if o.k_eq_v);
-        let mut shapes = vec![(q_out, h), (kv, h)];
-        if !k_eq_v {
+        let mut shapes = vec![(q_out, h)];
+        // KV-shared layers have no key and value projections.
+        if !self.kv_shared(i) {
             shapes.push((kv, h));
+            if !self.layer_k_eq_v(i) {
+                shapes.push((kv, h));
+            }
         }
         shapes.push((h, q));
         for _ in 0..mlps {
@@ -32,7 +35,54 @@ impl TransformerConfig {
             let sf = self.moe.expect("checked").shared_intermediate_size;
             shapes.extend([(sf, h), (sf, h), (h, sf)]);
         }
+        // Gate and projection of the layer's per-layer input.
+        if let Some(p) = self.per_layer_inputs {
+            shapes.extend([(p.width, h), (h, p.width)]);
+        }
         shapes
+    }
+
+    /// `[out, in]` shapes of every projection of the model that is ternary
+    /// when its projections are: those of the blocks, then the projection of
+    /// the input embeddings to the per-layer inputs.
+    fn all_projection_shapes(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        let per_layer = self.per_layer_inputs.map(|p| (self.num_layers * p.width, self.hidden_size));
+        (0..self.num_layers).flat_map(|i| self.layer_projection_shapes(i)).chain(per_layer)
+    }
+
+    /// Whether layer `i`'s values are its keys (`v_proj` absent, Gemma 4 global layers).
+    pub fn layer_k_eq_v(&self, i: usize) -> bool {
+        matches!((&self.full_attention, self.layer_attention(i)), (Some(o), LayerAttention::Full) if o.k_eq_v)
+    }
+
+    /// Index of the first KV-shared layer (`num_layers` without KV sharing).
+    pub fn first_kv_shared_layer(&self) -> usize {
+        self.num_layers.saturating_sub(self.kv_shared_layers)
+    }
+
+    /// Whether layer `i` reuses the keys and values of an earlier layer
+    /// ([`Self::kv_source`]) instead of computing and caching its own.
+    pub fn kv_shared(&self, i: usize) -> bool {
+        i >= self.first_kv_shared_layer()
+    }
+
+    /// The layer whose keys and values the KV-shared layer `i` attends over:
+    /// the last layer of the same attention span before the shared ones
+    /// (`None` for the other layers).
+    pub fn kv_source(&self, i: usize) -> Option<usize> {
+        let first = self.first_kv_shared_layer();
+        let span = self.layer_attention(i);
+        (i >= first).then(|| (0..first).rev().find(|&j| self.layer_attention(j) == span)).flatten()
+    }
+
+    /// Hidden size of layer `i`'s dense MLP (doubled on the KV-shared layers
+    /// of Gemma 4 E2B).
+    pub fn layer_intermediate_size(&self, i: usize) -> usize {
+        if self.double_wide_shared_mlp && self.kv_shared(i) {
+            2 * self.intermediate_size
+        } else {
+            self.intermediate_size
+        }
     }
 
     /// Attention span of layer `i`.
@@ -104,7 +154,8 @@ impl TransformerConfig {
         self.layer_projection_shapes(0).iter().map(|(r, c)| r * c).sum()
     }
 
-    /// Parameters of one transformer block (projections, router, norms).
+    /// Parameters of one transformer block (projections, router, norms,
+    /// residual scalar).
     pub fn block_params(&self) -> usize {
         self.layer_block_params(0)
     }
@@ -112,15 +163,17 @@ impl TransformerConfig {
     /// [`Self::block_params`] of layer `i`.
     pub fn layer_block_params(&self, i: usize) -> usize {
         let router = self.moe.map_or(0, |m| if i < m.dense_layers { 0 } else { m.num_experts * self.hidden_size });
-        let qk_norm = if self.qk_norm { 2 * self.layer_head_dim(i) } else { 0 };
-        let norms = if self.sandwich_norms { 4 } else { 2 } * self.hidden_size;
-        self.layer_projection_shapes(i).iter().map(|(r, c)| r * c).sum::<usize>() + router + qk_norm + norms
+        // KV-shared layers normalise queries only.
+        let qk_norm = if self.qk_norm { (if self.kv_shared(i) { 1 } else { 2 }) * self.layer_head_dim(i) } else { 0 };
+        let norms = (if self.sandwich_norms { 4 } else { 2 } + usize::from(self.per_layer_inputs.is_some())) * self.hidden_size;
+        let scalar = usize::from(self.layer_scalar);
+        self.layer_projection_shapes(i).iter().map(|(r, c)| r * c).sum::<usize>() + router + qk_norm + norms + scalar
     }
 
     /// Parameters stored as ternary weights.
     pub fn ternary_params(&self) -> usize {
         if self.projection == ProjectionKind::Ternary {
-            (0..self.num_layers).map(|i| self.layer_projection_shapes(i).iter().map(|(r, c)| r * c).sum::<usize>()).sum()
+            self.all_projection_shapes().map(|(r, c)| r * c).sum()
         } else {
             0
         }
@@ -133,7 +186,16 @@ impl TransformerConfig {
         let head = if self.tie_embeddings { 0 } else { emb };
         let vision = self.vision.as_ref().map_or(0, VisionConfig::num_params);
         let blocks: usize = (0..self.num_layers).map(|i| self.layer_block_params(i)).sum();
-        emb + head + blocks + self.hidden_size + vision + self.mtp_params()
+        emb + head + blocks + self.hidden_size + vision + self.mtp_params() + self.per_layer_params()
+    }
+
+    /// Parameters of the per-layer inputs outside the blocks: their embedding
+    /// table, the projection of the input embeddings and its norm.
+    fn per_layer_params(&self) -> usize {
+        self.per_layer_inputs.map_or(0, |p| {
+            let all = self.num_layers * p.width;
+            p.vocab_size * all + all * self.hidden_size + p.width
+        })
     }
 
     /// Parameters of the multi-token prediction head: input projection,
@@ -147,8 +209,8 @@ impl TransformerConfig {
         }
     }
 
-    /// Bytes of a KV cache for `batch × seq` tokens stored as `dtype`,
-    /// including the recurrent states of linear-attention layers, as many
+    /// Bytes of a KV cache for `batch × seq` tokens stored as `dtype` (none
+    /// for KV-shared layers), including the recurrent states of linear-attention layers, as many
     /// checkpoint copies of them as `checkpoints` (see
     /// [`crate::models::KvCache::set_max_checkpoints`]) and the spare slots
     /// used by speculative decoding.
@@ -160,8 +222,11 @@ impl TransformerConfig {
         let linear = (0..self.num_layers).filter(|&i| self.layer_attention(i) == LayerAttention::Linear).count();
         let state = self.linear_attention.map_or(0, |l| l.state_len()) * crate::dtype::F32_BYTES;
         let copies = 2 + checkpoints;
-        let attn_kv: usize =
-            (0..self.num_layers).filter(|&i| self.layer_attention(i) != LayerAttention::Linear).map(|i| self.layer_kv_dim(i)).sum();
+        // KV-shared layers read another layer's cache and store nothing.
+        let attn_kv: usize = (0..self.num_layers)
+            .filter(|&i| self.layer_attention(i) != LayerAttention::Linear && !self.kv_shared(i))
+            .map(|i| self.layer_kv_dim(i))
+            .sum();
         (2 * attn_kv * batch * seq * element + copies * linear * batch * state) as u64
     }
 
@@ -169,9 +234,7 @@ impl TransformerConfig {
     /// layout, everything else at `dense_bytes` per element.
     pub fn packed_bytes(&self, dense_bytes: usize) -> u64 {
         let ternary = if self.projection == ProjectionKind::Ternary {
-            (0..self.num_layers)
-                .map(|i| self.layer_projection_shapes(i).iter().map(|&(r, c)| TernaryLayout::COMPUTE.packed_len(r, c)).sum::<usize>())
-                .sum()
+            self.all_projection_shapes().map(|(r, c)| TernaryLayout::COMPUTE.packed_len(r, c)).sum()
         } else {
             0
         };
