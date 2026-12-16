@@ -4,8 +4,9 @@
 //! stored verdict can be recomputed, and `trit eval-tasks` writes the same
 //! report twice.
 
+mod common;
+
 use std::path::Path;
-use std::process::Command;
 
 use serde_json::Value;
 
@@ -180,7 +181,7 @@ fn replies_of_reasoning_templates_are_verified_after_the_reasoning() {
 
 /// Run `trit eval-tasks` with `args`, returning its stdout (or its stderr as the error).
 fn eval_tasks(args: &[&str]) -> std::result::Result<String, String> {
-    let out = Command::new(env!("CARGO_BIN_EXE_trit")).args(["-t", "2", "eval-tasks"]).args(args).output().unwrap();
+    let out = common::cli::trit(2, &[&["eval-tasks"], args].concat());
     let text = |b: Vec<u8>| String::from_utf8(b).unwrap();
     if out.status.success() {
         Ok(text(out.stdout))

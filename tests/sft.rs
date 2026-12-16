@@ -3,9 +3,11 @@
 //! the command reports is the mean over the replies alone, and training
 //! lowers it.
 
-use std::path::Path;
-use std::process::{Command, Output};
+mod common;
 
+use std::path::Path;
+
+use common::cli::{failure, logged, trit, trit_ok};
 use trit::data::{DataLoader, SftDataset, SftEncoder};
 use trit::inference::{ChatTemplate, Thinking};
 use trit::io::{export_trit, load_model, ExportOptions, LoadOptions};
@@ -16,19 +18,6 @@ use trit::train::evaluate;
 
 fn tokenizer() -> AnyTokenizer {
     HfBpeTokenizer::from_tokenizer_json(&qwen_like_tokenizer_json()).unwrap().into()
-}
-
-/// Run `trit -t 2 <args>`.
-fn trit(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_trit")).args(["-t", "2"]).args(args).output().unwrap()
-}
-
-/// Run `trit -t 2 <args>`, which must succeed; its standard output.
-fn trit_ok(args: &[&str]) -> String {
-    let out = trit(args);
-    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-    assert!(out.status.success(), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
-    stdout
 }
 
 /// Export a random tiny model with the tokenizer embedded to `path`.
@@ -57,12 +46,6 @@ fn reply_loss(model: &Transformer, data: &Path, n: usize) -> f32 {
     evaluate(model, &mut DataLoader::new(examples, 1), n, 0).loss
 }
 
-/// Losses of the `step` log lines of a training run.
-fn step_losses(stdout: &str) -> Vec<f32> {
-    let loss = |line: &str| line.split('|').nth(1).unwrap().trim().strip_prefix("loss ").unwrap().parse().unwrap();
-    stdout.lines().filter(|l| l.starts_with("step")).map(loss).collect()
-}
-
 #[test]
 fn finetune_learns_the_replies_of_sft_examples() {
     let dir = TempDir::new("sft-cli");
@@ -75,14 +58,14 @@ fn finetune_learns_the_replies_of_sft_examples() {
     let run = |out: &str, schedule: &[&str]| {
         let out = dir.file(out);
         let args = ["finetune", "-m", base_arg, "--sft", data_arg, "-o", out.to_str().unwrap(), "--eval-every", "0", "--save-every", "0"];
-        (trit_ok(&[&args[..], schedule].concat()), out)
+        (trit_ok(2, &[&args[..], schedule].concat()), out)
     };
 
     // One step over all five examples reports the base model's loss on
     // their replies, the prompts left out.
     let (stdout, _) = run("probe", &["--steps", "1", "-b", "1", "--grad-accum", "5", "--val-fraction", "0", "--log-every", "1"]);
     assert!(stdout.contains("data: 5 train / 0 val examples of up to "), "{stdout}");
-    let (first, base_loss) = (step_losses(&stdout), reply_loss(&base_model, &data, 5));
+    let (first, base_loss) = (logged(&stdout, "step", "loss"), reply_loss(&base_model, &data, 5));
     assert!(first.len() == 1 && (first[0] - base_loss).abs() < 1e-3, "{first:?} vs {base_loss}");
 
     // Padded batches of two; the last example is held out, the others learnt.
@@ -106,11 +89,10 @@ fn finetune_rejects_bad_data_sources() {
     std::fs::write(&data, "{\"prompt_ids\": [1], \"completion_ids\": [999]}\n").unwrap();
     let (base, data) = (base.to_str().unwrap(), data.to_str().unwrap());
 
-    let stderr = |o: Output| (o.status.success(), String::from_utf8_lossy(&o.stderr).into_owned());
-    let (ok, err) = stderr(trit(&["finetune", "-m", base, "--sft", data, "--steps", "1"]));
-    assert!(!ok && err.contains("data contains token 999 but the vocabulary has"), "{err}");
-    let (ok, err) = stderr(trit(&["finetune", "-m", base, "--sft", data, "-d", data]));
-    assert!(!ok && err.contains("cannot be used with"), "{err}");
-    let (ok, err) = stderr(trit(&["finetune", "-m", base]));
-    assert!(!ok && err.contains("--sft"), "{err}");
+    let (failed, err) = failure(trit(2, &["finetune", "-m", base, "--sft", data, "--steps", "1"]));
+    assert!(failed && err.contains("data contains token 999 but the vocabulary has"), "{err}");
+    let (failed, err) = failure(trit(2, &["finetune", "-m", base, "--sft", data, "-d", data]));
+    assert!(failed && err.contains("cannot be used with"), "{err}");
+    let (failed, err) = failure(trit(2, &["finetune", "-m", base]));
+    assert!(failed && err.contains("--sft"), "{err}");
 }
