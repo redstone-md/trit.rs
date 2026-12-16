@@ -91,3 +91,16 @@ fn no_grad_disables_graph() {
     let z = x.square();
     assert_eq!(z.grad_fn_name(), Some("UnaryBackward"));
 }
+
+#[test]
+fn permute_rejects_axes_that_are_not_a_permutation() {
+    use crate::testing::panic_message;
+    let t = Tensor::from_vec((0..6).map(|v| v as f32).collect(), [3, 2]);
+    let cases: [(&[usize], &str); 4] =
+        [(&[1, 1], "axis 1 repeated"), (&[0, 0], "axis 0 repeated"), (&[0, 5], "axis 5 out of range"), (&[1], "does not order")];
+    for (perm, why) in cases {
+        let got = panic_message(|| t.permute(perm).shape().clone());
+        assert!(got.as_deref().is_some_and(|m| m.contains(why)), "permute({perm:?}) of [3, 2]: {got:?}");
+    }
+    assert_eq!(t.permute(&[1, 0]).to_vec(), [0.0, 2.0, 4.0, 1.0, 3.0, 5.0]);
+}

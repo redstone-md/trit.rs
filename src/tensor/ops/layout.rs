@@ -111,11 +111,15 @@ impl Tensor {
         self.reshape(dims)
     }
 
-    /// Reorder axes.
+    /// Reorder axes: output axis `i` is input axis `perm[i]`, and `perm`
+    /// must name every axis exactly once.
     pub fn permute(&self, perm: &[usize]) -> Tensor {
-        assert_eq!(perm.len(), self.ndim(), "permutation rank mismatch");
-        let mut inverse = vec![0; perm.len()];
+        let n = self.ndim();
+        assert_eq!(perm.len(), n, "permute(): {perm:?} does not order the {n} axes of shape {}", self.shape());
+        let mut inverse = vec![usize::MAX; n];
         for (i, &p) in perm.iter().enumerate() {
+            assert!(p < n, "permute(): axis {p} out of range for shape {}", self.shape());
+            assert!(inverse[p] == usize::MAX, "permute(): axis {p} repeated in {perm:?}");
             inverse[p] = i;
         }
         let (data, shape) = permute_data(&self.data(), self.shape(), perm);
