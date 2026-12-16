@@ -69,6 +69,16 @@ CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc cargo build 
 `cortex-a72` при кросс-сборке): так ядро промпта не вытесняет аккумуляторы в стек, см.
 [«Ядро на Cortex-A72»](#ядро-на-cortex-a72).
 
+NEON-ядра можно проверить и на x86-машине — под эмуляцией QEMU в пользовательском режиме
+(`apt install gcc-aarch64-linux-gnu qemu-user`), как это делает CI: у `QEMU_CPU=max` есть `sdot`,
+у `QEMU_CPU=cortex-a72` (Pi 4) — только базовый NEON.
+
+```bash
+export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
+export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER="qemu-aarch64 -L /usr/aarch64-linux-gnu"
+QEMU_CPU=max cargo test --target aarch64-unknown-linux-gnu --lib --tests
+```
+
 ## Быстрый старт (CLI)
 
 Обучить токенизатор и подготовить данные:

@@ -67,6 +67,16 @@ rustup target add aarch64-unknown-linux-gnu
 CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc cargo build --release --target aarch64-unknown-linux-gnu
 ```
 
+The NEON kernels can be tested on an x86 machine under QEMU user-mode emulation (`apt install
+gcc-aarch64-linux-gnu qemu-user`), as CI does: `QEMU_CPU=max` has `sdot`, `QEMU_CPU=cortex-a72`
+(Pi 4) only baseline NEON.
+
+```bash
+export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
+export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER="qemu-aarch64 -L /usr/aarch64-linux-gnu"
+QEMU_CPU=max cargo test --target aarch64-unknown-linux-gnu --lib --tests
+```
+
 ## Quick start (CLI)
 
 Train a tokenizer and prepare data:

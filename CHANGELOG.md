@@ -123,6 +123,10 @@ perplexity matches llama.cpp (75.62 vs 75.60).
 - Parameter counts include the trained `layer_scalar` of each layer.
 - Saving the KV cache of an MLA model (prompt caching) no longer panics: the
   latent rows, which serve as keys and values, are saved once.
+- Memory pre-flight checks see the real RAM on Windows (`GlobalMemoryStatusEx`)
+  and macOS (`sysctl` and the Mach VM statistics) instead of assuming 8 GiB.
+- `--allow-image-files` accepts Windows paths (`C:\img\a.png`,
+  `file:///C:/img/a.png`).
 
 ### Changed
 
@@ -131,6 +135,8 @@ perplexity matches llama.cpp (75.62 vs 75.60).
 - The tree is `clippy -D warnings` clean with and without `--features gpu`;
   CI enforces fmt, clippy, the file-size limit, branch names and Conventional
   Commits (see `CONTRIBUTING.md`).
+- CI tests on Linux, macOS (Apple silicon) and Windows, and runs the AArch64
+  test suite under QEMU on CPUs with and without `sdot`.
 
 ## [0.2.0]
 
