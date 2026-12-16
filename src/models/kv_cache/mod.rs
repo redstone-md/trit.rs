@@ -2,8 +2,9 @@
 //!
 //! Keys and values are stored in `f32`, `f16` or `bf16`. At long contexts the
 //! cache is read in full for every generated token and outweighs the ternary
-//! weights, so 16-bit storage (the default on CPUs with F16C, as in
-//! llama.cpp) halves both its memory and the attention's memory traffic.
+//! weights, so 16-bit storage (as in llama.cpp; the default where the 16-bit
+//! kernels are vectorised, see [`KvCache::default_dtype`]) halves both its
+//! memory and the attention's memory traffic.
 
 mod layer;
 mod linear;
