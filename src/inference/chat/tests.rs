@@ -210,8 +210,9 @@ fn split_reply_separates_the_prompt_from_the_generated_reply() {
     assert_eq!(reply, "Hmm.\n</think>\n\nHello!<|im_end|>");
     msgs[2].reasoning = None;
 
+    // A plain reply ends with the newline and the user prefix that stop generation.
     let plain = ChatTemplate::Plain { user: "User: ".into(), assistant: "Assistant:".into() };
-    assert_eq!(plain.split_reply(&msgs, &[]).unwrap(), ("Be brief.\nUser: hi\nAssistant:".into(), "Hello!\n".into()));
+    assert_eq!(plain.split_reply(&msgs, &[]).unwrap(), ("Be brief.\nUser: hi\nAssistant:".into(), "Hello!\nUser:".into()));
 
     // Tool calls are part of the reply; the tools go into the prompt.
     let t = ChatTemplate::ChatMl { think: Thinking::Skip };
@@ -223,4 +224,32 @@ fn split_reply_separates_the_prompt_from_the_generated_reply() {
 
     assert!(t.split_reply(&msgs[..2], &[]).is_err());
     assert!(t.split_reply(&[], &[]).is_err());
+}
+
+#[test]
+fn split_replies_end_with_the_stop_string_that_ends_generation() {
+    let mut msgs = conversation();
+    msgs.truncate(3);
+    let templates = [
+        ChatTemplate::Plain { user: "User: ".into(), assistant: "Assistant:".into() },
+        ChatTemplate::Plain { user: "Q:".into(), assistant: "A:".into() },
+        ChatTemplate::ChatMl { think: Thinking::Unsupported },
+        ChatTemplate::ChatMl { think: Thinking::Skip },
+        ChatTemplate::ChatMl { think: Thinking::Open },
+    ];
+    for t in &templates {
+        msgs[2].reasoning = t.reasoning().then(|| "Hmm.".into());
+        let (_, reply) = t.split_reply(&msgs, &[]).unwrap();
+        let stops = t.stop_strings();
+        let ends_with = |s: &String| reply.ends_with(s.as_str()) && reply.matches(s.as_str()).count() == 1;
+        assert!(stops.iter().any(ends_with), "{t:?}: reply {reply:?} does not end with one of {stops:?}");
+    }
+
+    // Generation would stop inside a reply that holds a stop string.
+    msgs[2].reasoning = None;
+    for (t, content) in [(&templates[0], "One.\nUser: two."), (&templates[3], "One.<|im_end|>two.")] {
+        msgs[2].content = content.into();
+        let err = t.split_reply(&msgs, &[]).unwrap_err().to_string();
+        assert!(err.contains("exactly once, at its end"), "{t:?}: {err}");
+    }
 }

@@ -161,11 +161,16 @@ impl ChatTemplate {
     /// assistant message, for supervised fine-tuning: the prompt is the
     /// text [`Self::render_with_tools`] lays out for the messages before the
     /// reply (ending with the start of a reply), the reply is the text the
-    /// model is to generate after it, up to and including its end-of-turn
-    /// marker (ChatML's `<|im_end|>`).
+    /// model is to generate after it, up to and including the stop string
+    /// that ends generation ([`Self::stop_strings`]: ChatML's `<|im_end|>`;
+    /// for the plain template, the newline after the reply followed by the
+    /// user prefix that opens the next turn), so the model learns to end
+    /// its turn.
     ///
     /// Fails when the reply does not continue the prompt, e.g. when a
-    /// template that pre-fills `<think>` meets a reply without reasoning.
+    /// template that pre-fills `<think>` meets a reply without reasoning,
+    /// or when it holds a stop string before its end (generation would
+    /// stop there).
     pub fn split_reply(&self, messages: &[ChatMessage], tools: &[String]) -> Result<(String, String)> {
         let Some((last, context)) = messages.split_last() else { bail!(Config, "the conversation has no messages") };
         if last.role != Role::Assistant {
@@ -177,8 +182,23 @@ impl ChatTemplate {
             let hint = if self.reasoning() { " (the template pre-fills <think>, so the reply needs its reasoning)" } else { "" };
             bail!(Config, "the reply does not continue the prompt as the chat template lays it out{hint}")
         };
-        let end = self.stop_strings().iter().filter_map(|s| reply.rfind(s.as_str()).map(|at| at + s.len())).max().unwrap_or(reply.len());
-        Ok((prompt, reply[..end].to_string()))
+        Ok((prompt, self.through_stop(reply)?))
+    }
+
+    /// A reply as the template lays it out after its prompt, cut after the
+    /// one stop string that ends it. The plain template's stop string spans
+    /// the newline that ends the reply and the user prefix of the next turn.
+    fn through_stop(&self, reply: &str) -> Result<String> {
+        let text = match self {
+            Self::Plain { user, .. } => format!("{reply}{}", user.trim_end()),
+            Self::ChatMl { .. } => reply.to_string(),
+        };
+        let stops = self.stop_strings();
+        let ends: Vec<usize> = stops.iter().flat_map(|s| text.match_indices(s.as_str()).map(|(at, _)| at + s.len())).collect();
+        match ends[..] {
+            [end] => Ok(text[..end].to_string()),
+            _ => bail!(Config, "the reply must hold the stop string {stops:?} exactly once, at its end (generation stops there)"),
+        }
     }
 
     /// Append a whole system or user turn.
