@@ -69,6 +69,6 @@ pub use scorecard::{Outcome, Scorecard};
 pub use seed::{derive_seed, name_hash};
 pub use select::{Reward, SelectConfig, Selection, Selector, TrainRecord};
 pub use sets::{task_key, Purpose, TaskSets};
-pub use task::{Problem, Task, TaskFamily, TaskSpec};
+pub use task::{level_label, Problem, Task, TaskFamily, TaskSpec};
 pub use trainer::{ConfirmReport, GateReport, RoundPlan, SelfTrainer, Summary};
 pub use verify::{answer_line, last_integer, parse_integer, verify_integer, Verdict, ANSWER_MARKER};

@@ -26,7 +26,7 @@ use super::scorecard::Scorecard;
 use super::seed::derive_seed;
 use super::select::{Selector, TrainRecord};
 use super::sets::{task_key, Purpose, TaskSets};
-use super::task::{Task, TaskSpec};
+use super::task::{level_label, Task, TaskSpec};
 use crate::io::{save_adapter, ExportOptions};
 use crate::{bail, Result, TritError};
 
@@ -239,7 +239,8 @@ impl SelfTrainer {
                 plan
             }
         };
-        let quotas: Vec<String> = plan.quotas.iter().map(|q| format!("{}:{} x{}", q.family, q.level, q.tasks)).collect();
+        let specs = self.policies.specs();
+        let quotas: Vec<String> = plan.quotas.iter().map(|q| format!("{} x{}", level_label(specs, &q.family, q.level), q.tasks)).collect();
         self.say(&format!("round {r}: sampling {} with {}", quotas.join(", "), self.policy_name(plan.incumbent)));
         let rollouts = self.sample(&rd, &plan)?;
         let train = match rd.has(files::TRAIN) {

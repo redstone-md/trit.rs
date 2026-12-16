@@ -254,7 +254,7 @@ fn a_killed_run_resumes_from_the_command_line() {
     let settings = SETTINGS.join(",");
     init.extend(["--set", &settings]);
     let out = trit_ok(1, &init);
-    assert!(out.contains("repeat:3") && out.contains("repeat: go") && out.contains("trit improve run"), "{out}");
+    assert!(out.contains("repeat:3") && out.contains("repeat: go (repeat:3)") && out.contains("trit improve run"), "{out}");
     let (failed, err) = failure(trit(1, &init));
     assert!(failed && err.contains("already holds a run"), "{err}");
     let (failed, err) = failure(trit(1, &["improve", "run", run, "--set", "families=[\"repeat:2\"]"]));

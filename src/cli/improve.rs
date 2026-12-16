@@ -6,7 +6,7 @@ use super::eval_tasks::{pct, W};
 use super::improve_args::{EvalArgs, ImproveArgs, ImproveCommand, InitArgs, RunArgs, StatusArgs};
 use trit::improve::ledger::files;
 use trit::improve::{
-    parse_round, passed_samples, BaseEval, EvalSet, ImproveConfig, Ledger, Metrics, Paired, RoundRecord, RunDir, SelfTrainer,
+    level_label, parse_round, passed_samples, BaseEval, EvalSet, ImproveConfig, Ledger, Metrics, Paired, RoundRecord, RunDir, SelfTrainer,
     SetEvaluation, TaskSpec,
 };
 use trit::storage::{check_writable, write_json};
@@ -31,7 +31,7 @@ fn init(a: InitArgs) -> Result<()> {
     let cfg = a.config()?;
     let trainer = SelfTrainer::init(&a.out, cfg, progress_log())?;
     let base = trainer.base_eval()?;
-    print_calibration(&base, trainer.config());
+    print_calibration(&base, trainer.config(), trainer.policies().specs());
     let dir = a.out.display();
     if trainer.config().go.enforce && !base.families.iter().any(|f| f.go) {
         println!("No family qualifies, so `trit improve run` will refuse to start (unless --set go.enforce=false).");
@@ -109,7 +109,7 @@ fn eval(a: EvalArgs) -> Result<()> {
 
 /// The base model per level of the gate set, the families' go or no-go and
 /// the guard text's perplexity.
-fn print_calibration(base: &BaseEval, cfg: &ImproveConfig) {
+fn print_calibration(base: &BaseEval, cfg: &ImproveConfig, specs: &[TaskSpec]) {
     let k = cfg.sampling.samples;
     println!(
         "{:<12} {:>5} {:>W$} {:>W$} {:>W$} {:>W$} {:>W$} {:>W$}",
@@ -139,8 +139,8 @@ fn print_calibration(base: &BaseEval, cfg: &ImproveConfig) {
     }
     println!("Shares in %, greedy tokens per reply; {k} samples per task.");
     for f in &base.families {
-        let levels: Vec<String> = f.levels.iter().map(|l| l.to_string()).collect();
-        let verdict = if f.go { format!("go (levels {})", levels.join(", ")) } else { "no-go: no level has the headroom".into() };
+        let levels: Vec<String> = f.levels.iter().map(|&l| level_label(specs, &f.family, l)).collect();
+        let verdict = if f.go { format!("go ({})", levels.join(", ")) } else { "no-go: no level has the headroom".into() };
         println!("{}: {verdict}", f.family);
     }
     if let Some(ppl) = base.perplexity {
@@ -230,11 +230,6 @@ fn metric_rows(m: &Metrics) -> Vec<(String, MetricFn)> {
 /// `Δ +x.x pp, gained/lost, p`.
 fn paired_line(p: &Paired) -> String {
     format!("Δ {} pp, {} gained, {} lost, p(better) {}", signed(p.delta), p.n01, p.n10, p_value(p.p_better))
-}
-
-/// The label of `family`'s `level` (e.g. `arith:3x2`).
-fn level_label(specs: &[TaskSpec], family: &str, level: u32) -> String {
-    specs.iter().find(|s| s.family.name() == family).map_or_else(|| format!("{family}:{level}"), |s| s.label(level))
 }
 
 /// `round-00k`, or the base model.

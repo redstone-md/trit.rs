@@ -128,6 +128,15 @@ impl TaskSpec {
     }
 }
 
+/// The label of `family`'s `level` (e.g. `arith:3x2`) as the spec of
+/// `family` among `specs` names it; by number for a family they lack.
+pub fn level_label(specs: &[TaskSpec], family: &str, level: u32) -> String {
+    match specs.iter().find(|s| s.family.name() == family) {
+        Some(spec) => spec.label(level),
+        None => format!("{family}:{level}"),
+    }
+}
+
 /// Levels of `family` listed in `text` (see [`TaskSpec`]), in order, without repeats.
 fn parse_levels(family: &dyn TaskFamily, text: &str) -> Result<Vec<u32>> {
     let level = |name: &str| {
@@ -184,6 +193,13 @@ mod messages {
 mod tests {
     use super::*;
     use crate::improve::families::Arith;
+
+    #[test]
+    fn levels_are_labelled_by_name() {
+        let specs = [TaskSpec::parse("arith:3x2").unwrap()];
+        assert_eq!(level_label(&specs, "arith", 4), "arith:3x3");
+        assert_eq!(level_label(&specs, "repeat", 4), "repeat:4");
+    }
 
     #[test]
     fn tasks_depend_only_on_seed_level_and_index() {
