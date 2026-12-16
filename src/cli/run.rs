@@ -16,6 +16,8 @@ use trit::tokenizer::{AnyTokenizer, Tokenizer};
 use trit::{bail, Result, TritError};
 
 #[derive(Args)]
+// The chat template flags (the group derived for `TemplateArgs`) only apply with `--image`.
+#[command(mut_group("TemplateArgs", |g| g.requires("images")))]
 pub struct GenerateArgs {
     #[command(flatten)]
     pub model: ModelArgs,
@@ -43,13 +45,14 @@ pub struct GenerateArgs {
     /// Print model information before generating.
     #[arg(short, long)]
     pub verbose: bool,
-    /// With `--image`, the prompt becomes one chat turn laid out by this
-    /// template, the images before the text (unless the prompt places them
-    /// itself with `<|vision_start|><|image_pad|><|vision_end|>`).
-    #[command(flatten)]
-    pub template: TemplateArgs,
     #[command(flatten)]
     pub images: ImageArgs,
+    /// With `--image`, the prompt becomes one chat turn laid out by this
+    /// template, the images before the text (unless the prompt places them
+    /// itself with `<|vision_start|><|image_pad|><|vision_end|>`); without
+    /// one, the prompt is used as it is and these flags are refused.
+    #[command(flatten, next_help_heading = "Chat template (with --image only)")]
+    pub template: TemplateArgs,
 }
 
 pub fn generate(a: GenerateArgs) -> Result<()> {
@@ -176,6 +179,17 @@ mod tests {
 
     fn parse(args: &str) -> std::result::Result<Cli, clap::Error> {
         Cli::try_parse_from(std::iter::once("trit").chain(args.split_whitespace()))
+    }
+
+    #[test]
+    fn chat_template_flags_of_generate_need_an_image() {
+        assert!(parse("generate -m m.trit -p hi").is_ok());
+        for flag in ["--no-think", "--template plain", "--user-prefix Q:", "--assistant-prefix A:"] {
+            let err = parse(&format!("generate -m m.trit -p hi {flag}")).err().expect(flag);
+            assert_eq!(err.kind(), ErrorKind::MissingRequiredArgument, "{flag}");
+            assert!(parse(&format!("generate -m m.trit -p hi {flag} --image a.png")).is_ok(), "{flag}");
+            assert!(parse(&format!("chat -m m.trit {flag}")).is_ok(), "{flag}");
+        }
     }
 
     #[test]
