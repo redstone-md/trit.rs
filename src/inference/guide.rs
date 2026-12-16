@@ -30,9 +30,12 @@ impl Guide<'_> {
         budget: usize,
         is_stop: impl Fn(u32) -> bool,
     ) -> Option<u32> {
-        // Near the end, every token must leave room to complete the output.
-        let tight = budget <= CLOSE_CHECK_BUDGET;
-        let token = match self.closing_token(budget) {
+        // Near the end, every token must leave room to complete the output
+        // (counting a byte per token, which is never too few), if the
+        // constraint knows how to: an unknown completion must not mask every token.
+        let completion = if budget <= CLOSE_CHECK_BUDGET { self.constraint.completion() } else { None };
+        let tight = completion.is_some();
+        let token = match completion.and_then(|c| self.closing_token(&c, budget)) {
             Some(t) => t,
             None => {
                 let (constraint, tokenizer) = (&*self.constraint, self.tokenizer);
@@ -53,15 +56,13 @@ impl Guide<'_> {
         Some(token)
     }
 
-    /// The first token of the completion when only it (and an end-of-turn
+    /// The first token of `completion` when only it (and an end-of-turn
     /// token) still fit in `budget`.
-    fn closing_token(&self, budget: usize) -> Option<u32> {
-        if budget > CLOSE_CHECK_BUDGET {
+    fn closing_token(&self, completion: &[u8], budget: usize) -> Option<u32> {
+        if completion.is_empty() || budget > completion.len() + 1 {
             return None;
         }
-        // Counting a byte per token first, which is never too few.
-        let completion = self.constraint.completion().filter(|c| !c.is_empty() && budget <= c.len() + 1)?;
-        let tokens = self.tokenizer.encode(std::str::from_utf8(&completion).ok()?);
+        let tokens = self.tokenizer.encode(std::str::from_utf8(completion).ok()?);
         let first = *tokens.first().filter(|_| budget <= tokens.len() + 1)?;
         self.constraint.allows(&self.tokenizer.decode_bytes(&[first])).then_some(first)
     }

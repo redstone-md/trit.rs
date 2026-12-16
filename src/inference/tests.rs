@@ -5,6 +5,7 @@ use crate::data::Tokens;
 use crate::dtype::DType;
 use crate::models::{Transformer, TransformerConfig};
 use crate::nn::Module;
+use crate::tokenizer::Tokenizer;
 
 fn model() -> Transformer {
     crate::rng::manual_seed(5);
@@ -197,6 +198,40 @@ fn text_generation_stops_when_callback_declines() {
     assert_eq!(out.generation.stop, StopReason::MaxTokens);
     assert_eq!(streamed, out.text);
     assert_eq!(streamed.chars().count(), 10);
+}
+
+/// Lowercase letters, with no known completion.
+struct Letters;
+
+impl Constraint for Letters {
+    fn allows(&self, bytes: &[u8]) -> bool {
+        bytes.iter().all(u8::is_ascii_lowercase)
+    }
+
+    fn advance(&mut self, _: &[u8]) {}
+
+    fn can_end(&self) -> bool {
+        false
+    }
+}
+
+#[test]
+fn guided_generation_within_a_small_budget() {
+    let tok = crate::tokenizer::CharTokenizer::from_text("{}\":, abcxyzгород");
+    crate::rng::manual_seed(13);
+    let m = Transformer::new(TransformerConfig::new(tok.vocab_size(), 16, 1, 2, 1, 64)).unwrap();
+    let cfg = GenerationConfig { max_new_tokens: 30, sampling: SamplingConfig::greedy(), eos_id: tok.eos_id(), ..Default::default() };
+    // A required non-ASCII key: the output is closed in time.
+    let schema = serde_json::json!({ "type": "object", "properties": { "город": { "type": "string" } }, "required": ["город"] });
+    let mut json = JsonMachine::new(std::sync::Arc::new(Schema::compile(&schema).unwrap()));
+    let out = Generator::new(&m, 64).unwrap().generate_text_guided(&tok, &tok.encode("a"), &cfg, &[], Some(&mut json), |_| true).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&out.text).unwrap_or_else(|e| panic!("{e}: {}", out.text));
+    assert!(v["город"].is_string(), "{v}");
+    // A constraint without a known completion is not closed, but not masked either.
+    let out =
+        Generator::new(&m, 64).unwrap().generate_text_guided(&tok, &tok.encode("a"), &cfg, &[], Some(&mut Letters), |_| true).unwrap();
+    assert_eq!(out.generation.stop, StopReason::MaxTokens);
+    assert!(out.text.len() == 30 && out.text.bytes().all(|b| b.is_ascii_lowercase()), "{}", out.text);
 }
 
 #[test]
