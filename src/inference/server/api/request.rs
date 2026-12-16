@@ -91,6 +91,10 @@ pub fn parse_conversation(body: &Value, ordered: Option<&Json>) -> Result<(Vec<C
         .map(|(i, m)| {
             let name = m["role"].as_str().ok_or_else(|| TritError::config(format!("messages[{i}] has no 'role'")))?;
             let role = Role::parse(name).ok_or_else(|| TritError::config(format!("messages[{i}] has an unknown role '{name}'")))?;
+            // Only an assistant turn (one that made tool calls) may come without content.
+            if role != Role::Assistant && m["content"].is_null() {
+                bail!(Config, "messages[{i}] ({name}) has no 'content'");
+            }
             let before = images.len();
             let content = message_content(&m["content"], &mut images).map_err(|e| TritError::config(format!("messages[{i}]: {e}")))?;
             if role == Role::System && images.len() > before {

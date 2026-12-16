@@ -5,7 +5,7 @@ mod response;
 
 use serde_json::{json, Value};
 
-use crate::inference::{SamplingConfig, StopReason};
+use crate::inference::{json_count, SamplingConfig, StopReason};
 use crate::{bail, Result, TritError};
 
 pub use request::{parse_conversation, parse_messages, ChatRequest};
@@ -29,13 +29,15 @@ pub struct Params {
 
 impl Params {
     /// Read the options of a request body; sampling fields override `defaults`.
-    /// Unknown fields are ignored.
+    /// Unknown fields are ignored; known ones of the wrong type are errors.
     pub fn parse(body: &Value, defaults: &SamplingConfig) -> Result<Self> {
         if !body.is_object() {
             bail!(Config, "the request body must be a JSON object");
         }
-        if body["n"].as_u64().is_some_and(|n| n > 1) {
-            bail!(Config, "only one choice per request is supported ('n' must be 1)");
+        match count(body, "n", false)? {
+            Some(0) => bail!(Config, "'n' must be at least 1"),
+            Some(n) if n > 1 => bail!(Config, "only one choice per request is supported ('n' must be 1)"),
+            _ => {}
         }
         let stop = match &body["stop"] {
             Value::Null => Vec::new(),
@@ -46,13 +48,40 @@ impl Params {
                 .collect::<Result<_>>()?,
             _ => bail!(Config, "'stop' must be a string or an array of strings"),
         };
+        let mut max_tokens = None;
+        for key in MAX_TOKEN_KEYS {
+            // llama.cpp's `n_predict: -1` means no limit.
+            max_tokens = max_tokens.or(count(body, key, key == "n_predict")?);
+        }
+        let options = match &body["stream_options"] {
+            o @ (Value::Null | Value::Object(_)) => o,
+            _ => bail!(Config, "'stream_options' must be an object"),
+        };
         Ok(Self {
-            max_tokens: MAX_TOKEN_KEYS.iter().find_map(|k| body[*k].as_u64()).map(|n| n as usize),
+            max_tokens: max_tokens.map(|n| usize::try_from(n).unwrap_or(usize::MAX)),
             stop: stop.into_iter().filter(|s| !s.is_empty()).collect(),
-            stream: body["stream"].as_bool().unwrap_or(false),
-            include_usage: body["stream_options"]["include_usage"].as_bool().unwrap_or(false),
+            stream: flag(body, "stream")?,
+            include_usage: flag(options, "include_usage")?,
             sampling: defaults.with_overrides(body)?,
         })
+    }
+}
+
+/// The value of `key` in `body`, unless it is absent or `null`.
+fn field<'a>(body: &'a Value, key: &str) -> Option<&'a Value> {
+    body.get(key).filter(|v| !v.is_null())
+}
+
+/// A count field (see [`json_count`]), `None` when absent.
+fn count(body: &Value, key: &str, minus_one_unset: bool) -> Result<Option<u64>> {
+    field(body, key).map_or(Ok(None), |v| json_count(key, v, minus_one_unset))
+}
+
+/// A boolean field (`false` when absent).
+fn flag(body: &Value, key: &str) -> Result<bool> {
+    match field(body, key) {
+        None => Ok(false),
+        Some(v) => v.as_bool().ok_or_else(|| TritError::config(format!("'{key}' must be true or false"))),
     }
 }
 

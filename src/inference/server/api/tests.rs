@@ -31,8 +31,14 @@ fn params_defaults_and_overrides() {
     .unwrap();
     assert_eq!((p.max_tokens, p.stop, p.stream, p.include_usage), (Some(9), vec!["\n\n".to_string()], true, true));
     assert_eq!((p.sampling.temperature, p.sampling.seed), (0.0, Some(3)));
-    assert_eq!(params(json!({ "stop": "END", "n_predict": -1, "stream": "yes" })).unwrap().stop, ["END"]);
+    let p = params(json!({ "stop": "END", "n_predict": -1, "stream": null, "stream_options": null })).unwrap();
+    assert_eq!((p.stop, p.max_tokens, p.stream), (vec!["END".to_string()], None, false));
     assert_eq!(params(json!({ "max_tokens": null, "n_predict": 4 })).unwrap().max_tokens, Some(4));
+    // Integral floats are integers; `n` may be 1 in any spelling.
+    for (limit, n) in [(json!(5.0), json!(1.0)), (json!(5), json!(1)), (json!(0.5e1), json!(null))] {
+        assert_eq!(params(json!({ "max_tokens": limit, "n": n })).unwrap().max_tokens, Some(5), "{limit}");
+    }
+    assert_eq!(params(json!({ "max_completion_tokens": 1e2 })).unwrap().max_tokens, Some(100));
 }
 
 #[test]
@@ -42,6 +48,36 @@ fn params_errors() {
     assert!(params(json!({ "stop": ["a", 1] })).is_err());
     assert!(params(json!({ "n": 2 })).is_err());
     assert!(params(json!({ "n": 1 })).is_ok());
+}
+
+#[test]
+fn params_reject_wrongly_typed_fields() {
+    // Each was once ignored, so that e.g. a chat ran to the end of the context.
+    for (key, bad) in [
+        ("max_tokens", json!("5")),
+        ("max_tokens", json!(-5)),
+        ("max_tokens", json!(5.5)),
+        ("max_tokens", json!(true)),
+        ("max_completion_tokens", json!(-1)),
+        ("n_predict", json!(-2)),
+        ("n_predict", json!("8")),
+        ("n", json!("2")),
+        ("n", json!(2.0)),
+        ("n", json!(0)),
+        ("stream", json!("true")),
+        ("stream", json!(1)),
+        ("stream_options", json!(true)),
+        ("temperature", json!("0")),
+    ] {
+        let mut body = json!({});
+        body[key] = bad.clone();
+        let e = params(body).unwrap_err().to_string();
+        assert!(e.contains(&format!("'{key}'")), "{key}: {bad} gave {e}");
+    }
+    let e = params(json!({ "stream": true, "stream_options": { "include_usage": "yes" } })).unwrap_err();
+    assert!(e.to_string().contains("include_usage"), "{e}");
+    // The most specific limit wins, but every one given must be valid.
+    assert!(params(json!({ "max_completion_tokens": 3, "max_tokens": "x" })).is_err());
 }
 
 #[test]
@@ -93,6 +129,9 @@ fn messages_errors() {
         json!({ "messages": [{ "content": "x" }] }),
         json!({ "messages": [{ "role": "robot", "content": "x" }] }),
         json!({ "messages": [{ "role": "user", "content": 5 }] }),
+        json!({ "messages": [{ "role": "user" }] }),
+        json!({ "messages": [{ "role": "system", "content": null }] }),
+        json!({ "messages": [{ "role": "tool", "tool_call_id": "c" }] }),
         json!({ "messages": [{ "role": "user", "content": [{ "type": "image_url", "image_url": {} }] }] }),
     ] {
         assert!(parse_messages(&bad, None).is_err(), "{bad}");
