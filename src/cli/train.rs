@@ -5,13 +5,13 @@ use std::path::{Path, PathBuf};
 use clap::builder::PossibleValuesParser;
 use clap::Args;
 
-use super::common::{describe, load_with_tokenizer, ModelArgs};
+use super::common::{describe, ModelArgs};
 use super::loaders::Loaders;
 use super::parse::{fraction, non_negative, positive};
 use super::resume::{checkpoint_lora, checkpoint_model, load_adapters, Resume};
 use super::template::TemplateArgs;
 use trit::data::{Batch, Collate, DataPosition, Dataset, SftEncoder, TokenDataset};
-use trit::io::{export_trit, load_adapter, load_tokenizer, save_adapter, Checkpoint, ExportOptions, LoadOptions};
+use trit::io::{export_trit, load_tokenizer, save_adapter, Checkpoint, ExportOptions, LoadOptions};
 use trit::memory::{format_bytes, MemoryBudget, TrainingFootprint, TrainingShape};
 use trit::models::{preset_names, Transformer, TransformerConfig};
 use trit::nn::{LayerRange, LoraConfig, Module, ProjectionKind};
@@ -217,23 +217,19 @@ pub fn finetune(a: FinetuneArgs) -> Result<()> {
     trit::manual_seed(a.batching.seed);
     let ckpt = a.resume.as_ref().map(|path| Checkpoint::open(path).map(|c| (path, c))).transpose()?;
     // An `--adapter` brings its settings along and is trained further.
-    let adapter = a.model.adapter.as_ref().map(load_adapter).transpose()?;
-    let lora = match (&ckpt, &adapter) {
-        (Some((path, ckpt)), _) => checkpoint_lora(path, ckpt)?,
-        (None, Some(adapter)) => adapter.config().clone(),
-        (None, None) => LoraConfig { rank: a.rank, alpha: a.alpha, targets: lora_targets(a.targets.as_deref()), layers: a.lora_layers },
+    let train_adapter = a.model.adapter.is_some();
+    let lora = match &ckpt {
+        Some((path, ckpt)) => checkpoint_lora(path, ckpt)?,
+        None => LoraConfig { rank: a.rank, alpha: a.alpha, targets: lora_targets(a.targets.as_deref()), layers: a.lora_layers },
     };
-    let adapters = lora.to_string();
-    let opts = LoadOptions { lora: Some(lora), no_vision: true, ..Default::default() };
-    let (loaded, tokenizer) = load_with_tokenizer(&a.model.model, a.model.tokenizer.as_deref(), &opts)?;
+    let opts = LoadOptions { lora: (!train_adapter).then_some(lora), train_adapter, no_vision: true, ..Default::default() };
+    let (loaded, tokenizer) = a.model.load(&opts)?;
     let model = loaded.model;
-    if let Some(adapter) = &adapter {
-        adapter.load_into(&model)?;
-    }
     check_trainable(model.config())?;
     let resume = ckpt.map(|(path, ckpt)| load_adapters(&model, path, &ckpt).and_then(|()| Resume::new(path, &ckpt))).transpose()?;
     model.freeze_except(&LoraConfig::is_adapter_param);
     if model.num_trainable_parameters() == 0 {
+        let adapters = model.config().lora.as_ref().map(ToString::to_string).unwrap_or_default();
         bail!(
             Config,
             "LoRA adapters ({adapters}) leave nothing to train (see --targets, e.g. q_proj, gate_proj or all, and --lora-layers)"

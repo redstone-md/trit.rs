@@ -311,6 +311,9 @@ pub struct LoadOptions {
     /// have been trained on the model; it replaces any adapters stored in
     /// the model and cannot be combined with `lora`.
     pub adapter: Option<PathBuf>,
+    /// Load the tensors of `adapter` as `f32` tensors that can be trained
+    /// further, instead of frozen 16-bit storage.
+    pub train_adapter: bool,
     /// For HuggingFace sources: keep latent weights instead of packing.
     pub latent: bool,
     /// Leave out the vision tower of a vision-language model (it is never
@@ -334,6 +337,9 @@ pub fn load_model(path: impl AsRef<Path>, opts: &LoadOptions) -> Result<LoadedMo
     if opts.lora.is_some() && opts.adapter.is_some() {
         bail!(Config, "an adapter brings its own LoRA settings: load with a LoRA config or an adapter, not both");
     }
+    if opts.train_adapter && opts.adapter.is_none() {
+        bail!(Config, "no adapter to train: train_adapter needs an adapter file");
+    }
     let adapter = opts.adapter.as_ref().map(Adapter::open).transpose()?;
     let with_lora = |mut cfg: TransformerConfig| -> Result<TransformerConfig> {
         if let Some(lora) = &opts.lora {
@@ -356,7 +362,10 @@ pub fn load_model(path: impl AsRef<Path>, opts: &LoadOptions) -> Result<LoadedMo
     };
     let build = |source: &dyn TensorSource, cfg: TransformerConfig, mode: TernaryMode| -> Result<Transformer> {
         let build = |source: &dyn TensorSource, cfg: TransformerConfig| -> Result<Transformer> {
-            let mut b = SourceBuilder::new(source).trainable(opts.trainable).ternary_mode(mode).init_missing_adapters(opts.lora.is_some());
+            // Adapters to train are tensors; an adapter file holds all of
+            // them (see `Adapter::build`), so only `lora` initialises any.
+            let train_adapters = opts.lora.is_some() || opts.train_adapter;
+            let mut b = SourceBuilder::new(source).trainable(opts.trainable).ternary_mode(mode).init_missing_adapters(train_adapters);
             let model = Transformer::build(cfg, &mut b)?;
             if let Some(lora) = &opts.lora {
                 lora.check_targets(&b.projections)?;

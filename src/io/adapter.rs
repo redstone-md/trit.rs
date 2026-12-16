@@ -14,7 +14,7 @@ use super::safetensors::{self, RawTensor, SafeTensors};
 use super::TensorSource;
 use crate::dtype::DType;
 use crate::models::{Transformer, TransformerConfig};
-use crate::nn::{Buffer, LoraConfig, Module, StateDict};
+use crate::nn::{Buffer, LoraConfig, Module};
 use crate::quant::{HalfMatrix, PackedTernary, Q8Matrix};
 use crate::tensor::Tensor;
 use crate::{bail, Result, TritError};
@@ -117,8 +117,8 @@ impl Adapter {
     /// the adapter tensors from the adapter and every other tensor from
     /// `base`. The adapter's settings replace any in `config` (and its
     /// tensors any stored in `base`). Fails unless the result is the model
-    /// the adapter was trained on, with a projection for every adapter
-    /// tensor.
+    /// the adapter was trained on, its adapted projections those the
+    /// adapter holds tensors of.
     pub fn build(
         &self,
         base: &dyn TensorSource,
@@ -139,25 +139,12 @@ impl Adapter {
         if let Some(name) = self.tensors.names().find(|name| !adapted.contains(*name)) {
             return Err(self.error(format!("tensor '{name}' belongs to no adapted projection of the model")));
         }
+        // A builder that initialises missing adapter tensors must not fill
+        // the gaps of an adapter.
+        if let Some(name) = adapted.iter().find(|name| !self.tensors.contains(name)) {
+            return Err(self.error(format!("holds no tensor '{name}' of the model's adapted projections")));
+        }
         Ok(model)
-    }
-
-    /// Copy the adapter into the trainable adapters of `model` to train it
-    /// further: `model` must be the base the adapter was trained on, loaded
-    /// with [`Self::config`] as [`LoadOptions::lora`](super::LoadOptions::lora).
-    pub fn load_into(&self, model: &Transformer) -> Result<()> {
-        if model.config().lora.as_ref() != Some(&self.config) {
-            return Err(self.error(format!("holds LoRA settings {:?}, not those of the model", self.config)));
-        }
-        self.check_base(model)?;
-        let state: StateDict =
-            self.tensors.names().map(|name| Ok((name.to_string(), self.tensors.tensor(name)?))).collect::<Result<_>>()?;
-        let report = model.load_state_dict(&state, false)?;
-        let missing = report.missing.iter().find(|name| LoraConfig::is_adapter_param(name));
-        if let Some(name) = report.unexpected.first().or(missing) {
-            return Err(self.error(format!("does not match the adapters of the model at '{name}'")));
-        }
-        Ok(())
     }
 
     /// Fails unless `model` is the base the adapter was trained on.
@@ -254,6 +241,17 @@ mod tests {
         LoraConfig { rank: 2, alpha: 4.0, targets: vec!["q_proj".into(), "down_proj".into()], layers: None }
     }
 
+    /// Rewrite the adapter file at `path` with its tensors changed by `edit`.
+    fn rewrite(path: &Path, edit: impl FnOnce(&mut Vec<RawTensor>)) {
+        let st = SafeTensors::open(path).unwrap();
+        let mut tensors: Vec<RawTensor> =
+            st.names().map(|n| RawTensor::from_tensor(n, &st.tensor(n).unwrap(), DType::F32).unwrap()).collect();
+        let metadata = st.metadata().clone();
+        drop(st);
+        edit(&mut tensors);
+        safetensors::save(path, &tensors, &metadata).unwrap();
+    }
+
     #[test]
     fn adapters_round_trip_with_their_settings() {
         let dir = TempDir::new("adapter-roundtrip");
@@ -310,14 +308,25 @@ mod tests {
         let err = Adapter::open(&path).err().unwrap().to_string();
         assert!(err.contains("not a LoRA adapter"), "{err}");
         save_adapter(&path, &model, DType::F16).unwrap();
-        let st = SafeTensors::open(&path).unwrap();
-        let mut tensors: Vec<RawTensor> =
-            st.names().map(|n| RawTensor::from_tensor(n, &st.tensor(n).unwrap(), DType::F32).unwrap()).collect();
-        tensors.push(RawTensor::from_tensor("norm.weight", &Tensor::ones([32]), DType::F32).unwrap());
-        let metadata = st.metadata().clone();
-        drop(st);
-        safetensors::save(&path, &tensors, &metadata).unwrap();
+        rewrite(&path, |tensors| tensors.push(RawTensor::from_tensor("norm.weight", &Tensor::ones([32]), DType::F32).unwrap()));
         let err = Adapter::open(&path).err().unwrap().to_string();
         assert!(err.contains("'norm.weight' is not a LoRA adapter tensor"), "{err}");
+    }
+
+    #[test]
+    fn adapters_short_of_a_tensor_are_refused_even_to_builders_that_fill_gaps() {
+        let dir = TempDir::new("adapter-short");
+        let base = base(&dir);
+        let path = dir.file("a.safetensors");
+        save_adapter(&path, &adapt(&base, q_and_down()), DType::F32).unwrap();
+        let mut dropped = String::new();
+        rewrite(&path, |tensors| dropped = tensors.remove(0).name);
+        let adapter = load_adapter(&path).unwrap();
+        for init in [false, true] {
+            let build =
+                |source: &dyn TensorSource, cfg| Transformer::build(cfg, &mut SourceBuilder::new(source).init_missing_adapters(init));
+            let err = adapter.build(&base, base.config().clone(), build).err().unwrap().to_string();
+            assert!(err.contains(&dropped), "{init}: {err}");
+        }
     }
 }

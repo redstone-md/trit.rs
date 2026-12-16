@@ -9,7 +9,7 @@ mod common;
 use std::path::{Path, PathBuf};
 
 use common::cli::{failure, trit, trit_ok};
-use common::models::{export_random, logits, tiny_chat_config, PROBE};
+use common::models::{export_random, logits, qwen_like_tokenizer, tiny_chat_config, PROBE};
 use trit::data::Tokens;
 use trit::dtype::DType;
 use trit::io::{export_trit, load_adapter, load_model, save_adapter, ExportOptions, LoadOptions};
@@ -102,6 +102,8 @@ fn adapters_of_other_bases_are_refused() {
     let both = LoadOptions { lora: model.config().lora.clone(), adapter: Some(adapter), ..Default::default() };
     let err = load_model(&base, &both).err().unwrap().to_string();
     assert!(err.contains("not both"), "{err}");
+    let err = load_model(&base, &LoadOptions { train_adapter: true, ..Default::default() }).err().unwrap().to_string();
+    assert!(err.contains("no adapter to train"), "{err}");
 }
 
 /// Every reply is decided by the question it answers.
@@ -165,4 +167,36 @@ fn finetune_writes_the_adapter_alone_and_the_commands_apply_it() {
     assert_ne!(outputs(&load(&base, Some(&further)).unwrap()), outputs(&load(&base, Some(&adapter)).unwrap()));
     let (failed, err) = failure(trit(1, &[&finetune[..], &["--adapter", &adapter_arg]].concat()));
     assert!(failed && err.contains("cannot be used with"), "{err}");
+}
+
+/// Arguments of a `trit finetune` run of `steps` steps on `data` that only
+/// saves at its end.
+fn finetune_args<'a>(model: &'a str, data: &'a str, steps: &'a str) -> Vec<&'a str> {
+    vec!["finetune", "-m", model, "--sft", data, "--steps", steps, "--eval-every", "0", "--val-fraction", "0", "--log-every", "1"]
+}
+
+#[test]
+fn finetune_trains_an_adapter_further_on_a_base_that_stores_others() {
+    let dir = TempDir::new("adapter-warm-start");
+    let base = base(&dir, "base.trit", 11);
+    let data = dir.file("train.jsonl");
+    std::fs::write(&data, DATA).unwrap();
+    // The base exported with adapters of rank 8 on q/k/v/o_proj, and an
+    // adapter of rank 16 on every projection of it.
+    let stored = load_model(&base, &LoadOptions { lora: Some(LoraConfig::default()), ..Default::default() }).unwrap().model;
+    let tuned = dir.file("tuned.trit");
+    export_trit(&tuned, &stored, Some(&qwen_like_tokenizer()), &ExportOptions::default()).unwrap();
+    let (adapter, further) = (dir.file("a.safetensors"), dir.file("further.safetensors"));
+    save_adapter(&adapter, &adapted(&base, false), DType::F16).unwrap();
+
+    // Without a learning rate, training it further saves it unchanged: it
+    // starts from the adapter's tensors, not from those of the base.
+    let path = |p: &Path| p.to_str().unwrap().to_string();
+    let [tuned_arg, data_arg, adapter_arg, further_arg] = [&tuned, &data, &adapter, &further].map(|p| path(p));
+    let args = ["--adapter", &adapter_arg, "--adapter-out", &further_arg, "--lr", "0", "--min-lr", "0"];
+    let stdout = trit_ok(1, &[&finetune_args(&tuned_arg, &data_arg, "2")[..], &args].concat());
+    assert!(stdout.contains("LoRA rank 16, alpha 32 on all projections"), "{stdout}");
+    let (first, next) = (load_adapter(&adapter).unwrap(), load_adapter(&further).unwrap());
+    assert_eq!((first.config(), first.base_fingerprint()), (next.config(), next.base_fingerprint()));
+    assert_eq!(outputs(&load(&tuned, Some(&further)).unwrap()), outputs(&load(&base, Some(&adapter)).unwrap()));
 }
