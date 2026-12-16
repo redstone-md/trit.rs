@@ -94,6 +94,7 @@ impl Server<'_> {
             cached_tokens: cached,
             completion_tokens: out.generation.tokens.len(),
             logprobs: job.cfg.logprobs.map(|_| spell(tok, &job.cfg, &out)),
+            generated_from: job.prefill.len(),
             text: format!("{}{}", job.prefill, out.text),
             stats: out.generation.stats,
         };

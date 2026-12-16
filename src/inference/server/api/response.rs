@@ -1,8 +1,10 @@
 //! Response bodies and streamed chunks of each endpoint.
 
+use std::ops::Range;
+
 use serde_json::{json, Value};
 
-use super::logprobs::{chat_logprobs, text_logprobs, SpelledToken};
+use super::logprobs::{chat_logprobs, content_spans, shown_tokens, text_logprobs, SpelledToken};
 use crate::inference::tools::{ParsedReply, ReplyEvent, ReplyParser};
 use crate::inference::{GenerationStats, ReasoningSplitter};
 
@@ -19,6 +21,9 @@ pub struct Finished {
     pub stats: GenerationStats,
     /// The generated tokens with their log-probabilities, when asked for.
     pub logprobs: Option<Vec<SpelledToken>>,
+    /// Where the generated tokens start in `text`, after the start of the
+    /// reply that ended the prompt.
+    pub generated_from: usize,
 }
 
 impl Finished {
@@ -31,6 +36,12 @@ impl Finished {
             logprobs: None,
             ..all[0].clone()
         }
+    }
+
+    /// The log-probabilities, when asked for, of the generated tokens that
+    /// spell any of the byte ranges `shown` of `text`.
+    fn logprobs_shown(&self, shown: &[Range<usize>]) -> Option<Vec<SpelledToken>> {
+        self.logprobs.as_deref().map(|tokens| shown_tokens(tokens, self.generated_from, shown))
     }
 
     /// OpenAI `usage` object.
@@ -197,6 +208,11 @@ impl ChatDialect {
             _ => "tool_calls",
         }
     }
+
+    /// `logprobs` of the choice: the tokens of the message's content.
+    fn logprobs(&self, done: &Finished) -> Value {
+        chat_logprobs(done.logprobs_shown(&content_spans(self.fresh.clone(), &done.text)).as_deref())
+    }
 }
 
 impl Dialect for ChatDialect {
@@ -214,7 +230,7 @@ impl Dialect for ChatDialect {
         let mut events = self.event_chunks(events);
         let mut last = self.chunk(json!({}), Some(self.finish_reason(done, self.parser.calls())));
         // A streamed choice's log-probabilities come with its last chunk.
-        last["choices"][0]["logprobs"] = chat_logprobs(done.logprobs.as_deref());
+        last["choices"][0]["logprobs"] = self.logprobs(done);
         last["timings"] = done.timings();
         events.push(last);
         events
@@ -247,7 +263,7 @@ impl Dialect for ChatDialect {
             }
         }
         let finish = self.finish_reason(done, reply.calls.len());
-        json!({ "index": self.index, "message": message, "logprobs": chat_logprobs(done.logprobs.as_deref()), "finish_reason": finish })
+        json!({ "index": self.index, "message": message, "logprobs": self.logprobs(done), "finish_reason": finish })
     }
 
     fn respond(&self, choices: Vec<Value>, total: &Finished) -> Value {
@@ -277,6 +293,12 @@ impl TextDialect {
     fn text_choice(&self, text: &str, finish: Option<&str>, logprobs: Option<&[SpelledToken]>) -> Value {
         json!({ "index": self.index, "text": text, "logprobs": text_logprobs(logprobs), "finish_reason": finish })
     }
+
+    /// The log-probabilities of the tokens of the text of `done`.
+    fn logprobs(done: &Finished) -> Option<Vec<SpelledToken>> {
+        let generated = done.generated_from..done.text.len();
+        done.logprobs_shown(std::slice::from_ref(&generated))
+    }
 }
 
 impl Dialect for TextDialect {
@@ -286,7 +308,8 @@ impl Dialect for TextDialect {
 
     fn finish(&mut self, done: &Finished) -> Vec<Value> {
         // A streamed choice's log-probabilities come with its last chunk.
-        let mut last = self.meta.envelope("text_completion", json!([self.text_choice("", Some(done.finish), done.logprobs.as_deref())]));
+        let mut last =
+            self.meta.envelope("text_completion", json!([self.text_choice("", Some(done.finish), Self::logprobs(done).as_deref())]));
         last["timings"] = done.timings();
         vec![last]
     }
@@ -298,7 +321,7 @@ impl Dialect for TextDialect {
     }
 
     fn choice(&mut self, done: &Finished) -> Value {
-        self.text_choice(&done.text, Some(done.finish), done.logprobs.as_deref())
+        self.text_choice(&done.text, Some(done.finish), Self::logprobs(done).as_deref())
     }
 
     fn respond(&self, choices: Vec<Value>, total: &Finished) -> Value {

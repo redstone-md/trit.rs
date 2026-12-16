@@ -8,6 +8,8 @@ use crate::inference::tools::{ResponseFormat, ToolChoice};
 use crate::inference::{ChatMessage, ReasoningSplitter, Role, SamplingConfig, IMAGE_PLACEHOLDER};
 use crate::Result;
 
+mod choices;
+
 /// The options of a chat completion request `body`.
 fn params(body: Value) -> Result<Params> {
     Params::parse(&body, &SamplingConfig::DEFAULT, true)
@@ -27,6 +29,7 @@ fn finished(text: &str) -> Finished {
         completion_tokens: 3,
         stats: Default::default(),
         logprobs: None,
+        generated_from: 0,
     }
 }
 
@@ -414,53 +417,4 @@ fn legacy_function_calls() {
     let args: String = calls.iter().filter_map(|c| c["arguments"].as_str()).collect();
     assert_eq!(args, "{\"city\": \"Paris\"}");
     assert_eq!(chunks.last().unwrap()["choices"][0]["finish_reason"], "function_call");
-}
-
-fn spelled(text: &str, logprob: f32, top: &[(&str, f32)]) -> SpelledToken {
-    let top = top.iter().map(|&(t, l)| spelled(t, l, &[])).collect();
-    SpelledToken { text: text.into(), bytes: text.as_bytes().to_vec(), logprob, top }
-}
-
-#[test]
-fn logprobs_take_the_openai_shapes() {
-    let tokens = [spelled("Hé", -0.5, &[("Hé", -0.5), ("Ho", -1.5)]), spelled("!", -0.25, &[("!", -0.25), (".", -2.0)])];
-    assert_eq!(chat_logprobs(None), Value::Null);
-    assert_eq!(
-        chat_logprobs(Some(&tokens))["content"][0],
-        json!({
-            "token": "Hé", "logprob": -0.5, "bytes": [72, 195, 169],
-            "top_logprobs": [{ "token": "Hé", "logprob": -0.5, "bytes": [72, 195, 169] }, { "token": "Ho", "logprob": -1.5, "bytes": [72, 111] }],
-        })
-    );
-    assert_eq!(
-        text_logprobs(Some(&tokens)),
-        json!({
-            "tokens": ["Hé", "!"], "token_logprobs": [-0.5, -0.25],
-            "top_logprobs": [{ "Hé": -0.5, "Ho": -1.5 }, { "!": -0.25, ".": -2.0 }], "text_offset": [0, 2],
-        })
-    );
-}
-
-#[test]
-fn several_choices_share_one_response() {
-    let mut done = [finished("a"), finished("b")];
-    done[1].logprobs = Some(vec![spelled("b", -1.0, &[])]);
-    let total = Finished::total(&done);
-    assert_eq!((total.prompt_tokens, total.completion_tokens), (10, 6));
-    let mut dialects = [0, 1].map(|i| ChatDialect::new(meta(), ReasoningSplitter::new(false), CallStyle::None, false).with_index(i));
-    let choices = dialects.iter_mut().zip(&done).map(|(d, f)| d.choice(f)).collect();
-    let body = dialects[0].respond(choices, &total);
-    let choices = body["choices"].as_array().unwrap();
-    assert_eq!(
-        choices.iter().map(|c| (&c["index"], &c["message"]["content"])).collect::<Vec<_>>(),
-        [(&json!(0), &json!("a")), (&json!(1), &json!("b"))]
-    );
-    assert_eq!((&choices[0]["logprobs"], &choices[1]["logprobs"]["content"][0]["token"]), (&Value::Null, &json!("b")));
-    assert_eq!(body["usage"]["total_tokens"], 16);
-    // Streamed, each choice's last chunk carries its index and log-probabilities.
-    let last = dialects[1].finish(&done[1]);
-    assert_eq!((&last[0]["choices"][0]["index"], &last[0]["choices"][0]["logprobs"]["content"][0]["logprob"]), (&json!(1), &json!(-1.0)));
-    let text = TextDialect::new(meta(), true).with_index(1).tail(&done[1]);
-    assert_eq!((&text[0]["choices"][0]["index"], &text[0]["choices"][0]["logprobs"]["tokens"]), (&json!(1), &json!(["b"])));
-    assert_eq!(text[1]["usage"]["total_tokens"], 13);
 }

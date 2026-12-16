@@ -97,6 +97,30 @@ fn text_completions_take_choices_and_logprob_counts() {
     }
 }
 
+/// The tokens of a choice's log-probabilities, joined.
+fn joined(tokens: &[Value], key: Option<&str>) -> String {
+    tokens.iter().map(|t| key.map_or(t, |k| &t[k]).as_str().unwrap()).collect()
+}
+
+#[test]
+fn logprobs_spell_the_text_a_stop_string_cut() {
+    let addr = start();
+    let stop = json!(["e", "a", "o", " "]);
+    let text = json!({ "prompt": "Once upon", "n": 4, "seed": 9, "temperature": 1.0, "logprobs": 0, "max_tokens": 24, "stop": stop });
+    let chat = json!({
+        "messages": [{ "role": "user", "content": "Tell me a story." }], "n": 4, "seed": 9, "temperature": 1.0,
+        "logprobs": true, "max_tokens": 24, "stop": stop,
+    });
+    let (text, chat) = (post(addr, "/v1/completions", &text).json(), post(addr, "/v1/chat/completions", &chat).json());
+    let mut cut = 0;
+    for (t, c) in text["choices"].as_array().unwrap().iter().zip(chat["choices"].as_array().unwrap()) {
+        assert_eq!(joined(t["logprobs"]["tokens"].as_array().unwrap(), None), t["text"].as_str().unwrap());
+        assert_eq!(joined(c["logprobs"]["content"].as_array().unwrap(), Some("token")), c["message"]["content"].as_str().unwrap());
+        cut += usize::from(t["finish_reason"] == "stop") + usize::from(c["finish_reason"] == "stop");
+    }
+    assert!(cut >= 4, "stop strings ended {cut} of 8 choices");
+}
+
 #[test]
 fn speculative_servers_sample_choices_one_after_another() {
     let template = ChatTemplate::Plain { user: "User: ".into(), assistant: "Assistant:".into() };

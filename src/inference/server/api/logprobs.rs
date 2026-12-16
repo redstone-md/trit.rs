@@ -1,7 +1,16 @@
 //! Log-probabilities of generated tokens in the response shapes of the
 //! OpenAI chat and (legacy) text completion APIs.
+//!
+//! A response lists the tokens of the text it shows: a stop string cuts the
+//! text of a choice, and a chat message shows neither the reasoning nor the
+//! tool calls of a reply, so the tokens that spell only those are left out
+//! ([`shown_tokens`]).
+
+use std::ops::Range;
 
 use serde_json::{json, Map, Value};
+
+use crate::inference::tools::{ReplyEvent, ReplyParser};
 
 /// Most alternatives per token a request may ask for (`top_logprobs`, `logprobs`).
 pub const MAX_TOP_LOGPROBS: usize = 20;
@@ -25,6 +34,47 @@ impl SpelledToken {
     fn entry(&self) -> Value {
         json!({ "token": self.text, "logprob": self.logprob, "bytes": self.bytes })
     }
+}
+
+/// The tokens of `tokens`, which spell `text[start..]` one after another,
+/// that overlap any of the byte ranges `shown` of `text` (the parts of it a
+/// response shows); a token cut by the end of a range is listed whole.
+pub fn shown_tokens(tokens: &[SpelledToken], start: usize, shown: &[Range<usize>]) -> Vec<SpelledToken> {
+    let mut at = start;
+    let mut listed = Vec::new();
+    for token in tokens {
+        let spelled = at..at + token.bytes.len();
+        at = spelled.end;
+        if shown.iter().any(|r| spelled.start < r.end && r.start < spelled.end) {
+            listed.push(token.clone());
+        }
+    }
+    listed
+}
+
+/// Byte ranges of the reply `text` that make up the content of a chat
+/// message as taken apart by `parser`: its pieces of text outside reasoning
+/// and tool calls, each found in `text` after the pieces before it.
+pub fn content_spans(mut parser: ReplyParser, text: &str) -> Vec<Range<usize>> {
+    let mut events = parser.push(text);
+    events.extend(parser.finish());
+    let mut at = 0;
+    let mut spans = Vec::new();
+    for event in events {
+        let (piece, content) = match &event {
+            ReplyEvent::Reasoning(piece) => (piece, false),
+            ReplyEvent::Text(piece) => (piece, true),
+            ReplyEvent::CallStart { .. } | ReplyEvent::CallArguments { .. } => continue,
+        };
+        if let Some(found) = text[at..].find(piece.as_str()) {
+            let span = at + found..at + found + piece.len();
+            at = span.end;
+            if content && !span.is_empty() {
+                spans.push(span);
+            }
+        }
+    }
+    spans
 }
 
 /// `logprobs` of a chat choice: `{"content": [{"token", "logprob", "bytes",
