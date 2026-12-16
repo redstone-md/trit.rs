@@ -242,7 +242,13 @@ fn cli_writes_the_same_report_twice() {
     let err = eval_tasks(&["-m", m, "--family", "arith:7x7"]).unwrap_err();
     assert!(err.contains("no level '7x7'"), "{err}");
     let err = eval_tasks(&["-m", m, "--family", "arith", "--n", "0"]).unwrap_err();
-    assert!(err.contains("--n must be at least 1"), "{err}");
+    assert!(err.contains("'--n <N>': must be at least 1"), "{err}");
+    // Sampling settings are checked before the model loads.
+    let missing = dir.file("missing.trit");
+    for (flag, value) in [("--temp", "nan"), ("--top-p", "1.5"), ("--min-p", "2")] {
+        let err = eval_tasks(&["-m", missing.to_str().unwrap(), "--family", "arith", flag, value]).unwrap_err();
+        assert!(err.contains("must be") && !err.contains("missing.trit"), "{flag} {value}: {err}");
+    }
 }
 
 #[test]

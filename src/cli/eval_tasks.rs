@@ -6,11 +6,12 @@ use std::path::PathBuf;
 use clap::Args;
 
 use super::common::{describe, CacheArgs, ModelArgs};
+use super::parse::positive;
 use super::template::LayoutArgs;
 use trit::improve::{EvalReport, Evaluation, Metrics, ReplyStats, RolloutConfig, RolloutSampler, TaskRollouts, TaskSpec};
 use trit::inference::SamplingConfig;
 use trit::storage::{check_writable, write_atomic};
-use trit::{bail, Result};
+use trit::{Result, TritError};
 
 #[derive(Args)]
 pub struct EvalTasksArgs {
@@ -26,7 +27,7 @@ pub struct EvalTasksArgs {
     #[arg(long, value_delimiter = ',', required = true)]
     pub family: Vec<String>,
     /// Tasks per level.
-    #[arg(long, default_value_t = 100)]
+    #[arg(long, default_value_t = 100, value_parser = positive)]
     pub n: usize,
     /// Seed of the tasks and of the samples' seeds.
     #[arg(long, default_value_t = 0)]
@@ -63,7 +64,9 @@ pub struct EvalTasksArgs {
 }
 
 impl EvalTasksArgs {
-    fn rollout_config(&self) -> RolloutConfig {
+    /// The rollout settings; fails for sampling settings that sample nothing
+    /// (see [`SamplingConfig::validate`]).
+    fn rollout_config(&self) -> Result<RolloutConfig> {
         let sampling = SamplingConfig {
             temperature: self.temperature,
             top_k: self.top_k,
@@ -71,14 +74,13 @@ impl EvalTasksArgs {
             min_p: self.min_p,
             ..RolloutConfig::SAMPLING
         };
-        RolloutConfig { greedy: true, samples: self.samples, sampling, max_new_tokens: self.max_new, seed: self.seed }
+        sampling.validate()?;
+        Ok(RolloutConfig { greedy: true, samples: self.samples, sampling, max_new_tokens: self.max_new, seed: self.seed })
     }
 }
 
 pub fn eval_tasks(a: EvalTasksArgs) -> Result<()> {
-    if a.n == 0 {
-        bail!(Config, "--n must be at least 1");
-    }
+    let rollout = a.rollout_config()?;
     let specs = a.family.iter().map(|s| TaskSpec::parse(s)).collect::<Result<Vec<_>>>()?;
     let eval = Evaluation { specs, tasks_per_level: a.n, seed: a.seed };
     let total = eval.count()?;
@@ -88,7 +90,7 @@ pub fn eval_tasks(a: EvalTasksArgs) -> Result<()> {
     }
     let (model, tok) = a.model.load_for_inference()?;
     let template = a.layout.resolve(&tok, a.think);
-    let mut sampler = RolloutSampler::new(&model, &tok, template, a.rollout_config()).with_cache(a.cache.cache_type)?;
+    let mut sampler = RolloutSampler::new(&model, &tok, template, rollout).with_cache(a.cache.cache_type)?;
     eprintln!("model: {}", describe(&model));
     eprintln!(
         "{total} tasks: greedy + {} samples each (temperature {}), at most {} new tokens; {:?}",
@@ -100,7 +102,8 @@ pub fn eval_tasks(a: EvalTasksArgs) -> Result<()> {
     let report = eval.run(&mut sampler, |i, label, r| progress(i, total, label, r, a.verbose))?;
     print_table(&report);
     if let Some(path) = &a.json {
-        write_atomic(path, |w| Ok(serde_json::to_writer_pretty(w, &report)?)).map_err(|e| e.at(path))?;
+        // `write_atomic` names the path of I/O errors itself.
+        write_atomic(path, |w| serde_json::to_writer_pretty(w, &report).map_err(|e| TritError::from(e).at(path)))?;
         eprintln!("report written to {}", path.display());
     }
     Ok(())
