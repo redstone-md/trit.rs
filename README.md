@@ -110,15 +110,19 @@ verified by comparing logits against independent reference implementations
 | **DSA: GLM-5.x, DeepSeek-V3.2** | sparse attention indexer over MLA: lightning-indexer scoring (per-query causal ReLU dot products), per-query top-k selection, indexed attention; shared-indexer threading of GLM-5.2/5.3 (layers without indexer weights reuse the preceding full layer's selection) | parity-tested vs NumPy reference incl. cached decode, fixture reproduces the exact GLM-5.2 shared layout |
 | **Qwen3 / Qwen3-MoE / Maple** | GQA, qk-norm, softmax routing | base support |
 | **Qwen3.5/3.6 (Gated DeltaNet)** | linear attention + hybrid layers | base support |
+| **Kimi Linear** (48B-A3B) | Kimi Delta Attention: delta-rule linear attention with one decay rate per key channel, low-rank decay and output gates, short convolutions, a fixed-size recurrent state; interleaved with MLA layers without positional encoding; DeepSeek-style MoE | parity-tested vs NumPy port of `modeling_kimi.py` and the FLA KDA kernels (incl. cached decode, rewound speculation and a restored prompt cache), HF and GGUF (`kimi-linear`) import |
 
 FP8 checkpoints (`F8_E4M3` weights with blockwise inverse scales — the GLM-5.x-FP8
 and GLM-5.3 layout) import transparently: codes are dequantised to f32 at load and
 feed the same quantisation pipeline, verified byte-for-byte against real GLM-5.3
 checkpoint shards.
 
-Current limitations: Kimi KDA layers are documented but not yet implemented. Gemma 4
-26B-A4B (a dense MLP plus routed experts in every layer) and Gemma 4 GGUF files are not
-supported; loading them fails with a clear error. Gemma 4 runs text-only.
+Current limitations: Gemma 4 26B-A4B (a dense MLP plus routed experts in every layer)
+and Gemma 4 GGUF files are not supported; loading them fails with a clear error. Gemma 4
+runs text-only. Kimi Linear is verified on a tiny fixture, not yet on the real 48B
+checkpoint; its KDA layers run the exact token-by-token recurrence (no chunked prefill
+kernel). Its router adds the correction bias for expert selection only, as DeepSeek-V3,
+vLLM and llama.cpp do (the HF remote code also adds it to the routing weights).
 
 ## Converting models
 
@@ -148,7 +152,8 @@ trit info model.gguf
 
 Streaming import of GGUF v2/v3: llama, mistral, qwen2/qwen3, bitnet, plus the MLA/MoE
 families (deepseek2/deepseek32/glm4moe — fused expert tensors are sliced per expert at
-row granularity). Dequantizes `f32/f16/bf16`, `q8_0/q8_1`, `q4_0/q4_1`, `q5_0/q5_1`,
+row granularity, split `attn_k_b`/`attn_v_b` are joined back) and Kimi Linear
+(kimi-linear). Dequantizes `f32/f16/bf16`, `q8_0/q8_1`, `q4_0/q4_1`, `q5_0/q5_1`,
 `q2_K`–`q6_K`, `tq1_0/tq2_0` and the importance-matrix `iq4_nl` row-by-row without
 materializing the model in memory. The embedded tokenizer (`tokenizer.ggml.*`) is
 extracted automatically — verified token-for-token identical to the reference

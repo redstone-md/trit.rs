@@ -13,7 +13,7 @@ src/
   optim/      AdamW, SGD, schedulers, gradient clipping
   quant/      absmean scaling, 2-bit packing, block-scaled grouped quantization
   kernels/    SIMD GEMM: planar2 ternary tiles, f32 GEMM, attention; runtime ISA dispatch
-  models/     transformer inference: dense GQA, MoE, MLA, Gemma hybrid, Gated DeltaNet
+  models/     transformer inference: dense GQA, MoE, MLA, Gemma hybrid, Gated DeltaNet, KDA
   tokenizer/  byte-level BPE (trainable), HF tokenizer.json import incl. DeepSeek chains
   io/         .trit format (mmap, CRC32C), safetensors, checkpoints, streaming GGUF
   inference/  sampling, speculative decoding (draft/MTP/lookup), prompt caching

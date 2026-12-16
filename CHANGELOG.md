@@ -59,6 +59,18 @@ All notable changes to this project are documented here. The format follows
   whole output file — payloads encode and write one tensor at a time under an
   analytically-planned layout. Measured: a 15.7B-param MoE GGUF converts in
   25 seconds on a 6-core CPU.
+- **Kimi Linear** (Kimi Delta Attention): KDA layers — the Gated DeltaNet
+  delta rule with one decay rate per key channel, separate q/k/v projections
+  and short convolutions, low-rank decay and output gates, a sigmoid-gated
+  output norm — interleaved with MLA layers without positional encoding and a
+  DeepSeek-style MoE. Both recurrences share one implementation, including
+  the speculation trail and prompt-cache checkpoints. Imported from HF
+  checkpoints and llama.cpp `kimi-linear` GGUF files — parity-verified against
+  a NumPy port of `modeling_kimi.py` and the FLA KDA kernels (recurrent and
+  chunked forms cross-checked), including cached decode, rewound speculation,
+  a restored prompt cache and the GGUF import.
+- GGUF MLA layers stored split for llama.cpp's absorbed attention
+  (`attn_k_b`/`attn_v_b`, `*.key_length_mla`) are imported.
 - MIT and Apache-2.0 license texts, CI workflow (tests + aarch64 cross-build).
 
 ### Performance
@@ -100,6 +112,8 @@ perplexity matches llama.cpp (75.62 vs 75.60).
 - Gemma 4 full-attention layers without `attention_k_eq_v` use
   `num_key_value_heads` (as HF does) instead of `num_attention_heads`.
 - Parameter counts include the trained `layer_scalar` of each layer.
+- Saving the KV cache of an MLA model (prompt caching) no longer panics: the
+  latent rows, which serve as keys and values, are saved once.
 
 ### Changed
 
