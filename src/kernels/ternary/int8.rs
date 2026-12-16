@@ -1,5 +1,7 @@
 //! Int8-activation matrix products against packed ternary matrices.
 
+use std::sync::Arc;
+
 use super::quantized::blockwise;
 use super::tiles::Planar2Tiles;
 use super::{dot_i8, isa, Isa, QuantizedRows};
@@ -97,4 +99,41 @@ pub(super) fn matmul_i8_grouped_with(isa: Isa, pairs: &[(&QuantizedRows, &Packed
     });
     drop(runs);
     outs
+}
+
+/// [`matmul_i8_grouped`] of pairs whose matrices are shared (`Arc`), which an
+/// accelerator may keep a copy of: with the `gpu` feature, the pairs the
+/// GPU dispatcher (`gpu::Dispatcher`) takes run on the GPU in one
+/// submission, the others on the CPU kernels. Every int8 projection of a
+/// model goes through here.
+pub fn matmul_i8_routed(pairs: &[(&QuantizedRows, &Arc<PackedTernary>)]) -> Vec<Vec<f32>> {
+    let offloaded = offload(pairs);
+    let rest: Vec<(&QuantizedRows, &PackedTernary)> =
+        pairs.iter().zip(&offloaded).filter(|(_, y)| y.is_none()).map(|(&(x, w), _)| (x, w.as_ref())).collect();
+    let mut cpu = match rest[..] {
+        [(x, w)] => {
+            let mut y = vec![0.0; x.tokens() * w.rows()];
+            matmul_i8(x, w, &mut y);
+            vec![y]
+        }
+        _ => matmul_i8_grouped(&rest),
+    }
+    .into_iter();
+    offloaded.into_iter().map(|y| y.unwrap_or_else(|| cpu.next().expect("one output per pair"))).collect()
+}
+
+/// The GPU outputs of the pairs the process-wide dispatcher takes, `None`
+/// for the others.
+#[cfg(feature = "gpu")]
+fn offload(pairs: &[(&QuantizedRows, &Arc<PackedTernary>)]) -> Vec<Option<Vec<f32>>> {
+    match crate::gpu::Dispatcher::global() {
+        Some(gpu) => gpu.matmul_many(pairs),
+        None => vec![None; pairs.len()],
+    }
+}
+
+/// Without the `gpu` feature every pair stays on the CPU.
+#[cfg(not(feature = "gpu"))]
+fn offload(pairs: &[(&QuantizedRows, &Arc<PackedTernary>)]) -> Vec<Option<Vec<f32>>> {
+    vec![None; pairs.len()]
 }

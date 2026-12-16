@@ -32,7 +32,7 @@ use super::neon;
 use super::par::for_each_output;
 use super::vector::{axpy, dot};
 use crate::quant::{PackedTernary, TernaryLayout};
-pub use int8::{matmul_i8, matmul_i8_grouped, matmul_i8_many};
+pub use int8::{matmul_i8, matmul_i8_grouped, matmul_i8_many, matmul_i8_routed};
 pub use quantized::{QuantizedRows, RowOperands};
 #[cfg(target_arch = "x86_64")]
 use x86::{dot_i8_avx2, dot_planar2_f32_avx2};

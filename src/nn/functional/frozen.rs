@@ -82,35 +82,23 @@ fn frozen_output<W: FrozenWeight>(x: &Tensor, weight: &Arc<W>, y: Vec<f32>) -> T
 ///
 /// [`activation_quant`]: super::activation_quant
 pub fn packed_linear(x: &Tensor, weight: &Arc<PackedTernary>, act: impl Into<ActQuant>) -> Tensor {
-    let act = act.into();
-    frozen_linear(x, weight, |xd, tokens, y| match act {
-        ActQuant::None => ternary::matmul_f32(xd, tokens, weight, y),
-        mode => {
-            let q = ternary::QuantizedRows::quantize_with(xd, weight.cols(), mode);
-            // Decode of one token is the GPU case: the matrix streams once per
-            // token either way, and the device has an order of magnitude more
-            // memory bandwidth. Everything else stays on the CPU kernels.
-            #[cfg(feature = "gpu")]
-            if tokens == 1 {
-                if let Some(out) = crate::gpu::dispatch::matvec(&q, weight) {
-                    y.copy_from_slice(&out);
-                    return;
-                }
-            }
-            ternary::matmul_i8(&q, weight, y)
-        }
-    })
+    match act.into() {
+        ActQuant::None => frozen_linear(x, weight, |xd, tokens, y| ternary::matmul_f32(xd, tokens, weight, y)),
+        mode => packed_linear_many(x, &[weight], mode).pop().expect("one output per weight"),
+    }
 }
 
 /// Several int8 [`packed_linear`] maps of the same input: the activations are
-/// quantised once and all matrices are evaluated in one kernel pass.
+/// quantised once and all matrices are evaluated in one kernel pass — on the
+/// GPU for the matrices it takes (feature `gpu`, see
+/// [`ternary::matmul_i8_routed`]), whatever the number of tokens.
 pub fn packed_linear_many(x: &Tensor, weights: &[&Arc<PackedTernary>], act: ActQuant) -> Vec<Tensor> {
     let (_, k) = rows_of(x);
     assert!(weights.iter().all(|w| w.cols() == k), "packed linear: input features {k} do not match every weight");
     assert!(act != ActQuant::None, "fused packed projections quantise their input");
     let q = ternary::QuantizedRows::quantize_with(&x.data(), k, act);
-    let matrices: Vec<&PackedTernary> = weights.iter().map(|w| w.as_ref()).collect();
-    ternary::matmul_i8_many(&q, &matrices).into_iter().zip(weights).map(|(y, w)| frozen_output(x, w, y)).collect()
+    let pairs: Vec<_> = weights.iter().map(|&w| (&q, w)).collect();
+    ternary::matmul_i8_routed(&pairs).into_iter().zip(weights).map(|(y, w)| frozen_output(x, w, y)).collect()
 }
 
 /// Linear map with frozen 16-bit weights (`x · Wᵀ`).

@@ -5,14 +5,15 @@
 //! and their outputs mixed. With packed ternary experts the gate/up
 //! projections of all chosen experts run in one parallel kernel pass and the
 //! down projections in a second, so a decoded token costs two thread-pool
-//! round trips per layer however many experts it activates.
+//! round trips per layer however many experts it activates (with the `gpu`
+//! feature, experts large enough for the GPU take one submission per pass).
 
 use std::sync::Arc;
 
 use super::config::MoeConfig;
 use super::transformer::{LayerFactory, Mlp};
 use crate::kernels::softmax::softmax_inplace;
-use crate::kernels::ternary::{matmul_i8_grouped, QuantizedRows};
+use crate::kernels::ternary::{matmul_i8_routed, QuantizedRows};
 use crate::nn::{join_path, Forward, Init, Module, Projection, ProjectionKind};
 use crate::quant::{ActQuant, PackedTernary};
 use crate::tensor::{will_record, Tensor};
@@ -171,9 +172,9 @@ impl MoeMlp {
         }
         let inputs: Vec<QuantizedRows> =
             active.iter().map(|&e| QuantizedRows::quantize_with(&Self::gather(x, h, &routes[e].rows), h, mode)).collect();
-        let gate_up: Vec<(&QuantizedRows, &PackedTernary)> =
-            inputs.iter().zip(&packed).flat_map(|(q, p)| [(q, p[0].0.as_ref()), (q, p[1].0.as_ref())]).collect();
-        let projected = matmul_i8_grouped(&gate_up);
+        let gate_up: Vec<(&QuantizedRows, &Arc<PackedTernary>)> =
+            inputs.iter().zip(&packed).flat_map(|(q, p)| [(q, p[0].0), (q, p[1].0)]).collect();
+        let projected = matmul_i8_routed(&gate_up);
         let hidden: Vec<QuantizedRows> = projected
             .chunks(2)
             .zip(&active)
@@ -185,8 +186,8 @@ impl MoeMlp {
                 QuantizedRows::quantize_with(&act, p[2].0.cols(), mode)
             })
             .collect();
-        let down: Vec<(&QuantizedRows, &PackedTernary)> = hidden.iter().zip(&packed).map(|(q, p)| (q, p[2].0.as_ref())).collect();
-        Some(active.into_iter().zip(matmul_i8_grouped(&down)).collect())
+        let down: Vec<(&QuantizedRows, &Arc<PackedTernary>)> = hidden.iter().zip(&packed).map(|(q, p)| (q, p[2].0)).collect();
+        Some(active.into_iter().zip(matmul_i8_routed(&down)).collect())
     }
 }
 
