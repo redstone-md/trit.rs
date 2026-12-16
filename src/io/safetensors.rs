@@ -183,7 +183,7 @@ impl SafeTensors {
             return Err(self.file.error(format!("fp8 scale '{scale_name}' is not a matrix")));
         };
         let (sr, sc) = (*sr, *sc);
-        if rows % sr != 0 || cols % sc != 0 || sr == 0 || sc == 0 {
+        if sr == 0 || sc == 0 || rows % sr != 0 || cols % sc != 0 {
             return Err(self.file.error(format!("fp8 scale '{scale_name}' grid {sr}x{sc} does not divide {rows}x{cols}")));
         }
         let (br, bc) = (rows / sr, cols / sc);
@@ -356,19 +356,23 @@ mod tests {
     fn fp8_scale_grid_must_match_its_bytes() {
         let dir = crate::testing::TempDir::new("st-fp8");
         let path = dir.file("w.safetensors");
-        let header = |scale_end: usize| {
+        let header = |grid: &str, scale_end: usize| {
             format!(
-                r#"{{"w":{{"dtype":"F8_E4M3","shape":[2,2],"data_offsets":[0,4]}},"w_scale_inv":{{"dtype":"F32","shape":[1,1],"data_offsets":[4,{scale_end}]}}}}"#
+                r#"{{"w":{{"dtype":"F8_E4M3","shape":[2,2],"data_offsets":[0,4]}},"w_scale_inv":{{"dtype":"F32","shape":{grid},"data_offsets":[4,{scale_end}]}}}}"#
             )
         };
         let mut data = vec![0x38u8; 4]; // four fp8 ones
         data.extend_from_slice(&2.0f32.to_le_bytes());
         data.extend_from_slice(&3.0f32.to_le_bytes());
         for scale_end in [4, 12] {
-            write_raw(&path, &header(scale_end), &data);
+            write_raw(&path, &header("[1,1]", scale_end), &data);
             assert!(open_error(&path).contains("tensor 'w_scale_inv'"), "scale record ending at {scale_end}");
         }
-        write_raw(&path, &header(8), &data);
+        // An empty grid holds its zero bytes, so only the load can refuse it.
+        write_raw(&path, &header("[0,1]", 4), &data);
+        let err = SafeTensors::open(&path).unwrap().tensor("w").unwrap_err().to_string();
+        assert!(err.contains("grid 0x1 does not divide 2x2"), "{err}");
+        write_raw(&path, &header("[1,1]", 8), &data);
         assert_eq!(SafeTensors::open(&path).unwrap().tensor("w").unwrap().to_vec(), [2.0; 4]);
     }
 }
