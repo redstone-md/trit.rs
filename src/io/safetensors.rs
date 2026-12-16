@@ -61,13 +61,18 @@ impl SafeTensors {
                 continue;
             }
             let dtype_name = info["dtype"].as_str().ok_or_else(|| err("missing dtype"))?;
-            let shape: Vec<usize> =
-                info["shape"].as_array().ok_or_else(|| err("missing shape"))?.iter().map(|v| v.as_u64().unwrap_or(0) as usize).collect();
-            let offs = info["data_offsets"].as_array().ok_or_else(|| err("missing data_offsets"))?;
-            let (start, end) = (offs[0].as_u64().unwrap_or(0) as usize, offs[1].as_u64().unwrap_or(0) as usize);
+            let shape = sizes(&info["shape"]).ok_or_else(|| err(&format!("tensor '{name}': shape must be a list of sizes")))?;
+            let Some(&[start, end]) = sizes(&info["data_offsets"]).as_deref() else {
+                return Err(err(&format!("tensor '{name}': data_offsets must be [start, end]")));
+            };
             let bounded = end.checked_add(data_start).is_some_and(|x| x <= file.len());
             if start > end || !bounded {
                 return Err(err(&format!("tensor '{name}' is out of bounds")));
+            }
+            // Every reader slices and decodes by the shape: it must describe the bytes exactly.
+            let expected = element_size(dtype_name).map(|size| shape.iter().try_fold(size, |n, &d| n.checked_mul(d)));
+            if expected.is_some_and(|n| n != Some(end - start)) {
+                return Err(err(&format!("tensor '{name}': {} bytes do not hold {dtype_name} {shape:?}", end - start)));
             }
             match DType::from_safetensors_name(dtype_name) {
                 Ok(dtype) => {
@@ -182,10 +187,8 @@ impl SafeTensors {
             return Err(self.file.error(format!("fp8 scale '{scale_name}' grid {sr}x{sc} does not divide {rows}x{cols}")));
         }
         let (br, bc) = (rows / sr, cols / sc);
+        // `open` checked both byte lengths against their shapes.
         let codes = &self.file.bytes()[self.data_start + re.start..self.data_start + re.end];
-        if codes.len() != rows * cols {
-            return Err(self.file.error(format!("fp8 tensor '{name}': {} bytes for {rows}x{cols}", codes.len())));
-        }
         let mut out = vec![0.0f32; rows * cols];
         for r in 0..rows {
             let srow = (r / br) * sc;
@@ -212,6 +215,22 @@ impl SafeTensors {
     fn range(&self, e: &Entry) -> std::ops::Range<usize> {
         self.data_start + e.start..self.data_start + e.end
     }
+}
+
+/// A JSON array of non-negative integers (`None` for anything else).
+fn sizes(v: &Value) -> Option<Vec<usize>> {
+    v.as_array()?.iter().map(|x| x.as_u64().and_then(|x| usize::try_from(x).ok())).collect()
+}
+
+/// Bytes per element of a safetensors dtype (`None` for types trit does not know).
+fn element_size(dtype: &str) -> Option<usize> {
+    Some(match dtype {
+        "BOOL" | "U8" | "I8" | "F8_E4M3" | "F8_E5M2" => 1,
+        "U16" | "I16" | "F16" | "BF16" => 2,
+        "U32" | "I32" | "F32" => 4,
+        "U64" | "I64" | "F64" => 8,
+        _ => return None,
+    })
 }
 
 /// One tensor to be written: name, element type, shape and encoded bytes.
@@ -293,6 +312,64 @@ mod tests {
         assert_eq!(st.dtype("b"), Some(DType::F16));
         assert_eq!(st.metadata()["k"], "v");
         assert!(st.tensor("c").is_err());
+    }
+
+    /// A safetensors file with a hand-written JSON header.
+    fn write_raw(path: &Path, header: &str, data: &[u8]) {
+        let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+        bytes.extend_from_slice(header.as_bytes());
+        bytes.extend_from_slice(data);
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    /// The error `SafeTensors::open` reports for a file.
+    fn open_error(path: &Path) -> String {
+        SafeTensors::open(path).err().expect("malformed header accepted").to_string()
+    }
+
+    /// Short, long or non-integer data_offsets, non-integer shapes and byte
+    /// ranges that do not match the shape are format errors naming the
+    /// tensor, never an index panic or a silently zeroed value.
+    #[test]
+    fn malformed_entries_are_rejected() {
+        let dir = crate::testing::TempDir::new("st-malformed");
+        let path = dir.file("m.safetensors");
+        for (entry, msg) in [
+            (r#""dtype":"F32","shape":[1],"data_offsets":[]"#, "data_offsets must be [start, end]"),
+            (r#""dtype":"F32","shape":[1],"data_offsets":[0]"#, "data_offsets must be [start, end]"),
+            (r#""dtype":"F32","shape":[1],"data_offsets":[0,4,8]"#, "data_offsets must be [start, end]"),
+            (r#""dtype":"F32","shape":[1],"data_offsets":[0,"4"]"#, "data_offsets must be [start, end]"),
+            (r#""dtype":"F32","shape":[-1],"data_offsets":[0,4]"#, "shape must be a list of sizes"),
+            (r#""dtype":"F32","shape":[2],"data_offsets":[0,4]"#, "4 bytes do not hold F32 [2]"),
+            (r#""dtype":"BF16","shape":[1],"data_offsets":[0,4]"#, "4 bytes do not hold BF16 [1]"),
+            (r#""dtype":"U32","shape":[1,2],"data_offsets":[0,4]"#, "4 bytes do not hold U32 [1, 2]"),
+        ] {
+            write_raw(&path, &format!(r#"{{"a":{{{entry}}}}}"#), &[0; 8]);
+            let err = open_error(&path);
+            assert!(err.contains(&format!("tensor 'a': {msg}")), "{entry}: {err}");
+        }
+    }
+
+    /// An fp8 scale grid must hold the values its shape promises: checked at
+    /// open, so dequantisation never indexes past the decoded scales.
+    #[test]
+    fn fp8_scale_grid_must_match_its_bytes() {
+        let dir = crate::testing::TempDir::new("st-fp8");
+        let path = dir.file("w.safetensors");
+        let header = |scale_end: usize| {
+            format!(
+                r#"{{"w":{{"dtype":"F8_E4M3","shape":[2,2],"data_offsets":[0,4]}},"w_scale_inv":{{"dtype":"F32","shape":[1,1],"data_offsets":[4,{scale_end}]}}}}"#
+            )
+        };
+        let mut data = vec![0x38u8; 4]; // four fp8 ones
+        data.extend_from_slice(&2.0f32.to_le_bytes());
+        data.extend_from_slice(&3.0f32.to_le_bytes());
+        for scale_end in [4, 12] {
+            write_raw(&path, &header(scale_end), &data);
+            assert!(open_error(&path).contains("tensor 'w_scale_inv'"), "scale record ending at {scale_end}");
+        }
+        write_raw(&path, &header(8), &data);
+        assert_eq!(SafeTensors::open(&path).unwrap().tensor("w").unwrap().to_vec(), [2.0; 4]);
     }
 }
 
