@@ -16,7 +16,7 @@ use trit::memory::{format_bytes, MemoryBudget, TrainingFootprint, TrainingShape}
 use trit::models::{preset_names, Transformer, TransformerConfig};
 use trit::nn::{LayerRange, LoraConfig, Module, ProjectionKind};
 use trit::optim::{AdamW, AdamWConfig, CosineWithWarmup, Optimizer, UpdateRule};
-use trit::storage::read_json;
+use trit::storage::{check_writable, read_json};
 use trit::tokenizer::{AnyTokenizer, Tokenizer};
 use trit::train::{TrainEvent, Trainer, TrainerConfig};
 use trit::{bail, Result};
@@ -262,15 +262,19 @@ enum Saves<'a> {
 }
 
 impl Saves<'_> {
-    /// Create the directory the saves go to.
+    /// Create the directory the saves go to and check that the adapter
+    /// file can be written there: before training, not after it.
     fn prepare(self) -> Result<()> {
         let dir = match self {
             Self::Model(dir) => Some(dir),
             Self::Adapter(file) => file.parent(),
         };
-        match dir.filter(|d| !d.as_os_str().is_empty()) {
-            Some(dir) => Ok(std::fs::create_dir_all(dir)?),
-            None => Ok(()),
+        if let Some(dir) = dir.filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir)?;
+        }
+        match self {
+            Self::Adapter(file) => check_writable(file),
+            Self::Model(_) => Ok(()),
         }
     }
 

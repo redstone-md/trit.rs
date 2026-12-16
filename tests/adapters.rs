@@ -8,7 +8,7 @@ mod common;
 
 use std::path::{Path, PathBuf};
 
-use common::cli::{failure, trit, trit_ok};
+use common::cli::{failure, logged, trit, trit_ok};
 use common::models::{export_random, logits, qwen_like_tokenizer, tiny_chat_config, PROBE};
 use trit::data::Tokens;
 use trit::dtype::DType;
@@ -199,4 +199,20 @@ fn finetune_trains_an_adapter_further_on_a_base_that_stores_others() {
     let (first, next) = (load_adapter(&adapter).unwrap(), load_adapter(&further).unwrap());
     assert_eq!((first.config(), first.base_fingerprint()), (next.config(), next.base_fingerprint()));
     assert_eq!(outputs(&load(&tuned, Some(&further)).unwrap()), outputs(&load(&base, Some(&adapter)).unwrap()));
+}
+
+#[test]
+fn finetune_refuses_an_adapter_out_it_cannot_write_before_training() {
+    let dir = TempDir::new("adapter-out-unwritable");
+    let base = base(&dir, "base.trit", 12);
+    let data = dir.file("train.jsonl");
+    std::fs::write(&data, DATA).unwrap();
+    let taken = dir.file("taken");
+    std::fs::create_dir_all(&taken).unwrap();
+    let [base_arg, data_arg, taken_arg] = [&base, &data, &taken].map(|p| p.to_str().unwrap().to_string());
+    let out = trit(1, &[&finetune_args(&base_arg, &data_arg, "2")[..], &["--adapter-out", &taken_arg]].concat());
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let (failed, err) = failure(out);
+    assert!(failed && err.contains("is a directory"), "{err}");
+    assert!(logged(&stdout, "step", "loss").is_empty(), "trained before failing: {stdout}");
 }

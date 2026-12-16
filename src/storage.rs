@@ -254,6 +254,11 @@ mod tests {
         let dir = crate::testing::TempDir::new("storage-writable");
         check_writable(dir.file("out.json")).unwrap();
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        // An existing file stays as it is.
+        std::fs::write(dir.file("old.bin"), b"kept").unwrap();
+        check_writable(dir.file("old.bin")).unwrap();
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        assert_eq!(std::fs::read(dir.file("old.bin")).unwrap(), b"kept");
         let missing = dir.file("no-such-dir").join("out.json");
         let err = check_writable(&missing).unwrap_err().to_string();
         assert!(err.contains(&format!("{}: ", missing.display())), "{err}");
