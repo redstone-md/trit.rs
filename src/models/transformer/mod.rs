@@ -27,7 +27,9 @@ use crate::dtype::DType;
 use crate::nn::functional as F;
 use crate::nn::join_path;
 use crate::nn::names::WEIGHT;
-use crate::nn::{Embedding, Forward, Init, InitBuilder, Module, ModuleList, ParamBuilder, Positions, Projection, RMSNorm, RotaryEmbedding};
+use crate::nn::{
+    Embedding, Forward, Init, InitBuilder, LoraConfig, Module, ModuleList, ParamBuilder, Positions, Projection, RMSNorm, RotaryEmbedding,
+};
 use crate::tensor::Tensor;
 use crate::Result;
 
@@ -306,13 +308,29 @@ impl Transformer {
     /// quantizations of one architecture (caches saved to disk are only
     /// loaded into the model that wrote them).
     pub fn fingerprint(&self) -> u64 {
+        self.hash_weights(&self.config, |_| true)
+    }
+
+    /// The [`Self::fingerprint`] of the model under its LoRA adapters: the
+    /// adapter tensors and settings are left out, and so are the parts that
+    /// loading may leave out (the vision tower and the multi-token
+    /// prediction head). Adapter files record the base fingerprint of the
+    /// model they were trained on, and apply to no other.
+    pub fn base_fingerprint(&self) -> u64 {
+        let config = TransformerConfig { lora: None, vision: None, mtp_layers: 0, ..self.config.clone() };
+        let optional = [VISUAL, MTP].map(|part| format!("{part}."));
+        self.hash_weights(&config, |name| !LoraConfig::is_adapter_param(name) && !optional.iter().any(|p| name.starts_with(p)))
+    }
+
+    /// Hash of `config` and of samples of the weights whose names `keep` accepts.
+    fn hash_weights(&self, config: &TransformerConfig, keep: impl Fn(&str) -> bool) -> u64 {
         use std::hash::{Hash, Hasher};
         /// Elements hashed at each end and in the middle of a weight.
         const SAMPLE: usize = 64;
         let windows = |len: usize| [0, len / 2, len.saturating_sub(SAMPLE)].map(|at| at..(at + SAMPLE).min(len));
         let mut h = crate::storage::Fnv64::default();
-        serde_json::to_string(&self.config).expect("configs serialize").hash(&mut h);
-        for (name, buffer) in self.named_buffers() {
+        serde_json::to_string(config).expect("configs serialize").hash(&mut h);
+        for (name, buffer) in self.named_buffers().into_iter().filter(|(name, _)| keep(name)) {
             for data in buffer.data() {
                 (&name, data.len()).hash(&mut h);
                 for w in windows(data.len()) {
@@ -320,7 +338,7 @@ impl Transformer {
                 }
             }
         }
-        for (name, tensor) in self.named_parameters() {
+        for (name, tensor) in self.named_parameters().into_iter().filter(|(name, _)| keep(name)) {
             let data = tensor.data();
             (&name, data.len()).hash(&mut h);
             for w in windows(data.len()) {

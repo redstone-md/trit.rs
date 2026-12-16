@@ -256,3 +256,34 @@ fn adapters_on_upper_layers_record_no_graph_below_them() {
         assert!(name.ends_with("lora_a") || g.iter().any(|&v| v != 0.0), "{name}");
     }
 }
+
+#[test]
+fn base_fingerprint_leaves_out_adapters_and_optional_parts() {
+    use crate::io::{Checkpoint, SourceBuilder};
+    crate::rng::manual_seed(21);
+    let dir = crate::testing::TempDir::new("base-fingerprint");
+    let path = dir.file("base.safetensors");
+    let plain = Transformer::new(tiny()).unwrap();
+    Checkpoint::save(&path, &plain, None, 0, None).unwrap();
+    let base = Checkpoint::open(&path).unwrap();
+    let lora = LoraConfig { rank: 2, alpha: 4.0, targets: Vec::new(), layers: None };
+    let adapted =
+        Transformer::build(TransformerConfig { lora: Some(lora), ..tiny() }, &mut SourceBuilder::new(&base).init_missing_adapters(true))
+            .unwrap();
+    assert_eq!(adapted.base_fingerprint(), plain.base_fingerprint());
+    assert_ne!(adapted.fingerprint(), plain.fingerprint());
+
+    // Training the adapters changes the model, not its base.
+    let fresh = adapted.fingerprint();
+    for (_, t) in adapted.named_parameters().into_iter().filter(|(n, _)| LoraConfig::is_adapter_param(n)) {
+        t.copy_(&Tensor::randn(t.dims().to_vec())).unwrap();
+    }
+    assert_ne!(adapted.fingerprint(), fresh);
+    assert_eq!(adapted.base_fingerprint(), plain.base_fingerprint());
+
+    // A prediction head is optional; other weights make another base.
+    let with_head = Transformer::build(tiny(), &mut SourceBuilder::new(&base)).unwrap().with_mtp(1, &mut InitBuilder).unwrap();
+    assert_ne!(with_head.fingerprint(), plain.fingerprint());
+    assert_eq!(with_head.base_fingerprint(), plain.base_fingerprint());
+    assert_ne!(Transformer::new(tiny()).unwrap().base_fingerprint(), plain.base_fingerprint());
+}
