@@ -46,7 +46,7 @@
 2. **Архитектура**: Decoder-only (Gemma 4-style): GQA, RoPE, SwiGLU, RMSNorm
 3. **Совместимость**: Конвертер из HuggingFace/safetensors → .trit
 4. **Баланс**: **Inference-first**, LoRA second, full training — niche
-5. **GPU**: Архитектура extensible, но GPU backend пока не делаем
+5. **GPU**: Архитектура extensible; опциональный GPU-бэкенд (`--features gpu`) считает только тернарные проекции инференса (декодирование и батчи), основной путь — CPU
 
 ---
 

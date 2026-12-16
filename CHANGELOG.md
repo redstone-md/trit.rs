@@ -41,8 +41,17 @@ All notable changes to this project are documented here. The format follows
 - **DeepSeek tokenizer chain** — byte-exact against the reference `tokenizers`
   library.
 - **Optional GPU backend** (`--features gpu`): portable wgpu compute path for
-  W2A8 projection matvecs with per-matrix weight upload caching and
-  transparent CPU fallback. Correctness verified on software Vulkan.
+  the W2A8 projections of one token or a batch — decode, prefill chunks,
+  speculative verification, MoE expert batches. Packed weights (per-tensor or
+  per-block scales) are uploaded once per matrix; a workgroup decodes each
+  weight block once for a tile of 8 tokens (`dot4I8Packed`). Matrices of at
+  least 2²² weights go to the GPU at every batch size (`TRIT_GPU_MIN_WEIGHTS`),
+  projections sharing an input take one submission, software adapters are
+  skipped unless `TRIT_GPU=any`, and the CPU kernels remain the fallback
+  (no adapter, device limits, device errors). Verified against the CPU kernels
+  on software Vulkan: identical outputs for per-tensor weights with per-token
+  activations, within `1e-5` of the largest output with block scales, and
+  batch outputs identical to single-token ones. No GPU speed figures yet.
 - **DSA sparse-attention indexer** (GLM-5.x, DeepSeek-V3.2): lightning-indexer
   scoring, per-query top-k selection, indexed attention — parity-verified
   against the NumPy reference including cached decode. Shared-indexer threading

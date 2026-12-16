@@ -18,7 +18,7 @@ src/
   io/         .trit format (mmap, CRC32C), safetensors, checkpoints, streaming GGUF
   inference/  sampling, speculative decoding (draft/MTP/lookup), prompt caching
   serve/      OpenAI-compatible HTTP server with persistent prompt cache
-  gpu/        optional wgpu backend for decode projections
+  gpu/        optional wgpu backend for ternary projections (decode and batches)
 ```
 
 ## The two faces of a weight
@@ -53,12 +53,21 @@ FLOPs — and why the GPU backend exists.
 
 ## GPU backend (`--features gpu`)
 
-Same `Planar2` bytes, uploaded once per matrix; a WGSL compute shader decodes codes in
-registers exactly like the SIMD kernels and applies the identical block-scale epilogue,
-so CPU and GPU are bit-close by construction (verified in `tests/gpu_matvec.rs` on the
-software Vulkan adapter). Decode projections dispatch GPU-first through a cache keyed on
-the matrix allocation; everything else — and any machine without an adapter — uses the
-CPU path. v1 scope is deliberate: single-token decode, projections only.
+Same `Planar2` bytes, uploaded once per matrix. One WGSL shader (`src/gpu/w2a8.wgsl`) serves
+every token count: a workgroup owns 8 rows and a tile of 8 tokens, each invocation loads one
+32-byte block, decodes its codes into registers once and applies them to every token of the
+tile with `dot4I8Packed` — the CPU tile kernels' weight reuse, with exact integer block
+sums. Block-scaled outputs add the CPU's per-block terms `s_w · (s_x · Σ code·q − o)` in
+another order (within `1e-5` of the largest output); with a per-tensor weight scale and
+per-token activations the whole row sum stays integer and the output matches the CPU bit for
+bit. Lanes of a row reduce in a fixed tree, so a token's result is independent of its batch.
+
+`gpu::Dispatcher` decides per matrix (size threshold, never batch size) and caches device
+copies keyed on the matrix allocation; `kernels::ternary::matmul_i8_routed` is the single
+entry point of single, fused (q/k/v, gate/up) and MoE expert projections, sending the pairs
+the dispatcher takes in one submission and the rest to the CPU kernels. Everything else —
+and any machine without a hardware adapter — uses the CPU path. Verified against the CPU
+kernels in `tests/gpu_matvec.rs` and `tests/gpu_dispatch.rs` on the software Vulkan adapter.
 
 ## Attention and the KV cache
 
