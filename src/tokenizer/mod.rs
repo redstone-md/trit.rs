@@ -166,20 +166,26 @@ impl StreamDecoder {
         Self::default()
     }
 
-    /// Add the bytes of new tokens and return the printable prefix.
+    /// Add the bytes of new tokens and return the printable prefix: the
+    /// complete characters, with a U+FFFD for each invalid sequence as
+    /// [`String::from_utf8_lossy`] writes it. An incomplete character at
+    /// the end is kept until more bytes arrive.
     pub fn push(&mut self, bytes: &[u8]) -> String {
         self.pending.extend_from_slice(bytes);
-        match std::str::from_utf8(&self.pending) {
-            // An incomplete trailing character: keep it until more bytes arrive.
-            Err(e) if e.error_len().is_none() => {
-                let tail = self.pending.split_off(e.valid_up_to());
-                let out = self.finish();
-                self.pending = tail;
-                out
+        let (mut out, mut tail) = (String::new(), 0);
+        let mut chunks = self.pending.utf8_chunks().peekable();
+        while let Some(chunk) = chunks.next() {
+            out.push_str(chunk.valid());
+            let invalid = chunk.invalid();
+            // Only the last chunk can end in a character the next bytes complete.
+            if chunks.peek().is_none() && std::str::from_utf8(invalid).is_err_and(|e| e.error_len().is_none()) {
+                tail = invalid.len();
+            } else if !invalid.is_empty() {
+                out.push(char::REPLACEMENT_CHARACTER);
             }
-            // Complete, or invalid bytes that can never become valid.
-            _ => self.finish(),
         }
+        self.pending.drain(..self.pending.len() - tail);
+        out
     }
 
     /// Flush whatever is left (lossily).
@@ -268,6 +274,41 @@ mod tests {
         assert_eq!(d.push(&bytes[..1]), "");
         assert_eq!(d.push(&bytes[1..]), "ж!");
         assert_eq!(d.finish(), "");
+        // A character split after an invalid byte survives.
+        assert_eq!(d.push(&[0xFF, 0xE2, 0x82]), "\u{FFFD}");
+        assert_eq!(d.push(&[0xAC]), "€");
+        assert_eq!(d.finish(), "");
+    }
+
+    #[test]
+    fn stream_decoder_matches_lossy_decoding_in_any_pieces() {
+        use rand::{Rng, SeedableRng};
+        let mut rng = rand::rngs::StdRng::seed_from_u64(3);
+        let pieces: [&[u8]; 9] = [
+            b"a",
+            "\u{e9}".as_bytes(),
+            "\u{20ac}".as_bytes(),
+            "\u{1f600}".as_bytes(),
+            &[0xFF],
+            &[0x80],
+            &[0xE2, 0x82],
+            &[0xF0, 0x9F],
+            &[0xED, 0xA0, 0x80],
+        ];
+        for _ in 0..500 {
+            let bytes: Vec<u8> = (0..rng.gen_range(0..12)).flat_map(|_| pieces[rng.gen_range(0..pieces.len())].iter().copied()).collect();
+            let (mut d, mut st, mut out, mut i) = (StreamDecoder::new(), StopText::new(Vec::new()), String::new(), 0);
+            while i < bytes.len() {
+                let n = rng.gen_range(1..=4).min(bytes.len() - i);
+                out += &d.push(&bytes[i..i + n]);
+                st.push(&bytes[i..i + n]);
+                i += n;
+            }
+            out += &d.finish();
+            let want = String::from_utf8_lossy(&bytes);
+            assert_eq!(out, want, "{bytes:x?}");
+            assert_eq!(st.finish(), want, "{bytes:x?}");
+        }
     }
 
     #[test]
