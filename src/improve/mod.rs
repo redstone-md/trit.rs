@@ -24,15 +24,21 @@
 
 mod eval;
 pub mod families;
+mod gate;
 mod metrics;
+mod paired;
 mod rollout;
+mod scorecard;
 mod seed;
 mod task;
 mod verify;
 
 pub use eval::{EvalReport, EvalSettings, Evaluation, LevelReport};
+pub use gate::{Check, Confirmation, Decision, Gate, GateConfig, GuardStats, Perplexities};
 pub use metrics::{majority, pass_at_k, report_ks, Metrics, ReplyStats};
+pub use paired::{binomial_tail_half, bootstrap_delta, Paired};
 pub use rollout::{Rollout, RolloutConfig, RolloutSampler, TaskRollouts, Throughput};
+pub use scorecard::{Outcome, Scorecard};
 pub use seed::{derive_seed, name_hash};
 pub use task::{Problem, Task, TaskFamily, TaskSpec};
 pub use verify::{answer_line, last_integer, parse_integer, verify_integer, Verdict, ANSWER_MARKER};

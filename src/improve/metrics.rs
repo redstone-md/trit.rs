@@ -126,7 +126,7 @@ pub fn majority(replies: &[Rollout]) -> Option<&Rollout> {
 }
 
 /// `part / whole`, 0 for an empty whole.
-fn fraction(part: usize, whole: usize) -> f64 {
+pub(crate) fn fraction(part: usize, whole: usize) -> f64 {
     if whole == 0 {
         0.0
     } else {
