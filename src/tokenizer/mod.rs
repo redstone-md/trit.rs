@@ -99,10 +99,7 @@ impl Tokenizer for AnyTokenizer {
     }
 
     fn token_id(&self, token: &str) -> Option<u32> {
-        match self {
-            Self::Hf(t) => t.token_id(token),
-            _ => None,
-        }
+        dispatch!(self, t => t.token_id(token))
     }
 }
 
@@ -292,5 +289,16 @@ mod tests {
         let back = AnyTokenizer::from_json(&t.to_json().unwrap()).unwrap();
         assert_eq!(back.kind(), "char");
         assert_eq!(back.encode("cab"), t.encode("cab"));
+    }
+
+    #[test]
+    fn any_tokenizer_finds_its_end_of_text_token() {
+        let text = "the cat sat on the mat";
+        for t in [AnyTokenizer::from(CharTokenizer::from_text(text)), BpeTokenizer::train([text], 270, 1).into()] {
+            let eos = t.eos_id();
+            assert!(eos.is_some());
+            assert_eq!(t.token_id(EOS_TOKEN), eos, "{}", t.kind());
+            assert_eq!(t.encode(EOS_TOKEN), vec![eos.unwrap()]);
+        }
     }
 }

@@ -275,7 +275,11 @@ impl Tokenizer for BpeTokenizer {
     }
 
     fn eos_id(&self) -> Option<u32> {
-        self.specials.iter().position(|s| s == EOS_TOKEN).map(|i| self.special_id(i))
+        self.token_id(EOS_TOKEN)
+    }
+
+    fn token_id(&self, token: &str) -> Option<u32> {
+        self.specials.iter().position(|s| s == token).map(|i| self.special_id(i))
     }
 }
 
@@ -305,6 +309,9 @@ mod tests {
         let t = BpeTokenizer::train(["aaaa bbbb aaaa"], 270, 1);
         let ids = t.encode(&format!("aa{EOS_TOKEN}bb"));
         assert!(ids.contains(&t.eos_id().unwrap()));
+        assert_eq!(t.token_id(EOS_TOKEN), t.eos_id());
+        assert_eq!(t.encode(EOS_TOKEN), vec![t.eos_id().unwrap()]);
+        assert_eq!(t.token_id("aa"), None);
         let json = serde_json::to_string(&t).unwrap();
         let back: BpeTokenizer = serde_json::from_str(&json).unwrap();
         assert_eq!(back.encode("aaaa bbbb"), t.encode("aaaa bbbb"));

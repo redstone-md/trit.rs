@@ -88,6 +88,10 @@ impl Tokenizer for CharTokenizer {
     fn eos_id(&self) -> Option<u32> {
         Some(EOS_ID)
     }
+
+    fn token_id(&self, token: &str) -> Option<u32> {
+        SPECIALS.iter().position(|s| *s == token).map(|i| i as u32)
+    }
 }
 
 #[cfg(test)]
@@ -101,6 +105,7 @@ mod tests {
         assert_eq!(t.decode(&ids), "world, привет");
         assert_eq!(t.encode("z"), vec![UNK_ID]);
         assert_eq!(t.encode(EOS_TOKEN), vec![EOS_ID]);
+        assert_eq!((t.token_id(EOS_TOKEN), t.token_id(UNK_TOKEN), t.token_id("w")), (Some(EOS_ID), Some(UNK_ID), None));
         assert_eq!(t.vocab_size(), 13 + 2);
     }
 }
