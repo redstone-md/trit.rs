@@ -4,6 +4,7 @@ mod os;
 
 use crate::dtype::{DType, F32_BYTES};
 use crate::models::TransformerConfig;
+use crate::nn::LoraConfig;
 use crate::{bail, Result, TritError};
 
 const KIB: u64 = 1 << 10;
@@ -106,7 +107,9 @@ impl TrainingFootprint {
             per_layer += 4 * m * h;
         }
         let ste_copies = if latent_ternary { cfg.ternary_params() } else { 0 };
-        let activations = ste_copies + l * per_layer + m * (2 * h + 1) + m * v;
+        // Layers below the first adapted one record no graph: they save nothing.
+        let graph_layers = l - cfg.lora.as_ref().map_or(0, LoraConfig::first_layer).min(l);
+        let activations = ste_copies + graph_layers * per_layer + m * (2 * h + 1) + m * v;
 
         let embedding_grad = v * h;
         let backward = [
@@ -209,6 +212,22 @@ mod tests {
         assert!(a.total() >= (n * 16) as u64);
         let lora = TrainingFootprint::estimate(&cfg, small, n / 100, false, 2);
         assert!(lora.weights < a.weights && lora.total() < a.total());
+    }
+
+    #[test]
+    fn adapters_on_upper_layers_save_only_their_activations() {
+        let mut cfg = TransformerConfig::new(1000, 128, 4, 4, 2, 256);
+        let shape = TrainingShape { batch: 2, seq: 64 };
+        let mut estimate = |layers: Option<&str>| {
+            cfg.lora = Some(LoraConfig { layers: layers.map(|l| l.parse().unwrap()), ..LoraConfig::default() });
+            TrainingFootprint::estimate(&cfg, shape, 1000, false, 2)
+        };
+        let (all, upper, top) = (estimate(None), estimate(Some("2..")), estimate(Some("3..")));
+        assert_eq!(estimate(Some("0..")), all);
+        // Activations fall by the same amount for every layer left out.
+        let (two, three) = (all.activations - upper.activations, all.activations - top.activations);
+        assert!(two > 0 && 3 * two == 2 * three);
+        assert_eq!((upper.weights, upper.optimizer, upper.backward), (all.weights, all.optimizer, all.backward));
     }
 
     #[test]

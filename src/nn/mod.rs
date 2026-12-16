@@ -18,7 +18,7 @@ use std::sync::Arc;
 pub use builder::{Init, InitBuilder, Matrix, ParamBuilder, ProjectionKind, ProjectionSpec};
 pub use layers::{Activation, Dropout, Embedding, ModuleList, RMSNorm, Sequential};
 pub use linear::{BitLinear, DenseWeight, FrozenLinear, HalfLinear, Linear, PackedBitLinear, Q8Linear};
-pub use lora::{LoRA, LoraConfig};
+pub use lora::{LayerRange, LoRA, LoraConfig};
 pub use rope::{Mrope, Positions, RopeScaling, RotaryEmbedding};
 pub use rotation::{RotatedProjection, Rotation, SIGNS};
 

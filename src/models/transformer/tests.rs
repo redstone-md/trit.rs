@@ -202,11 +202,57 @@ fn loss_backward_reaches_all_params() {
 fn lora_config_wraps_targets_and_untied_head() {
     let mut c = tiny();
     c.tie_embeddings = false;
-    c.lora = Some(LoraConfig { rank: 2, alpha: 4.0, targets: vec!["q_proj".into(), "v_proj".into()] });
+    c.lora = Some(LoraConfig { rank: 2, alpha: 4.0, targets: vec!["q_proj".into(), "v_proj".into()], layers: None });
     let m = Transformer::new(c).unwrap();
     let names = m.parameter_names();
     assert!(names.contains(&"layers.0.self_attn.q_proj.lora_a".to_string()));
     assert!(names.contains(&"layers.0.self_attn.q_proj.weight".to_string()));
     assert!(!names.contains(&"layers.0.self_attn.k_proj.lora_a".to_string()));
     assert!(names.contains(&"lm_head.weight".to_string()));
+}
+
+/// Names of the operations recorded in the autograd graph of `root`, sorted.
+fn recorded_ops(root: &Tensor) -> Vec<&'static str> {
+    let (mut ops, mut seen, mut stack) = (Vec::new(), std::collections::HashSet::new(), vec![root.clone()]);
+    while let Some(t) = stack.pop() {
+        if let Some(node) = t.node().filter(|_| seen.insert(t.id())) {
+            ops.push(node.op.name());
+            stack.extend(node.inputs.iter().cloned());
+        }
+    }
+    ops.sort_unstable();
+    ops
+}
+
+#[test]
+fn adapters_on_upper_layers_record_no_graph_below_them() {
+    // `layers` decoder layers with adapters on `range` (all projections) and a frozen base.
+    let model = |layers: usize, range: Option<&str>| {
+        let mut c = tiny();
+        c.num_layers = layers;
+        c.lora = Some(LoraConfig { rank: 2, alpha: 4.0, targets: Vec::new(), layers: range.map(|r| r.parse().unwrap()) });
+        let m = Transformer::new(c).unwrap();
+        m.freeze_except(&LoraConfig::is_adapter_param);
+        m
+    };
+    let batch = Batch::from_windows(&[vec![1, 2, 3, 4, 5], vec![6, 7, 8, 9, 10]]);
+    let graph = |m: &Transformer| recorded_ops(&m.loss(&batch));
+    // The lower layers of a model adapted from layer `f` on add nothing to
+    // the graph of a model made of its upper layers alone.
+    assert_eq!(graph(&model(4, Some("2.."))), graph(&model(2, None)));
+    assert_eq!(graph(&model(4, Some("3.."))), graph(&model(1, None)));
+    assert!(graph(&model(4, None)).len() > graph(&model(2, None)).len());
+
+    let m = model(4, Some("2.."));
+    let names = m.parameter_names();
+    assert!(!names.iter().any(|n| n.starts_with("layers.1.") && LoraConfig::is_adapter_param(n)));
+    assert!(names.contains(&"layers.2.mlp.down_proj.lora_a".to_string()));
+    m.loss(&batch).backward();
+    let trainable = m.trainable_parameters();
+    assert_eq!(trainable.len(), 2 * 7 * 2, "two adapted layers of seven projections");
+    for (name, p) in trainable {
+        let g = p.grad().unwrap_or_else(|| panic!("{name} has no gradient")).to_vec();
+        // `B` starts at zero, so only it gets a non-zero gradient at first.
+        assert!(name.ends_with("lora_a") || g.iter().any(|&v| v != 0.0), "{name}");
+    }
 }

@@ -107,7 +107,7 @@ fn packed_base(dir: &TempDir, seed: u64) -> std::path::PathBuf {
 }
 
 fn lora_options(rank: usize, targets: &[&str]) -> LoadOptions {
-    let lora = LoraConfig { rank, alpha: 8.0, targets: targets.iter().map(|t| t.to_string()).collect() };
+    let lora = LoraConfig { rank, alpha: 8.0, targets: targets.iter().map(|t| t.to_string()).collect(), layers: None };
     LoadOptions { lora: Some(lora), ..Default::default() }
 }
 

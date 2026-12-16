@@ -335,7 +335,11 @@ fn collect_text_files(dir: &Path, out: &mut Vec<PathBuf>, skipped: &mut usize) -
 /// One-paragraph description of a model.
 pub fn describe(model: &Transformer) -> String {
     let c = model.config();
-    let lora = c.lora.as_ref().map(|l| format!(", LoRA r={} on {:?}", l.rank, l.targets)).unwrap_or_default();
+    let lora = c
+        .lora
+        .as_ref()
+        .map(|l| format!(", LoRA r={} on {:?}{}", l.rank, l.targets, l.layers.map(|r| format!(" of layers {r}")).unwrap_or_default()))
+        .unwrap_or_default();
     format!(
         "{} layers, hidden {}, {}, heads {}/{} (q/kv), head dim {}, vocab {}, ctx {}, {:?} projections{}{}\n\
          parameters: {:.2} M total, {:.2} M trainable; {}",

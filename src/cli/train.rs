@@ -12,7 +12,7 @@ use trit::data::{DataLoader, Dataset, TokenDataset};
 use trit::io::{export_trit, load_tokenizer, Checkpoint, ExportOptions, LoadOptions};
 use trit::memory::{format_bytes, MemoryBudget, TrainingFootprint, TrainingShape};
 use trit::models::{preset_names, Transformer, TransformerConfig};
-use trit::nn::{LoraConfig, Module, ProjectionKind};
+use trit::nn::{LayerRange, LoraConfig, Module, ProjectionKind};
 use trit::optim::{AdamW, AdamWConfig, CosineWithWarmup, UpdateRule};
 use trit::storage::read_json;
 use trit::tokenizer::{AnyTokenizer, Tokenizer};
@@ -126,6 +126,11 @@ pub struct FinetuneArgs {
     /// checkpoint's rank, alpha and targets.
     #[arg(long)]
     pub resume: Option<PathBuf>,
+    /// Decoder layers to adapt, e.g. `14..` for the upper half of a 28-layer
+    /// model (default: every layer). Back-propagation stops below the first
+    /// adapted layer, so higher ranges train faster in less memory.
+    #[arg(long, value_name = "RANGE", conflicts_with = "resume")]
+    pub lora_layers: Option<LayerRange>,
     /// Output directory.
     #[arg(short, long, default_value = "runs/lora")]
     pub out: PathBuf,
@@ -182,6 +187,7 @@ pub fn finetune(a: FinetuneArgs) -> Result<()> {
                 Some(t) => t.iter().map(|t| t.trim().to_string()).collect(),
                 None => LoraConfig::default().targets,
             },
+            layers: a.lora_layers,
         },
     };
     let (loaded, tokenizer) = a.model.load(&LoadOptions { lora: Some(lora), no_vision: true, ..Default::default() })?;

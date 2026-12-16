@@ -136,6 +136,9 @@ impl TransformerConfig {
             if l.rank == 0 {
                 bail!(Config, "LoRA rank must be positive");
             }
+            if let Some(range) = l.layers.filter(|r| r.start >= self.num_layers) {
+                bail!(Config, "LoRA layers {range} select none of the {} layers", self.num_layers);
+            }
         }
         if let Some(v) = &self.vision {
             v.validate()?;

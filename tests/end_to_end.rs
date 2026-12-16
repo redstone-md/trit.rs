@@ -180,19 +180,31 @@ fn q8_head_export() {
     assert_same_logits(&load_model(&again, &LoadOptions::default()).unwrap().model, &b, 0.0);
 }
 
-#[test]
-fn lora_finetuning_on_packed_base() {
-    let dir = TempDir::new("lora");
-    manual_seed(5);
+/// A random two-layer model exported as `base.trit` in `dir`, with a tied
+/// embedding of the scale a pretrained model would have (one of std 0.02
+/// bounds tied logits to ±0.6).
+fn packed_base(dir: &TempDir, seed: u64) -> std::path::PathBuf {
+    manual_seed(seed);
     let base = Transformer::new(tiny_config(12)).unwrap();
-    // A random frozen embedding of std 0.02 bounds tied logits to ±0.6; give the
-    // base the scale a pretrained model would have.
     let emb = base.state_dict()["embed_tokens.weight"].clone();
     emb.data_mut().iter_mut().for_each(|v| *v *= 25.0);
     let base_path = dir.file("base.trit");
     export_trit(&base_path, &base, None, &lossless()).unwrap();
+    base_path
+}
 
-    let lora = LoraConfig { rank: 4, alpha: 8.0, targets: vec![] };
+/// Training data of a repeating pattern, in batches of 8 windows of 16 tokens.
+fn pattern_loader() -> DataLoader<TokenDataset> {
+    let data: Vec<u32> = (0..800).map(|i| [2, 7, 7, 3][i % 4]).collect();
+    DataLoader::new(TokenDataset::from_tokens(data, 16).with_stride(3), 8).shuffle(1)
+}
+
+#[test]
+fn lora_finetuning_on_packed_base() {
+    let dir = TempDir::new("lora");
+    let base_path = packed_base(&dir, 5);
+
+    let lora = LoraConfig { rank: 4, alpha: 8.0, targets: vec![], layers: None };
     let model = load_model(&base_path, &LoadOptions { lora: Some(lora), ..Default::default() }).unwrap().model;
     model.freeze_except(&LoraConfig::is_adapter_param);
     let trainable: Vec<String> = model.trainable_parameters().into_iter().map(|(n, _)| n).collect();
@@ -202,8 +214,7 @@ fn lora_finetuning_on_packed_base() {
     let packed_base = load_model(&base_path, &LoadOptions::default()).unwrap().model;
     assert_same_logits(&model, &packed_base, 1e-6);
 
-    let data: Vec<u32> = (0..800).map(|i| [2, 7, 7, 3][i % 4]).collect();
-    let mut train = DataLoader::new(TokenDataset::from_tokens(data, 16).with_stride(3), 8).shuffle(1);
+    let mut train = pattern_loader();
     let before = evaluate(&model, &mut train, 4, 0).loss;
     let opt = AdamW::from_params(model.trainable_parameters(), AdamWConfig { lr: 1e-2, weight_decay: 0.0, ..Default::default() });
     let mut trainer = Trainer::new(
@@ -221,6 +232,35 @@ fn lora_finetuning_on_packed_base() {
     let tuned = load_model(&tuned_path, &LoadOptions::default()).unwrap().model;
     assert!(tuned.config().lora.is_some());
     assert_same_logits(&tuned, &model, 1e-5);
+}
+
+#[test]
+fn lora_on_upper_layers_of_packed_base() {
+    let dir = TempDir::new("lora-layers");
+    let base_path = packed_base(&dir, 6);
+    let lora = LoraConfig { rank: 4, alpha: 8.0, targets: vec![], layers: Some("1..".parse().unwrap()) };
+    let model = load_model(&base_path, &LoadOptions { lora: Some(lora.clone()), ..Default::default() }).unwrap().model;
+    model.freeze_except(&LoraConfig::is_adapter_param);
+    let trainable: Vec<String> = model.trainable_parameters().into_iter().map(|(n, _)| n).collect();
+    assert_eq!(trainable.len(), 7 * 2);
+    assert!(trainable.iter().all(|n| n.starts_with("layers.1.") && LoraConfig::is_adapter_param(n)), "{trainable:?}");
+
+    let mut train = pattern_loader();
+    let before = evaluate(&model, &mut train, 4, 0).loss;
+    let opt = AdamW::from_params(model.trainable_parameters(), AdamWConfig { lr: 1e-2, weight_decay: 0.0, ..Default::default() });
+    let tc = TrainerConfig { max_steps: 40, log_every: 0, ..Default::default() };
+    Trainer::new(&model, Box::new(opt), Box::new(ConstantLr(2e-2)), tc).fit(&mut train, None, |_| {}).unwrap();
+    let after = evaluate(&model, &mut train, 4, 0).loss;
+    assert!(after < before, "LoRA on the upper layer did not learn: {before} -> {after}");
+
+    // The range is part of the exported config.
+    let tuned_path = dir.file("tuned.trit");
+    export_trit(&tuned_path, &model, None, &lossless()).unwrap();
+    let tuned = load_model(&tuned_path, &LoadOptions::default()).unwrap().model;
+    assert_eq!(tuned.config().lora.as_ref(), Some(&lora));
+    assert_same_logits(&tuned, &model, 1e-5);
+    let wrong = LoraConfig { layers: Some("2..".parse().unwrap()), ..lora };
+    assert!(load_model(&base_path, &LoadOptions { lora: Some(wrong), ..Default::default() }).is_err(), "a range past the last layer");
 }
 
 #[test]

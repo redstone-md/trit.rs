@@ -110,7 +110,7 @@ mod tests {
     }
 
     fn q_lora() -> LoraConfig {
-        LoraConfig { rank: 2, alpha: 4.0, targets: vec!["q_proj".into()] }
+        LoraConfig { rank: 2, alpha: 4.0, targets: vec!["q_proj".into()], layers: None }
     }
 
     #[test]
