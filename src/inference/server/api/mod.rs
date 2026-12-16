@@ -1,5 +1,6 @@
 //! Request parsing and response bodies of the OpenAI and llama.cpp APIs.
 
+mod listing;
 mod logprobs;
 mod request;
 mod response;
@@ -9,6 +10,7 @@ use serde_json::{json, Value};
 use crate::inference::{json_count, SamplingConfig, StopReason};
 use crate::{bail, Result, TritError};
 
+pub use listing::{Listed, TokenListing};
 pub use logprobs::{chat_logprobs, text_logprobs, SpelledToken, MAX_TOP_LOGPROBS};
 pub use request::{parse_conversation, parse_messages, ChatRequest};
 pub use response::{CallStyle, ChatDialect, Dialect, Finished, LlamaDialect, Meta, TextDialect};

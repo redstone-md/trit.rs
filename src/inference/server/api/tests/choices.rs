@@ -1,8 +1,10 @@
 //! Several choices per request and the log-probabilities of their tokens.
 
+use std::ops::Range;
+
 use serde_json::{json, Value};
 
-use super::super::logprobs::shown_tokens;
+use super::super::listing::TokenSpans;
 use super::*;
 
 fn spelled(text: &str, logprob: f32, top: &[(&str, f32)]) -> SpelledToken {
@@ -10,19 +12,34 @@ fn spelled(text: &str, logprob: f32, top: &[(&str, f32)]) -> SpelledToken {
     SpelledToken { text: text.into(), bytes: text.as_bytes().to_vec(), logprob, top }
 }
 
+/// A token of `bytes`, spelled on its own as the server spells it.
+fn token_of(bytes: &[u8], logprob: f32) -> SpelledToken {
+    SpelledToken { text: String::from_utf8_lossy(bytes).into_owned(), bytes: bytes.to_vec(), logprob, top: Vec::new() }
+}
+
+/// The tokens of `tokens`, whose text starts at `start`, that spell any of `shown`.
+fn shown(tokens: &[SpelledToken], start: usize, shown: &[Range<usize>]) -> Vec<SpelledToken> {
+    TokenListing::new(start).list(tokens, shown).into_iter().map(|l| l.token.clone()).collect()
+}
+
+/// `tokens` listed for all of their text.
+fn all(tokens: &[SpelledToken]) -> Vec<Listed<'_>> {
+    TokenListing::new(0).list(tokens, std::slice::from_ref(&(0..usize::MAX)))
+}
+
 #[test]
 fn logprobs_take_the_openai_shapes() {
     let tokens = [spelled("Hé", -0.5, &[("Hé", -0.5), ("Ho", -1.5)]), spelled("!", -0.25, &[("!", -0.25), (".", -2.0)])];
     assert_eq!(chat_logprobs(None), Value::Null);
     assert_eq!(
-        chat_logprobs(Some(&tokens))["content"][0],
+        chat_logprobs(Some(&all(&tokens)))["content"][0],
         json!({
             "token": "Hé", "logprob": -0.5, "bytes": [72, 195, 169],
             "top_logprobs": [{ "token": "Hé", "logprob": -0.5, "bytes": [72, 195, 169] }, { "token": "Ho", "logprob": -1.5, "bytes": [72, 111] }],
         })
     );
     assert_eq!(
-        text_logprobs(Some(&tokens)),
+        text_logprobs(Some(&all(&tokens)), "Hé!", 0),
         json!({
             "tokens": ["Hé", "!"], "token_logprobs": [-0.5, -0.25],
             "top_logprobs": [{ "Hé": -0.5, "Ho": -1.5 }, { "!": -0.25, ".": -2.0 }], "text_offset": [0, 2],
@@ -30,7 +47,7 @@ fn logprobs_take_the_openai_shapes() {
     );
     // Alternatives spelled alike (pieces of characters) keep the most likely one's log-probability.
     let pieces = [spelled("\u{FFFD}", -0.25, &[("\u{FFFD}", -0.25), ("b", -0.5), ("\u{FFFD}", -3.0)])];
-    assert_eq!(text_logprobs(Some(&pieces))["top_logprobs"], json!([{ "\u{FFFD}": -0.25, "b": -0.5 }]));
+    assert_eq!(text_logprobs(Some(&all(&pieces)), "\u{FFFD}", 0)["top_logprobs"], json!([{ "\u{FFFD}": -0.25, "b": -0.5 }]));
 }
 
 #[test]
@@ -72,8 +89,8 @@ fn listed(logprobs: &Value) -> Vec<&str> {
 fn logprobs_list_the_tokens_of_the_text_shown() {
     let tokens = ["ab", "cd", "e"].map(|t| spelled(t, -1.0, &[]));
     // A token cut by the end of the text is listed whole.
-    assert_eq!(shown_tokens(&tokens, 0, std::slice::from_ref(&(0..3))), tokens[..2]);
-    assert_eq!(shown_tokens(&tokens, 2, &[0..2, 5..6]), [tokens[1].clone()]);
+    assert_eq!(shown(&tokens, 0, std::slice::from_ref(&(0..3))), tokens[..2]);
+    assert_eq!(shown(&tokens, 2, &[0..2, 5..6]), [tokens[1].clone()]);
     // A stop string cut the text before the last token.
     let cut = spelled_choice(&["Ma", "drid", "."], "Madrid");
     let choice = TextDialect::new(meta(), false).choice(&cut);
@@ -112,4 +129,71 @@ fn chat_content_is_found_past_the_tags_and_calls_before_it() {
     assert_eq!(content(&chat(ReasoningSplitter::new(true), CallStyle::None).choice(&thought)), [("in".to_string(), -4.0)]);
     let opened = spelled_choice(&["</think>", "\n\n", "in"], "</think>\n\nin");
     assert_eq!(content(&chat(ReasoningSplitter::opened(), CallStyle::None).choice(&opened)), [("in".to_string(), -2.0)]);
+}
+
+#[test]
+fn tokens_lie_where_their_bytes_decode() {
+    let spans = |pieces: &[&[u8]]| {
+        let mut spans = TokenSpans::new(0);
+        spans.extend(&pieces.iter().map(|bytes| token_of(bytes, 0.0)).collect::<Vec<_>>());
+        spans.spans().to_vec()
+    };
+    // An invalid byte decodes to a U+FFFD of three bytes.
+    assert_eq!(spans(&[b"x", &[0xE6], b"y", b"z"]), [0..1, 1..4, 4..5, 5..6]);
+    // A character split between tokens is part of each, as is one U+FFFD of an invalid sequence.
+    assert_eq!(spans(&[&[0xF0, 0x9F, 0x98], &[0x8A], b" ok"]), [0..4, 0..4, 4..7]);
+    assert_eq!(spans(&[&[0xE6], &[0x97], b"y"]), [0..3, 0..3, 3..4]);
+    // No bytes, or the start of a character still incomplete, take no room.
+    assert_eq!(spans(&[b"a", b"", b"b", &[0xF0, 0x9F]]), [0..1, 1..1, 1..2, 2..2]);
+}
+
+#[test]
+fn logprobs_follow_the_decoded_text() {
+    // A stop string cut the text after bytes that decoded to a U+FFFD.
+    let tokens = vec![token_of(b"x", -1.0), token_of(&[0xE6], -2.0), token_of(b"y", -3.0), token_of(b"z", -4.0)];
+    let cut = Finished { logprobs: Some(tokens), ..finished("x\u{FFFD}y") };
+    let logprobs = &TextDialect::new(meta(), false).choice(&cut)["logprobs"];
+    assert_eq!((&logprobs["token_logprobs"], &logprobs["text_offset"]), (&json!([-1.0, -2.0, -3.0]), &json!([0, 1, 2])));
+    // Offsets count the characters of the text, not those of each token's own spelling.
+    let tokens = vec![token_of(&[0xF0, 0x9F, 0x98], -1.0), token_of(&[0x8A], -2.0), token_of(b" ok", -3.0)];
+    let emoji = Finished { logprobs: Some(tokens), ..finished("\u{1F60A} ok") };
+    assert_eq!(TextDialect::new(meta(), false).choice(&emoji)["logprobs"]["text_offset"], json!([0, 0, 1]));
+    // A chat message's content starts where its first token decodes to, past a U+FFFD.
+    let tokens = vec![token_of(&[0xE6], -1.0), token_of(b"</think>", -2.0), token_of(b"B", -3.0), token_of(b"lue", -4.0)];
+    let thought = Finished { logprobs: Some(tokens), ..finished("\u{FFFD}</think>Blue") };
+    let choice = ChatDialect::new(meta(), ReasoningSplitter::opened(), CallStyle::None, false).choice(&thought);
+    assert_eq!((&choice["message"]["content"], listed(&choice["logprobs"])), (&json!("Blue"), vec!["B", "lue"]));
+}
+
+#[test]
+fn token_spans_cover_any_bytes_in_order() {
+    use rand::rngs::StdRng;
+    use rand::{Rng, SeedableRng};
+    let mut rng = StdRng::seed_from_u64(7);
+    // Bytes that make characters of every length, split or not, and invalid sequences.
+    let alphabet = [b'a', b' ', 0xC3, 0xA9, 0xE6, 0x97, 0xA5, 0xF0, 0x9F, 0x98, 0x8A, 0xFF, 0x80];
+    for _ in 0..2000 {
+        let mut tokens: Vec<SpelledToken> = (0..rng.gen_range(1..8))
+            .map(|_| token_of(&(0..rng.gen_range(0..4)).map(|_| alphabet[rng.gen_range(0..alphabet.len())]).collect::<Vec<_>>(), 0.0))
+            .collect();
+        // A last token that ends any character still open.
+        tokens.push(token_of(b"a", 0.0));
+        let mut spans = TokenSpans::new(0);
+        spans.extend(&tokens);
+        let bytes: Vec<u8> = tokens.iter().flat_map(|t| t.bytes.clone()).collect();
+        let text = String::from_utf8_lossy(&bytes);
+        let spans = spans.spans();
+        assert_eq!(spans.len(), tokens.len());
+        // Spans start in order, and those of the tokens with text leave no gap in it.
+        let mut reach = 0;
+        for (i, span) in spans.iter().enumerate() {
+            assert!(span.start <= span.end && text.is_char_boundary(span.start) && text.is_char_boundary(span.end), "{tokens:?}");
+            assert!(i == 0 || spans[i - 1].start <= span.start, "{tokens:?}");
+            if !span.is_empty() {
+                assert!(span.start <= reach && reach <= span.end, "{tokens:?}");
+                reach = span.end;
+            }
+        }
+        assert_eq!(reach, text.len(), "{tokens:?}");
+    }
 }

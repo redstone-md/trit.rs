@@ -4,7 +4,8 @@ use std::ops::Range;
 
 use serde_json::{json, Value};
 
-use super::logprobs::{chat_logprobs, content_spans, shown_tokens, text_logprobs, SpelledToken};
+use super::listing::{Listed, TokenListing};
+use super::logprobs::{chat_logprobs, content_spans, text_logprobs, SpelledToken};
 use crate::inference::tools::{ParsedReply, ReplyEvent, ReplyParser};
 use crate::inference::{GenerationStats, ReasoningSplitter};
 
@@ -38,10 +39,10 @@ impl Finished {
         }
     }
 
-    /// The log-probabilities, when asked for, of the generated tokens that
-    /// spell any of the byte ranges `shown` of `text`.
-    fn logprobs_shown(&self, shown: &[Range<usize>]) -> Option<Vec<SpelledToken>> {
-        self.logprobs.as_deref().map(|tokens| shown_tokens(tokens, self.generated_from, shown))
+    /// The generated tokens, when asked for, that spell any of the byte
+    /// ranges `shown` of `text`.
+    fn logprobs_shown(&self, shown: &[Range<usize>]) -> Option<Vec<Listed<'_>>> {
+        self.logprobs.as_deref().map(|tokens| TokenListing::new(self.generated_from).list(tokens, shown))
     }
 
     /// OpenAI `usage` object.
@@ -290,26 +291,25 @@ impl TextDialect {
     }
 
     /// A choice with `text`, `finish` and `logprobs`.
-    fn text_choice(&self, text: &str, finish: Option<&str>, logprobs: Option<&[SpelledToken]>) -> Value {
-        json!({ "index": self.index, "text": text, "logprobs": text_logprobs(logprobs), "finish_reason": finish })
+    fn text_choice(&self, text: &str, finish: Option<&str>, logprobs: Value) -> Value {
+        json!({ "index": self.index, "text": text, "logprobs": logprobs, "finish_reason": finish })
     }
 
     /// The log-probabilities of the tokens of the text of `done`.
-    fn logprobs(done: &Finished) -> Option<Vec<SpelledToken>> {
+    fn logprobs(done: &Finished) -> Value {
         let generated = done.generated_from..done.text.len();
-        done.logprobs_shown(std::slice::from_ref(&generated))
+        text_logprobs(done.logprobs_shown(std::slice::from_ref(&generated)).as_deref(), &done.text, done.generated_from)
     }
 }
 
 impl Dialect for TextDialect {
     fn delta(&mut self, piece: &str) -> Vec<Value> {
-        vec![self.meta.envelope("text_completion", json!([self.text_choice(piece, None, None)]))]
+        vec![self.meta.envelope("text_completion", json!([self.text_choice(piece, None, Value::Null)]))]
     }
 
     fn finish(&mut self, done: &Finished) -> Vec<Value> {
         // A streamed choice's log-probabilities come with its last chunk.
-        let mut last =
-            self.meta.envelope("text_completion", json!([self.text_choice("", Some(done.finish), Self::logprobs(done).as_deref())]));
+        let mut last = self.meta.envelope("text_completion", json!([self.text_choice("", Some(done.finish), Self::logprobs(done))]));
         last["timings"] = done.timings();
         vec![last]
     }
@@ -321,7 +321,7 @@ impl Dialect for TextDialect {
     }
 
     fn choice(&mut self, done: &Finished) -> Value {
-        self.text_choice(&done.text, Some(done.finish), Self::logprobs(done).as_deref())
+        self.text_choice(&done.text, Some(done.finish), Self::logprobs(done))
     }
 
     fn respond(&self, choices: Vec<Value>, total: &Finished) -> Value {

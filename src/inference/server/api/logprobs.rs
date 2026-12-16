@@ -4,12 +4,13 @@
 //! A response lists the tokens of the text it shows: a stop string cuts the
 //! text of a choice, and a chat message shows neither the reasoning nor the
 //! tool calls of a reply, so the tokens that spell only those are left out
-//! ([`shown_tokens`]).
+//! ([`TokenListing`](super::listing::TokenListing)).
 
 use std::ops::Range;
 
 use serde_json::{json, Map, Value};
 
+use super::listing::Listed;
 use crate::inference::tools::{ReplyEvent, ReplyParser};
 
 /// Most alternatives per token a request may ask for (`top_logprobs`, `logprobs`).
@@ -36,22 +37,6 @@ impl SpelledToken {
     }
 }
 
-/// The tokens of `tokens`, which spell `text[start..]` one after another,
-/// that overlap any of the byte ranges `shown` of `text` (the parts of it a
-/// response shows); a token cut by the end of a range is listed whole.
-pub fn shown_tokens(tokens: &[SpelledToken], start: usize, shown: &[Range<usize>]) -> Vec<SpelledToken> {
-    let mut at = start;
-    let mut listed = Vec::new();
-    for token in tokens {
-        let spelled = at..at + token.bytes.len();
-        at = spelled.end;
-        if shown.iter().any(|r| spelled.start < r.end && r.start < spelled.end) {
-            listed.push(token.clone());
-        }
-    }
-    listed
-}
-
 /// Byte ranges of the reply `text` that make up the content of a chat
 /// message as taken apart by `parser` (given no text yet): its pieces of
 /// text outside reasoning and tool calls
@@ -66,13 +51,13 @@ pub fn content_spans(mut parser: ReplyParser, text: &str) -> Vec<Range<usize>> {
 
 /// `logprobs` of a chat choice: `{"content": [{"token", "logprob", "bytes",
 /// "top_logprobs": [...]}, ...]}`, or `null` when not asked for.
-pub fn chat_logprobs(tokens: Option<&[SpelledToken]>) -> Value {
+pub fn chat_logprobs(tokens: Option<&[Listed]>) -> Value {
     let Some(tokens) = tokens else { return Value::Null };
     let content: Vec<Value> = tokens
         .iter()
         .map(|t| {
-            let mut entry = t.entry();
-            entry["top_logprobs"] = t.top.iter().map(SpelledToken::entry).collect();
+            let mut entry = t.token.entry();
+            entry["top_logprobs"] = t.token.top.iter().map(SpelledToken::entry).collect();
             entry
         })
         .collect();
@@ -80,22 +65,26 @@ pub fn chat_logprobs(tokens: Option<&[SpelledToken]>) -> Value {
 }
 
 /// `logprobs` of a text completion choice: `{"tokens", "token_logprobs",
-/// "top_logprobs", "text_offset"}` (character offsets into the generated
-/// text), or `null` when not asked for.
-pub fn text_logprobs(tokens: Option<&[SpelledToken]>) -> Value {
+/// "top_logprobs", "text_offset"}`, or `null` when not asked for. The
+/// offsets count the characters of `text` from byte `from` (the start of
+/// the generated text) to where each token's text starts.
+pub fn text_logprobs(tokens: Option<&[Listed]>, text: &str, from: usize) -> Value {
     let Some(tokens) = tokens else { return Value::Null };
+    let (mut byte, mut chars) = (from, 0);
     let offsets: Vec<usize> = tokens
         .iter()
-        .scan(0, |at, t| {
-            let start = *at;
-            *at += t.text.chars().count();
-            Some(start)
+        .map(|t| {
+            // A token that starts inside a character starts with it.
+            let at = text.floor_char_boundary(t.at.min(text.len())).max(byte);
+            chars += text[byte..at].chars().count();
+            byte = at;
+            chars
         })
         .collect();
-    let top: Vec<Value> = tokens.iter().map(|t| top_by_text(&t.top)).collect();
+    let top: Vec<Value> = tokens.iter().map(|t| top_by_text(&t.token.top)).collect();
     json!({
-        "tokens": tokens.iter().map(|t| &t.text).collect::<Vec<_>>(),
-        "token_logprobs": tokens.iter().map(|t| t.logprob).collect::<Vec<_>>(),
+        "tokens": tokens.iter().map(|t| &t.token.text).collect::<Vec<_>>(),
+        "token_logprobs": tokens.iter().map(|t| t.token.logprob).collect::<Vec<_>>(),
         "top_logprobs": top,
         "text_offset": offsets,
     })
