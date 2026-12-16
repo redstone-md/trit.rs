@@ -22,6 +22,9 @@ pub struct BenchArgs {
     /// (default: a random model built from --preset).
     #[arg(short, long)]
     pub model: Option<PathBuf>,
+    /// LoRA adapter to apply to the model (see `trit finetune --adapter-out`).
+    #[arg(long, value_name = "FILE", requires = "model")]
+    pub adapter: Option<PathBuf>,
     #[arg(long, default_value = "small", value_parser = PossibleValuesParser::new(preset_names()))]
     pub preset: String,
     /// Square matrix size for kernel benchmarks.
@@ -161,7 +164,7 @@ pub fn bench(a: BenchArgs) -> Result<()> {
     }
     let (model, tokenizer) = match &a.model {
         Some(p) => {
-            let loaded = load_model(p, &LoadOptions::default())?;
+            let loaded = load_model(p, &LoadOptions { adapter: a.adapter.clone(), ..Default::default() })?;
             (loaded.model, loaded.tokenizer)
         }
         None => (random_packed_model(&a.preset)?, None),

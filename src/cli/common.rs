@@ -29,6 +29,11 @@ pub struct ModelArgs {
     /// embedded in the model).
     #[arg(long)]
     pub tokenizer: Option<PathBuf>,
+    /// LoRA adapter to apply (written by `trit finetune --adapter-out`,
+    /// which also trains a given one further); it must have been trained on
+    /// this model.
+    #[arg(long, value_name = "FILE")]
+    pub adapter: Option<PathBuf>,
 }
 
 /// Load a model with an optional tokenizer override (else the embedded one),
@@ -45,8 +50,10 @@ pub fn load_with_tokenizer(model: &Path, tokenizer: Option<&Path>, opts: &LoadOp
 }
 
 impl ModelArgs {
+    /// Load with `opts` and the `--adapter`, if any.
     pub fn load(&self, opts: &LoadOptions) -> Result<(LoadedModel, Option<AnyTokenizer>)> {
-        load_with_tokenizer(&self.model, self.tokenizer.as_deref(), opts)
+        let opts = LoadOptions { adapter: self.adapter.clone(), ..opts.clone() };
+        load_with_tokenizer(&self.model, self.tokenizer.as_deref(), &opts)
     }
 
     /// Load for inference; a tokenizer is mandatory.

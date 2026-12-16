@@ -240,7 +240,7 @@ mod tests {
     }
 
     fn args(data: Option<&Path>, text: Option<&Path>, seq_len: usize) -> PerplexityArgs {
-        let model = ModelArgs { model: "m.trit".into(), tokenizer: None };
+        let model = ModelArgs { model: "m.trit".into(), tokenizer: None, adapter: None };
         PerplexityArgs { model, data: data.map(Into::into), text: text.map(Into::into), seq_len, batch_size: 4, max_batches: 64 }
     }
 

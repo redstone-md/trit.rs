@@ -48,6 +48,10 @@ pub struct ConvertArgs {
     /// Leave out the vision tower of a vision-language model (text only).
     #[arg(long)]
     pub no_vision: bool,
+    /// Apply a LoRA adapter (`trit finetune --adapter-out`) trained on the
+    /// source and store it in the output.
+    #[arg(long)]
+    pub adapter: Option<PathBuf>,
     /// Add a multi-token prediction head distributed separately, as the MLX
     /// sidecar of Ternary-Bonsai-2.5-27B (`mtp-v2-head.safetensors`), for
     /// speculative decoding with `--mtp`; its 4-bit matrices are stored as
@@ -108,7 +112,7 @@ impl ConvertArgs {
 
 pub fn convert(a: ConvertArgs) -> Result<()> {
     let to_trit = a.to_trit()?;
-    let opts = LoadOptions { trainable: !to_trit, latent: !to_trit, lora: None, adapter: None, no_vision: a.no_vision };
+    let opts = LoadOptions { trainable: !to_trit, latent: !to_trit, lora: None, adapter: a.adapter.clone(), no_vision: a.no_vision };
     let (mut loaded, tokenizer) = load_with_tokenizer(&a.input, a.tokenizer.as_deref(), &opts)?;
     if let Some(path) = &a.mtp {
         let head = MtpSidecar::open(path)?;
