@@ -168,7 +168,14 @@ pub fn train(a: TrainArgs) -> Result<()> {
 
 pub fn finetune(a: FinetuneArgs) -> Result<()> {
     trit::manual_seed(a.data.seed);
-    let lora = LoraConfig { rank: a.rank, alpha: a.alpha, targets: a.targets.clone().unwrap_or_else(|| LoraConfig::default().targets) };
+    let lora = LoraConfig {
+        rank: a.rank,
+        alpha: a.alpha,
+        targets: match &a.targets {
+            Some(t) => t.iter().map(|t| t.trim().to_string()).collect(),
+            None => LoraConfig::default().targets,
+        },
+    };
     let (loaded, tokenizer) = a.model.load(&LoadOptions { lora: Some(lora), no_vision: true, ..Default::default() })?;
     let model = loaded.model;
     model.freeze_except(&LoraConfig::is_adapter_param);

@@ -69,6 +69,8 @@ pub struct SourceBuilder<'a> {
     trainable: bool,
     ternary_mode: TernaryMode,
     init_missing_adapters: bool,
+    /// Paths of the projections built so far.
+    projections: Vec<String>,
 }
 
 impl<'a> SourceBuilder<'a> {
@@ -90,7 +92,7 @@ impl<'a> SourceBuilder<'a> {
     }
 
     pub fn new(source: &'a dyn TensorSource) -> Self {
-        Self { source, trainable: false, ternary_mode: TernaryMode::Latent, init_missing_adapters: false }
+        Self { source, trainable: false, ternary_mode: TernaryMode::Latent, init_missing_adapters: false, projections: Vec::new() }
     }
 
     /// Mark loaded tensors as requiring gradients.
@@ -175,6 +177,7 @@ impl ParamBuilder for SourceBuilder<'_> {
     }
 
     fn projection(&mut self, path: &str, spec: &ProjectionSpec) -> Result<Box<dyn Projection>> {
+        self.projections.push(path.to_string());
         let name = join_path(path, WEIGHT);
         let [rows, cols] = spec.weight_shape();
         if let Some(packed) = self.source.packed(&name) {
@@ -285,7 +288,10 @@ pub fn load_tokenizer(path: impl AsRef<Path>) -> Result<AnyTokenizer> {
 pub struct LoadOptions {
     /// Make loaded dense tensors trainable.
     pub trainable: bool,
-    /// Attach (or replace) LoRA adapters; missing adapter tensors are initialised.
+    /// Attach LoRA adapters; missing adapter tensors are initialised. Every
+    /// target must name a projection of the model, and a model that already
+    /// has adapters only takes the same configuration (its trained adapters
+    /// are loaded), since any other would drop them.
     pub lora: Option<LoraConfig>,
     /// For HuggingFace sources: keep latent weights instead of packing.
     pub latent: bool,
@@ -307,9 +313,16 @@ pub struct LoadedModel {
 pub fn load_model(path: impl AsRef<Path>, opts: &LoadOptions) -> Result<LoadedModel> {
     let path = path.as_ref();
     let format = ModelFormat::detect(path)?;
-    let with_lora = |mut cfg: TransformerConfig| {
-        if opts.lora.is_some() {
-            cfg.lora = opts.lora.clone();
+    let with_lora = |mut cfg: TransformerConfig| -> Result<TransformerConfig> {
+        if let Some(lora) = &opts.lora {
+            if let Some(stored) = cfg.lora.as_ref().filter(|s| !s.same_adapters(lora)) {
+                bail!(
+                    Config,
+                    "the model already has trained LoRA adapters ({stored}) that adapters with {lora} would drop; \
+                     use the same rank, alpha and targets to keep training them"
+                );
+            }
+            cfg.lora = Some(lora.clone());
         }
         if opts.no_vision || opts.trainable {
             cfg.vision = None;
@@ -317,28 +330,33 @@ pub fn load_model(path: impl AsRef<Path>, opts: &LoadOptions) -> Result<LoadedMo
         if opts.trainable {
             cfg.mtp_layers = 0;
         }
-        cfg
+        Ok(cfg)
     };
-    let build = |source: &dyn TensorSource, cfg: TransformerConfig, mode: TernaryMode| {
+    let build = |source: &dyn TensorSource, cfg: TransformerConfig, mode: TernaryMode| -> Result<Transformer> {
+        let cfg = with_lora(cfg)?;
         let mut b = SourceBuilder::new(source).trainable(opts.trainable).ternary_mode(mode).init_missing_adapters(opts.lora.is_some());
-        Transformer::build(cfg, &mut b)
+        let model = Transformer::build(cfg, &mut b)?;
+        if let Some(lora) = &opts.lora {
+            lora.check_targets(&b.projections)?;
+        }
+        Ok(model)
     };
     match format {
         ModelFormat::Trit => {
             let file = TritFile::open(path)?;
-            let model = build(&file, with_lora(file.config().clone()), TernaryMode::Pack)?;
+            let model = build(&file, file.config().clone(), TernaryMode::Pack)?;
             Ok(LoadedModel { model, tokenizer: file.tokenizer()?, format, step: 0 })
         }
         ModelFormat::Checkpoint => {
             let ckpt = Checkpoint::open(path)?;
-            let model = build(&ckpt, with_lora(ckpt.config().clone()), TernaryMode::Latent)?;
+            let model = build(&ckpt, ckpt.config().clone(), TernaryMode::Latent)?;
             Ok(LoadedModel { model, tokenizer: ckpt.tokenizer()?, format, step: ckpt.step() })
         }
 
         ModelFormat::Gguf => {
             let gguf = GgufModel::open(path)?;
             let mode = if opts.latent { TernaryMode::Latent } else { TernaryMode::Pack };
-            let model = build(&gguf, with_lora(gguf.config().clone()), mode)?;
+            let model = build(&gguf, gguf.config().clone(), mode)?;
             // Like the HuggingFace path, an unsupported embedded tokenizer must
             // not prevent loading the weights.
             let tokenizer = gguf.tokenizer().unwrap_or_else(|e| {
@@ -350,7 +368,7 @@ pub fn load_model(path: impl AsRef<Path>, opts: &LoadOptions) -> Result<LoadedMo
         ModelFormat::HuggingFace => {
             let hf = HfModel::open(path)?;
             let mode = if opts.latent { TernaryMode::Latent } else { TernaryMode::Pack };
-            let model = build(&hf, with_lora(hf.config().clone()), mode)?;
+            let model = build(&hf, hf.config().clone(), mode)?;
             // The directory's tokenizer is optional: an unsupported kind must not
             // prevent loading the weights (a tokenizer can be given separately).
             let tokenizer = hf.tokenizer().unwrap_or_else(|e| {

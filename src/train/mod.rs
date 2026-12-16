@@ -183,15 +183,18 @@ impl<'m, M: LossModel> Trainer<'m, M> {
 
     /// Train until `max_steps`, reporting progress through `on_event`.
     ///
-    /// Fails once [`MAX_NONFINITE_STEPS`] consecutive steps had non-finite
-    /// gradients; the final save is then skipped, so the last periodic save of
-    /// the run is kept as it was.
+    /// Fails if no parameter is trainable, and once [`MAX_NONFINITE_STEPS`]
+    /// consecutive steps had non-finite gradients; the final save is then
+    /// skipped, so the last periodic save of the run is kept as it was.
     pub fn fit<D: Dataset<Item = Vec<u32>>>(
         &mut self,
         train: &mut DataLoader<D>,
         mut eval: Option<&mut DataLoader<D>>,
         mut on_event: impl FnMut(TrainEvent<'_>),
     ) -> Result<()> {
+        if !self.optimizer.parameters().iter().any(Tensor::requires_grad) {
+            bail!(Config, "nothing to train: no parameter of the optimizer requires gradients");
+        }
         let c = self.cfg.clone();
         let mut window: Vec<StepStats> = Vec::new();
         let mut nonfinite = 0;
@@ -359,5 +362,13 @@ mod tests {
         assert!(result.unwrap_err().to_string().contains("diverged"));
         assert_eq!((step, saves), (MAX_NONFINITE_STEPS, 0));
         assert_eq!(logged.last(), Some(&MAX_NONFINITE_STEPS));
+    }
+
+    #[test]
+    fn frozen_model_is_an_error_not_a_panic() {
+        let model = NanGradient(Tensor::from_vec(vec![1.0], [1]));
+        let (result, step, logged, saves) = fit_nan(&model, 3);
+        assert!(result.unwrap_err().to_string().contains("nothing to train"));
+        assert_eq!((step, logged.len(), saves), (0, 0, 0));
     }
 }

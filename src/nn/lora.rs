@@ -1,5 +1,8 @@
 //! Low-rank adaptation of any projection.
 
+use std::collections::BTreeSet;
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 
 use super::builder::{Init, InitBuilder, ParamBuilder};
@@ -7,7 +10,7 @@ use super::functional as F;
 use super::names::{LORA_A, LORA_B};
 use super::{join_path, Forward, Module, Param, Projection};
 use crate::tensor::Tensor;
-use crate::Result;
+use crate::{bail, Result};
 
 /// LoRA hyper-parameters. Part of the model config, so an adapted model can be
 /// rebuilt from any checkpoint or `.trit` file.
@@ -27,14 +30,55 @@ impl LoraConfig {
 
     /// Whether the projection at `path` (e.g. `layers.3.self_attn.q_proj`) is adapted.
     pub fn applies_to(&self, path: &str) -> bool {
-        let leaf = path.rsplit('.').next().unwrap_or(path);
-        self.targets.is_empty() || self.targets.iter().any(|t| t == leaf || t == path)
+        self.targets.is_empty() || self.targets.iter().any(|t| names_projection(t, path))
+    }
+
+    /// Fails unless every target names at least one of `projections` (the
+    /// paths of a model's projections); the error lists the valid names.
+    pub fn check_targets(&self, projections: &[String]) -> Result<()> {
+        let unknown: Vec<&str> =
+            self.targets.iter().filter(|t| !projections.iter().any(|p| names_projection(t, p))).map(String::as_str).collect();
+        if unknown.is_empty() {
+            return Ok(());
+        }
+        let mut valid: Vec<&str> = Vec::new();
+        for leaf in projections.iter().map(|p| leaf_name(p)) {
+            if !valid.contains(&leaf) {
+                valid.push(leaf);
+            }
+        }
+        bail!(Config, "LoRA target(s) {unknown:?} match no projection of this model; its projections are: {}", valid.join(", "))
+    }
+
+    /// Whether `other` describes the same adapters: rank, alpha and set of targets.
+    pub fn same_adapters(&self, other: &Self) -> bool {
+        fn targets(c: &LoraConfig) -> BTreeSet<&str> {
+            c.targets.iter().map(String::as_str).collect()
+        }
+        self.rank == other.rank && self.alpha == other.alpha && targets(self) == targets(other)
     }
 
     /// Whether a parameter name belongs to an adapter.
     pub fn is_adapter_param(name: &str) -> bool {
         matches!(name.rsplit('.').next(), Some(LORA_A | LORA_B))
     }
+}
+
+impl fmt::Display for LoraConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let targets = if self.targets.is_empty() { "all projections".to_string() } else { self.targets.join(",") };
+        write!(f, "rank {}, alpha {} on {targets}", self.rank, self.alpha)
+    }
+}
+
+/// Last component of a parameter path.
+fn leaf_name(path: &str) -> &str {
+    path.rsplit('.').next().unwrap_or(path)
+}
+
+/// Whether a LoRA target names the projection at `path` (by leaf or full path).
+fn names_projection(target: &str, path: &str) -> bool {
+    target == leaf_name(path) || target == path
 }
 
 impl Default for LoraConfig {
@@ -137,5 +181,24 @@ mod tests {
         assert!(cfg.applies_to("layers.0.self_attn.q_proj"));
         assert!(!cfg.applies_to("layers.0.self_attn.k_proj"));
         assert_eq!(cfg.scale(), 2.0);
+    }
+
+    #[test]
+    fn unknown_targets_are_reported() {
+        let paths = ["layers.0.self_attn.q_proj", "layers.0.self_attn.k_proj", "layers.1.self_attn.q_proj"].map(String::from);
+        let cfg = |targets: &[&str]| LoraConfig { rank: 4, alpha: 8.0, targets: targets.iter().map(|t| t.to_string()).collect() };
+        assert!(cfg(&["q_proj", "layers.0.self_attn.k_proj"]).check_targets(&paths).is_ok());
+        assert!(cfg(&[]).check_targets(&paths).is_ok());
+        let err = cfg(&["q_proj", "foo", " k_proj"]).check_targets(&paths).unwrap_err().to_string();
+        assert!(err.contains(r#"["foo", " k_proj"]"#) && err.ends_with("projections are: q_proj, k_proj"), "{err}");
+    }
+
+    #[test]
+    fn same_adapters_ignores_target_order() {
+        let cfg = |rank, alpha, targets: &[&str]| LoraConfig { rank, alpha, targets: targets.iter().map(|t| t.to_string()).collect() };
+        assert!(cfg(8, 16.0, &["q_proj", "v_proj"]).same_adapters(&cfg(8, 16.0, &["v_proj", "q_proj"])));
+        assert!(!cfg(8, 16.0, &["q_proj", "v_proj"]).same_adapters(&cfg(8, 16.0, &["o_proj"])));
+        assert!(!cfg(8, 16.0, &["q_proj"]).same_adapters(&cfg(4, 16.0, &["q_proj"])));
+        assert!(!cfg(8, 16.0, &["q_proj"]).same_adapters(&cfg(8, 8.0, &["q_proj"])));
     }
 }
