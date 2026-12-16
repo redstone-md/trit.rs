@@ -8,11 +8,12 @@
 //! [`Generator::generate`] would with the sample's seed
 //! ([`SamplingConfig::for_sample`](super::SamplingConfig::for_sample)).
 //!
-//! Finished rows stay in the batch, fed a filler token, until dropping them
-//! ([`KvCache::retain_rows`]) saves a whole tile of the ternary kernels
-//! ([`planar2::MAX_TILE`] tokens), which stream the weights once per tile:
-//! below that a finished row costs a little arithmetic, while dropping it
-//! copies the cached positions of a row.
+//! A row leaves the batch as soon as its sample ends
+//! ([`KvCache::retain_rows`]), the last rows moving into the places of ended
+//! ones. Decoding a batch is bound by the arithmetic of the int8 kernels,
+//! not by streaming the weights, so a row kept in it costs a forward pass
+//! nearly as much as a whole token: far more than copying the cached
+//! positions of the row that moves (none when the ended rows are the last).
 //!
 //! Recurrent layers (whose states cannot be forked) and speculative
 //! decoding (whose guesses follow one sequence) decode the samples one
@@ -28,15 +29,11 @@ use self::row::{GuideTemplate, Row};
 use super::decode::TextSink;
 use super::{Constraint, Generation, GenerationConfig, GenerationStats, Generator, TextGeneration};
 use crate::data::Tokens;
-use crate::kernels::planar2;
 use crate::memory::MemoryBudget;
 use crate::models::KvCache;
 use crate::tensor::NoGradGuard;
 use crate::tokenizer::Tokenizer;
 use crate::Result;
-
-/// Token fed to finished rows that are still in the batch (their logits are ignored).
-const FILLER: u32 = 0;
 
 impl Generator<'_> {
     /// `n` samples continuing `prompt` (fed after the history): sample `i`
@@ -167,33 +164,26 @@ impl Generator<'_> {
                 Ok(Row::new(i, cfg.sampling.for_sample(i), self.history.clone(), logits.clone(), guide))
             })
             .collect::<Result<Vec<_>>>()?;
-        // The sample in every row of the cache; `None` once it ended.
-        let mut slots: Vec<Option<usize>> = (0..n).map(Some).collect();
-        loop {
+        // The sample in every row of the cache.
+        let mut slots: Vec<usize> = (0..n).collect();
+        while !slots.is_empty() {
             let t = Instant::now();
-            let started: Vec<usize> = slots.iter().flatten().copied().collect();
-            let mut feed: Vec<Option<u32>> = slots.iter().map(|s| s.and_then(|i| rows[i].step(cfg, capacity, &mut on_token))).collect();
-            let live = feed.iter().flatten().count();
-            if live > 0 {
-                slots = feed.iter().zip(&slots).map(|(token, &slot)| slot.filter(|_| token.is_some())).collect();
-                if planar2::tiles(live).count() < planar2::tiles(feed.len()).count() {
-                    let keep = compaction(&feed);
-                    cache.retain_rows(&keep);
-                    (feed, slots) = (keep.iter().map(|&r| feed[r]).collect(), keep.iter().map(|&r| slots[r]).collect());
-                }
-                let ids = feed.iter().map(|t| t.unwrap_or(FILLER)).collect();
-                for (logits, slot) in self.run_rows(&mut cache, ids).chunks(self.model.config().vocab_size).zip(&slots) {
-                    if let Some(i) = slot {
-                        rows[*i].fed(logits);
-                    }
+            let feed: Vec<Option<u32>> = slots.iter().map(|&i| rows[i].step(cfg, capacity, &mut on_token)).collect();
+            let keep = compaction(&feed);
+            if !keep.is_empty() && keep.len() < feed.len() {
+                cache.retain_rows(&keep);
+            }
+            let ids: Vec<u32> = keep.iter().map(|&r| feed[r].expect("kept rows go on")).collect();
+            let kept: Vec<usize> = keep.iter().map(|&r| slots[r]).collect();
+            if !ids.is_empty() {
+                for (logits, &i) in self.run_rows(&mut cache, ids).chunks(self.model.config().vocab_size).zip(&kept) {
+                    rows[i].fed(logits);
                 }
             }
             // The rows that took part in the iteration share its time.
-            let share = t.elapsed().as_secs_f64() / started.len() as f64;
-            started.iter().for_each(|&i| rows[i].spent(share));
-            if live == 0 {
-                break;
-            }
+            let share = t.elapsed().as_secs_f64() / slots.len() as f64;
+            slots.iter().for_each(|&i| rows[i].spent(share));
+            slots = kept;
         }
         Ok(rows.into_iter().enumerate().map(|(i, row)| row.finish(if i == 0 { prefill.clone() } else { Default::default() })).collect())
     }
@@ -210,7 +200,7 @@ impl Generator<'_> {
 }
 
 /// The rows of a batch to keep ([`KvCache::retain_rows`]) when the rows
-/// `feed`s without a token ended: those that go on, the last ones moved
+/// `feed` has no token for ended: those that go on, the last ones moved
 /// into the places of ended ones before them.
 fn compaction(feed: &[Option<u32>]) -> Vec<usize> {
     let live = feed.iter().flatten().count();
