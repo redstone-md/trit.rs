@@ -45,7 +45,7 @@ impl<D: Dataset> DataLoader<D> {
         }
         let seed = self.shuffle.then_some(self.seed);
         if pos.seed != seed {
-            bail!(Config, "the saved data position is for shuffle seed {:?}, but the data is shuffled with {seed:?}", pos.seed);
+            bail!(Config, "the saved data position is for data {}, but the data is {}", order(pos.seed), order(seed));
         }
         if pos.cursor > samples {
             bail!(Config, "the saved data position {} is past the end of its epoch ({samples} samples)", pos.cursor);
@@ -60,6 +60,14 @@ impl<D: Dataset> DataLoader<D> {
         self.epoch = pos.epoch;
         self.cursor = pos.cursor;
         Ok(())
+    }
+}
+
+/// How samples are ordered with a shuffle seed.
+fn order(seed: Option<u64>) -> String {
+    match seed {
+        Some(seed) => format!("shuffled with seed {seed}"),
+        None => "in dataset order".into(),
     }
 }
 
@@ -100,8 +108,10 @@ mod tests {
     #[test]
     fn seek_rejects_other_data() {
         let pos = loader(Some(7), 4).position();
-        assert!(loader(Some(8), 4).seek(&pos).unwrap_err().to_string().contains("seed"));
-        assert!(loader(None, 4).seek(&pos).is_err());
+        let err = loader(Some(8), 4).seek(&pos).unwrap_err().to_string();
+        assert!(err.ends_with("for data shuffled with seed 7, but the data is shuffled with seed 8"), "{err}");
+        let err = loader(None, 4).seek(&pos).unwrap_err().to_string();
+        assert!(err.ends_with("but the data is in dataset order"), "{err}");
         let mut longer = DataLoader::new(TokenDataset::from_tokens((0..400).collect(), 4), 4).shuffle(7);
         assert!(longer.seek(&pos).unwrap_err().to_string().contains("samples"));
         // Another batch size reads the same samples in other groupings.

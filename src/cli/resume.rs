@@ -35,9 +35,7 @@ impl Resume {
                         println!("note: batch size {} (the checkpoint was trained with {})", train.batch_size(), pos.batch_size);
                     }
                 }
-                Err(e) => {
-                    eprintln!("warning: {e} (other --data, --seq-len, --val-fraction or --seed?); the data restarts from its beginning")
-                }
+                Err(e) => eprintln!("{}", data_mismatch(e)),
             },
             None if optimizer.steps() > 0 => {
                 eprintln!("warning: the checkpoint has no data position; the data restarts from its beginning")
@@ -46,6 +44,15 @@ impl Resume {
         }
         Ok(())
     }
+}
+
+/// The warning for a saved data position that does not fit the data.
+fn data_mismatch(e: TritError) -> String {
+    let reason = match e {
+        TritError::Config(m) => m,
+        other => other.to_string(),
+    };
+    format!("warning: {reason} (other --data, --seq-len, --val-fraction or --seed?); the data restarts from its beginning")
 }
 
 /// The model of a `trit train` checkpoint, ready to train: a LoRA fine-tune
@@ -121,6 +128,14 @@ mod tests {
         let model = checkpoint_model(&ckpt).unwrap();
         assert_eq!(model.trainable_parameters().len(), model.named_parameters().len());
         assert!(checkpoint_lora(&path, &ckpt).is_err());
+    }
+
+    #[test]
+    fn data_mismatch_names_the_seeds() {
+        let tokens = TokenDataset::from_tokens((0..64).collect(), 4);
+        let pos = DataLoader::new(tokens.clone(), 2).shuffle(1234).position();
+        let warning = data_mismatch(DataLoader::new(tokens, 2).shuffle(3).seek(&pos).unwrap_err());
+        assert!(warning.starts_with("warning: the saved data position is for data shuffled with seed 1234, but"), "{warning}");
     }
 
     #[test]
