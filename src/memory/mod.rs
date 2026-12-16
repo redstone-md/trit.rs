@@ -1,5 +1,7 @@
 //! Memory budgeting and pre-flight checks.
 
+mod os;
+
 use crate::dtype::{DType, F32_BYTES};
 use crate::models::TransformerConfig;
 use crate::{bail, Result, TritError};
@@ -25,21 +27,11 @@ impl MemoryBudget {
         Self::new(gib * GIB)
     }
 
-    /// Query the operating system (`/proc/meminfo` on Linux), falling back to 8 GiB.
+    /// Query the operating system (`/proc/meminfo` on Linux,
+    /// `GlobalMemoryStatusEx` on Windows, `sysctl` and the Mach VM statistics
+    /// on macOS), falling back to 8 GiB elsewhere.
     pub fn detect() -> Self {
-        Self::from_meminfo().unwrap_or_else(|| Self::from_gib(8))
-    }
-
-    fn from_meminfo() -> Option<Self> {
-        let info = std::fs::read_to_string("/proc/meminfo").ok()?;
-        let field = |key: &str| {
-            info.lines()
-                .find(|l| l.starts_with(key))
-                .and_then(|l| l.split_whitespace().nth(1))
-                .and_then(|v| v.parse::<u64>().ok())
-                .map(|kb| kb * 1024)
-        };
-        Some(Self { total: field("MemTotal:")?, available: field("MemAvailable:")? })
+        os::query().unwrap_or_else(|| Self::from_gib(8))
     }
 
     /// Fail with [`TritError::OutOfMemory`] when `required` does not fit.
@@ -191,7 +183,16 @@ mod tests {
         assert!(matches!(b.check(9 * GIB, "x"), Err(TritError::OutOfMemory { .. })));
         let cfg = TransformerConfig::new(100, 64, 2, 4, 2, 32);
         assert!(b.max_context(&cfg, 1, 0, DType::F16) > 1_000_000);
-        assert!(MemoryBudget::detect().total > 0);
+    }
+
+    #[test]
+    fn detected_memory_is_plausible() {
+        let b = MemoryBudget::detect();
+        assert!(b.total >= 256 * MIB && b.available > 0 && b.available <= b.total, "{b:?}");
+        // Linux, macOS and Windows report the real RAM, not the fallback.
+        if cfg!(any(target_os = "linux", target_os = "android", target_os = "macos", windows)) {
+            assert!(os::query().is_some(), "{b:?}");
+        }
     }
 
     #[test]
