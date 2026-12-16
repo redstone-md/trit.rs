@@ -351,8 +351,24 @@ pub fn describe(model: &Transformer) -> String {
         model.num_parameters() as f64 / 1e6,
         model.num_trainable_parameters() as f64 / 1e6,
         weight_memory(model),
-    ) + &describe_vision(model)
+    ) + &describe_kv(model)
+        + &describe_vision(model)
         + &describe_mtp(model)
+}
+
+/// A line about the KV cache: its size per token and KV sharing.
+fn describe_kv(model: &Transformer) -> String {
+    let c = model.config();
+    let dtype = KvCache::default_dtype();
+    let per_token = c.kv_cache_bytes(1, 1, dtype, 0) - c.kv_cache_bytes(1, 0, dtype, 0);
+    if per_token == 0 {
+        return String::new();
+    }
+    let sharing = match c.kv_shared_layers {
+        0 => String::new(),
+        n => format!("; the last {n} of {} layers reuse earlier layers' keys and values", c.num_layers),
+    };
+    format!("\nKV cache: {} per token ({dtype}){sharing}", format_bytes(per_token))
 }
 
 /// A line about the multi-token prediction head, if the model has one.
