@@ -122,8 +122,9 @@ than the kernels. Numbers to quote will come from a quiet machine
   work and activation quantisation run on the spinning pool instead of rayon.
   On 4 threads it was still ~10% behind.
 - **Attention over an f16/bf16 KV cache** (x86-64 with AVX2, FMA and F16C)
-  widens every key and value row once per task instead of once per query
-  head, with bit-identical results: 2.3× in a 1-thread attention
+  widens each key row once per pair of query heads and each value row once
+  per group of up to four query heads, instead of once per query head, with
+  bit-identical results: 2.3× in a 1-thread attention
   micro-benchmark (prefill of 256 tokens 17.2 → 7.4 ms, decode at 4096 keys
   4.26 → 1.83 ms) on a shared, loaded 4-vCPU Xeon.
 - **Streaming `.trit` export**: peak conversion memory no longer includes the
