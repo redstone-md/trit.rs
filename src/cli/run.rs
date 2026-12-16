@@ -158,10 +158,13 @@ fn scored_tokens(a: &PerplexityArgs, tok: Option<&AnyTokenizer>, cfg: &Transform
         (None, None) => bail!(Config, "pass --data or --text"),
     };
     dataset.check_vocab(cfg.vocab_size)?;
-    if dataset.is_empty() {
-        bail!(Config, "the data has {} tokens, but scoring a window of {seq} needs {}; lower --seq-len", dataset.num_tokens(), seq + 1);
+    match dataset.num_tokens() {
+        n if n < 2 => bail!(Config, "scoring needs at least 2 tokens, but the data has {n}"),
+        n if dataset.is_empty() => {
+            bail!(Config, "the data has {n} tokens, but scoring a window of {seq} needs {}; lower --seq-len to {} or less", seq + 1, n - 1)
+        }
+        _ => Ok(dataset),
     }
-    Ok(dataset)
 }
 
 #[cfg(test)]
@@ -217,7 +220,7 @@ mod tests {
         write_token_file(&data, &[1, 2, 3, 19, 5, 6, 7, 8, 9]).unwrap();
         assert_eq!(scored_tokens(&args(Some(&data), None, 8), None, &cfg).unwrap().len(), 1);
         let err = scored_tokens(&args(Some(&data), None, 9), None, &cfg).err().unwrap().to_string();
-        assert!(err.contains("the data has 9 tokens, but scoring a window of 9 needs 10"), "{err}");
+        assert!(err.contains("the data has 9 tokens, but scoring a window of 9 needs 10; lower --seq-len to 8 or less"), "{err}");
         // Windows are at most the model's context.
         let err = scored_tokens(&args(Some(&data), None, 1000), None, &cfg).err().unwrap().to_string();
         assert!(err.contains("a window of 64 needs 65"), "{err}");
@@ -231,5 +234,12 @@ mod tests {
         assert_eq!(scored_tokens(&args(None, Some(&text), 4), Some(&tok), &cfg).unwrap().len(), 1);
         let err = scored_tokens(&args(None, Some(&text), 5), Some(&tok), &cfg).err().unwrap().to_string();
         assert!(err.contains("the data has 5 tokens"), "{err}");
+
+        // A window needs at least 2 tokens, whatever --seq-len is.
+        for (tokens, seq_len) in [(&[][..], 1), (&[3][..], 1), (&[3][..], 8)] {
+            write_token_file(&data, tokens).unwrap();
+            let err = scored_tokens(&args(Some(&data), None, seq_len), None, &cfg).err().unwrap().to_string();
+            assert_eq!(err, format!("configuration error: scoring needs at least 2 tokens, but the data has {}", tokens.len()));
+        }
     }
 }
