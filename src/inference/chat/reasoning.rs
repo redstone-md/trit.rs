@@ -1,6 +1,6 @@
 //! Streaming extraction of a reply's leading `<think>` reasoning block.
 
-use super::{partial_suffix, THINK_CLOSE, THINK_OPEN};
+use super::{partial_suffix, THINK_CLOSE, THINK_OPEN, TOOL_CALL_OPEN};
 
 /// Pieces of a reply routed to the reasoning or to the visible answer.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -44,13 +44,15 @@ pub struct ReasoningSplitter {
     pending: String,
     /// Drop leading whitespace of the current phase.
     trim_start: bool,
+    /// A `<tool_call>` also ends the reasoning (and starts the answer).
+    calls_end: bool,
 }
 
 impl ReasoningSplitter {
     /// A splitter for replies that may open with `<think>` (`enabled`), or
     /// that pass everything through as content.
     pub fn new(enabled: bool) -> Self {
-        Self { phase: if enabled { Phase::Start } else { Phase::Content }, pending: String::new(), trim_start: false }
+        Self { phase: if enabled { Phase::Start } else { Phase::Content }, pending: String::new(), trim_start: false, calls_end: false }
     }
 
     /// Whether reasoning is split off at all.
@@ -60,7 +62,14 @@ impl ReasoningSplitter {
 
     /// A splitter for replies whose prompt already opened the reasoning block.
     pub fn opened() -> Self {
-        Self { phase: Phase::Reasoning, pending: String::new(), trim_start: true }
+        Self { phase: Phase::Reasoning, pending: String::new(), trim_start: true, calls_end: false }
+    }
+
+    /// This splitter, but a `<tool_call>` also ends the reasoning: a model
+    /// that skipped `</think>` still made its call (as
+    /// [`ReplyConstraint`](crate::inference::tools::ReplyConstraint) reads it too).
+    pub fn ending_at_calls(self) -> Self {
+        Self { calls_end: true, ..self }
     }
 
     /// Route a new piece; returns what can be shown now.
@@ -90,14 +99,20 @@ impl ReasoningSplitter {
                     }
                 }
                 Phase::Reasoning => {
-                    if let Some(end) = self.pending.find(THINK_CLOSE) {
+                    // The end of the reasoning, and how much of it to drop (a
+                    // call's tag belongs to the answer).
+                    let close = self.pending.find(THINK_CLOSE).map(|at| (at, THINK_CLOSE.len()));
+                    let call = self.pending.find(TOOL_CALL_OPEN).filter(|_| self.calls_end).map(|at| (at, 0));
+                    if let Some((end, tag)) = close.into_iter().chain(call).min() {
                         out.reasoning.push_str(self.pending[..end].trim_end());
-                        self.pending.drain(..end + THINK_CLOSE.len());
+                        self.pending.drain(..end + tag);
                         self.enter(Phase::Content);
                         continue;
                     }
-                    // Hold back a possible partial closing tag and trailing whitespace.
-                    let cut = self.pending.len() - partial_suffix(&self.pending, THINK_CLOSE);
+                    // Hold back a possible partial tag and trailing whitespace.
+                    let partial = partial_suffix(&self.pending, THINK_CLOSE);
+                    let partial = if self.calls_end { partial.max(partial_suffix(&self.pending, TOOL_CALL_OPEN)) } else { partial };
+                    let cut = self.pending.len() - partial;
                     let cut = self.pending[..cut].trim_end().len();
                     out.reasoning.extend(self.pending.drain(..cut));
                     return out;

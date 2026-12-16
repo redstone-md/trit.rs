@@ -211,8 +211,10 @@ pub struct ReplyParser {
 }
 
 impl ReplyParser {
-    /// `tools`: take out tool calls.
+    /// `tools`: take out tool calls (also a call that ends the reasoning
+    /// without `</think>`).
     pub fn new(reasoning: ReasoningSplitter, tools: bool) -> Self {
+        let reasoning = if tools { reasoning.ending_at_calls() } else { reasoning };
         Self { reasoning, tools: tools.then(ToolCallSplitter::default) }
     }
 

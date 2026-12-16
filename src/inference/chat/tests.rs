@@ -154,3 +154,30 @@ fn thinking_follows_the_models_own_template() {
         assert_eq!(Thinking::detect(&Tok(template), false), Thinking::Skip, "{template:?}");
     }
 }
+
+#[test]
+fn a_tool_call_ends_the_reasoning_where_calls_are_parsed() {
+    // A model that skips `</think>` (Ternary-Bonsai with reasoning pre-filled)
+    // still makes its call; elsewhere the tag stays reasoning.
+    let text = "Weather needed.\n<tool_call>\n{}\n</tool_call>";
+    let calls = ReplyParts { reasoning: "Weather needed.".into(), content: "<tool_call>\n{}\n</tool_call>".into() };
+    for step in 1..=5 {
+        let chars: Vec<char> = text.chars().collect();
+        let split = |mut s: ReasoningSplitter| {
+            let mut parts = ReplyParts::default();
+            chars.chunks(step).for_each(|piece| parts.extend(s.push(&piece.iter().collect::<String>())));
+            parts.extend(s.finish());
+            parts
+        };
+        assert_eq!(split(ReasoningSplitter::opened().ending_at_calls()), calls, "pieces of {step}");
+        assert_eq!(split(ReasoningSplitter::opened()), ReplyParts { reasoning: text.into(), content: "".into() }, "pieces of {step}");
+    }
+    // Whichever tag comes first ends the reasoning.
+    let s = || ReasoningSplitter::opened().ending_at_calls();
+    let mut first = s();
+    let mut parts = first.push("a</think>b<tool_call>c");
+    parts.extend(first.finish());
+    assert_eq!(parts, ReplyParts { reasoning: "a".into(), content: "b<tool_call>c".into() });
+    let mut first = s();
+    assert_eq!(first.push("a<tool_call>b</think>c"), ReplyParts { reasoning: "a".into(), content: "<tool_call>b</think>c".into() });
+}

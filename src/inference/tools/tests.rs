@@ -126,6 +126,23 @@ fn parses_calls_out_of_replies() {
 }
 
 #[test]
+fn a_call_written_inside_the_reasoning_is_a_call() {
+    // A model that skips `</think>` (Ternary-Bonsai with reasoning
+    // pre-filled): its call ends the reasoning, is constrained and parsed.
+    let auto = constraint(ToolChoice::Auto, true, ResponseFormat::Text, true);
+    assert!(accepts(&auto, &format!("Weather needed.\n{CALL}")));
+    assert!(!auto.allows(b"Hmm.\n<tool_call>\n{\"name\": \"rm_rf\""));
+    assert!(accepts(&constraint(ToolChoice::Required, true, ResponseFormat::Text, true), CALL));
+    let r = parse(&format!("Weather needed.\n{CALL}"), true);
+    assert_eq!((r.reasoning.as_str(), r.content.as_str()), ("Weather needed.", ""));
+    assert_eq!(calls(&r), [("get_weather", r#"{"city": "Paris"}"#)]);
+    // Where calls are not allowed, no call can start there either.
+    let none =
+        ReplyConstraint::new(ReplySpec::new(&tools(), &ToolChoice::None, true, &ResponseFormat::Text, true, vec![]).unwrap().unwrap());
+    assert!(accepts(&none, "Thinking <tool_ca") && !none.allows(b"x<tool_call>"));
+}
+
+#[test]
 fn streaming_matches_whole_parse() {
     let texts = [
         format!("Checking now.\n\n{CALL}\n{CALL}\n"),

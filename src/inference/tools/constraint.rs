@@ -10,9 +10,10 @@ use super::{Body, ReplySpec, MAX_GAP};
 /// Where a reply is.
 #[derive(Debug, Clone)]
 enum Phase {
-    /// Reasoning; `matched` bytes of `</think>` seen.
+    /// Reasoning; `matched` bytes of `</think>` and `call` of `<tool_call>` seen.
     Think {
         matched: usize,
+        call: usize,
     },
     /// Before a body of calls or JSON (whitespace allowed).
     Start {
@@ -74,7 +75,7 @@ pub struct ReplyConstraint {
 impl ReplyConstraint {
     pub fn new(spec: ReplySpec) -> Self {
         let spec = Arc::new(spec);
-        let phase = if spec.reasoning { Phase::Think { matched: 0 } } else { Self::body_start(&spec) };
+        let phase = if spec.reasoning { Phase::Think { matched: 0, call: 0 } } else { Self::body_start(&spec) };
         Self { spec, phase, tail: Vec::new(), ended: false }
     }
 
@@ -118,10 +119,18 @@ impl ReplyConstraint {
     fn step(&mut self, b: u8) -> bool {
         loop {
             match &mut self.phase {
-                Phase::Think { matched } => {
+                Phase::Think { matched, call } => {
                     *matched = advance_tag(THINK_CLOSE, *matched, b);
+                    *call = advance_tag(TOOL_CALL_OPEN, *call, b);
                     if *matched == THINK_CLOSE.len() {
                         self.phase = Self::body_start(&self.spec);
+                    } else if *call == TOOL_CALL_OPEN.len() {
+                        // A call ends the reasoning even without `</think>`
+                        // (so the parser reads it): it must be valid.
+                        if self.spec.calls.is_none() {
+                            return false;
+                        }
+                        self.phase = self.call_machine();
                     }
                     return true;
                 }
@@ -201,7 +210,7 @@ impl ReplyConstraint {
     /// A byte that leads towards a point where the reply may end.
     fn suggest(&self) -> Option<u8> {
         match &self.phase {
-            Phase::Think { matched } => Some(THINK_CLOSE.as_bytes()[*matched]),
+            Phase::Think { matched, .. } => Some(THINK_CLOSE.as_bytes()[*matched]),
             Phase::Start { .. } => match &self.spec.body {
                 Body::Json(schema) => JsonMachine::new(schema.clone()).suggest(),
                 _ => Some(b'<'),
@@ -230,6 +239,9 @@ impl Constraint for ReplyConstraint {
     fn can_end(&self) -> bool {
         match &self.phase {
             _ if self.ended => true,
+            // Forcing the reasoning to close makes a model that wrote a call
+            // into it without the tag (Ternary-Bonsai with reasoning
+            // pre-filled) invent an answer instead of calling again.
             Phase::Think { .. } => matches!(self.spec.body, Body::Text),
             Phase::Text { .. } | Phase::AfterCall { .. } | Phase::End { .. } => true,
             Phase::Json(m) => m.is_complete(),
