@@ -122,11 +122,16 @@ impl Schema {
             return Some(node);
         }
         let additional = spec.additional?;
-        if spec.props.iter().any(|p| p.key == raw) || o.extra.contains(&raw) {
+        if !self.free_key(o, &raw) {
             return None;
         }
         o.extra.push(raw);
         Some(additional)
+    }
+
+    /// Whether `raw` names no property of `o` and no other key given before.
+    fn free_key(&self, o: &Obj, raw: &[u8]) -> bool {
+        !self.spec(o.node).props.iter().any(|p| p.key == raw) && !o.extra.iter().any(|k| k == raw)
     }
 
     /// Feed byte `b` to `st`, pushing every successor state onto `out`.
@@ -314,16 +319,8 @@ impl Schema {
                 }
                 Frame::Str(s) => return Some(s.suggest()),
                 Frame::Key { s, raw } => {
-                    if !s.clean() {
-                        return Some(s.suggest());
-                    }
                     let Frame::Object(o) = &st.stack[i - 1] else { unreachable!("keys belong to objects") };
-                    let target =
-                        self.allowed(o).map(|(_, p)| p).filter(|p| p.key.starts_with(raw)).min_by_key(|p| (!p.required, p.key.len()));
-                    return Some(match target {
-                        Some(p) if p.key.len() > raw.len() => p.key[raw.len()],
-                        _ => b'"',
-                    });
+                    return Some(self.suggest_key(o, s, raw));
                 }
                 Frame::Object(o) => {
                     let missing = !self.required_done(o);
@@ -339,6 +336,22 @@ impl Schema {
             }
         }
         None
+    }
+
+    /// The next byte of the key `raw` (read as `s`) of the object `o`: the
+    /// next byte of the shortest property it may still name (required ones
+    /// first), else of a new free key (`additionalProperties`).
+    fn suggest_key(&self, o: &Obj, s: &StrState, raw: &[u8]) -> u8 {
+        let target = self.allowed(o).map(|(_, p)| p).filter(|p| p.key.starts_with(raw)).min_by_key(|p| (!p.required, p.key.len()));
+        match target {
+            // The property's spelling, even inside a multi-byte character or an escape.
+            Some(p) if p.key.len() > raw.len() => p.key[raw.len()],
+            Some(_) => b'"',
+            None if !s.clean() => s.suggest(),
+            None if self.free_key(o, raw) => b'"',
+            // A free key may not repeat a key given before: make it longer.
+            None => b'_',
+        }
     }
 
     /// The first byte of a short value of `node`.

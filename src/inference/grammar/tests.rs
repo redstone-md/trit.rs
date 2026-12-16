@@ -187,6 +187,41 @@ fn recursive_refs() {
 }
 
 #[test]
+fn completions_spell_any_property_name() {
+    for key in ["é", "город", "q\"k", "a\\b", "tab\t", "😀", "city"] {
+        let schema =
+            json!({ "type": "object", "properties": { key: { "type": "string" } }, "required": [key], "additionalProperties": false });
+        let doc = serde_json::to_vec(&json!({ key: "x" })).unwrap();
+        let tool = JsonMachine::new(Arc::new(Schema::tool_calls([("f", &schema)]).unwrap()));
+        for (m, open) in [(machine(&schema), "{"), (tool, r#"{"name":"f","arguments":{"#)] {
+            // From every prefix of the key, also inside a character or an escape.
+            for n in 0..doc.len() - 2 {
+                let mut text = [open.as_bytes(), &doc[1..1 + n]].concat();
+                let mut m = m.clone();
+                assert!(m.feed(&text), "{key}: {}", String::from_utf8_lossy(&text));
+                let tail = m.completion().unwrap_or_else(|| panic!("{key}: no completion after {}", String::from_utf8_lossy(&text)));
+                text.extend(tail);
+                let v: Value = serde_json::from_slice(&text).unwrap();
+                let args = if open.len() > 1 { &v["arguments"] } else { &v };
+                assert_eq!(args.as_object().unwrap().keys().collect::<Vec<_>>(), [key], "{v}");
+            }
+        }
+    }
+}
+
+#[test]
+fn completions_find_new_free_keys() {
+    let free = machine(&json!({ "type": "object", "properties": { "a": {} }, "additionalProperties": { "type": "integer" } }));
+    for text in [r#"{"a":1,"a"#, r#"{"b":1,"b"#, r#"{"b":1,"b_":2,"b"#, r#"{"a":1,"é"#] {
+        let mut m = free.clone();
+        assert!(m.feed(text.as_bytes()), "{text}");
+        let full = format!("{text}{}", String::from_utf8(m.completion().unwrap()).unwrap());
+        let v: Value = serde_json::from_str(&full).unwrap_or_else(|e| panic!("{e}: {full}"));
+        assert!(complete(&free, &full) && v.as_object().unwrap().len() == full.matches(':').count(), "{full}");
+    }
+}
+
+#[test]
 fn tool_call_objects() {
     let weather = weather();
     let empty = json!({ "type": "object", "properties": {} });
