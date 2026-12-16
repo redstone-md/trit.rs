@@ -2,6 +2,7 @@
 
 use clap::Args;
 
+use super::parse::positive;
 use trit::memory::{format_bytes, parse_bytes, MemoryBudget, TrainingFootprint, TrainingShape};
 use trit::models::TransformerConfig;
 use trit::optim::{AdamWConfig, UpdateRule};
@@ -33,15 +34,6 @@ pub struct PlanArgs {
     /// Number of configurations to list.
     #[arg(long, default_value_t = 8)]
     pub top: usize,
-}
-
-/// Parse a strictly positive integer flag.
-fn positive(text: &str) -> std::result::Result<usize, String> {
-    match text.parse::<usize>() {
-        Ok(0) => Err("must be at least 1".into()),
-        Ok(v) => Ok(v),
-        Err(e) => Err(e.to_string()),
-    }
 }
 
 const WIDTH_STEP: usize = 128;

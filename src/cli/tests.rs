@@ -172,3 +172,44 @@ fn help_lists_gguf_inputs() {
         assert!(help.contains("GGUF"), "{sub}: {help}");
     }
 }
+
+#[test]
+fn meaningless_numbers_are_refused() {
+    let train = ["train", "-d", "data.bin"];
+    for (args, flag) in [
+        (vec!["-b", "0"], "--batch-size"),
+        (vec!["--seq-len", "0"], "--seq-len"),
+        (vec!["--grad-accum", "0"], "--grad-accum"),
+        (vec!["--eval-batches", "0"], "--eval-batches"),
+        (vec!["--ctx", "0"], "--ctx"),
+        (vec!["--val-fraction", "2"], "--val-fraction"),
+        (vec!["--val-fraction", "NaN"], "--val-fraction"),
+        (vec!["--lr", "NaN"], "--lr"),
+        (vec!["--min-lr=-1"], "--min-lr"),
+    ] {
+        let e = refusal(&[&train[..], &args[..]].concat());
+        assert!(e.contains(flag), "{args:?}: {e}");
+    }
+    let ppl = ["perplexity", "-m", "m.trit", "-d", "data.bin"];
+    for flag in ["--seq-len", "--batch-size", "--max-batches"] {
+        let e = refusal(&[&ppl[..], &[flag, "0"][..]].concat());
+        assert!(e.contains(flag) && e.contains("at least 1"), "{e}");
+    }
+    for sub in ["generate", "chat", "serve"] {
+        let e = refusal(&[sub, "-m", "m.trit", "-c", "0"]);
+        assert!(e.contains("--ctx") && e.contains("at least 1"), "{e}");
+    }
+    assert!(parse(&train).is_ok());
+    assert!(parse(&[&train[..], &["--val-fraction", "0", "--lr", "0.01", "--ctx", "64"][..]].concat()).is_ok());
+}
+
+#[test]
+fn threads_are_bounded() {
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    for n in ["0", "100000"] {
+        let e = refusal(&["-t", n, "info", "m.trit"]);
+        assert!(e.contains("--threads"), "{e}");
+    }
+    assert!(parse(&["-t", "1", "info", "m.trit"]).is_ok());
+    assert!(parse(&["info", "m.trit", "-t", &(4 * cores).to_string()]).is_ok());
+}

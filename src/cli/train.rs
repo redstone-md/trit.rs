@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 use clap::builder::PossibleValuesParser;
 use clap::Args;
 
-use super::common::{describe, positive, ModelArgs};
+use super::common::{describe, ModelArgs};
+use super::parse::{fraction, non_negative, positive};
 use trit::data::{DataLoader, Dataset, TokenDataset};
 use trit::io::{export_trit, load_tokenizer, Checkpoint, ExportOptions, LoadOptions, SourceBuilder};
 use trit::memory::{format_bytes, MemoryBudget, TrainingFootprint, TrainingShape};
@@ -23,12 +24,12 @@ pub struct DataArgs {
     #[arg(short, long)]
     pub data: PathBuf,
     /// Training sequence length.
-    #[arg(long, default_value_t = 256, value_parser = positive())]
+    #[arg(long, default_value_t = 256, value_parser = positive)]
     pub seq_len: usize,
-    #[arg(short, long, default_value_t = 8, value_parser = positive())]
+    #[arg(short, long, default_value_t = 8, value_parser = positive)]
     pub batch_size: usize,
     /// Fraction of tokens held out for validation.
-    #[arg(long, default_value_t = 0.05)]
+    #[arg(long, default_value_t = 0.05, value_parser = fraction)]
     pub val_fraction: f32,
     #[arg(long, default_value_t = 1234)]
     pub seed: u64,
@@ -45,16 +46,16 @@ pub struct OptimArgs {
     #[arg(long, default_value_t = TrainerConfig::DEFAULT.max_steps)]
     pub steps: u64,
     /// Peak learning rate.
-    #[arg(long, default_value_t = CLI_PEAK_LR)]
+    #[arg(long, default_value_t = CLI_PEAK_LR, value_parser = non_negative)]
     pub lr: f32,
     /// Final learning rate of the cosine schedule.
-    #[arg(long, default_value_t = 2e-4)]
+    #[arg(long, default_value_t = 2e-4, value_parser = non_negative)]
     pub min_lr: f32,
     #[arg(long, default_value_t = 100)]
     pub warmup: u64,
     #[arg(long, default_value_t = AdamWConfig::DEFAULT.weight_decay)]
     pub weight_decay: f32,
-    #[arg(long, default_value_t = TrainerConfig::DEFAULT.grad_accum)]
+    #[arg(long, default_value_t = TrainerConfig::DEFAULT.grad_accum, value_parser = positive)]
     pub grad_accum: usize,
     /// Max gradient norm (0 disables clipping).
     #[arg(long, default_value_t = TrainerConfig::DEFAULT.grad_clip.unwrap_or(0.0))]
@@ -63,7 +64,7 @@ pub struct OptimArgs {
     pub log_every: u64,
     #[arg(long, default_value_t = 200)]
     pub eval_every: u64,
-    #[arg(long, default_value_t = CLI_EVAL_BATCHES)]
+    #[arg(long, default_value_t = CLI_EVAL_BATCHES, value_parser = positive)]
     pub eval_batches: usize,
     #[arg(long, default_value_t = 500)]
     pub save_every: u64,
@@ -86,7 +87,7 @@ pub struct TrainArgs {
     #[arg(long)]
     pub tokenizer: Option<PathBuf>,
     /// Context length of the model.
-    #[arg(long)]
+    #[arg(long, value_parser = positive)]
     pub ctx: Option<usize>,
     /// Use full-precision projections instead of ternary ones.
     #[arg(long)]

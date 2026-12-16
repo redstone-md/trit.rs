@@ -6,9 +6,10 @@ use std::path::PathBuf;
 use clap::Args;
 
 use super::common::{
-    describe, describe_speculation, positive, print_stats, CacheArgs, ModelArgs, SamplingArgs, SpeculationArgs, TemplateArgs,
+    describe, describe_speculation, print_stats, CacheArgs, ModelArgs, SamplingArgs, SpeculationArgs, TemplateArgs,
 };
 use super::images::{with_images, ImageArgs};
+use super::parse::positive;
 use trit::data::{DataLoader, Dataset, TokenDataset};
 use trit::inference::{ChatMessage, Generation, GenerationConfig, Generator, MultimodalPrompt, Role, IMAGE_PLACEHOLDER};
 use trit::models::{Transformer, TransformerConfig};
@@ -38,7 +39,7 @@ pub struct GenerateArgs {
     #[arg(short = 'n', long = "n-predict", default_value_t = 128)]
     pub n_predict: usize,
     /// Context size (default: the model's maximum).
-    #[arg(short = 'c', long)]
+    #[arg(short = 'c', long, value_parser = positive)]
     pub ctx: Option<usize>,
     /// Keep generating after the end-of-text token.
     #[arg(long)]
@@ -137,12 +138,12 @@ pub struct PerplexityArgs {
     /// Plain text file (encoded with the model's tokenizer).
     #[arg(long)]
     pub text: Option<PathBuf>,
-    #[arg(long, default_value_t = 256, value_parser = positive())]
+    #[arg(long, default_value_t = 256, value_parser = positive)]
     pub seq_len: usize,
-    #[arg(short, long, default_value_t = 4, value_parser = positive())]
+    #[arg(short, long, default_value_t = 4, value_parser = positive)]
     pub batch_size: usize,
     /// Upper bound on evaluated batches.
-    #[arg(long, default_value_t = 64, value_parser = positive())]
+    #[arg(long, default_value_t = 64, value_parser = positive)]
     pub max_batches: usize,
 }
 

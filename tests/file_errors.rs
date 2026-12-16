@@ -80,3 +80,12 @@ fn tokenizers_load_from_tokenizer_files_and_models() {
     export_trit(&bare, &model, None, &ExportOptions::default()).unwrap();
     assert!(names(load_tokenizer(&bare), &bare).contains("embeds no tokenizer"));
 }
+
+#[test]
+fn zero_length_sequences_are_refused() {
+    let dir = TempDir::new("seq-len-zero");
+    let path = dir.file("t.bin");
+    trit::data::write_token_file(&path, &[1, 2, 3]).unwrap();
+    assert!(TokenDataset::open(&path, 0).is_err());
+    assert_eq!(TokenDataset::open(&path, 1).unwrap().num_tokens(), 3);
+}

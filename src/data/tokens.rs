@@ -32,6 +32,9 @@ pub struct TokenDataset {
 impl TokenDataset {
     /// Memory-map a token file produced by [`write_token_file`].
     pub fn open(path: impl AsRef<Path>, seq_len: usize) -> Result<Self> {
+        if seq_len == 0 {
+            bail!(Config, "sequence length must be at least 1");
+        }
         let file = MappedFile::open(path)?;
         if !file.len().is_multiple_of(TOKEN_BYTES) {
             return Err(file.error(format!("token file size is not a multiple of {TOKEN_BYTES}")));
@@ -41,6 +44,7 @@ impl TokenDataset {
     }
 
     pub fn from_tokens(tokens: Vec<u32>, seq_len: usize) -> Self {
+        assert!(seq_len > 0, "sequence length must be positive");
         let count = tokens.len();
         Self { source: Source::Owned(Arc::new(tokens)), offset: 0, count, seq_len, stride: seq_len }
     }

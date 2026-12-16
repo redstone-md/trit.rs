@@ -3,6 +3,35 @@
 use trit::dtype::DType;
 use trit::Result;
 
+/// Parse a number flag that `valid` accepts, else fail with `rule`.
+fn number<T: std::str::FromStr<Err: std::fmt::Display>>(
+    text: &str,
+    valid: impl Fn(&T) -> bool,
+    rule: &str,
+) -> std::result::Result<T, String> {
+    let value = text.parse::<T>().map_err(|e| e.to_string())?;
+    if valid(&value) {
+        Ok(value)
+    } else {
+        Err(rule.into())
+    }
+}
+
+/// Parse a strictly positive integer flag.
+pub fn positive(text: &str) -> std::result::Result<usize, String> {
+    number(text, |&v| v > 0, "must be at least 1")
+}
+
+/// Parse a fraction flag: at least 0, below 1.
+pub fn fraction(text: &str) -> std::result::Result<f32, String> {
+    number(text, |v| (0.0..1.0).contains(v), "must be at least 0 and below 1")
+}
+
+/// Parse a finite, non-negative number flag.
+pub fn non_negative(text: &str) -> std::result::Result<f32, String> {
+    number(text, |v: &f32| v.is_finite() && *v >= 0.0, "must be a finite number of at least 0")
+}
+
 /// Parse a dtype flag whose value `check` accepts.
 pub fn dtype_with(text: &str, check: impl FnOnce(DType) -> Result<()>) -> Result<DType> {
     let dtype: DType = text.parse()?;

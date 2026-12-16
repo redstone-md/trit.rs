@@ -20,8 +20,8 @@ use trit::Result;
 #[derive(Parser)]
 #[command(name = "trit", version, about, long_about = None)]
 pub struct Cli {
-    /// Worker threads (default: all cores).
-    #[arg(short = 't', long, global = true)]
+    /// Worker threads (default: all cores; at most 4 per core).
+    #[arg(short = 't', long, global = true, value_parser = threads)]
     pub threads: Option<usize>,
 
     #[command(subcommand)]
@@ -58,9 +58,25 @@ pub enum Command {
     Bench(bench::BenchArgs),
 }
 
+/// Most `--threads` per available core: more only add switching, and
+/// absurd counts exhaust the system's threads.
+const MAX_THREADS_PER_CORE: usize = 4;
+
+/// Parse `--threads`: at least 1, at most [`MAX_THREADS_PER_CORE`] per core.
+fn threads(text: &str) -> std::result::Result<usize, String> {
+    let max = MAX_THREADS_PER_CORE * std::thread::available_parallelism().map_or(1, |n| n.get());
+    match parse::positive(text)? {
+        n if n > max => Err(format!("must be at most {max} ({MAX_THREADS_PER_CORE} per available core)")),
+        n => Ok(n),
+    }
+}
+
 pub fn run(cli: Cli) -> Result<()> {
     if let Some(n) = cli.threads {
-        rayon::ThreadPoolBuilder::new().num_threads(n).build_global().map_err(|e| trit::TritError::config(e.to_string()))?;
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(n)
+            .build_global()
+            .map_err(|e| trit::TritError::config(format!("cannot start {n} threads for --threads: {e}")))?;
     }
     match cli.command {
         Command::Tokenizer(a) => tokens::train_tokenizer(a),

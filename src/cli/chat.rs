@@ -9,6 +9,7 @@ use super::common::{
     chat_context, describe, describe_speculation, print_stats, CacheArgs, ModelArgs, SamplingArgs, SpeculationArgs, TemplateArgs,
 };
 use super::images::{with_images, ImageArgs};
+use super::parse::positive;
 use super::run::stream;
 use trit::image::ImagePatches;
 use trit::inference::{ChatTemplate, Generation, GenerationConfig, Generator, MultimodalPrompt, StopReason};
@@ -29,7 +30,7 @@ pub struct ChatArgs {
     #[arg(short = 'n', long = "n-predict", default_value_t = 256)]
     pub n_predict: usize,
     /// Context size (default: the model's maximum, at most 8192).
-    #[arg(short = 'c', long)]
+    #[arg(short = 'c', long, value_parser = positive)]
     pub ctx: Option<usize>,
     /// Text placed before the conversation.
     #[arg(long, default_value = "")]

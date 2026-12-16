@@ -8,6 +8,7 @@ use clap::Args;
 
 use super::common::{chat_context, describe, describe_speculation, CacheArgs, ModelArgs, SamplingArgs, SpeculationArgs, TemplateArgs};
 use super::images::ServerImageArgs;
+use super::parse::positive;
 use trit::inference::server::{Server, ServerConfig};
 use trit::inference::{DiskConfig, Generator, PromptCacheConfig};
 use trit::memory::{format_bytes, parse_bytes};
@@ -81,7 +82,7 @@ pub struct ServeArgs {
     #[arg(short = 'n', long = "n-predict", default_value_t = 128)]
     pub n_predict: usize,
     /// Context size shared by all requests (default: the model's maximum, at most 8192).
-    #[arg(short = 'c', long)]
+    #[arg(short = 'c', long, value_parser = positive)]
     pub ctx: Option<usize>,
     /// Require `Authorization: Bearer <KEY>` on every request but /health
     /// (default: any key, or none, is accepted).
