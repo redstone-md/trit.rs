@@ -38,12 +38,22 @@ const DATA: &str = r#"{"messages": [{"role": "user", "content": "color?"}, {"rol
 {"prompt_ids": [257, 110, 258], "completion_ids": [49, 50, 258]}
 "#;
 
-/// Mean loss of `model` over the replies of the first `n` examples of `data`.
-fn reply_loss(model: &Transformer, data: &Path, n: usize) -> f32 {
+/// The examples of `data`, encoded as `trit finetune` encodes them for the tiny model.
+fn examples(data: &Path) -> SftDataset {
     let tok = tokenizer();
     let encoder = SftEncoder::new(&tok, ChatTemplate::ChatMl { think: Thinking::Unsupported });
-    let examples = SftDataset::open(data, Some(&encoder)).unwrap();
-    evaluate(model, &mut DataLoader::new(examples, 1), n, 0).loss
+    SftDataset::open(data, Some(&encoder)).unwrap()
+}
+
+/// Mean loss of `model` over the replies of the first `n` examples of `data`.
+fn reply_loss(model: &Transformer, data: &Path, n: usize) -> f32 {
+    evaluate(model, &mut DataLoader::new(examples(data), 1), n, 0).loss
+}
+
+/// The tail of the `data:` log line about the training split of `data`.
+fn learnt_tokens(data: &Path, val_fraction: f32) -> String {
+    let (train, _) = examples(data).split(val_fraction);
+    format!("({} of {} training tokens learnt)", train.num_supervised(), train.num_tokens())
 }
 
 #[test]
@@ -65,6 +75,7 @@ fn finetune_learns_the_replies_of_sft_examples() {
     // their replies, the prompts left out.
     let (stdout, _) = run("probe", &["--steps", "1", "-b", "1", "--grad-accum", "5", "--val-fraction", "0", "--log-every", "1"]);
     assert!(stdout.contains("data: 5 train / 0 val examples of up to "), "{stdout}");
+    assert!(stdout.contains(&learnt_tokens(&data, 0.0)), "{stdout}");
     let (first, base_loss) = (logged(&stdout, "step", "loss"), reply_loss(&base_model, &data, 5));
     assert!(first.len() == 1 && (first[0] - base_loss).abs() < 1e-3, "{first:?} vs {base_loss}");
 
@@ -73,6 +84,9 @@ fn finetune_learns_the_replies_of_sft_examples() {
     let schedule = ["--steps", "40", "--lr", "1e-2", "--min-lr", "1e-3", "--warmup", "3", "-b", "2", "--log-every", "10"];
     let (stdout, out) = run("tuned", &[&schedule[..], &["--val-fraction", "0.2", "--targets", targets]].concat());
     assert!(stdout.contains("data: 4 train / 1 val examples"), "{stdout}");
+    // The held-out reply does not count as learnt.
+    let learnt = learnt_tokens(&data, 0.2);
+    assert!(stdout.contains(&learnt) && learnt != learnt_tokens(&data, 0.0), "{stdout}");
     assert_eq!(stdout.lines().filter(|l| l.starts_with("eval")).count(), 1, "{stdout}");
     let tuned = load_model(out.join("model.trit"), &LoadOptions::default()).unwrap().model;
     assert!(tuned.config().lora.is_some());

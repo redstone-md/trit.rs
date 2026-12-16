@@ -45,13 +45,17 @@ impl Loaders<SftDataset> {
             println!("skipped {skipped} examples of more than {max_len} tokens (see --seq-len)");
         }
         dataset.check_vocab(cfg.vocab_size)?;
-        let (learnt, total, longest) = (dataset.num_supervised(), dataset.num_tokens(), dataset.max_len());
+        let longest = dataset.max_len();
         let (train_ds, val_ds) = dataset.split(data.val_fraction);
         if train_ds.is_empty() {
             bail!(Config, "{} holds no example to train on", path.display());
         }
-        let summary =
-            format!("{} train / {} val examples of up to {longest} tokens ({learnt} of {total} learnt)", train_ds.len(), val_ds.len());
+        let (learnt, total) = (train_ds.num_supervised(), train_ds.num_tokens());
+        let summary = format!(
+            "{} train / {} val examples of up to {longest} tokens ({learnt} of {total} training tokens learnt)",
+            train_ds.len(),
+            val_ds.len()
+        );
         let train = DataLoader::new(train_ds, data.batch_size).shuffle(data.seed).drop_last(false);
         let val = DataLoader::new(val_ds, data.batch_size).drop_last(false);
         Ok(Self { train, val, seq: longest.saturating_sub(1), summary })
