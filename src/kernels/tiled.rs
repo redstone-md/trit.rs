@@ -13,7 +13,7 @@
 
 use std::ops::Range;
 
-use super::{half, pool};
+use super::{covers, half, pool};
 use crate::dtype::{Half, HALF_BYTES};
 use crate::quant::{HalfMatrix, Q8Matrix, Q8_BLOCK};
 
@@ -59,7 +59,7 @@ pub struct Rows<'a> {
 impl<'a> Rows<'a> {
     /// A contiguous `rows × depth` matrix.
     pub fn new(data: &'a [f32], rows: usize, depth: usize) -> Self {
-        assert_eq!(data.len(), rows * depth, "matrix buffer has wrong size");
+        assert_eq!(rows.checked_mul(depth), Some(data.len()), "matrix buffer has wrong size");
         Self { data, rows, depth, stride: depth, offset: 0 }
     }
 }
@@ -159,53 +159,60 @@ unsafe impl Send for Out {}
 unsafe impl Sync for Out {}
 
 /// `C[0..m][cols] = A · Bᵀ` for the output columns `cols` (a range of rows
-/// of `B`), single-threaded. `A` is `m × k` with rows `lda` apart; `C` rows
-/// are `ldc` apart and only the columns in `cols` are written.
+/// of `B`), single-threaded. `A` is `m × k` with rows `lda ≥ k` apart; `C`
+/// rows are `ldc ≥ cols.end` apart and only the columns in `cols` are written.
 pub fn gemm(a: &[f32], lda: usize, m: usize, b: &dyn PanelSource, cols: Range<usize>, c: &mut [f32], ldc: usize) {
     let k = b.depth();
-    assert!(cols.end <= b.rows() && (m == 0 || (a.len() >= (m - 1) * lda + k && c.len() >= (m - 1) * ldc + cols.end)));
-    // SAFETY: `c` covers every written element (checked above) and is borrowed exclusively.
-    unsafe { gemm_into(a, lda, m, b, cols, &Out { ptr: c.as_mut_ptr(), stride: ldc }) }
+    assert!(cols.end <= b.rows(), "output columns {cols:?} beyond the {} rows of B", b.rows());
+    assert!(m < 2 || (lda >= k && ldc >= cols.end), "rows of A or C overlap");
+    assert!(covers(a.len(), m, lda, k) && covers(c.len(), m, ldc, cols.end), "A or C holds fewer than {m} rows");
+    // SAFETY: `a` covers every row read and `c` every element written (checked
+    // above without overflow); `c` is borrowed exclusively.
+    unsafe { gemm_into(a, lda, m, k, b, cols, &Out { ptr: c.as_mut_ptr(), stride: ldc }) }
 }
 
 /// `C = A · Bᵀ` with `A` contiguous `m × k` and `C` contiguous `m × n`, in
 /// parallel over panels of output columns on the [`pool`].
 pub fn matmul(a: &[f32], m: usize, b: &dyn PanelSource, c: &mut [f32]) {
     let (n, k) = (b.rows(), b.depth());
-    assert_eq!(a.len(), m * k, "left operand has wrong size");
-    assert_eq!(c.len(), m * n, "output buffer has wrong size");
+    assert_eq!(m.checked_mul(k), Some(a.len()), "left operand has wrong size");
+    assert_eq!(m.checked_mul(n), Some(c.len()), "output buffer has wrong size");
     let span = PANELS_PER_TASK * NR;
     let out = Out { ptr: c.as_mut_ptr(), stride: n };
     pool::run(n.div_ceil(span), |t| {
         let cols = t * span..((t + 1) * span).min(n);
-        // SAFETY: task `t` writes only columns `cols` of rows `0..m`, disjoint
-        // from every other task; `c` holds `m × n` elements and outlives `run`.
-        unsafe { gemm_into(a, k, m, b, cols, &out) }
+        // SAFETY: `a` holds `m × k` values (checked above); task `t` writes
+        // only columns `cols` of rows `0..m`, disjoint from every other task;
+        // `c` holds `m × n` elements and outlives `run`.
+        unsafe { gemm_into(a, k, m, k, b, cols, &out) }
     });
 }
 
+/// `k` is the depth of `b` as checked by the caller (a [`PanelSource`] is
+/// safe code, so it is not asked again).
+///
 /// # Safety
-/// `out` must be valid for writes of `C[i][j]` for `i < m`, `j ∈ cols`, with
-/// no other thread touching those elements during the call.
-unsafe fn gemm_into(a: &[f32], lda: usize, m: usize, b: &dyn PanelSource, cols: Range<usize>, out: &Out) {
+/// `a` must hold `m` rows of `k` values `lda` apart (they are read
+/// unchecked); `out` must be valid for writes of `C[i][j]` for `i < m`,
+/// `j ∈ cols`, with no other thread touching those elements during the call.
+unsafe fn gemm_into(a: &[f32], lda: usize, m: usize, k: usize, b: &dyn PanelSource, cols: Range<usize>, out: &Out) {
     #[cfg(target_arch = "x86_64")]
     if half::has_simd() {
-        return gemm_avx2(a, lda, m, b, cols, out);
+        return gemm_avx2(a, lda, m, k, b, cols, out);
     }
-    gemm_portable::<{ cfg!(target_arch = "aarch64") }>(a, lda, m, b, cols, out)
+    gemm_portable::<{ cfg!(target_arch = "aarch64") }>(a, lda, m, k, b, cols, out)
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn gemm_avx2(a: &[f32], lda: usize, m: usize, b: &dyn PanelSource, cols: Range<usize>, out: &Out) {
-    gemm_portable::<true>(a, lda, m, b, cols, out)
+unsafe fn gemm_avx2(a: &[f32], lda: usize, m: usize, k: usize, b: &dyn PanelSource, cols: Range<usize>, out: &Out) {
+    gemm_portable::<true>(a, lda, m, k, b, cols, out)
 }
 
 /// The blocked loops; `FMA` selects fused multiply-adds (fast only where the
 /// CPU has them, slow library calls elsewhere).
 #[inline(always)]
-unsafe fn gemm_portable<const FMA: bool>(a: &[f32], lda: usize, m: usize, b: &dyn PanelSource, cols: Range<usize>, out: &Out) {
-    let k = b.depth();
+unsafe fn gemm_portable<const FMA: bool>(a: &[f32], lda: usize, m: usize, k: usize, b: &dyn PanelSource, cols: Range<usize>, out: &Out) {
     let mut panel = [0.0f32; KC * NR];
     for j0 in cols.clone().step_by(NR) {
         let width = NR.min(cols.end - j0);
@@ -252,7 +259,7 @@ unsafe fn tile<const R: usize, const FMA: bool>(
     width: usize,
     overwrite: bool,
 ) {
-    debug_assert!(R == 0 || a.len() >= (R - 1) * lda + depth);
+    debug_assert!(covers(a.len(), R, lda, depth));
     let acc = accumulate::<R, FMA>(a, lda, panel, depth);
     for (r, acc) in acc.iter().enumerate() {
         let row = std::slice::from_raw_parts_mut(c.add(r * ldc), width);
@@ -313,7 +320,7 @@ mod tests {
     use super::*;
     use crate::dtype::DType;
     use crate::kernels::gemm::transpose;
-    use crate::testing::{assert_close, naive_matmul, randn_vec};
+    use crate::testing::{assert_close, naive_matmul, panic_message, randn_vec};
 
     #[test]
     fn panels_of_every_source_match_naive() {
@@ -355,5 +362,28 @@ mod tests {
                 assert!((c[i * ldc + j] - want).abs() < 1e-4 * (1.0 + want.abs()), "({i}, {j})");
             }
         }
+    }
+
+    #[test]
+    fn operand_bounds_that_overflow_are_rejected() {
+        // Strides whose `(m - 1) · ld + len` wraps to a small number: the old
+        // checks passed and the kernel read before `a` / wrote before `c`.
+        let backing = [1.0, 2.0, 3.0, 4.0, 10.0, 20.0, 30.0, 40.0];
+        let w = [1.0f32; 4];
+        let mut c = [0.0f32; 2];
+        let read = panic_message(|| gemm(&backing[4..], usize::MAX - 3, 2, &Rows::new(&w, 1, 4), 0..1, &mut c, 1));
+        assert!(read.is_some_and(|m| m.contains("fewer than 2 rows")), "lda wrap accepted: C = {c:?}");
+        let mut out = [0.0f32; 4];
+        let (head, c) = out.split_at_mut(2);
+        let write = panic_message(|| gemm(&backing[4..], 4, 2, &Rows::new(&w, 1, 4), 0..1, &mut c[..1], usize::MAX));
+        assert!(write.is_some_and(|m| m.contains("fewer than 2 rows")), "ldc wrap accepted: {head:?}");
+
+        // `m · k` and `m · n` wrap to 0 = the lengths of the empty `A` and `C`.
+        let huge = 1 << (usize::BITS / 2);
+        let b = Columns { data: &w, rows: huge, depth: huge, stride: 0, offset: 0 };
+        let sized = panic_message(|| matmul(&[], huge, &b, &mut []));
+        assert!(sized.is_some_and(|m| m.contains("left operand has wrong size")));
+        let rows = panic_message(|| Rows::new(&[], huge, huge));
+        assert!(rows.is_some_and(|m| m.contains("matrix buffer has wrong size")));
     }
 }

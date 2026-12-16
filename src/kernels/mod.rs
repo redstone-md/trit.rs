@@ -18,3 +18,11 @@ pub mod softmax;
 pub mod ternary;
 pub mod tiled;
 pub mod vector;
+
+/// Whether a buffer of `available` elements holds `rows` rows of `len`
+/// elements `stride` apart, i.e. `(rows − 1) · stride + len ≤ available`
+/// without overflowing `usize` (in release builds an unchecked product wraps
+/// and would pass). Kernels that index strided operands unchecked assert this.
+pub(crate) fn covers(available: usize, rows: usize, stride: usize, len: usize) -> bool {
+    rows == 0 || (rows - 1).checked_mul(stride).and_then(|n| n.checked_add(len)).is_some_and(|n| n <= available)
+}

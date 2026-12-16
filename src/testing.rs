@@ -161,6 +161,13 @@ pub fn png(width: u32, height: u32, pixel: impl Fn(u32, u32) -> [u8; 3]) -> Vec<
     out
 }
 
+/// The message of the panic raised by `f`, or `None` if it returns.
+pub fn panic_message<R>(f: impl FnOnce() -> R) -> Option<String> {
+    let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).err()?;
+    let text = payload.downcast_ref::<String>().map(String::as_str).or_else(|| payload.downcast_ref::<&str>().copied());
+    Some(text.unwrap_or_default().to_string())
+}
+
 /// Assert `|a - b| <= tol · (1 + |b|)` element-wise.
 #[track_caller]
 pub fn assert_close(a: &[f32], b: &[f32], tol: f32) {
