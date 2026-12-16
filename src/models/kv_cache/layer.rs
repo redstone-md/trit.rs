@@ -135,7 +135,8 @@ impl LayerCache {
         }
     }
 
-    fn shared(&self) -> bool {
+    /// Whether the values are the keys (see [`Self::new_shared`]).
+    pub(super) fn shared(&self) -> bool {
         self.values.len() == 0
     }
 

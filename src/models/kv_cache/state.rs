@@ -2,7 +2,8 @@
 //! (prompt caching across requests and server restarts).
 //!
 //! A [`CacheState`] holds only the positions it saved (not the cache's
-//! capacity), keys and values in the cache's own type, and the checkpoints
+//! capacity), keys and values in the cache's own type (only the keys where
+//! they are the values too, as MLA's latent rows), and the checkpoints
 //! of the recurrent layers, which it shares with the cache it came from.
 //! Its parts can be written out as byte blocks ([`CacheState::rows`],
 //! [`CacheState::checkpoint_bytes`]) and read back in pieces
@@ -30,6 +31,9 @@ pub struct CacheShape {
     /// empty when every layer has `kv_dim`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub kv_dims: Vec<usize>,
+    /// The values are the keys (MLA latent rows): only the keys are stored.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shared_values: bool,
     pub linear_layers: usize,
     /// Floats of a recurrent layer's convolution history and of its state.
     pub conv_floats: usize,
@@ -42,9 +46,18 @@ impl CacheShape {
         self.kv_dims.get(l).copied().unwrap_or(self.kv_dim) * self.dtype.float_size().expect("KV cache dtype is a float type")
     }
 
+    /// Tensors stored per attention layer: the keys, and the values unless shared.
+    fn tensors_per_layer(&self) -> usize {
+        if self.shared_values {
+            1
+        } else {
+            2
+        }
+    }
+
     /// Bytes of the keys and values of one position in all attention layers.
     pub fn row_bytes(&self) -> usize {
-        2 * (0..self.attention_layers).map(|l| self.layer_row_bytes(l)).sum::<usize>()
+        self.tensors_per_layer() * (0..self.attention_layers).map(|l| self.layer_row_bytes(l)).sum::<usize>()
     }
 
     /// Bytes of the recurrent states of one checkpoint.
@@ -130,13 +143,15 @@ impl CacheState {
     }
 
     /// Keys and values of the positions `range`: for every attention layer
-    /// its keys, then its values, `[range.len(), kv_dim]` each.
+    /// its keys, then its values unless shared, `[range.len(), kv_dim]` each.
     pub fn rows(&self, range: std::ops::Range<usize>) -> Vec<u8> {
         let mut out = Vec::with_capacity(range.len() * self.shape.row_bytes());
         for (l, (k, v)) in self.keys.iter().zip(&self.values).enumerate() {
             let row = self.shape.layer_row_bytes(l);
             out.extend_from_slice(&k[range.start * row..range.end * row]);
-            out.extend_from_slice(&v[range.start * row..range.end * row]);
+            if !self.shape.shared_values {
+                out.extend_from_slice(&v[range.start * row..range.end * row]);
+            }
         }
         out
     }
@@ -146,10 +161,10 @@ impl CacheState {
         if bytes.len() != count * self.shape.row_bytes() || take > count {
             bail!(Format, "{} bytes do not hold {count} cached positions", bytes.len());
         }
-        let mut at = 0;
-        for l in 0..2 * self.shape.attention_layers {
-            let row = self.shape.layer_row_bytes(l / 2);
-            let dst = if l % 2 == 0 { &mut self.keys[l / 2] } else { &mut self.values[l / 2] };
+        let (per, mut at) = (self.shape.tensors_per_layer(), 0);
+        for l in 0..per * self.shape.attention_layers {
+            let row = self.shape.layer_row_bytes(l / per);
+            let dst = if l % per == 0 { &mut self.keys[l / per] } else { &mut self.values[l / per] };
             dst.extend_from_slice(&bytes[at..at + take * row]);
             at += count * row;
         }
@@ -205,6 +220,7 @@ impl KvCache {
             attention_layers: 0,
             kv_dim: 0,
             kv_dims: Vec::new(),
+            shared_values: false,
             linear_layers: 0,
             conv_floats: 0,
             state_floats: 0,
@@ -216,6 +232,7 @@ impl KvCache {
                     shape.attention_layers += 1;
                     shape.kv_dim = c.kv_dim;
                     shape.kv_dims.push(c.kv_dim);
+                    shape.shared_values = c.shared();
                 }
                 LayerState::Linear(s) => {
                     assert_eq!(s.batch, 1, "only single-sequence caches are saved");
@@ -251,7 +268,9 @@ impl KvCache {
         let mut state = CacheState::empty(self.shape());
         for (i, c) in self.attention().enumerate() {
             state.keys[i] = c.keys.raw(0..len * c.kv_dim);
-            state.values[i] = c.values.raw(0..len * c.kv_dim);
+            if !c.shared() {
+                state.values[i] = c.values.raw(0..len * c.kv_dim);
+            }
         }
         state.len = len;
         state.checkpoints = self.checkpoints.clone();
@@ -274,7 +293,9 @@ impl KvCache {
         for (i, c) in self.attention_mut().enumerate() {
             let n = keep * state.shape.layer_row_bytes(i);
             c.keys.write_raw(0, &state.keys[i][..n]);
-            c.values.write_raw(0, &state.values[i][..n]);
+            if !c.shared() {
+                c.values.write_raw(0, &state.values[i][..n]);
+            }
             c.len = keep;
         }
         self.checkpoints = state.checkpoints.iter().filter(|c| c.at <= keep).cloned().collect();

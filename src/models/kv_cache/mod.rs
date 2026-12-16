@@ -413,6 +413,31 @@ mod tests {
     }
 
     #[test]
+    fn shared_value_caches_save_only_their_keys() {
+        let mut config = TransformerConfig::new(20, 32, 2, 2, 2, 64);
+        config.mla =
+            Some(crate::models::MlaConfig { q_lora_rank: 0, kv_lora_rank: 8, qk_nope_head_dim: 4, qk_rope_head_dim: 4, v_head_dim: 4 });
+        let mut cache = KvCache::new(&config, 1, 16, DType::F32).unwrap();
+        let rows: Vec<f32> = (0..3 * 12).map(|x| x as f32).collect();
+        for i in 0..2 {
+            let LayerState::Attention(c) = cache.layer_mut(i) else { unreachable!("MLA layers") };
+            c.append(&rows, &rows, 3);
+        }
+        cache.advance(3);
+        cache.checkpoint();
+        // MLA latent rows serve as keys and values: saved, written out and read back once.
+        let saved = cache.save();
+        assert!(saved.shape().shared_values);
+        assert_eq!(saved.rows(0..3).len(), 3 * 2 * 12 * 4);
+        let mut copy = CacheState::empty(saved.shape().clone());
+        copy.push_rows(&saved.rows(0..3), 3, 3).unwrap();
+        copy.push_checkpoint(3, &[]).unwrap();
+        let mut other = KvCache::new(&config, 1, 16, DType::F32).unwrap();
+        assert_eq!(other.restore(&copy, 3).unwrap(), 3);
+        assert_eq!(other.save().rows(0..3), saved.rows(0..3));
+    }
+
+    #[test]
     fn rotary_marks_survive_cuts_after_each_image() {
         let config = crate::testing::tiny_vision_config(false);
         let mut cache = KvCache::new(&config, 1, 64, DType::F32).unwrap();
