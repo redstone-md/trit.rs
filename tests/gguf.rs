@@ -319,3 +319,29 @@ fn deeply_nested_metadata_arrays_are_rejected() {
     assert!(err.contains("nested deeper"), "{err}");
     assert!(Crafted::llama().kv(nested(3)).open("nested-shallow", 0).is_ok());
 }
+
+/// Fused expert tensors (3-D) are bounds-checked like matrices: an offset
+/// past the end of the file, or a download truncated inside the experts, is a
+/// format error at open instead of a slicing panic when an expert loads.
+#[test]
+fn out_of_bounds_expert_tensors_are_rejected() {
+    let exps = |ty: u32, offset: u64| Crafted::llama().tensor("blk.0.ffn_gate_exps.weight", &[64, 8, 2], ty, offset);
+    let len = 64 * 8 * 2 * 4;
+    assert!(exps(0, 0).open("exps-ok", len).is_ok());
+    for (tag, offset, data) in [("exps-far", 1 << 30, len), ("exps-truncated", 0, len - 1)] {
+        let err = exps(0, offset).open_error(tag, data);
+        assert!(err.contains("'blk.0.ffn_gate_exps.weight' is out of bounds"), "{err}");
+    }
+    let err = exps(99, 0).open_error("exps-type", len);
+    assert!(err.contains("unsupported type 99"), "{err}");
+}
+
+/// A tensor with an empty dimension has no rows to slice: rejected at open
+/// rather than panicking when it is dequantised.
+#[test]
+fn empty_tensor_dimensions_are_rejected() {
+    for (tag, dims) in [("zero-width", &[0][..]), ("zero-experts", &[64, 8, 0][..])] {
+        let err = Crafted::llama().tensor("output_norm.weight", dims, 0, 0).open_error(tag, 64);
+        assert!(err.contains("empty dimension"), "{err}");
+    }
+}

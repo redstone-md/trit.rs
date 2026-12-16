@@ -91,20 +91,28 @@ impl GgufModel {
         Ok(model)
     }
 
+    /// Check every tensor, whatever its rank (fused expert tensors are 3-D),
+    /// against the file: a supported, block-aligned encoding, no empty
+    /// dimension and data inside the mapping. Slicing relies on it.
     fn validate_tensors(&self) -> Result<()> {
         for (name, t) in &self.tensors {
-            let (rows, cols) = t.rows_view().matrix_shape()?;
-            let (bs, ts, ty) = type_spec(t.ty).ok_or_else(|| self.file.error(format!("tensor '{name}' uses unsupported type {} ({}); supported: f32/f16/bf16, q4_0/q4_1/q5_0/q5_1/q8_0/q2_k..q6_k, tq1_0/tq2_0", t.ty, type_name(t.ty))))?;
-            if cols % bs != 0 {
-                return Err(self.file.error(format!("tensor '{name}' ({ty}) has {cols} columns, not a multiple of block size {bs}")));
+            let fail = |msg: String| Err(self.file.error(format!("tensor '{name}' {msg}")));
+            let Some((bs, _, ty)) = type_spec(t.ty) else {
+                return fail(format!(
+                    "uses unsupported type {} ({}); supported: f32/f16/bf16, q4_0/q4_1/q5_0/q5_1/q8_0/q2_k..q6_k, tq1_0/tq2_0",
+                    t.ty,
+                    type_name(t.ty)
+                ));
+            };
+            if t.dims.contains(&0) {
+                return fail(format!("has an empty dimension: {:?}", t.dims));
             }
-            let end = (cols / bs)
-                .checked_mul(ts)
-                .and_then(|x| x.checked_mul(rows))
-                .and_then(|x| x.checked_add(t.offset))
-                .and_then(|x| x.checked_add(self.data_start));
+            if t.dims[0] % bs != 0 {
+                return fail(format!("({ty}) has {} columns, not a multiple of block size {bs}", t.dims[0]));
+            }
+            let end = t.byte_len().and_then(|n| n.checked_add(t.offset)).and_then(|x| x.checked_add(self.data_start));
             if end.is_none_or(|x| x > self.file.len()) {
-                return Err(self.file.error(format!("tensor '{name}' is out of bounds")));
+                return fail("is out of bounds".into());
             }
         }
         Ok(())
@@ -282,10 +290,8 @@ impl GgufModel {
     }
 
     fn range(&self, t: &TensorInfo) -> std::ops::Range<usize> {
-        let (rows, cols) = t.matrix_shape().expect("validated");
-        let (bs, ts, _) = type_spec(t.ty).expect("validated");
-        let len = rows * (cols / bs) * ts;
-        self.data_start + t.offset..self.data_start + t.offset + len
+        let start = self.data_start + t.offset;
+        start..start + t.byte_len().expect("validated")
     }
 
     fn storage(&self, t: &TensorInfo) -> ByteStorage {

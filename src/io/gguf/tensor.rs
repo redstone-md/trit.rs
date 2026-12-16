@@ -55,6 +55,13 @@ impl TensorInfo {
         Ok(cols / bs * ts)
     }
 
+    /// Bytes of the whole tensor, every dimension included (`None` for an
+    /// unsupported or misaligned encoding, or a size that overflows).
+    pub(super) fn byte_len(&self) -> Option<usize> {
+        let (&cols, rest) = self.dims.split_first()?;
+        rest.iter().try_fold(self.encoded_row_bytes(cols).ok()?, |n, &d| n.checked_mul(d))
+    }
+
     /// A view restricted to expert `e` of a fused `ffn_*_exps` tensor: the
     /// experts are contiguous, so the slice is the same encoding starting at
     /// a row-aligned offset with the third dimension collapsed.
@@ -63,8 +70,10 @@ impl TensorInfo {
         if e >= experts {
             bail!(Format, "expert {e} of {experts} is out of range");
         }
-        let stride = rows * self.encoded_row_bytes(cols)?;
-        Ok(Self { dims: vec![cols, rows], ty: self.ty, offset: self.offset + e * stride })
+        let offset = self.encoded_row_bytes(cols)?.checked_mul(rows).and_then(|stride| stride.checked_mul(e)?.checked_add(self.offset));
+        let offset =
+            offset.ok_or_else(|| TritError::format(format!("expert {e} of a {:?} tensor overflows the file offset", self.dims)))?;
+        Ok(Self { dims: vec![cols, rows], ty: self.ty, offset })
     }
 }
 
