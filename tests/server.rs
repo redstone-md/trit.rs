@@ -7,11 +7,15 @@
 mod common;
 
 use std::io::{Read, Write};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use common::server::{chat_request, connect, get, post, read_reply, send, start, stream_chunks, tokenizer, CONTEXT, KEY};
+use common::server::{
+    chat_request, connect, get, post, read_reply, send, serve_with, start, stream_chunks, tokenizer, Guesses, CONTEXT, KEY,
+};
+use trit::inference::ChatTemplate;
 use trit::prelude::*;
 
 #[test]
@@ -188,4 +192,49 @@ fn strangers_get_no_memory_for_their_bodies() {
     s.write_all(head.as_bytes()).unwrap();
     let denied = read_reply(s);
     assert_eq!((denied.status, denied.json()["error"]["type"].as_str()), (401, Some("authentication_error")));
+}
+
+/// The test tokenizer, but its `at`th decoding panics.
+struct PanicsOnce {
+    inner: CharTokenizer,
+    decoded: AtomicUsize,
+    at: usize,
+}
+
+impl Tokenizer for PanicsOnce {
+    fn encode(&self, text: &str) -> Vec<u32> {
+        self.inner.encode(text)
+    }
+    fn decode_bytes(&self, ids: &[u32]) -> Vec<u8> {
+        assert_ne!(self.decoded.fetch_add(1, Ordering::SeqCst) + 1, self.at, "a bug while generating");
+        self.inner.decode_bytes(ids)
+    }
+    fn vocab_size(&self) -> usize {
+        self.inner.vocab_size()
+    }
+    fn eos_id(&self) -> Option<u32> {
+        self.inner.eos_id()
+    }
+}
+
+#[test]
+fn a_failure_after_a_half_closed_reply_started_only_cuts_it_off() {
+    let make = || PanicsOnce { inner: tokenizer(), decoded: AtomicUsize::new(0), at: 30 };
+    let plain = ChatTemplate::Plain { user: "User: ".into(), assistant: "Assistant:".into() };
+    let addr = serve_with(make, plain, CONTEXT, Guesses::None);
+    let body = json!({ "prompt": "Once upon a time", "max_tokens": 40, "temperature": 0 }).to_string();
+    let mut s = connect(addr);
+    let head = format!("POST /v1/completions HTTP/1.1\r\nAuthorization: Bearer {KEY}\r\nContent-Length: {}\r\n\r\n", body.len());
+    s.write_all(format!("{head}{body}").as_bytes()).unwrap();
+    s.shutdown(std::net::Shutdown::Write).unwrap();
+    // The chunked reply started (after 16 tokens) when generation failed:
+    // the connection closes, with no second response inside the first.
+    let mut raw = String::new();
+    s.read_to_string(&mut raw).unwrap();
+    assert!(raw.starts_with("HTTP/1.1 200 OK\r\n") && raw.contains("Transfer-Encoding: chunked"), "{raw:?}");
+    assert_eq!(raw.matches("HTTP/1.1").count(), 1, "{raw:?}");
+    assert!(!raw.ends_with("0\r\n\r\n"), "{raw:?}");
+    // The server goes on.
+    let reply = post(addr, "/v1/completions", &json!({ "prompt": "ab", "max_tokens": 2 }));
+    assert_eq!(reply.status, 200, "{}", reply.body);
 }

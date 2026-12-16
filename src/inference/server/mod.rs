@@ -27,7 +27,7 @@ pub mod http;
 pub mod images;
 
 use std::net::{TcpListener, TcpStream};
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
@@ -446,22 +446,25 @@ impl<'m> Server<'m> {
     /// socket answers that with a reset, which the next check sees.
     fn execute_whole(&mut self, job: &Job, dialect: &mut dyn Dialect, out: &TcpStream) -> Answer {
         let (mut pieces, mut started) = (0usize, None);
-        let result = self.generate(job, |_| {
-            pieces += 1;
-            if !pieces.is_multiple_of(PEER_CHECK_INTERVAL) {
-                return true;
-            }
-            match front::peer(out) {
-                front::Peer::Open => true,
-                front::Peer::HalfClosed => {
-                    let response = started.get_or_insert_with(|| ChunkedResponse::start(out, "application/json"));
-                    response.as_ref().is_ok_and(ChunkedResponse::is_open)
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            self.generate(job, |_| {
+                pieces += 1;
+                if !pieces.is_multiple_of(PEER_CHECK_INTERVAL) {
+                    return true;
                 }
-                front::Peer::Gone => false,
-            }
-        });
+                match front::peer(out) {
+                    front::Peer::Open => true,
+                    front::Peer::HalfClosed => {
+                        let response = started.get_or_insert_with(|| ChunkedResponse::start(out, "application/json"));
+                        response.as_ref().is_ok_and(ChunkedResponse::is_open)
+                    }
+                    front::Peer::Gone => false,
+                }
+            })
+        }));
+        // Known before a panic is passed on: a started response gets no second one.
         self.streaming = started.is_some();
-        let body = dialect.body(&result?);
+        let body = dialect.body(&result.unwrap_or_else(|panic| resume_unwind(panic))?);
         let Some(started) = started else { return Ok(Some(body)) };
         if let Ok(mut response) = started {
             response.send(body.to_string().as_bytes());

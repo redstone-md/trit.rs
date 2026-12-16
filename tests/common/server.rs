@@ -50,8 +50,18 @@ pub fn spawn(run: impl FnOnce(&TcpListener) + Send + 'static) -> SocketAddr {
 /// Start a server for a tiny random model on an ephemeral port in a background
 /// thread, decoding speculatively with `guesses`.
 pub fn serve(alphabet: String, template: ChatTemplate, context: usize, guesses: Guesses) -> SocketAddr {
+    serve_with(move || CharTokenizer::from_text(&alphabet), template, context, guesses)
+}
+
+/// [`serve`] with the tokenizer `make_tokenizer` returns.
+pub fn serve_with<T: Tokenizer + 'static>(
+    make_tokenizer: impl FnOnce() -> T + Send + 'static,
+    template: ChatTemplate,
+    context: usize,
+    guesses: Guesses,
+) -> SocketAddr {
     spawn(move |listener| {
-        let tok = CharTokenizer::from_text(&alphabet);
+        let tok = make_tokenizer();
         let random_model = |seed| {
             manual_seed(seed);
             let cfg = TransformerConfig { mtp_layers: 1, ..TransformerConfig::new(tok.vocab_size(), 32, 2, 4, 2, context.max(256)) };
