@@ -2,10 +2,11 @@
 
 use clap::Parser;
 
-use super::common::read_corpus;
+use super::common::{chat_context, read_corpus};
 use super::model::ConvertArgs;
 use super::{Cli, Command};
 use trit::dtype::DType;
+use trit::inference::ChatTemplate;
 use trit::io::{export_trit, Checkpoint, ExportOptions};
 use trit::models::{Transformer, TransformerConfig};
 use trit::quant::TernaryLayout;
@@ -128,6 +129,36 @@ fn inputs_are_checked_before_the_model_loads() {
     let e = a.speculation.load_with(&a.model).err().unwrap().to_string();
     assert_eq!(e.matches("configuration error").count(), 1, "{e}");
     assert!(e.contains("draft.trit: the draft tokenizer"), "{e}");
+}
+
+#[test]
+fn serve_names_what_fails_at_startup() {
+    let dir = TempDir::new("cli-serve-startup");
+    let model = dir.file("missing.trit").display().to_string();
+    let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = busy.local_addr().unwrap().port().to_string();
+    let Command::Serve(a) = command(&["serve", "-m", &model, "--port", &port]) else { unreachable!() };
+    let e = super::serve::serve(a).unwrap_err().to_string();
+    assert!(e.contains(&format!("cannot listen on 127.0.0.1:{port}")), "{e}");
+    drop(busy);
+
+    let warm = dir.file("warm.json").display().to_string();
+    let Command::Serve(a) = command(&["serve", "-m", &model, "--port", "0", "--cache-warm", &warm]) else { unreachable!() };
+    let e = super::serve::serve(a).unwrap_err().to_string();
+    assert!(e.contains("warm.json"), "{e}");
+}
+
+#[test]
+fn chat_context_must_hold_an_empty_turn() {
+    let tok: AnyTokenizer = CharTokenizer::from_text("User: Assistant:\nabc").into();
+    let template = ChatTemplate::Plain { user: "User: ".into(), assistant: "Assistant:".into() };
+    let model = tiny_model();
+    let e = chat_context(Some(4), &model, &template, &tok, "").unwrap_err().to_string();
+    assert!(e.contains("--ctx"), "{e}");
+    assert_eq!(chat_context(Some(40), &model, &template, &tok, "").unwrap(), 40);
+    // At most the model's context (64 tokens).
+    assert_eq!(chat_context(None, &model, &template, &tok, "").unwrap(), 64);
+    assert_eq!(chat_context(Some(1000), &model, &template, &tok, "").unwrap(), 64);
 }
 
 #[test]

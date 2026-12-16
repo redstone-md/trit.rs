@@ -13,7 +13,8 @@ use trit::inference::server::{Server, ServerConfig};
 use trit::inference::{DiskConfig, Generator, PromptCacheConfig};
 use trit::memory::{format_bytes, parse_bytes};
 use trit::models::KvCache;
-use trit::Result;
+use trit::storage::read_file;
+use trit::{Result, TritError};
 
 /// Prompt caching flags.
 #[derive(Args)]
@@ -96,9 +97,14 @@ pub struct ServeArgs {
 
 pub fn serve(a: ServeArgs) -> Result<()> {
     let sampling = a.sampling.config()?;
+    // The address and the warm-up request are checked before the slow model load.
+    let listener = TcpListener::bind((a.host.as_str(), a.port))
+        .map_err(|e| TritError::config(format!("cannot listen on {}:{}: {e}", a.host, a.port)))?;
+    let warm = a.prompt_cache.cache_warm.as_deref().map(|p| read_file(p).map(|body| (p, body))).transpose()?;
     let (model, tok, draft) = a.speculation.load_with(&a.model)?;
     let template = a.template.resolve(&tok);
-    let mut generator = Generator::with_checkpoints(&model, chat_context(a.ctx, &model), a.cache.cache_type, a.prompt_cache.checkpoints)?;
+    let context = chat_context(a.ctx, &model, &template, &tok, "")?;
+    let mut generator = Generator::with_checkpoints(&model, context, a.cache.cache_type, a.prompt_cache.checkpoints)?;
     a.speculation.attach(&mut generator, draft.as_ref(), a.cache.cache_type)?;
     let name = a.model.model.file_stem().map_or_else(|| "trit".to_string(), |s| s.to_string_lossy().into_owned());
     let config = ServerConfig {
@@ -110,24 +116,24 @@ pub fn serve(a: ServeArgs) -> Result<()> {
         cache: a.prompt_cache.config(),
         ..ServerConfig::new(name, template)
     };
-    let listener = TcpListener::bind((a.host.as_str(), a.port))?;
     eprintln!(
-        "model: {}\ncontext: {} tokens (KV cache {}), chat template: {:?}\nOpenAI API at http://{}/v1",
+        "model: {}\ncontext: {} tokens (KV cache {}), chat template: {:?}",
         describe(&model),
         generator.context_capacity(),
         format_bytes(generator.cache_bytes() as u64),
         config.template,
-        listener.local_addr()?,
     );
     if let Some(line) = describe_speculation(&generator) {
         eprintln!("{line}");
     }
     let mut server = Server::new(generator, &tok, config)?;
     eprintln!("{}", server.prompt_cache().describe());
-    if let Some(path) = &a.prompt_cache.cache_warm {
+    if let Some((path, body)) = &warm {
         let t0 = Instant::now();
-        let (tokens, cached) = server.warm(&std::fs::read(path)?)?;
+        let (tokens, cached) = server.warm(body).map_err(|e| e.at(path))?;
         eprintln!("warmed {}: {tokens} tokens ({cached} cached) in {:.1}s", path.display(), t0.elapsed().as_secs_f64());
     }
+    // Announced once everything that can fail at startup has succeeded.
+    eprintln!("OpenAI API at http://{}/v1", listener.local_addr()?);
     server.run(&listener)
 }

@@ -13,7 +13,7 @@ use super::parse::positive;
 use super::run::stream;
 use trit::image::ImagePatches;
 use trit::inference::{ChatTemplate, Generation, GenerationConfig, Generator, MultimodalPrompt, StopReason};
-use trit::tokenizer::{AnyTokenizer, Tokenizer};
+use trit::tokenizer::AnyTokenizer;
 use trit::{bail, Result};
 
 #[derive(Args)]
@@ -47,8 +47,7 @@ pub fn chat(a: ChatArgs) -> Result<()> {
     let sampling = a.sampling.config()?;
     let (model, tok, draft) = a.speculation.load_with(&a.model)?;
     let template = a.template.resolve(&tok);
-    let context = chat_context(a.ctx, &model);
-    check_context(context, &tok, &template, &a.system)?;
+    let context = chat_context(a.ctx, &model, &template, &tok, &a.system)?;
     let mut gen = a.cache.generator(&model, context)?;
     a.speculation.attach(&mut gen, draft.as_ref(), a.cache.cache_type)?;
     let mut cfg = GenerationConfig::for_tokenizer(a.n_predict, sampling, &tok, false);
@@ -85,17 +84,6 @@ pub fn chat(a: ChatArgs) -> Result<()> {
                 }
             },
         }
-    }
-    Ok(())
-}
-
-/// Fails when a context of `capacity` tokens cannot hold the shortest
-/// exchange: a first turn with a one-token message, and one token of reply.
-fn check_context(capacity: usize, tok: &AnyTokenizer, template: &ChatTemplate, system: &str) -> Result<()> {
-    let needed = tok.encode_prompt(&template.turn(system, true, false, ""))?.len() + 2;
-    if capacity < needed {
-        let layout = if system.is_empty() { "chat template" } else { "chat template and system prompt" };
-        bail!(Config, "a context of {capacity} tokens cannot hold a chat turn, which takes {needed} with this {layout}; raise --ctx");
     }
     Ok(())
 }
@@ -196,10 +184,12 @@ impl Conversation<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::common::check_context;
     use trit::dtype::DType;
     use trit::inference::SamplingConfig;
     use trit::models::{Transformer, TransformerConfig};
     use trit::tokenizer::CharTokenizer;
+    use trit::tokenizer::Tokenizer;
 
     fn tokenizer() -> AnyTokenizer {
         CharTokenizer::from_text("abcdefghijklmnopqrstuvwxyz ?:\n").into()

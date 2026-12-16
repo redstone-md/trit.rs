@@ -5,9 +5,7 @@ use std::path::PathBuf;
 
 use clap::Args;
 
-use super::common::{
-    describe, describe_speculation, print_stats, CacheArgs, ModelArgs, SamplingArgs, SpeculationArgs, TemplateArgs,
-};
+use super::common::{describe, describe_speculation, print_stats, CacheArgs, ModelArgs, SamplingArgs, SpeculationArgs, TemplateArgs};
 use super::images::{with_images, ImageArgs};
 use super::parse::positive;
 use trit::data::{DataLoader, Dataset, TokenDataset};

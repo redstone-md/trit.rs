@@ -184,9 +184,30 @@ pub fn describe_speculation(generator: &Generator<'_>) -> Option<String> {
 /// models allow 32k tokens, whose KV cache alone would not fit small boards.
 const DEFAULT_CHAT_CONTEXT: usize = 8192;
 
-/// Context size for a chat: `ctx`, else the model's maximum up to 8192 tokens.
-pub fn chat_context(ctx: Option<usize>, model: &Transformer) -> usize {
-    ctx.unwrap_or(model.config().max_seq_len.min(DEFAULT_CHAT_CONTEXT))
+/// Context size for a chat: `ctx`, else the model's maximum up to 8192
+/// tokens; refused when it cannot hold the shortest exchange after `system`
+/// (see [`check_context`]).
+pub fn chat_context(
+    ctx: Option<usize>,
+    model: &Transformer,
+    template: &ChatTemplate,
+    tokenizer: &dyn Tokenizer,
+    system: &str,
+) -> Result<usize> {
+    let context = ctx.unwrap_or(DEFAULT_CHAT_CONTEXT).min(model.config().max_seq_len);
+    check_context(context, tokenizer, template, system)?;
+    Ok(context)
+}
+
+/// Fails when a context of `capacity` tokens cannot hold the shortest
+/// exchange: a first turn with a one-token message, and one token of reply.
+pub(super) fn check_context(capacity: usize, tok: &dyn Tokenizer, template: &ChatTemplate, system: &str) -> Result<()> {
+    let needed = tok.encode_prompt(&template.turn(system, true, false, ""))?.len() + 2;
+    if capacity < needed {
+        let layout = if system.is_empty() { "chat template" } else { "chat template and system prompt" };
+        bail!(Config, "a context of {capacity} tokens cannot hold a chat turn, which takes {needed} with this {layout}; raise --ctx");
+    }
+    Ok(())
 }
 
 /// Chat template choice.
