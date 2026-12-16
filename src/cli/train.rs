@@ -142,7 +142,8 @@ pub struct FinetuneArgs {
     pub rank: usize,
     #[arg(long, default_value_t = LoraConfig::default().alpha, conflicts_with = "resume")]
     pub alpha: f32,
-    /// Projections to adapt (default: attention projections).
+    /// Projections to adapt, e.g. `q_proj,v_proj`, or `all` for every
+    /// projection (default: the attention projections q/k/v/o_proj).
     #[arg(long, value_delimiter = ',', conflicts_with = "resume")]
     pub targets: Option<Vec<String>>,
     /// Continue a fine-tune of the same base model from its checkpoint
@@ -206,21 +207,17 @@ pub fn finetune(a: FinetuneArgs) -> Result<()> {
     let ckpt = a.resume.as_ref().map(|path| Checkpoint::open(path).map(|c| (path, c))).transpose()?;
     let lora = match &ckpt {
         Some((path, ckpt)) => checkpoint_lora(path, ckpt)?,
-        None => LoraConfig {
-            rank: a.rank,
-            alpha: a.alpha,
-            targets: match &a.targets {
-                Some(t) => t.iter().map(|t| t.trim().to_string()).collect(),
-                None => LoraConfig::default().targets,
-            },
-            layers: a.lora_layers,
-        },
+        None => LoraConfig { rank: a.rank, alpha: a.alpha, targets: lora_targets(a.targets.as_deref()), layers: a.lora_layers },
     };
+    let adapters = lora.to_string();
     let (loaded, tokenizer) = a.model.load(&LoadOptions { lora: Some(lora), no_vision: true, ..Default::default() })?;
     let model = loaded.model;
     check_trainable(model.config())?;
     let resume = ckpt.map(|(path, ckpt)| load_adapters(&model, path, &ckpt).and_then(|()| Resume::new(path, &ckpt))).transpose()?;
     model.freeze_except(&LoraConfig::is_adapter_param);
+    if model.num_trainable_parameters() == 0 {
+        bail!(Config, "LoRA adapters ({adapters}) leave nothing to train (see --targets: e.g. q_proj, gate_proj or all)");
+    }
     let (tokenizer, cfg) = (tokenizer.as_ref(), model.config());
     match (&a.source.data, &a.source.sft) {
         (_, Some(path)) => {
@@ -232,6 +229,16 @@ pub fn finetune(a: FinetuneArgs) -> Result<()> {
             run_training(&model, tokenizer, Loaders::tokens(path, &a.batching, cfg)?, &a.batching, &a.optim, &a.out, resume)
         }
         (None, None) => bail!(Config, "pass --data or --sft"),
+    }
+}
+
+/// `--targets` as [`LoraConfig::targets`]: the default attention
+/// projections without the flag, every projection (no names) for `all`.
+fn lora_targets(targets: Option<&[String]>) -> Vec<String> {
+    match targets {
+        None => LoraConfig::default().targets,
+        Some(names) if names.iter().any(|n| n.trim() == "all") => Vec::new(),
+        Some(names) => names.iter().map(|n| n.trim().to_string()).collect(),
     }
 }
 

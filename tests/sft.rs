@@ -1,7 +1,7 @@
 //! `trit finetune --sft`: LoRA fine-tuning of a tiny random `.trit` model
 //! with a Qwen-like tokenizer on chat, text and token-id examples. The loss
 //! the command reports is the mean over the replies alone, and training
-//! lowers it.
+//! lowers it. `--targets all` adapts every projection.
 
 mod common;
 
@@ -95,4 +95,26 @@ fn finetune_rejects_bad_data_sources() {
     assert!(failed && err.contains("cannot be used with"), "{err}");
     let (failed, err) = failure(trit(2, &["finetune", "-m", base]));
     assert!(failed && err.contains("--sft"), "{err}");
+}
+
+#[test]
+fn finetune_targets_all_projections_and_rejects_unknown_ones() {
+    let dir = TempDir::new("sft-cli-targets");
+    let base = dir.file("tiny.trit");
+    export_tiny(&base, 3);
+    let data = dir.file("train.jsonl");
+    std::fs::write(&data, DATA).unwrap();
+    let out = dir.file("all");
+    let (base, data, out_arg) = (base.to_str().unwrap(), data.to_str().unwrap(), out.to_str().unwrap());
+    let run = ["finetune", "-m", base, "--sft", data, "--steps", "1", "--eval-every", "0", "--save-every", "0"];
+
+    let stdout = trit_ok(2, &[&run[..], &["--targets", "all", "-o", out_arg]].concat());
+    assert!(stdout.contains("LoRA r=8 on all projections"), "{stdout}");
+    let tuned = load_model(out.join("model.trit"), &LoadOptions::default()).unwrap().model;
+    let adapted = |proj: &str| tuned.named_parameters().iter().any(|(n, _)| n.contains(proj) && LoraConfig::is_adapter_param(n));
+    assert!(["q_proj", "o_proj", "gate_proj", "down_proj", "lm_head"].into_iter().all(adapted));
+
+    // Names of no projection are refused: an error, not a panic.
+    let (failed, err) = failure(trit(2, &[&run[..], &["--targets", "qproj,mlp", "-o", out_arg]].concat()));
+    assert!(failed && err.contains(r#"LoRA target(s) ["qproj", "mlp"] match no projection of this model"#), "{err}");
 }
