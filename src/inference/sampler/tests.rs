@@ -1,0 +1,165 @@
+//! Sampler tests: filters, penalties, constraints and settings.
+
+use super::*;
+
+#[test]
+fn greedy_and_penalty() {
+    let mut s = Sampler::new(SamplingConfig::greedy());
+    assert_eq!(s.sample(&[0.1, 3.0, 2.9], &[]), 1);
+    let mut s = Sampler::new(SamplingConfig { repetition_penalty: 2.0, ..SamplingConfig::greedy() });
+    assert_eq!(s.sample(&[0.1, 3.0, 2.9], &[1]), 2);
+}
+
+#[test]
+fn top_k_one_is_deterministic() {
+    let mut s = Sampler::new(SamplingConfig { top_k: 1, seed: Some(3), ..SamplingConfig::UNFILTERED });
+    for _ in 0..20 {
+        assert_eq!(s.sample(&[0.0, 1.0, 5.0, 2.0], &[]), 2);
+    }
+}
+
+#[test]
+fn sampling_follows_distribution() {
+    let mut s = Sampler::new(SamplingConfig { seed: Some(1), ..SamplingConfig::UNFILTERED });
+    let logits = [0.0, (3.0f32).ln()];
+    let ones = (0..4000).filter(|_| s.sample(&logits, &[]) == 1).count();
+    assert!((ones as f32 / 4000.0 - 0.75).abs() < 0.03);
+}
+
+#[test]
+fn speculative_verification_keeps_the_distribution() {
+    let (target, draft) = ([1.0, 0.2, -0.5, 2.0, 0.0, 0.7], [0.0, 1.5, 0.3, -1.0, 0.8, 0.7]);
+    let mut s = Sampler::new(SamplingConfig { temperature: 0.8, top_k: 4, seed: Some(5), ..SamplingConfig::UNFILTERED });
+    let mut drafter = Sampler::new(SamplingConfig { seed: Some(6), ..SamplingConfig::UNFILTERED });
+    let p = s.distribution(&target, &[]);
+    let runs = 40_000;
+    let mut counts = [0usize; 6];
+    for _ in 0..runs {
+        let (x, q) = drafter.sample_draft(&draft, &[]);
+        counts[s.verify(&target, &[], x, &q) as usize] += 1;
+    }
+    for (t, &c) in counts.iter().enumerate() {
+        assert!((c as f32 / runs as f32 - p.prob(t as u32)).abs() < 0.01, "token {t}: {counts:?}");
+    }
+    // Greedy verification gives the greedy token, whatever the guess.
+    let mut greedy = Sampler::new(SamplingConfig::greedy());
+    for x in 0..6 {
+        assert_eq!(greedy.verify(&target, &[], x, &Distribution::one_hot(x)), 3);
+    }
+}
+
+#[test]
+fn json_overrides_ignore_unset_values() {
+    let d = SamplingConfig::DEFAULT;
+    let unset = serde_json::json!({ "seed": -1, "top_k": -1, "repeat_last_n": -1, "temperature": null, "foo": "x" });
+    assert_eq!(d.with_overrides(&unset).unwrap(), d);
+    let c = d.with_overrides(&serde_json::json!({ "repetition_penalty": 1.2, "repeat_penalty": 1.5, "seed": 7, "temperature": 0.1 }));
+    let c = c.unwrap();
+    assert_eq!((c.repetition_penalty, c.seed, c.temperature, c.top_k), (1.5, Some(7), 0.1, d.top_k));
+    let c = d.with_overrides(&serde_json::json!({ "top_k": 5.0, "repeat_last_n": 0, "seed": 1e3 })).unwrap();
+    assert_eq!((c.top_k, c.repetition_window, c.seed), (5, 0, Some(1000)));
+}
+
+#[test]
+fn json_overrides_reject_wrong_types_and_ranges() {
+    for bad in [
+        serde_json::json!({ "temperature": "0" }),
+        serde_json::json!({ "top_p": "x" }),
+        serde_json::json!({ "top_k": 2.5 }),
+        serde_json::json!({ "top_k": -2 }),
+        serde_json::json!({ "seed": "7" }),
+        serde_json::json!({ "repeat_last_n": true }),
+        serde_json::json!({ "temperature": -0.5 }),
+        serde_json::json!({ "temperature": 1e39 }),
+        serde_json::json!({ "top_p": -1 }),
+        serde_json::json!({ "min_p": 7 }),
+        serde_json::json!({ "repeat_penalty": 0 }),
+        serde_json::json!({ "repetition_penalty": -1 }),
+    ] {
+        // The message names the key and the value as sent.
+        let e = SamplingConfig::DEFAULT.with_overrides(&bad).unwrap_err().to_string();
+        let (key, value) = bad.as_object().unwrap().iter().next().unwrap();
+        assert!(e.contains(&format!("'{key}'")) && e.ends_with(&format!("not {value}")), "{bad}: {e}");
+    }
+    // Every spelling sent must be valid, not only the one that counts.
+    let e = SamplingConfig::DEFAULT.with_overrides(&serde_json::json!({ "repeat_penalty": 1.5, "repetition_penalty": "x" }));
+    assert!(e.unwrap_err().to_string().contains("'repetition_penalty'"));
+    assert!(SamplingConfig::DEFAULT.validate().is_ok() && SamplingConfig::greedy().validate().is_ok());
+}
+
+#[test]
+fn tiny_temperatures_sample_greedily() {
+    // Dividing these logits by 1e-38 overflows; the pick must still be the most likely token.
+    let logits = [3.0, 40.0, 39.5, -2.0];
+    for temperature in [1e-38, 1e-40, 1e-7] {
+        let mut s = Sampler::new(SamplingConfig { temperature, seed: Some(1), ..SamplingConfig::UNFILTERED });
+        assert!(s.config().is_greedy());
+        for _ in 0..10 {
+            assert_eq!(s.sample(&logits, &[]), 1, "{temperature}");
+        }
+        assert_eq!(s.sample_where(&logits, &[], |t| t != 1), Some(2));
+        assert_eq!(s.distribution(&logits, &[]).prob(1), 1.0);
+    }
+    assert!(!SamplingConfig { temperature: 1e-3, ..SamplingConfig::UNFILTERED }.is_greedy());
+}
+
+#[test]
+fn constrained_sampling() {
+    let logits = [5.0, 4.0, 3.0, 2.0, 1.0];
+    let mut greedy = Sampler::new(SamplingConfig::greedy());
+    assert_eq!(greedy.sample_where(&logits, &[], |t| t >= 2), Some(2));
+    assert_eq!(greedy.sample_where(&logits, &[], |t| t == 4), Some(4));
+    assert_eq!(greedy.sample_where(&logits, &[], |_| false), None);
+    let mut s = Sampler::new(SamplingConfig { seed: Some(4), ..SamplingConfig::UNFILTERED });
+    for _ in 0..50 {
+        assert!([1, 3].contains(&s.sample_where(&logits, &[], |t| t % 2 == 1).unwrap()));
+    }
+    // Only the vocabulary beyond the scanned head is acceptable.
+    let big: Vec<f32> = (0..SCAN_LIMIT + 10).map(|i| -(i as f32)).collect();
+    let mut calls = 0;
+    let last = (SCAN_LIMIT + 9) as u32;
+    assert_eq!(
+        greedy.sample_where(&big, &[], |t| {
+            calls += 1;
+            t == last
+        }),
+        Some(last)
+    );
+    assert_eq!(calls, SAMPLE_TRIES + SCAN_LIMIT + 10 - SAMPLE_TRIES);
+}
+
+#[test]
+fn top_p_truncates_tail() {
+    let mut s = Sampler::new(SamplingConfig { top_p: 0.5, seed: Some(2), ..SamplingConfig::UNFILTERED });
+    for _ in 0..50 {
+        assert_eq!(s.sample(&[5.0, 0.0, 0.0], &[]), 0);
+    }
+}
+
+#[test]
+fn invalid_settings_are_refused() {
+    let d = SamplingConfig::DEFAULT;
+    d.validate().unwrap();
+    SamplingConfig { temperature: 0.0, top_p: 0.0, min_p: 1.0, ..SamplingConfig::greedy() }.validate().unwrap();
+    for bad in [
+        SamplingConfig { temperature: -1.0, ..d.clone() },
+        SamplingConfig { temperature: f32::NAN, ..d.clone() },
+        SamplingConfig { temperature: f32::INFINITY, ..d.clone() },
+        SamplingConfig { top_p: 1.5, ..d.clone() },
+        SamplingConfig { top_p: f32::NAN, ..d.clone() },
+        SamplingConfig { min_p: -0.1, ..d.clone() },
+        SamplingConfig { repetition_penalty: 0.0, ..d.clone() },
+        SamplingConfig { repetition_penalty: f32::NAN, ..d.clone() },
+        SamplingConfig { repetition_penalty: f32::INFINITY, ..d.clone() },
+    ] {
+        assert!(bad.validate().is_err(), "{bad:?}");
+    }
+    let err = d.with_overrides(&serde_json::json!({ "repeat_penalty": 0 })).unwrap_err().to_string();
+    assert!(err.contains("must be a number > 0, not 0"), "{err}");
+    assert!(d.with_overrides(&serde_json::json!({ "top_p": 5 })).is_err());
+    // -1 means "unset" only where it cannot be a value: not for top_p or min_p.
+    for key in ["top_p", "min_p"] {
+        let err = d.with_overrides(&serde_json::json!({ key: -1 })).unwrap_err().to_string();
+        assert!(err.contains(&format!("'{key}' must be between 0 and 1, not -1")), "{err}");
+    }
+}

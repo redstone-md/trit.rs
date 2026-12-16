@@ -1,5 +1,4 @@
-//! Generation tests: cache reuse, prefix resumption, checkpoints, saved
-//! contexts and sampling settings.
+//! Generation tests: cache reuse, prefix resumption, checkpoints and saved contexts.
 
 use super::*;
 use crate::data::Tokens;
@@ -221,32 +220,4 @@ fn context_overflow_is_reported() {
     let m = model();
     let mut g = Generator::new(&m, 4).unwrap();
     assert!(g.feed(&[1, 2, 3, 4, 5]).is_err());
-}
-
-#[test]
-fn invalid_settings_are_refused() {
-    let d = SamplingConfig::DEFAULT;
-    d.validate().unwrap();
-    SamplingConfig { temperature: 0.0, top_p: 0.0, min_p: 1.0, ..SamplingConfig::greedy() }.validate().unwrap();
-    for bad in [
-        SamplingConfig { temperature: -1.0, ..d.clone() },
-        SamplingConfig { temperature: f32::NAN, ..d.clone() },
-        SamplingConfig { temperature: f32::INFINITY, ..d.clone() },
-        SamplingConfig { top_p: 1.5, ..d.clone() },
-        SamplingConfig { top_p: f32::NAN, ..d.clone() },
-        SamplingConfig { min_p: -0.1, ..d.clone() },
-        SamplingConfig { repetition_penalty: 0.0, ..d.clone() },
-        SamplingConfig { repetition_penalty: f32::NAN, ..d.clone() },
-        SamplingConfig { repetition_penalty: f32::INFINITY, ..d.clone() },
-    ] {
-        assert!(bad.validate().is_err(), "{bad:?}");
-    }
-    let err = d.with_overrides(&serde_json::json!({ "repeat_penalty": 0 })).unwrap_err().to_string();
-    assert!(err.contains("must be a number > 0, not 0"), "{err}");
-    assert!(d.with_overrides(&serde_json::json!({ "top_p": 5 })).is_err());
-    // -1 means "unset" only where it cannot be a value: not for top_p or min_p.
-    for key in ["top_p", "min_p"] {
-        let err = d.with_overrides(&serde_json::json!({ key: -1 })).unwrap_err().to_string();
-        assert!(err.contains(&format!("'{key}' must be between 0 and 1, not -1")), "{err}");
-    }
 }
