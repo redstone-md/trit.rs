@@ -31,7 +31,7 @@ use super::json::Json;
 use crate::Result;
 
 pub use constraint::ReplyConstraint;
-pub use parser::{ParsedReply, ReplyEvent, ReplyParser};
+pub use parser::{ParsedReply, ReplyCursor, ReplyEvent, ReplyParser};
 
 /// A function the model may call.
 #[derive(Debug, Clone, PartialEq)]

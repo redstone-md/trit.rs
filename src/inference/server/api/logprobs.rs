@@ -53,28 +53,15 @@ pub fn shown_tokens(tokens: &[SpelledToken], start: usize, shown: &[Range<usize>
 }
 
 /// Byte ranges of the reply `text` that make up the content of a chat
-/// message as taken apart by `parser`: its pieces of text outside reasoning
-/// and tool calls, each found in `text` after the pieces before it.
+/// message as taken apart by `parser` (given no text yet): its pieces of
+/// text outside reasoning and tool calls
+/// ([`ReplyCursor`](crate::inference::tools::ReplyCursor)).
 pub fn content_spans(mut parser: ReplyParser, text: &str) -> Vec<Range<usize>> {
+    let mut cursor = parser.cursor();
     let mut events = parser.push(text);
     events.extend(parser.finish());
-    let mut at = 0;
-    let mut spans = Vec::new();
-    for event in events {
-        let (piece, content) = match &event {
-            ReplyEvent::Reasoning(piece) => (piece, false),
-            ReplyEvent::Text(piece) => (piece, true),
-            ReplyEvent::CallStart { .. } | ReplyEvent::CallArguments { .. } => continue,
-        };
-        if let Some(found) = text[at..].find(piece.as_str()) {
-            let span = at + found..at + found + piece.len();
-            at = span.end;
-            if content && !span.is_empty() {
-                spans.push(span);
-            }
-        }
-    }
-    spans
+    let content = |event: &ReplyEvent| matches!(event, ReplyEvent::Text(_));
+    events.iter().filter_map(|event| cursor.locate(text, event).filter(|span| content(event) && !span.is_empty())).collect()
 }
 
 /// `logprobs` of a chat choice: `{"content": [{"token", "logprob", "bytes",

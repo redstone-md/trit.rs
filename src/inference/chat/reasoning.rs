@@ -65,6 +65,12 @@ impl ReasoningSplitter {
         Self { phase: Phase::Reasoning, pending: String::new(), trim_start: true, calls_end: false }
     }
 
+    /// Whether the text routed next is reasoning (as from the start of the
+    /// reply for an [`opened`](ReasoningSplitter::opened) splitter).
+    pub(crate) fn in_reasoning(&self) -> bool {
+        self.phase == Phase::Reasoning
+    }
+
     /// This splitter, but a `<tool_call>` also ends the reasoning: a model
     /// that skipped `</think>` still made its call (as
     /// [`ReplyConstraint`](crate::inference::tools::ReplyConstraint) reads it too).

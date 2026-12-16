@@ -1,10 +1,12 @@
 //! [`ReplyParser`]: streaming split of a reply into reasoning, visible text
 //! and tool calls, and [`ParsedReply`] for whole replies.
 
+use std::ops::Range;
+
 use rand::distributions::Alphanumeric;
 use rand::Rng;
 
-use super::super::chat::{partial_suffix, TOOL_CALL_CLOSE, TOOL_CALL_OPEN};
+use super::super::chat::{partial_suffix, THINK_CLOSE, THINK_OPEN, TOOL_CALL_CLOSE, TOOL_CALL_OPEN};
 use super::super::json::Json;
 use super::super::{ReasoningSplitter, ReplyParts};
 
@@ -235,6 +237,17 @@ impl ReplyParser {
         self.tools.as_ref().map_or(0, |t| t.calls)
     }
 
+    /// A cursor finding the pieces of this parser's events in the reply,
+    /// from its start (the parser was given no text yet).
+    pub fn cursor(&self) -> ReplyCursor {
+        let inside = match &self.reasoning {
+            r if r.in_reasoning() => Block::Reasoning,
+            r if r.enabled() => Block::Start,
+            _ => Block::Text,
+        };
+        ReplyCursor { at: 0, inside }
+    }
+
     fn route(&mut self, parts: ReplyParts, last: bool) -> Vec<ReplyEvent> {
         let mut out = Vec::new();
         if !parts.reasoning.is_empty() {
@@ -250,6 +263,79 @@ impl ReplyParser {
             }
         }
         out
+    }
+}
+
+/// The part of a reply that events of a [`ReplyParser`] come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Block {
+    /// The start, which may open a reasoning block.
+    Start,
+    Reasoning,
+    /// Text outside the reasoning and the calls.
+    Text,
+    Call,
+}
+
+/// Where the pieces of reasoning and text that a [`ReplyParser`] passes on
+/// lie in the reply it parses, found one after another
+/// ([`ReplyParser::cursor`]). The parser drops the tags around the
+/// reasoning and the calls, and the cursor steps over them in turn, so
+/// that a piece is never found inside a tag or a call that came before it.
+#[derive(Debug, Clone)]
+pub struct ReplyCursor {
+    /// End of the text gone through.
+    at: usize,
+    inside: Block,
+}
+
+impl ReplyCursor {
+    /// The byte range in `text`, the reply so far, of the piece of `event`
+    /// (the event the parser passed on next): `None` for the events of a
+    /// call, which may come from anywhere in it.
+    pub fn locate(&mut self, text: &str, event: &ReplyEvent) -> Option<Range<usize>> {
+        let (piece, block) = match event {
+            ReplyEvent::Reasoning(piece) => (Some(piece), Block::Reasoning),
+            ReplyEvent::Text(piece) => (Some(piece), Block::Text),
+            ReplyEvent::CallStart { .. } => (None, Block::Call),
+            ReplyEvent::CallArguments { .. } => return None,
+        };
+        self.enter(text, block);
+        let piece = piece?;
+        let found = self.at + text[self.at..].find(piece.as_str())?;
+        self.at = found + piece.len();
+        Some(found..self.at)
+    }
+
+    /// Step over the tags between the block gone through and the `next` one.
+    fn enter(&mut self, text: &str, next: Block) {
+        if self.inside == Block::Start {
+            // Reasoning, even an empty one that passed on no event, opens with its tag.
+            let opened = self.skip(text, |rest| rest.trim_start().strip_prefix(THINK_OPEN));
+            self.inside = if opened { Block::Reasoning } else { Block::Text };
+        }
+        match (self.inside, next) {
+            // The reasoning ends with its closing tag, unless a call ended it.
+            (Block::Reasoning, Block::Text | Block::Call) => {
+                self.skip(text, |rest| rest.trim_start().strip_prefix(THINK_CLOSE));
+            }
+            // A call ends with its closing tag.
+            (Block::Call, _) => {
+                self.skip(text, |rest| rest.find(TOOL_CALL_CLOSE).map(|end| &rest[end + TOOL_CALL_CLOSE.len()..]));
+            }
+            _ => {}
+        }
+        self.inside = next;
+    }
+
+    /// Move past the text that `after` finds a tag in the rest of `text`
+    /// ends, returning whether it found one.
+    fn skip(&mut self, text: &str, after: impl FnOnce(&str) -> Option<&str>) -> bool {
+        let rest = after(&text[self.at..]);
+        if let Some(rest) = rest {
+            self.at = text.len() - rest.len();
+        }
+        rest.is_some()
     }
 }
 

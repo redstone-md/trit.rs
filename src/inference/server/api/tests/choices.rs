@@ -92,3 +92,24 @@ fn logprobs_list_the_tokens_of_the_text_shown() {
     let choice = ChatDialect::new(meta(), ReasoningSplitter::new(false), CallStyle::Tools, false).choice(&called);
     assert_eq!((&choice["message"]["content"], listed(&choice["logprobs"])), (&json!(text.trim_end()), vec!["ing.\n"]));
 }
+
+#[test]
+fn chat_content_is_found_past_the_tags_and_calls_before_it() {
+    let chat = |splitter, calls| ChatDialect::new(meta(), splitter, calls, false);
+    let content = |choice: &Value| {
+        let tokens = choice["logprobs"]["content"].as_array().unwrap();
+        tokens.iter().map(|t| (t["token"].as_str().unwrap().to_string(), t["logprob"].as_f64().unwrap())).collect::<Vec<_>>()
+    };
+    // Text after a call that its arguments hold too.
+    let (head, tail) = ("\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"", "\"}}\n</tool_call>\n");
+    let called = spelled_choice(&["Checking.", head, "Paris", tail, "Paris"], &format!("Checking.{head}Paris{tail}Paris"));
+    let choice = chat(ReasoningSplitter::new(false), CallStyle::Tools).choice(&called);
+    assert_eq!(choice["message"]["content"], "Checking.Paris");
+    assert_eq!(content(&choice), [("Checking.".to_string(), 0.0), ("Paris".to_string(), -4.0)]);
+    // Text right after the reasoning that its closing tag spells too, also
+    // after an empty reasoning block that the prompt opened.
+    let thought = spelled_choice(&["<think>", "hm", "</think>", "\n\n", "in"], "<think>hm</think>\n\nin");
+    assert_eq!(content(&chat(ReasoningSplitter::new(true), CallStyle::None).choice(&thought)), [("in".to_string(), -4.0)]);
+    let opened = spelled_choice(&["</think>", "\n\n", "in"], "</think>\n\nin");
+    assert_eq!(content(&chat(ReasoningSplitter::opened(), CallStyle::None).choice(&opened)), [("in".to_string(), -2.0)]);
+}
