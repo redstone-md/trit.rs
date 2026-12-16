@@ -1,6 +1,7 @@
 //! GGUF metadata values and the little-endian header cursor.
 
-use crate::{bail, Result, TritError};
+use crate::storage::MappedFile;
+use crate::{Result, TritError};
 
 #[derive(Debug, Clone)]
 pub(super) enum MetaValue {
@@ -41,19 +42,24 @@ impl MetaValue {
     }
 }
 
+/// Reads the header of a GGUF file; its errors name the file.
 pub(super) struct Cursor<'a> {
-    bytes: &'a [u8],
+    file: &'a MappedFile,
     pub(super) pos: usize,
 }
 
 impl<'a> Cursor<'a> {
-    pub(super) fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, pos: 0 }
+    pub(super) fn new(file: &'a MappedFile) -> Self {
+        Self { file, pos: 0 }
+    }
+
+    fn error(&self, msg: impl std::fmt::Display) -> TritError {
+        self.file.error(msg)
     }
 
     pub(super) fn take(&mut self, n: usize) -> Result<&'a [u8]> {
-        let end = self.pos.checked_add(n).ok_or_else(|| TritError::format("GGUF offset overflow"))?;
-        let out = self.bytes.get(self.pos..end).ok_or_else(|| TritError::format("truncated GGUF file"))?;
+        let end = self.pos.checked_add(n).ok_or_else(|| self.error("GGUF offset overflow"))?;
+        let out = self.file.bytes().get(self.pos..end).ok_or_else(|| self.error("truncated GGUF file"))?;
         self.pos = end;
         Ok(out)
     }
@@ -85,7 +91,7 @@ impl<'a> Cursor<'a> {
     pub(super) fn string(&mut self) -> Result<String> {
         let len = self.u64()? as usize;
         let bytes = self.take(len)?;
-        String::from_utf8(bytes.to_vec()).map_err(|e| TritError::format(format!("invalid UTF-8 string in GGUF: {e}")))
+        String::from_utf8(bytes.to_vec()).map_err(|e| self.error(format!("invalid UTF-8 string in GGUF: {e}")))
     }
 
     pub(super) fn value(&mut self, ty: u32) -> Result<MetaValue> {
@@ -111,7 +117,7 @@ impl<'a> Cursor<'a> {
             10 => MetaValue::U64(self.u64()?),
             11 => MetaValue::I64(self.u64()? as i64),
             12 => MetaValue::F64(self.f64()?),
-            other => bail!(Format, "unsupported GGUF metadata type {other}"),
+            other => return Err(self.error(format!("unsupported GGUF metadata type {other}"))),
         })
     }
 }

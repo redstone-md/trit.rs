@@ -48,7 +48,7 @@ impl GgufModel {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
         let file = MappedFile::open(&path)?;
-        let mut c = Cursor::new(file.bytes());
+        let mut c = Cursor::new(&file);
         if c.take(4)? != MAGIC {
             return Err(file.error("not a GGUF file"));
         }

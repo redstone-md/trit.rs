@@ -1,0 +1,82 @@
+//! Errors about input files name them, files that are no model are
+//! recognised as such, and tokenizers load from tokenizer files or models.
+
+mod common;
+
+use common::models::tiny_config;
+use trit::data::TokenDataset;
+use trit::io::{export_trit, load_model, load_tokenizer, Checkpoint, ExportOptions, LoadOptions, ModelFormat};
+use trit::prelude::*;
+use trit::storage::read_json;
+use trit::testing::TempDir;
+
+/// The message of `result`'s error, which must name `path`.
+#[track_caller]
+fn names<T>(result: Result<T>, path: &std::path::Path) -> String {
+    let e = result.err().expect("an error").to_string();
+    assert!(e.contains(&path.display().to_string()), "{e}");
+    e
+}
+
+#[test]
+fn missing_and_foreign_files_are_named() {
+    let dir = TempDir::new("file-errors");
+    let missing = dir.file("missing.trit");
+    assert!(names(load_model(&missing, &LoadOptions::default()), &missing).contains("No such file"));
+    assert!(names(TokenDataset::open(&missing, 8), &missing).contains("No such file"));
+    assert!(names(read_json::<serde_json::Value>(&missing), &missing).contains("No such file"));
+
+    for (name, bytes) in [("empty.trit", &b""[..]), ("short.gguf", b"GG"), ("text.txt", b"just some text, not a model")] {
+        let path = dir.file(name);
+        std::fs::write(&path, bytes).unwrap();
+        assert_eq!(ModelFormat::sniff(&path).unwrap(), None, "{name}");
+        assert!(names(load_model(&path, &LoadOptions::default()), &path).contains("not a model"), "{name}");
+    }
+    let empty_dir = dir.file("empty-dir");
+    std::fs::create_dir_all(&empty_dir).unwrap();
+    assert!(names(ModelFormat::detect(&empty_dir), &empty_dir).contains("config.json"));
+
+    // Invalid JSON in a HuggingFace directory names the file.
+    let hf = dir.file("hf");
+    std::fs::create_dir_all(&hf).unwrap();
+    std::fs::write(hf.join("config.json"), "{bad").unwrap();
+    names(load_model(&hf, &LoadOptions::default()), &hf.join("config.json"));
+    let tokenizer = dir.file("tokenizer.json");
+    std::fs::write(&tokenizer, "not json").unwrap();
+    names(AnyTokenizer::load(&tokenizer), &tokenizer);
+
+    // Writing into a missing directory names the file.
+    let out = dir.file("no-such-dir/m.trit");
+    let model = Transformer::new(tiny_config(20)).unwrap();
+    names(export_trit(&out, &model, None, &ExportOptions::default()), &out);
+}
+
+#[test]
+fn context_is_added_once() {
+    let path = std::path::Path::new("model.trit");
+    let e = TritError::config("the draft tokenizer differs").at(path);
+    assert!(matches!(e, TritError::Config(_)));
+    assert_eq!(e.to_string(), "configuration error: model.trit: the draft tokenizer differs");
+    let e = TritError::io_at(path, std::io::Error::from(std::io::ErrorKind::NotFound));
+    assert!(matches!(&e, TritError::Io(io) if io.kind() == std::io::ErrorKind::NotFound), "{e}");
+    assert!(e.to_string().starts_with("io error: model.trit: "), "{e}");
+}
+
+#[test]
+fn tokenizers_load_from_tokenizer_files_and_models() {
+    let dir = TempDir::new("load-tokenizer");
+    let tok: AnyTokenizer = CharTokenizer::from_text("abcdefgh").into();
+    let model = Transformer::new(tiny_config(20)).unwrap();
+    let (json, packed, ckpt) = (dir.file("tok.json"), dir.file("m.trit"), dir.file("m.safetensors"));
+    tok.save(&json).unwrap();
+    export_trit(&packed, &model, Some(&tok), &ExportOptions::default()).unwrap();
+    Checkpoint::save(&ckpt, &model, None, 0, Some(&tok)).unwrap();
+    assert_eq!(ModelFormat::sniff(&json).unwrap(), None);
+    assert_eq!(ModelFormat::sniff(&ckpt).unwrap(), Some(ModelFormat::Checkpoint));
+    for path in [&json, &packed, &ckpt] {
+        assert_eq!(load_tokenizer(path).unwrap().encode("hag"), tok.encode("hag"), "{}", path.display());
+    }
+    let bare = dir.file("bare.trit");
+    export_trit(&bare, &model, None, &ExportOptions::default()).unwrap();
+    assert!(names(load_tokenizer(&bare), &bare).contains("embeds no tokenizer"));
+}

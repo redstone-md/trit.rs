@@ -176,3 +176,15 @@ fn deepseek2_mla_moe_mapping_and_expert_slicing() {
     assert!(t0.to_vec().iter().all(|&v| v == 1.0), "expert 0 slice");
     std::fs::remove_dir_all(dir).ok();
 }
+
+#[test]
+fn truncated_files_are_named() {
+    let dir = temp_dir("truncated");
+    let path = dir.join("tiny.gguf");
+    write_minimal_llama(&path, true);
+    let truncated = dir.join("truncated.gguf");
+    std::fs::write(&truncated, &std::fs::read(&path).unwrap()[..40]).unwrap();
+    let e = GgufModel::open(&truncated).err().expect("truncated").to_string();
+    assert!(e.contains("truncated.gguf") && e.contains("truncated GGUF file"), "{e}");
+    std::fs::remove_dir_all(dir).ok();
+}

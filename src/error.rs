@@ -1,6 +1,7 @@
 //! Error type shared by the whole crate.
 
 use std::fmt;
+use std::path::Path;
 
 use crate::memory::format_bytes;
 
@@ -31,8 +32,28 @@ impl TritError {
     }
 
     /// Format error about a specific file.
-    pub fn format_at(path: &std::path::Path, msg: impl fmt::Display) -> Self {
+    pub fn format_at(path: &Path, msg: impl fmt::Display) -> Self {
         Self::Format(format!("{}: {msg}", path.display()))
+    }
+
+    /// I/O error about a specific file, naming it (its kind is kept).
+    pub fn io_at(path: &Path, e: std::io::Error) -> Self {
+        Self::Io(std::io::Error::new(e.kind(), format!("{}: {e}", path.display())))
+    }
+
+    /// This error, raised while reading `path`, with the path in front of its
+    /// message. Invalid JSON becomes a format error; the kind of the other
+    /// errors is kept (those without a message are returned unchanged).
+    pub fn at(self, path: &Path) -> Self {
+        let p = path.display();
+        match self {
+            Self::Io(e) => Self::io_at(path, e),
+            Self::Json(e) => Self::Format(format!("{p}: {e}")),
+            Self::Format(m) => Self::Format(format!("{p}: {m}")),
+            Self::Config(m) => Self::Config(format!("{p}: {m}")),
+            Self::Shape(m) => Self::Shape(format!("{p}: {m}")),
+            other => other,
+        }
     }
 
     pub fn shape(msg: impl Into<String>) -> Self {

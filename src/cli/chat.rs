@@ -44,8 +44,7 @@ pub struct ChatArgs {
 
 pub fn chat(a: ChatArgs) -> Result<()> {
     let sampling = a.sampling.config()?;
-    let (model, tok) = a.model.load_for_inference()?;
-    let draft = a.speculation.load_draft(Some(&tok))?;
+    let (model, tok, draft) = a.speculation.load_with(&a.model)?;
     let template = a.template.resolve(&tok);
     let context = chat_context(a.ctx, &model);
     check_context(context, &tok, &template, &a.system)?;

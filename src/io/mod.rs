@@ -219,25 +219,53 @@ pub enum ModelFormat {
 }
 
 impl ModelFormat {
-    /// Detect the format of `path` from its contents.
-    pub fn detect(path: &Path) -> Result<Self> {
+    /// The format of the model at `path`, judged from its contents, or `None`
+    /// for anything else (a tokenizer JSON, a text file, ...).
+    pub fn sniff(path: &Path) -> Result<Option<Self>> {
         if path.is_dir() {
-            return if path.join(hf::CONFIG_FILE).exists() {
-                Ok(Self::HuggingFace)
-            } else {
-                Err(TritError::format_at(path, format!("directory without {}", hf::CONFIG_FILE)))
-            };
+            return Ok(path.join(hf::CONFIG_FILE).exists().then_some(Self::HuggingFace));
         }
-        let mut magic = [0u8; 4];
-        std::io::Read::read_exact(&mut std::fs::File::open(path)?, &mut magic)?;
-        Ok(if &magic == trit_file::MAGIC {
-            Self::Trit
-        } else if magic == gguf::MAGIC {
-            Self::Gguf
+        let at = |e| TritError::io_at(path, e);
+        let file = std::fs::File::open(path).map_err(at)?;
+        let size = file.metadata().map_err(at)?.len();
+        // A magic number, or the start of a safetensors file: the `u64`
+        // length of its JSON header, then the `{` opening it.
+        let mut head = Vec::with_capacity(9);
+        std::io::Read::read_to_end(&mut std::io::Read::take(file, 9), &mut head).map_err(at)?;
+        let safetensors = head.len() == 9 && head[8] == b'{' && u64::from_le_bytes(head[..8].try_into().expect("8 bytes")) <= size - 8;
+        Ok(if head.starts_with(trit_file::MAGIC) {
+            Some(Self::Trit)
+        } else if head.starts_with(&gguf::MAGIC) {
+            Some(Self::Gguf)
         } else {
-            Self::Checkpoint
+            safetensors.then_some(Self::Checkpoint)
         })
     }
+
+    /// Detect the format of `path` from its contents.
+    pub fn detect(path: &Path) -> Result<Self> {
+        Self::sniff(path)?.ok_or_else(|| match path.is_dir() {
+            true => TritError::format_at(path, format!("directory without {}", hf::CONFIG_FILE)),
+            false => TritError::format_at(path, "not a model (expected a .trit, GGUF or safetensors file)"),
+        })
+    }
+}
+
+/// A tokenizer file (`tokenizer.json` or the crate's own JSON format), or the
+/// tokenizer embedded in a model (`.trit`, GGUF, checkpoint or HuggingFace
+/// directory).
+pub fn load_tokenizer(path: impl AsRef<Path>) -> Result<AnyTokenizer> {
+    let path = path.as_ref();
+    let named = |t: Result<Option<AnyTokenizer>>| t.map_err(|e| e.at(path));
+    let embedded = match ModelFormat::sniff(path)? {
+        None => return AnyTokenizer::load(path),
+        Some(ModelFormat::Trit) => named(TritFile::open(path)?.tokenizer())?,
+        Some(ModelFormat::Checkpoint) => named(Checkpoint::open(path)?.tokenizer())?,
+        Some(ModelFormat::Gguf) => named(GgufModel::open(path)?.tokenizer())?,
+        // Its errors name the directory's tokenizer.json.
+        Some(ModelFormat::HuggingFace) => HfModel::open(path)?.tokenizer()?,
+    };
+    embedded.ok_or_else(|| TritError::config(format!("{} embeds no tokenizer", path.display())))
 }
 
 /// Options for [`load_model`].

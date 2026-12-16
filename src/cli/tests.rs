@@ -9,6 +9,7 @@ use trit::io::{export_trit, Checkpoint, ExportOptions};
 use trit::models::{Transformer, TransformerConfig};
 use trit::quant::TernaryLayout;
 use trit::testing::TempDir;
+use trit::tokenizer::{AnyTokenizer, CharTokenizer};
 
 /// `trit` with `args`.
 fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
@@ -87,4 +88,43 @@ fn convert_refuses_impossible_targets_before_loading() {
     assert!(convert_args(&[&ckpt, &path("x.trit")]).to_trit().unwrap());
     assert!(convert_args(&[&packed, &path("x.trit")]).to_trit().unwrap());
     assert!(!convert_args(&[&ckpt, &path("x.safetensors")]).to_trit().unwrap());
+}
+
+/// A tiny `.trit` model in `dir` embedding a character tokenizer of `chars`.
+fn tiny_trit(dir: &TempDir, name: &str, chars: &str) -> String {
+    let path = dir.file(name).display().to_string();
+    let tok: AnyTokenizer = CharTokenizer::from_text(chars).into();
+    export_trit(&path, &tiny_model(), Some(&tok), &ExportOptions::default()).unwrap();
+    path
+}
+
+/// The arguments of the subcommand `args` parse to.
+fn command(args: &[&str]) -> Command {
+    parse(args).unwrap_or_else(|e| panic!("{args:?}: {e}")).command
+}
+
+#[test]
+fn inputs_are_checked_before_the_model_loads() {
+    let dir = TempDir::new("cli-early-checks");
+    let path = |name: &str| dir.file(name).display().to_string();
+    let (model, missing) = (path("missing-model.trit"), path("missing-draft.trit"));
+    // The model is missing too: the first file reported is the one checked first.
+    let Command::Generate(a) = command(&["generate", "-m", &model, "-f", &path("missing.txt"), "--draft", &missing]) else {
+        unreachable!()
+    };
+    let e = super::run::generate(a).unwrap_err().to_string();
+    assert!(e.contains("missing.txt") && e.contains("No such file"), "{e}");
+    let Command::Generate(a) = command(&["generate", "-m", &model, "--draft", &missing]) else { unreachable!() };
+    let e = a.speculation.load_with(&a.model).err().unwrap().to_string();
+    assert!(e.contains("missing-draft.trit"), "{e}");
+    let Command::Generate(a) = command(&["generate", "-m", &model, "--tokenizer", &path("missing.json")]) else { unreachable!() };
+    let e = a.model.load_for_inference().err().unwrap().to_string();
+    assert!(e.contains("missing.json"), "{e}");
+
+    // A draft with another tokenizer is named once, without a repeated error kind.
+    let (target, draft) = (tiny_trit(&dir, "target.trit", "abcdef"), tiny_trit(&dir, "draft.trit", "uvwxyz"));
+    let Command::Generate(a) = command(&["generate", "-m", &target, "--draft", &draft]) else { unreachable!() };
+    let e = a.speculation.load_with(&a.model).err().unwrap().to_string();
+    assert_eq!(e.matches("configuration error").count(), 1, "{e}");
+    assert!(e.contains("draft.trit: the draft tokenizer"), "{e}");
 }

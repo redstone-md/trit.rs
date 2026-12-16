@@ -18,6 +18,7 @@ use crate::models::TransformerConfig;
 use crate::nn::join_path;
 use crate::nn::names::WEIGHT;
 use crate::quant::{HalfMatrix, PackedTernary, TernaryLayout};
+use crate::storage::{read_json, read_text};
 use crate::tensor::Tensor;
 use crate::tokenizer::{AnyTokenizer, HfBpeTokenizer};
 use crate::{bail, Result, TritError};
@@ -75,8 +76,9 @@ fn is_zero_centred_norm(name: &str) -> bool {
 impl HfModel {
     pub fn open(dir: impl AsRef<Path>) -> Result<Self> {
         let dir = dir.as_ref().to_path_buf();
-        let raw: Value = serde_json::from_str(&std::fs::read_to_string(dir.join(CONFIG_FILE))?)?;
-        let mut paths: Vec<PathBuf> = std::fs::read_dir(&dir)?
+        let raw: Value = read_json(dir.join(CONFIG_FILE))?;
+        let mut paths: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .map_err(|e| TritError::io_at(&dir, e))?
             .filter_map(|e| e.ok().map(|e| e.path()))
             .filter(|p| p.extension().is_some_and(|e| e == "safetensors"))
             .collect();
@@ -111,7 +113,7 @@ impl HfModel {
         // Folded PrismML packs rotate the inputs of listed weights (signs stored
         // next to them); the block size comes from the pack's Hadamard manifest.
         if let Some(file) = raw["hadamard_config"].as_str() {
-            let manifest: Value = serde_json::from_str(&std::fs::read_to_string(dir.join(file))?)?;
+            let manifest: Value = read_json(dir.join(file))?;
             if manifest["prism.hadamard.transform"].as_str() != Some("normalized-sylvester-walsh-hadamard")
                 || manifest["prism.hadamard.axis"].as_str() != Some("input-last-dimension")
             {
@@ -288,7 +290,7 @@ impl HfModel {
         if !path.exists() {
             return Ok(None);
         }
-        let tok = HfBpeTokenizer::from_tokenizer_json(&std::fs::read_to_string(&path)?)?;
+        let tok = HfBpeTokenizer::from_tokenizer_json(&read_text(&path)?).map_err(|e| e.at(&path))?;
         let read = |file: &str| -> Option<Value> { serde_json::from_str(&std::fs::read_to_string(self.dir.join(file)).ok()?).ok() };
         let eos = [GENERATION_CONFIG_FILE, CONFIG_FILE].iter().filter_map(|f| read(f)).find_map(|v| {
             let e = &v["eos_token_id"];

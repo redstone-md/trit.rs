@@ -7,11 +7,12 @@ use clap::Args;
 
 use super::common::{describe, positive, ModelArgs};
 use trit::data::{DataLoader, Dataset, TokenDataset};
-use trit::io::{export_trit, Checkpoint, ExportOptions, LoadOptions, SourceBuilder};
+use trit::io::{export_trit, load_tokenizer, Checkpoint, ExportOptions, LoadOptions, SourceBuilder};
 use trit::memory::{format_bytes, MemoryBudget, TrainingFootprint, TrainingShape};
 use trit::models::{preset_names, Transformer, TransformerConfig};
 use trit::nn::{LoraConfig, Module, ProjectionKind, StateDict};
 use trit::optim::{AdamW, AdamWConfig, CosineWithWarmup, Optimizer, UpdateRule};
+use trit::storage::read_json;
 use trit::tokenizer::{AnyTokenizer, Tokenizer};
 use trit::train::{TrainEvent, Trainer, TrainerConfig};
 use trit::{bail, Result};
@@ -80,7 +81,8 @@ pub struct TrainArgs {
     /// Model config JSON (overrides --preset).
     #[arg(long)]
     pub config: Option<PathBuf>,
-    /// Tokenizer JSON (embedded into checkpoints and the exported model).
+    /// Tokenizer JSON, or a model whose tokenizer to use (embedded into
+    /// checkpoints and the exported model).
     #[arg(long)]
     pub tokenizer: Option<PathBuf>,
     /// Context length of the model.
@@ -124,7 +126,7 @@ pub struct FinetuneArgs {
 
 fn build_config(a: &TrainArgs, vocab: usize) -> Result<TransformerConfig> {
     let mut cfg = match &a.config {
-        Some(p) => serde_json::from_str(&std::fs::read_to_string(p)?)?,
+        Some(p) => read_json(p)?,
         None => TransformerConfig::preset(&a.preset, vocab)?,
     };
     cfg.vocab_size = cfg.vocab_size.max(vocab);
@@ -152,7 +154,7 @@ pub fn train(a: TrainArgs) -> Result<()> {
             (model, ckpt.tokenizer()?, ckpt.optimizer_state()?)
         }
         None => {
-            let tokenizer = a.tokenizer.as_ref().map(AnyTokenizer::load).transpose()?;
+            let tokenizer = a.tokenizer.as_ref().map(load_tokenizer).transpose()?;
             let vocab = match &tokenizer {
                 Some(t) => t.vocab_size(),
                 None => TokenDataset::open(&a.data.data, 1)?.max_token().map_or(1, |m| m as usize + 1),

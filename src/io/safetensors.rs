@@ -43,7 +43,7 @@ impl SafeTensors {
         let file = MappedFile::open(path)?;
         let header_range = file.length_prefixed(0)?;
         let data_start = header_range.end;
-        let header: Value = serde_json::from_slice(&file.bytes()[header_range])?;
+        let header: Value = serde_json::from_slice(&file.bytes()[header_range]).map_err(|e| file.error(e))?;
         let err = |m: &str| file.error(m);
         let obj = header.as_object().ok_or_else(|| err("header is not an object"))?;
 

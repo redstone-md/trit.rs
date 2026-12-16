@@ -11,7 +11,7 @@ use trit::inference::{
     check_same_vocabulary, ChatTemplate, Drafter, GenerationStats, Generator, MtpDrafter, SamplingConfig, SpeculationConfig, Speculator,
     Thinking,
 };
-use trit::io::{load_model, ExportOptions, LoadOptions, LoadedModel};
+use trit::io::{load_model, load_tokenizer, ExportOptions, LoadOptions, LoadedModel, ModelFormat};
 use trit::memory::format_bytes;
 use trit::models::{KvCache, Transformer};
 use trit::nn::Module;
@@ -30,7 +30,8 @@ pub struct ModelArgs {
     /// Model: `.trit` file, GGUF file, training checkpoint or HuggingFace directory.
     #[arg(short, long)]
     pub model: PathBuf,
-    /// Tokenizer JSON (overrides the one embedded in the model).
+    /// Tokenizer JSON, or a model whose tokenizer to use (overrides the one
+    /// embedded in the model).
     #[arg(long)]
     pub tokenizer: Option<PathBuf>,
 }
@@ -38,11 +39,10 @@ pub struct ModelArgs {
 /// Load a model with an optional tokenizer override (else the embedded one),
 /// checking that the tokenizer fits the vocabulary.
 pub fn load_with_tokenizer(model: &Path, tokenizer: Option<&Path>, opts: &LoadOptions) -> Result<(LoadedModel, Option<AnyTokenizer>)> {
+    // The override first: a wrong path fails before the slow model load.
+    let tokenizer = tokenizer.map(load_tokenizer).transpose()?;
     let loaded = load_model(model, opts)?;
-    let tokenizer = match tokenizer {
-        Some(p) => Some(AnyTokenizer::load(p)?),
-        None => loaded.tokenizer.clone(),
-    };
+    let tokenizer = tokenizer.or_else(|| loaded.tokenizer.clone());
     if let Some(t) = &tokenizer {
         check_vocab(&loaded.model, t)?;
     }
@@ -114,13 +114,24 @@ pub struct SpeculationArgs {
 }
 
 impl SpeculationArgs {
+    /// Load `model` for inference, then the draft model, if any; the draft
+    /// is checked to be a model first, so that a wrong path fails quickly.
+    pub fn load_with(&self, model: &ModelArgs) -> Result<(Transformer, AnyTokenizer, Option<Transformer>)> {
+        if let Some(path) = &self.draft {
+            ModelFormat::detect(path)?;
+        }
+        let (model, tokenizer) = model.load_for_inference()?;
+        let draft = self.load_draft(Some(&tokenizer))?;
+        Ok((model, tokenizer, draft))
+    }
+
     /// Load the draft model, if any, refusing one whose tokenizer differs
     /// from the model's `tokenizer`.
     pub fn load_draft(&self, tokenizer: Option<&AnyTokenizer>) -> Result<Option<Transformer>> {
         let Some(path) = &self.draft else { return Ok(None) };
         let loaded = load_model(path, &LoadOptions::default())?;
         match (tokenizer, &loaded.tokenizer) {
-            (Some(t), Some(d)) => check_same_vocabulary(t, d).map_err(|e| TritError::config(format!("{}: {e}", path.display())))?,
+            (Some(t), Some(d)) => check_same_vocabulary(t, d).map_err(|e| e.at(path))?,
             (Some(_), None) => bail!(Config, "{} embeds no tokenizer to compare with the model's", path.display()),
             (None, _) => {}
         }

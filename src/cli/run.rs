@@ -12,6 +12,7 @@ use super::images::{with_images, ImageArgs};
 use trit::data::{DataLoader, Dataset, TokenDataset};
 use trit::inference::{ChatMessage, Generation, GenerationConfig, Generator, MultimodalPrompt, Role, IMAGE_PLACEHOLDER};
 use trit::models::{Transformer, TransformerConfig};
+use trit::storage::read_text;
 use trit::tokenizer::{AnyTokenizer, Tokenizer};
 use trit::{bail, Result, TritError};
 
@@ -58,11 +59,11 @@ pub struct GenerateArgs {
 pub fn generate(a: GenerateArgs) -> Result<()> {
     let sampling = a.sampling.config()?;
     let prompt = match &a.file {
-        Some(f) => std::fs::read_to_string(f)?,
+        Some(f) => read_text(f)?,
         None => a.prompt.clone(),
     };
     let chat_turn = lays_out_chat_turn(&a, &prompt)?;
-    let (model, tok) = a.model.load_for_inference()?;
+    let (model, tok, draft) = a.speculation.load_with(&a.model)?;
     if a.verbose {
         eprintln!("model: {}", describe(&model));
     }
@@ -76,7 +77,6 @@ pub fn generate(a: GenerateArgs) -> Result<()> {
     }
     let prompt_ids = MultimodalPrompt::from_text(&tok, &text, &images, model.vision().map(|v| v.config()))?;
     let ids = &prompt_ids.ids;
-    let draft = a.speculation.load_draft(Some(&tok))?;
     let mut gen = a.cache.generator(&model, cfg.context_for(ids.len(), a.ctx.unwrap_or(model.config().max_seq_len))?)?;
     a.speculation.attach(&mut gen, draft.as_ref(), a.cache.cache_type)?;
     if let Some(line) = describe_speculation(&gen).filter(|_| a.verbose) {
@@ -171,7 +171,7 @@ fn scored_tokens(a: &PerplexityArgs, tok: Option<&AnyTokenizer>, cfg: &Transform
         (Some(d), _) => TokenDataset::open(d, seq)?,
         (None, Some(t)) => {
             let tok = tok.ok_or_else(|| TritError::config("--text needs a tokenizer"))?;
-            TokenDataset::from_tokens(tok.encode(&std::fs::read_to_string(t)?), seq)
+            TokenDataset::from_tokens(tok.encode(&read_text(t)?), seq)
         }
         (None, None) => bail!(Config, "pass --data or --text"),
     };

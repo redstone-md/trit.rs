@@ -7,6 +7,7 @@ use clap::{Args, ValueEnum};
 
 use super::common::read_corpus;
 use trit::data::write_token_file;
+use trit::io::load_tokenizer;
 use trit::tokenizer::{AnyTokenizer, BpeTokenizer, CharTokenizer, Tokenizer};
 use trit::Result;
 
@@ -80,6 +81,8 @@ pub struct TokenizeArgs {
     /// Output token stream (u32 little-endian).
     #[arg(short, long)]
     pub output: PathBuf,
+    /// Tokenizer JSON, or a model (`.trit`, GGUF, checkpoint, HuggingFace
+    /// directory) whose tokenizer to use.
     #[arg(long)]
     pub tokenizer: PathBuf,
     /// Insert the end-of-text token after every file.
@@ -88,7 +91,7 @@ pub struct TokenizeArgs {
 }
 
 pub fn tokenize(a: TokenizeArgs) -> Result<()> {
-    let tok = AnyTokenizer::load(&a.tokenizer)?;
+    let tok = load_tokenizer(&a.tokenizer)?;
     let corpus = read_corpus(&a.input)?;
     let t0 = Instant::now();
     let mut ids = Vec::new();

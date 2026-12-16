@@ -122,7 +122,8 @@ impl AnyTokenizer {
 
     /// Load a tokenizer file in either format accepted by [`Self::from_json`].
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
-        Self::from_json(&std::fs::read_to_string(path)?)
+        let path = path.as_ref();
+        Self::from_json(&crate::storage::read_text(path)?).map_err(|e| e.at(path))
     }
 }
 

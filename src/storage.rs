@@ -59,9 +59,10 @@ pub struct MappedFile {
 impl MappedFile {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
-        let file = File::open(&path)?;
+        let at = |e| TritError::io_at(&path, e);
+        let file = File::open(&path).map_err(at)?;
         // SAFETY: the mapping is read-only and files are not modified while open.
-        let map = unsafe { Mmap::map(&file)? };
+        let map = unsafe { Mmap::map(&file).map_err(at)? };
         Ok(Self { map: Arc::new(map), path })
     }
 
@@ -108,18 +109,40 @@ pub fn write_atomic(path: impl AsRef<Path>, write: impl FnOnce(&mut BufWriter<Fi
     let mut name = path.file_name().ok_or_else(|| TritError::config(format!("{} is not a file path", path.display())))?.to_os_string();
     name.push(format!(".{}.tmp", std::process::id()));
     let tmp = path.with_file_name(name);
+    let at = |e| TritError::io_at(path, e);
     let result = (|| -> Result<()> {
-        let mut w = BufWriter::new(File::create(&tmp)?);
-        write(&mut w)?;
-        w.flush()?;
+        let mut w = BufWriter::new(File::create(&tmp).map_err(at)?);
+        write(&mut w).map_err(|e| match e {
+            TritError::Io(e) => at(e),
+            e => e,
+        })?;
+        w.flush().map_err(at)?;
         drop(w);
-        std::fs::rename(&tmp, path)?;
+        std::fs::rename(&tmp, path).map_err(at)?;
         Ok(())
     })();
     if result.is_err() {
         std::fs::remove_file(&tmp).ok();
     }
     result
+}
+
+/// Read a whole file; errors name it.
+pub fn read_file(path: impl AsRef<Path>) -> Result<Vec<u8>> {
+    let path = path.as_ref();
+    std::fs::read(path).map_err(|e| TritError::io_at(path, e))
+}
+
+/// Read a UTF-8 text file; errors name it.
+pub fn read_text(path: impl AsRef<Path>) -> Result<String> {
+    let path = path.as_ref();
+    std::fs::read_to_string(path).map_err(|e| TritError::io_at(path, e))
+}
+
+/// Parse a JSON file; errors name it.
+pub fn read_json<T: serde::de::DeserializeOwned>(path: impl AsRef<Path>) -> Result<T> {
+    let path = path.as_ref();
+    serde_json::from_str(&read_text(path)?).map_err(|e| TritError::from(e).at(path))
 }
 
 const CRC_POLY: u32 = 0xEDB8_8320;

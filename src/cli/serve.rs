@@ -95,9 +95,8 @@ pub struct ServeArgs {
 
 pub fn serve(a: ServeArgs) -> Result<()> {
     let sampling = a.sampling.config()?;
-    let (model, tok) = a.model.load_for_inference()?;
+    let (model, tok, draft) = a.speculation.load_with(&a.model)?;
     let template = a.template.resolve(&tok);
-    let draft = a.speculation.load_draft(Some(&tok))?;
     let mut generator = Generator::with_checkpoints(&model, chat_context(a.ctx, &model), a.cache.cache_type, a.prompt_cache.checkpoints)?;
     a.speculation.attach(&mut generator, draft.as_ref(), a.cache.cache_type)?;
     let name = a.model.model.file_stem().map_or_else(|| "trit".to_string(), |s| s.to_string_lossy().into_owned());

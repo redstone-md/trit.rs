@@ -20,7 +20,7 @@ use super::file::{self, ContextFile, ModelKey, Record, EXTENSION};
 use crate::inference::{Generator, ImageSpan};
 use crate::memory::format_bytes;
 use crate::storage::Fnv64;
-use crate::Result;
+use crate::{Result, TritError};
 
 /// Settings of the disk cache.
 #[derive(Debug, Clone)]
@@ -84,9 +84,10 @@ impl DiskCache {
     /// `config.dir`, index its files and delete broken and foreign ones.
     pub fn open(mut config: DiskConfig, models: Vec<ModelKey>) -> Result<Self> {
         config.dir = config.dir.join(format!("{:016x}-{}", models[0].fingerprint, models[0].shape.dtype));
-        std::fs::create_dir_all(&config.dir)?;
+        let at = |e| TritError::io_at(&config.dir, e);
+        std::fs::create_dir_all(&config.dir).map_err(at)?;
         let mut entries = Vec::new();
-        for path in std::fs::read_dir(&config.dir)?.map(|e| e.map(|e| e.path())) {
+        for path in std::fs::read_dir(&config.dir).map_err(at)?.map(|e| e.map(|e| e.path())) {
             let path = path?;
             if path.extension().is_some_and(|e| e == EXTENSION) {
                 match Entry::open(path.clone(), &models[0]) {

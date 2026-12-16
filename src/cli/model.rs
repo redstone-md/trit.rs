@@ -23,7 +23,7 @@ pub struct ConvertArgs {
     /// Destination: `*.trit` (packed inference model) or `*.safetensors`
     /// (training checkpoint with latent weights; not from a `.trit` source).
     pub output: PathBuf,
-    /// Tokenizer to embed.
+    /// Tokenizer to embed: a tokenizer JSON or a model whose tokenizer to copy.
     #[arg(long)]
     pub tokenizer: Option<PathBuf>,
     /// Storage type of dense tensors in `.trit` output: f16, bf16 or f32

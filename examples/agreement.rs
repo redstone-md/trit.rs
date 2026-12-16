@@ -14,7 +14,7 @@
 //!   for every generated position, the model's argmax, whether it equals the
 //!   recorded token, its top-1 probability and the probability and rank of
 //!   the recorded token.
-//! * `tokens` checks that two tokenizers (`tokenizer.json` or `.trit` files)
+//! * `tokens` checks that two tokenizers (`tokenizer.json` files or models)
 //!   spell every id the same and encode the text files identically.
 
 use std::path::Path;
@@ -23,7 +23,7 @@ use std::time::Instant;
 use serde_json::{json, Value};
 use trit::data::Tokens;
 use trit::inference::{argmax, ChatTemplate, Generator, Thinking};
-use trit::io::{load_model, LoadOptions};
+use trit::io::{load_model, load_tokenizer, LoadOptions};
 use trit::kernels::softmax::log_sum_exp;
 use trit::models::{KvCache, Transformer};
 use trit::nn::Module;
@@ -55,14 +55,6 @@ fn load(path: &Path) -> Result<(Transformer, AnyTokenizer)> {
     let tokenizer = loaded.tokenizer.ok_or_else(|| TritError::config(format!("{} has no tokenizer", path.display())))?;
     loaded.model.eval();
     Ok((loaded.model, tokenizer))
-}
-
-/// A tokenizer from a `tokenizer.json`, or the one embedded in a `.trit`.
-fn load_tokenizer(path: &Path) -> Result<AnyTokenizer> {
-    if path.extension().is_some_and(|e| e == "trit") {
-        return Ok(load(path)?.1);
-    }
-    AnyTokenizer::load(path)
 }
 
 fn write_json(path: &Path, value: &Value) -> Result<()> {

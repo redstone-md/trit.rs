@@ -95,7 +95,7 @@ impl TritFile {
             return Err(file.error(format!("unsupported version {version} (expected {MIN_VERSION}..={VERSION})")));
         }
         let header_range = file.length_prefixed(LEN_AT)?;
-        let header: Header = serde_json::from_slice(&map[header_range.clone()])?;
+        let header: Header = serde_json::from_slice(&map[header_range.clone()]).map_err(|e| file.error(e))?;
         let data_start = header_range.end.next_multiple_of(ALIGN);
         for (name, r) in &header.tensors {
             // Checked arithmetic throughout: a hostile header can carry offsets
