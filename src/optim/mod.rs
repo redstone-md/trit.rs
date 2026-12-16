@@ -112,7 +112,11 @@ impl SlotState {
 
     pub fn load(&mut self, sd: &StateDict, params: &[(String, Tensor)]) -> Result<()> {
         let step = sd.get("step").ok_or_else(|| TritError::MissingTensor("step".into()))?;
-        self.step = step.item() as u64;
+        let [count] = step.data()[..] else { bail!(Shape, "optimizer state 'step' must be a single value, got {}", step.shape()) };
+        if !(count >= 0.0 && count.is_finite()) {
+            bail!(Format, "optimizer state 'step' holds {count}, not a step count");
+        }
+        self.step = count as u64;
         self.slots.clear();
         for (name, t) in params {
             let bufs: Option<Vec<Vec<f32>>> = self.slot_names.iter().map(|s| sd.get(&format!("{name}.{s}")).map(Tensor::to_vec)).collect();
@@ -155,6 +159,19 @@ mod tests {
         p.set_grad(Some(vec![3.0, 4.0, 0.0, 0.0]));
         assert_eq!(clip_grad_norm(std::slice::from_ref(&p), 1.0), 5.0);
         assert!((grad_norm(&[p]) - 1.0).abs() < 1e-4);
+    }
+
+    /// The step counter of a resumed checkpoint is untrusted input: a
+    /// non-scalar or negative value is an error, not an assertion panic.
+    #[test]
+    fn malformed_step_state_is_rejected() {
+        let mut state = SlotState::new(&["m"]);
+        let steps = [Tensor::scalar(3.0), Tensor::zeros([0]), Tensor::zeros([2]), Tensor::scalar(-1.0), Tensor::scalar(f32::NAN)];
+        for (i, step) in steps.into_iter().enumerate() {
+            let sd = StateDict::from([("step".to_string(), step)]);
+            assert_eq!(state.load(&sd, &[]).is_ok(), i == 0, "{:?}", sd["step"].to_vec());
+        }
+        assert_eq!(state.step(), 3, "rejected states leave the step alone");
     }
 
     #[test]
