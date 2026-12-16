@@ -15,7 +15,7 @@ use super::{Answer, Failure, Job, Server, PEER_CHECK_INTERVAL};
 use crate::inference::{Constraint, GenerationConfig, StopReason, TextGeneration};
 use crate::memory::format_bytes;
 use crate::tokenizer::Tokenizer;
-use crate::Result;
+use crate::{Result, TritError};
 
 /// The response formats of the choices of one request, which share its
 /// response: one body, or one stream whose chunks name their choice.
@@ -66,6 +66,16 @@ fn spell(tokenizer: &dyn Tokenizer, cfg: &GenerationConfig, out: &TextGeneration
     logprobs.iter().map(|l| SpelledToken { top: l.top.iter().map(|&(t, p)| token(t, p)).collect(), ..token(l.token, l.logprob) }).collect()
 }
 
+/// The failure of a request whose choices need more memory for their caches
+/// than there is: an invalid request, which may ask for fewer choices or
+/// tokens (each choice has room for `max_tokens`, or the rest of the context).
+fn too_large(e: TritError) -> TritError {
+    match e {
+        TritError::OutOfMemory { .. } => TritError::config(format!("{e}; ask for fewer choices ('n') or a lower 'max_tokens'")),
+        e => e,
+    }
+}
+
 impl Server<'_> {
     /// Generate the choices of `job` from the longest cached prefix of its
     /// prompt, calling `on_text(choice, piece)` with new text.
@@ -75,7 +85,7 @@ impl Server<'_> {
         let (cached, resume_secs) = (resumed.tokens, t0.elapsed().as_secs_f64());
         let constraint = job.constraint.as_ref().map(|c| c as &dyn Constraint);
         let (prompt, tok) = (&job.ids[cached..], self.tokenizer);
-        let outs = self.generator.sample_n_text(tok, prompt, &job.cfg, job.n, &job.stops, constraint, on_text)?;
+        let outs = self.generator.sample_n_text(tok, prompt, &job.cfg, job.n, &job.stops, constraint, on_text).map_err(too_large)?;
         let stats = crate::inference::GenerationStats::total(outs.iter().map(|o| &o.generation.stats));
         self.log(format_args!(
             "prompt {} tokens, {cached} cached ({:?}, restored in {resume_secs:.2}s), {:.2}s prefill; {} generated{}; {} contexts saved in memory ({})",
@@ -162,5 +172,20 @@ impl Server<'_> {
             response.finish();
         }
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn choices_too_large_for_memory_are_invalid_requests() {
+        let e = too_large(TritError::OutOfMemory { requested: 2 << 30, available: 1 << 30, what: "KV cache of the samples".into() });
+        let Failure(status, kind, message) = Failure::from(e);
+        assert_eq!((status, kind), (400, "invalid_request_error"));
+        assert!(message.contains("KV cache of the samples") && message.contains("'n'") && message.contains("'max_tokens'"), "{message}");
+        // Other failures keep their status.
+        assert_eq!(Failure::from(too_large(TritError::format("bad file"))).0, 500);
     }
 }
