@@ -1,4 +1,4 @@
-use super::backward::{matmul_transposed_rows, matmul_transposed_with};
+use super::backward::{matmul_transposed_rows, matmul_transposed_tiled, matmul_transposed_with};
 use super::int8::{matmul_i8_grouped_with, matmul_i8_with};
 use super::quantized::blockwise;
 use super::*;
@@ -324,6 +324,30 @@ fn tiled_transposed_kernel_matches_row_kernel_on_every_isa() {
                 let mut rows = vec![0.0; tokens * inp];
                 matmul_transposed_rows(&dy, tokens, &w, &mut rows);
                 assert_eq!(onehot, rows, "{isa:?}: other layouts take the row kernel");
+            }
+        }
+    }
+}
+
+#[test]
+fn tiled_transposed_kernel_decodes_panels_for_every_micro_kernel() {
+    use crate::kernels::{half, tiled::Kernel};
+    // Every pairing of panel decoder and micro-kernel, including the scalar
+    // decoder under the best kernel that AArch64 runs.
+    let decoders = if half::has_simd() { vec![false, true] } else { vec![false] };
+    for &(tokens, out, inp) in &[(5, 12, 9), (7, 33, 300), (130, 300, 2100), (3, 700, 129)] {
+        let w = random_ternary(out, inp, true, 400 + tokens as u64);
+        let dy = randn_vec(tokens * out, 401);
+        let start = randn_vec(tokens * inp, 402);
+        let mut want = start.clone();
+        matmul_transposed_rows(&dy, tokens, &w, &mut want);
+        let peak = want.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        for kernel in [Kernel::Portable, Kernel::Best] {
+            for &simd in &decoders {
+                let mut got = start.clone();
+                matmul_transposed_tiled(&dy, tokens, &w, &mut got, kernel, simd);
+                let err = got.iter().zip(&want).fold(0.0f32, |m, (g, w)| m.max((g - w).abs()));
+                assert!(err <= 1e-5 * peak, "{kernel:?}, simd decode {simd}, {tokens}×{out} → {inp}: error {err} of {peak}");
             }
         }
     }

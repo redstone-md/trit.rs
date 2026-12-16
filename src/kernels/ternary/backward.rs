@@ -31,6 +31,14 @@ pub(super) fn matmul_transposed_with(isa: Isa, dy: &[f32], tokens: usize, w: &Pa
     }
     let kernel = if isa == Isa::Scalar { Kernel::Portable } else { Kernel::Best };
     let simd = cfg!(target_arch = "x86_64") && kernel == Kernel::Best && half::has_simd();
+    matmul_transposed_tiled(dy, tokens, w, dx, kernel, simd);
+}
+
+/// `dx += dy · W` for `Planar2` weights on the tiled `kernel`, decoding
+/// panels with AVX2 + F16C if `simd` (which the CPU must support).
+pub(super) fn matmul_transposed_tiled(dy: &[f32], tokens: usize, w: &PackedTernary, dx: &mut [f32], kernel: Kernel, simd: bool) {
+    assert_eq!(w.layout(), TernaryLayout::Planar2, "the tiled kernel decodes Planar2 codes");
+    assert!(!simd || half::has_simd(), "AVX2 panel decoding is not available on this CPU");
     tiled::matmul_add(dy, tokens, &Transposed { w, simd }, dx, kernel);
 }
 
@@ -76,19 +84,11 @@ impl PanelSource for Transposed<'_> {
         self.w.rows()
     }
 
+    /// Panels must start on a multiple of [`NR`], as every panel of
+    /// [`tiled::matmul_add`] does.
     fn pack(&self, i0: usize, width: usize, j0: usize, depth: usize, panel: &mut [f32]) {
+        assert!(i0.is_multiple_of(NR), "ternary panels start on a multiple of {NR} columns, not at {i0}");
         let w = self.w;
-        let rows = panel.as_chunks_mut::<NR>().0.iter_mut().take(depth);
-        if !i0.is_multiple_of(NR) {
-            // Unaligned panels (only from callers of `tiled::gemm` with odd column ranges).
-            for (j, dst) in (j0..).zip(rows) {
-                for (i, d) in (i0..).zip(&mut dst[..width]) {
-                    let (byte, shift) = TernaryLayout::Planar2.locate(i);
-                    decode(&w.row(j)[byte..=byte], shift, w.scale_of(j, i / SCALE_BLOCK), std::slice::from_mut(d));
-                }
-            }
-            return;
-        }
         let at = TernaryLayout::Planar2.locate(i0);
         let scales = RowScales { scale: w.scale(), run: w.block_scale_run(j0, depth), blocks: w.blocks(), block: i0 / SCALE_BLOCK };
         #[cfg(target_arch = "x86_64")]
@@ -96,7 +96,7 @@ impl PanelSource for Transposed<'_> {
             // SAFETY: `simd` is only set when AVX2, FMA and F16C are available.
             return unsafe { pack_avx2(w, &scales, at, j0, depth, panel) };
         }
-        for (kk, dst) in rows.enumerate() {
+        for (kk, dst) in panel.as_chunks_mut::<NR>().0.iter_mut().take(depth).enumerate() {
             decode(&w.row(j0 + kk)[at.0..at.0 + width], at.1, scales.get(kk), &mut dst[..width]);
         }
     }
@@ -155,5 +155,18 @@ unsafe fn pack_avx2(w: &PackedTernary, scales: &RowScales<'_>, (byte, shift): (u
             let x = _mm256_sub_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(v)), one);
             _mm256_storeu_ps(dst.as_mut_ptr().add(8 * half), _mm256_mul_ps(x, s));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[should_panic(expected = "start on a multiple")]
+    fn panels_start_on_a_multiple_of_nr() {
+        let w = PackedTernary::from_ternary(&[1, 0, -1].repeat(40), 3, 40, 1.0, TernaryLayout::Planar2).unwrap();
+        let mut panel = [0.0; tiled::KC * NR];
+        Transposed { w: &w, simd: false }.pack(3, 13, 0, 3, &mut panel);
     }
 }
