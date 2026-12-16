@@ -26,7 +26,7 @@ mod tests;
 use std::time::Instant;
 
 use self::row::{GuideTemplate, Row};
-use super::decode::TextSink;
+use super::decode::{Decoding, TextSink};
 use super::{Constraint, Generation, GenerationConfig, GenerationStats, Generator, TextGeneration};
 use crate::data::Tokens;
 use crate::memory::MemoryBudget;
@@ -161,14 +161,15 @@ impl Generator<'_> {
         let mut rows = (0..n)
             .map(|i| {
                 let guide = guide.map(|g| g.copy()).transpose()?;
-                Ok(Row::new(i, cfg.sampling.for_sample(i), self.history.clone(), logits.clone(), guide))
+                let decoding = Decoding::new(cfg, cfg.sampling.for_sample(i), capacity);
+                Ok(Row::new(i, decoding, self.history.clone(), logits.clone(), guide))
             })
             .collect::<Result<Vec<_>>>()?;
         // The sample in every row of the cache.
         let mut slots: Vec<usize> = (0..n).collect();
         while !slots.is_empty() {
             let t = Instant::now();
-            let feed: Vec<Option<u32>> = slots.iter().map(|&i| rows[i].step(cfg, capacity, &mut on_token)).collect();
+            let feed: Vec<Option<u32>> = slots.iter().map(|&i| rows[i].step(&mut on_token)).collect();
             let keep = compaction(&feed);
             if !keep.is_empty() && keep.len() < feed.len() {
                 cache.retain_rows(&keep);

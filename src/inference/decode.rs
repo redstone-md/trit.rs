@@ -5,8 +5,8 @@ use std::time::Instant;
 
 use super::speculative::Draft;
 use super::{
-    Constraint, Distribution, Generation, GenerationConfig, GenerationStats, Generator, Guide, Sampler, StopReason, TextGeneration,
-    TokenLogprob,
+    Constraint, Distribution, Generation, GenerationConfig, GenerationStats, Generator, Guide, Sampler, SamplingConfig, StopReason,
+    TextGeneration, TokenLogprob,
 };
 use crate::tokenizer::{StopText, Tokenizer};
 use crate::Result;
@@ -85,7 +85,6 @@ impl Generator<'_> {
         mut guide: Option<&mut Guide<'_>>,
         mut on_token: impl FnMut(u32) -> bool,
     ) -> Result<Generation> {
-        let mut sampler = Sampler::new(cfg.sampling.clone());
         let t0 = Instant::now();
         let logits = self.feed_prompt(prompt, cfg.checkpoint_before)?;
         if let Some(s) = &mut self.speculator {
@@ -96,39 +95,21 @@ impl Generator<'_> {
 
         let t1 = Instant::now();
         let is_stop = |t: u32| cfg.is_stop(t);
-        let (mut out, mut logprobs) = (Vec::new(), Vec::new());
+        let mut decoding = Decoding::new(cfg, cfg.sampling.clone(), self.cache.capacity());
         // Positions after the history whose logits are known; the cache holds
         // their guesses too (all but the last position have one).
         let mut ahead = VecDeque::from([Position { logits, guess: None }]);
         let mut accepted = 0;
         let stop = loop {
-            if out.len() >= cfg.max_new_tokens {
-                break StopReason::MaxTokens;
-            }
-            let room = self.cache.capacity() - self.history.len();
-            if room == 0 {
-                break StopReason::ContextFull;
-            }
-            let budget = (cfg.max_new_tokens - out.len()).min(room);
             let next = ahead.front().expect("logits of the next position");
-            let token = match (guide.as_deref_mut(), &next.guess) {
-                (None, Some((guess, Some(q)))) => sampler.verify(&next.logits, &self.history, *guess, q),
-                (None, _) => sampler.sample(&next.logits, &self.history),
-                (Some(g), _) => match g.choose(&mut sampler, &next.logits, &self.history, budget, is_stop) {
-                    Some(t) => t,
-                    None => break StopReason::StopToken,
-                },
-            };
-            if let Some(top) = cfg.logprobs {
-                logprobs.push(TokenLogprob::of(&next.logits, token, top));
-            }
-            let kept = next.guess.as_ref().is_some_and(|(guess, _)| *guess == token);
-            out.push(token);
+            let step = decoding.step(&next.logits, &self.history, guide.as_deref_mut(), next.guess.as_ref(), &mut on_token);
+            let kept = step.token().is_some_and(|t| next.guess.as_ref().is_some_and(|(guess, _)| *guess == t));
             stats.accepted_tokens += kept as usize;
-            if is_stop(token) {
-                break StopReason::StopToken;
-            }
-            let keep_going = on_token(token);
+            let (token, budget, more) = match step {
+                Step::Ended(stop) => break stop,
+                Step::Stopped(_) => break StopReason::StopToken,
+                Step::Drawn { token, budget, more } => (token, budget, more),
+            };
             if kept {
                 // Already in the cache, and so are the logits after it.
                 self.history.push(token);
@@ -136,11 +117,11 @@ impl Generator<'_> {
                 accepted += 1;
             } else {
                 // Every emitted token is fed back, so the next call continues from it.
-                let guesses = if keep_going { budget - 1 } else { 0 };
+                let guesses = if more { budget - 1 } else { 0 };
                 ahead = self.advance(token, guesses, accepted, guide.as_deref(), is_stop, &mut stats)?;
                 accepted = 0;
             }
-            if !keep_going {
+            if !more {
                 break StopReason::Callback;
             }
         };
@@ -148,9 +129,8 @@ impl Generator<'_> {
         self.cache.truncate(self.history.len());
         self.cache.commit();
         self.last_logits = ahead.pop_front().map(|p| p.logits);
-        stats.generated_tokens = out.len();
         stats.decode_secs = t1.elapsed().as_secs_f64();
-        Ok(Generation { tokens: out, stop, stats, logprobs })
+        Ok(decoding.finish(stop, stats))
     }
 
     /// Feed `token` with up to `max_guesses` guesses of the following tokens
@@ -192,6 +172,106 @@ impl Generator<'_> {
         let mut dists = draft.dists.map(Vec::into_iter);
         let guesses = draft.tokens.into_iter().map(|t| Some((t, dists.as_mut().and_then(Iterator::next))));
         Ok(rows.into_iter().zip(guesses.chain([None])).map(|(logits, guess)| Position { logits, guess }).collect())
+    }
+}
+
+/// One sequence being decoded, by the rules every decoding loop shares
+/// ([`Generator::generate_guided`] and the rows of
+/// [`Generator::sample_n`]): it ends at its token limit or once it fills
+/// the context; its guide, if any, or else its sampler chooses every token,
+/// whose log-probability is recorded when asked for; a stop token ends it,
+/// and so does the receiver of its tokens when it wants no more.
+pub(super) struct Decoding<'c> {
+    cfg: &'c GenerationConfig,
+    /// The context the sequence may fill.
+    capacity: usize,
+    sampler: Sampler,
+    tokens: Vec<u32>,
+    logprobs: Vec<TokenLogprob>,
+}
+
+/// What a [`Decoding::step`] did.
+pub(super) enum Step {
+    /// The sequence ended before drawing a token.
+    Ended(StopReason),
+    /// It drew a stop token, which ends it without being passed on or fed.
+    Stopped(u32),
+    /// It drew `token` and passed it on, to be fed: at most `budget`
+    /// tokens, this one included, could still be drawn, and `more` tells
+    /// whether the receiver wants them (if not, the sequence ended with
+    /// [`StopReason::Callback`]).
+    Drawn { token: u32, budget: usize, more: bool },
+}
+
+impl Step {
+    /// The token drawn, if any.
+    pub(super) fn token(&self) -> Option<u32> {
+        match *self {
+            Self::Ended(_) => None,
+            Self::Stopped(token) | Self::Drawn { token, .. } => Some(token),
+        }
+    }
+}
+
+impl<'c> Decoding<'c> {
+    /// A sequence generated as `cfg` says, its tokens drawn with `sampling`,
+    /// in a context of `capacity` tokens.
+    pub(super) fn new(cfg: &'c GenerationConfig, sampling: SamplingConfig, capacity: usize) -> Self {
+        Self { cfg, capacity, sampler: Sampler::new(sampling), tokens: Vec::new(), logprobs: Vec::new() }
+    }
+
+    /// Why the sequence ends before its next token, after a context of
+    /// `context` tokens, if it does.
+    pub(super) fn limit(&self, context: usize) -> Option<StopReason> {
+        if self.tokens.len() >= self.cfg.max_new_tokens {
+            Some(StopReason::MaxTokens)
+        } else if context >= self.capacity {
+            Some(StopReason::ContextFull)
+        } else {
+            None
+        }
+    }
+
+    /// Draw the next token from `logits`, those of the position after
+    /// `history`: chosen by `guide` if any, else sampled, as the check of
+    /// `guess` when the guessed token comes with the distribution it was
+    /// drawn from. A token that does not end the sequence goes to `on_token`.
+    pub(super) fn step(
+        &mut self,
+        logits: &[f32],
+        history: &[u32],
+        guide: Option<&mut Guide<'_>>,
+        guess: Option<&(u32, Option<Distribution>)>,
+        on_token: &mut impl FnMut(u32) -> bool,
+    ) -> Step {
+        if let Some(stop) = self.limit(history.len()) {
+            return Step::Ended(stop);
+        }
+        let is_stop = |t: u32| self.cfg.is_stop(t);
+        let budget = (self.cfg.max_new_tokens - self.tokens.len()).min(self.capacity - history.len());
+        let token = match (guide, guess) {
+            (Some(g), _) => match g.choose(&mut self.sampler, logits, history, budget, is_stop) {
+                Some(t) => t,
+                None => return Step::Ended(StopReason::StopToken),
+            },
+            (None, Some((guess, Some(q)))) => self.sampler.verify(logits, history, *guess, q),
+            (None, _) => self.sampler.sample(logits, history),
+        };
+        if let Some(top) = self.cfg.logprobs {
+            self.logprobs.push(TokenLogprob::of(logits, token, top));
+        }
+        self.tokens.push(token);
+        if is_stop(token) {
+            return Step::Stopped(token);
+        }
+        Step::Drawn { token, budget, more: on_token(token) }
+    }
+
+    /// The outcome: the tokens drawn, ended by `stop`, with `stats`, whose
+    /// count of generated tokens is set.
+    pub(super) fn finish(self, stop: StopReason, stats: GenerationStats) -> Generation {
+        let stats = GenerationStats { generated_tokens: self.tokens.len(), ..stats };
+        Generation { tokens: self.tokens, stop, stats, logprobs: self.logprobs }
     }
 }
 

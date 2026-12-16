@@ -1,7 +1,8 @@
 //! One sample of a lockstep batch: its sampler, constraint, context and
 //! outcome so far.
 
-use super::super::{Constraint, Generation, GenerationConfig, GenerationStats, Guide, Sampler, SamplingConfig, StopReason, TokenLogprob};
+use super::super::decode::{Decoding, Step};
+use super::super::{Constraint, Generation, GenerationStats, Guide, StopReason};
 use crate::tokenizer::Tokenizer;
 use crate::{Result, TritError};
 
@@ -35,19 +36,17 @@ impl OwnedGuide<'_> {
     }
 }
 
-/// One sample being decoded: it draws its tokens exactly as
+/// One sample being decoded: it draws its tokens by the rules
 /// [`Generator::generate_guided`](super::super::Generator::generate_guided)
-/// does from the same logits.
+/// follows ([`Decoding`]), from the same logits.
 pub(super) struct Row<'g> {
     index: usize,
-    sampler: Sampler,
+    decoding: Decoding<'g>,
     guide: Option<OwnedGuide<'g>>,
     /// The context: history and prompt, then the tokens fed after them.
     history: Vec<u32>,
     /// Logits of the next position.
     logits: Vec<f32>,
-    tokens: Vec<u32>,
-    logprobs: Vec<TokenLogprob>,
     stop: Option<StopReason>,
     /// Forward passes the row took part in, and its share of the decoding time.
     passes: usize,
@@ -55,54 +54,29 @@ pub(super) struct Row<'g> {
 }
 
 impl<'g> Row<'g> {
-    /// Sample `index`, drawn with `sampling`, continuing `history` whose next-position logits are `logits`.
-    pub fn new(index: usize, sampling: SamplingConfig, history: Vec<u32>, logits: Vec<f32>, guide: Option<OwnedGuide<'g>>) -> Self {
-        let sampler = Sampler::new(sampling);
-        Self { index, sampler, guide, history, logits, tokens: Vec::new(), logprobs: Vec::new(), stop: None, passes: 0, decode_secs: 0.0 }
+    /// Sample `index`, drawn by `decoding`, continuing `history` whose next-position logits are `logits`.
+    pub fn new(index: usize, decoding: Decoding<'g>, history: Vec<u32>, logits: Vec<f32>, guide: Option<OwnedGuide<'g>>) -> Self {
+        Self { index, decoding, guide, history, logits, stop: None, passes: 0, decode_secs: 0.0 }
     }
 
     /// Choose the next token, passing it to `on_token` unless it ends the
     /// sample. Returns it when it must be fed (the sample goes on), `None`
-    /// once the sample ended. `capacity` is the context the sample may fill.
-    pub fn step(&mut self, cfg: &GenerationConfig, capacity: usize, on_token: &mut impl FnMut(usize, u32) -> bool) -> Option<u32> {
-        if let Some(stop) = self.limit(cfg, capacity) {
-            return self.end(stop);
-        }
-        let is_stop = |t: u32| cfg.is_stop(t);
-        let budget = (cfg.max_new_tokens - self.tokens.len()).min(capacity - self.history.len());
-        let token = match &mut self.guide {
-            None => self.sampler.sample(&self.logits, &self.history),
-            Some(g) => match g.guide().choose(&mut self.sampler, &self.logits, &self.history, budget, is_stop) {
-                Some(t) => t,
-                None => return self.end(StopReason::StopToken),
-            },
-        };
-        if let Some(top) = cfg.logprobs {
-            self.logprobs.push(TokenLogprob::of(&self.logits, token, top));
-        }
-        self.tokens.push(token);
-        if is_stop(token) {
-            return self.end(StopReason::StopToken);
-        }
-        if !on_token(self.index, token) {
-            return self.end(StopReason::Callback);
-        }
-        self.history.push(token);
-        // Decoding would end before the next token: its logits are not needed.
-        match self.limit(cfg, capacity) {
-            Some(stop) => self.end(stop),
-            None => Some(token),
-        }
-    }
-
-    /// Why decoding ends before the next token, if it does.
-    fn limit(&self, cfg: &GenerationConfig, capacity: usize) -> Option<StopReason> {
-        if self.tokens.len() >= cfg.max_new_tokens {
-            Some(StopReason::MaxTokens)
-        } else if self.history.len() >= capacity {
-            Some(StopReason::ContextFull)
-        } else {
-            None
+    /// once the sample ended.
+    pub fn step(&mut self, on_token: &mut impl FnMut(usize, u32) -> bool) -> Option<u32> {
+        let index = self.index;
+        let mut guide = self.guide.as_mut().map(OwnedGuide::guide);
+        match self.decoding.step(&self.logits, &self.history, guide.as_mut(), None, &mut |t| on_token(index, t)) {
+            Step::Ended(stop) => self.end(stop),
+            Step::Stopped(_) => self.end(StopReason::StopToken),
+            Step::Drawn { more: false, .. } => self.end(StopReason::Callback),
+            Step::Drawn { token, .. } => {
+                self.history.push(token);
+                // Decoding would end before the next token: its logits are not needed.
+                match self.decoding.limit(self.history.len()) {
+                    Some(stop) => self.end(stop),
+                    None => Some(token),
+                }
+            }
         }
     }
 
@@ -124,8 +98,7 @@ impl<'g> Row<'g> {
 
     /// The outcome, with the statistics of the prompt's processing (`prefill`).
     pub fn finish(self, prefill: GenerationStats) -> Generation {
-        let stats =
-            GenerationStats { generated_tokens: self.tokens.len(), decode_secs: self.decode_secs, decode_passes: self.passes, ..prefill };
-        Generation { tokens: self.tokens, stop: self.stop.expect("rows are finished once they end"), stats, logprobs: self.logprobs }
+        let stats = GenerationStats { decode_secs: self.decode_secs, decode_passes: self.passes, ..prefill };
+        self.decoding.finish(self.stop.expect("rows are finished once they end"), stats)
     }
 }
