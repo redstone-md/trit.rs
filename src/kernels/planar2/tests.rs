@@ -234,3 +234,27 @@ fn tile_runs_equal_one_call_per_row() {
         }
     }
 }
+
+#[test]
+fn tile_offsets_that_overflow_are_rejected_on_every_isa() {
+    use crate::testing::panic_message;
+    // Rows of one block of zero weights against a token of ones.
+    let rows = vec![0x55u8; 3 * PLANAR_BLOCK_BYTES];
+    let (ones, zeros, xs) = (vec![1.0f32; 2 * SCALE_PAD], vec![0.0f32; SCALE_PAD], vec![1i8; PLANAR_BLOCK]);
+    let token = [ScaledToken { x: &xs, scales: &ones, offsets: &zeros }];
+    let tile = TileRows { bytes: &rows, rows: 2, stride: PLANAR_BLOCK_BYTES, len: PLANAR_BLOCK_BYTES, scales: &ones, scale_stride: 0 };
+    let rejected = |f: &mut dyn FnMut(), what: &str| panic_message(f).is_some_and(|m| m.contains(what));
+    for isa in isas() {
+        // `1 · usize::MAX + 1` wraps to 0: the outputs of row 1 would land just before `acc`.
+        let mut backing = [[0.0; 8]; 2];
+        let (head, acc) = backing.split_at_mut(1);
+        assert!(rejected(&mut || scaled_tile(isa, tile, &token, acc, usize::MAX), "one output per row and token"), "{isa:?}");
+        assert_eq!(head[0], [0.0; 8], "{isa:?} wrote outside `acc`");
+        // Row and scale offsets of the last row that wrap back into the buffers.
+        let mut acc = [[0.0; 8]; 3];
+        let wrapped = TileRows { rows: 3, stride: 1 << (usize::BITS - 1), ..tile };
+        assert!(rejected(&mut || scaled_tile(isa, wrapped, &token, &mut acc, 1), "weight rows out of range"), "{isa:?}");
+        let wrapped = TileRows { rows: 3, scale_stride: 1 << (usize::BITS - 1), ..tile };
+        assert!(rejected(&mut || scaled_tile(isa, wrapped, &token, &mut acc, 1), "weight scales must be padded"), "{isa:?}");
+    }
+}

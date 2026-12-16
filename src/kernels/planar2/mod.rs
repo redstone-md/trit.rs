@@ -40,6 +40,7 @@ mod x86;
 
 use std::ops::Range;
 
+use super::covers;
 use super::ternary::Isa;
 use crate::quant::{PLANAR_BLOCK, PLANAR_BLOCK_BYTES};
 use scalar::{scaled_scalar, sums_scalar};
@@ -196,9 +197,14 @@ impl TileRows<'_> {
     /// `kernel(row, scales, tile outputs)` of every row.
     fn each<const T: usize>(&self, acc: &mut [Partial], stride: usize, mut kernel: impl FnMut(&[u8], &[f32], &mut [Partial; T])) {
         for r in 0..self.rows {
-            kernel(self.row(r), self.scales(r), (&mut acc[r * stride..][..T]).try_into().expect("tile size"));
+            kernel(self.row(r), self.scales(r), tile_acc(acc, r, stride));
         }
     }
+}
+
+/// The outputs `acc[r * stride..][..T]` of row `r` of a tile of `T` tokens.
+fn tile_acc<const T: usize>(acc: &mut [Partial], r: usize, stride: usize) -> &mut [Partial; T] {
+    (&mut acc[r * stride..][..T]).try_into().expect("tile size")
 }
 
 /// [`scaled`] of every row of `w` against one tile, adding row `r` to
@@ -209,12 +215,14 @@ pub fn scaled_tile(isa: Isa, w: TileRows, x: &[ScaledToken], acc: &mut [Partial]
     if w.rows == 0 {
         return;
     }
-    let last = w.rows - 1;
+    // Offsets are checked without overflow (a wrapped product would pass):
+    // the SIMD kernels load whole vectors of every row's scales unchecked.
     assert!(w.len <= w.stride || w.rows == 1, "rows must not overlap");
-    let padded = blocks_of(w.row(last), x.iter().map(|t| t.x.len())).next_multiple_of(SCALE_PAD);
-    assert!(w.scales(last).len() >= padded, "weight scales must be padded to {SCALE_PAD} blocks");
+    assert!(covers(w.bytes.len(), w.rows, w.stride, w.len), "{} weight rows out of range", w.rows);
+    let padded = blocks_of(w.row(w.rows - 1), x.iter().map(|t| t.x.len())).next_multiple_of(SCALE_PAD);
+    assert!(covers(w.scales.len(), w.rows, w.scale_stride, padded), "weight scales must be padded to {SCALE_PAD} blocks");
     assert!(x.iter().all(|t| t.scales.len() >= padded && t.offsets.len() >= padded), "activation scales must be padded");
-    assert!(acc.len() >= last * acc_stride + x.len(), "one output per row and token");
+    assert!(covers(acc.len(), w.rows, acc_stride, x.len()), "one output per row and token");
     fn run<const T: usize>(isa: Isa, w: TileRows, x: &[ScaledToken], acc: &mut [Partial], acc_stride: usize) {
         let x: &[ScaledToken; T] = x.try_into().expect("tile size");
         match isa {

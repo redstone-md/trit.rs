@@ -1,6 +1,6 @@
 //! AVX2 and AVX-VNNI implementations of the `Planar2` tile kernels.
 
-use super::{Partial, ScaledToken, TileRows};
+use super::{tile_acc, Partial, ScaledToken, TileRows};
 use crate::quant::{PLANAR_BLOCK, PLANAR_BLOCK_BYTES};
 
 /// AVX2 tiles: `vpmaddubsw` multiplies the unsigned codes with the signed
@@ -84,8 +84,7 @@ macro_rules! avx2_tiles {
                 acc_stride: usize,
             ) {
                 for r in 0..w.rows {
-                    let acc = &mut *(acc.as_mut_ptr().add(r * acc_stride) as *mut [Partial; T]);
-                    scaled(w.row(r), w.scales(r), x, acc);
+                    scaled(w.row(r), w.scales(r), x, tile_acc(acc, r, acc_stride));
                 }
             }
 
