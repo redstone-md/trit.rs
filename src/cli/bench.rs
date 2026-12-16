@@ -8,7 +8,7 @@ use clap::Args;
 
 use super::common::{describe, describe_speculation, print_draft_stats, CacheArgs, SpeculationArgs};
 use trit::dtype::F32_BYTES;
-use trit::inference::{GenerationConfig, SamplingConfig};
+use trit::inference::{GenerationConfig, GenerationStats, SamplingConfig};
 use trit::io::{export_trit, load_model, ExportOptions, LoadOptions};
 use trit::kernels::{gemm, ternary};
 use trit::memory::format_bytes;
@@ -31,6 +31,10 @@ pub struct BenchArgs {
     pub prompt_tokens: usize,
     #[arg(long, default_value_t = 64)]
     pub gen_tokens: usize,
+    /// Decode this many samples of the prompt together (as `trit serve`
+    /// does for `n` choices) and report their combined speed.
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
+    pub samples: u32,
     /// Skip kernel benchmarks.
     #[arg(long)]
     pub no_kernels: bool,
@@ -173,10 +177,11 @@ pub fn bench(a: BenchArgs) -> Result<()> {
     if let Some(line) = describe_speculation(&gen) {
         println!("  {line}");
     }
-    let out = gen.generate(prompt, &cfg, |_| true)?;
-    let s = &out.stats;
+    let samples = gen.sample_n(prompt, &cfg, a.samples as usize)?;
+    let s = &GenerationStats::total(samples.iter().map(|g| &g.stats));
     println!("  prefill: {:>5} tokens {:>9.2} tok/s", s.prompt_tokens, s.prefill_tokens_per_sec());
-    println!("  decode:  {:>5} tokens {:>9.2} tok/s", s.generated_tokens, s.decode_tokens_per_sec());
+    let together = if a.samples > 1 { format!(" in {} samples", a.samples) } else { String::new() };
+    println!("  decode:  {:>5} tokens {:>9.2} tok/s{together}", s.generated_tokens, s.decode_tokens_per_sec());
     print_draft_stats(s);
     println!("  KV cache: {} ({})", format_bytes(gen.cache_bytes() as u64), a.cache.cache_type);
     Ok(())

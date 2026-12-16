@@ -179,3 +179,12 @@ fn invalid_settings_are_refused() {
         assert!(err.contains(&format!("'{key}' must be between 0 and 1, not -1")), "{err}");
     }
 }
+
+#[test]
+fn samples_derive_distinct_seeds() {
+    let c = SamplingConfig { seed: Some(7), ..SamplingConfig::DEFAULT };
+    assert_eq!(c.for_sample(0), c);
+    let seeds: Vec<u64> = (0..4).flat_map(|s| (0..4).map(move |i| derive_seed(s, i))).collect();
+    assert!(seeds.iter().enumerate().all(|(i, s)| !seeds[..i].contains(s)), "{seeds:?}");
+    assert_eq!(SamplingConfig::DEFAULT.for_sample(3).seed, None);
+}

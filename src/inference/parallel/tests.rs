@@ -1,0 +1,179 @@
+//! Samples decoded as rows of a batch match batch-1 generation bit for bit.
+
+use std::sync::Arc;
+
+use super::compaction;
+use crate::dtype::DType;
+use crate::inference::{
+    Generation, GenerationConfig, Generator, JsonMachine, SamplingConfig, Schema, SpeculationConfig, Speculator, StopReason,
+};
+use crate::models::{Transformer, TransformerConfig};
+use crate::tokenizer::{CharTokenizer, Tokenizer};
+
+fn model(config: TransformerConfig, seed: u64) -> Transformer {
+    crate::rng::manual_seed(seed);
+    Transformer::new(config).unwrap()
+}
+
+/// Sampling that ends samples at different lengths: `eos` is likely enough.
+fn sampled(max_new_tokens: usize, eos: u32, seed: u64) -> GenerationConfig {
+    let sampling = SamplingConfig { temperature: 1.2, top_k: 0, top_p: 0.97, min_p: 0.0, seed: Some(seed), ..SamplingConfig::DEFAULT };
+    GenerationConfig { max_new_tokens, sampling, eos_id: Some(eos), logprobs: Some(3), ..Default::default() }
+}
+
+/// What batch-1 decoding draws for sample `i`: a fresh generator over `m`.
+fn reference(m: &Transformer, context: usize, dtype: DType, prompt: &[u32], cfg: &GenerationConfig, i: usize) -> Generation {
+    let cfg = GenerationConfig { sampling: cfg.sampling.for_sample(i), ..cfg.clone() };
+    Generator::with_cache(m, context, dtype).unwrap().generate(prompt, &cfg, |_| true).unwrap()
+}
+
+fn assert_same(got: &[Generation], want: impl Fn(usize) -> Generation, what: &str) {
+    for (i, got) in got.iter().enumerate() {
+        let want = want(i);
+        assert_eq!((&got.tokens, got.stop), (&want.tokens, want.stop), "{what}, sample {i}");
+        assert_eq!(got.logprobs, want.logprobs, "{what}, sample {i}");
+    }
+}
+
+fn with_threads<R: Send>(threads: usize, f: impl FnOnce() -> R + Send) -> R {
+    rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(f)
+}
+
+#[test]
+fn rows_match_batch_one_generation_at_one_and_four_threads() {
+    let m = model(TransformerConfig::new(11, 32, 2, 4, 2, 64), 3);
+    let prompt = [3u32, 1, 4, 1, 5, 9, 2, 6];
+    for threads in [1, 4] {
+        for (dtype, seed) in [(DType::F32, 1), (DType::F16, 2)] {
+            let cfg = sampled(14, 7, seed);
+            let got = with_threads(threads, || Generator::with_cache(&m, 64, dtype).unwrap().sample_n(&prompt, &cfg, 7).unwrap());
+            let what = format!("{threads} threads, {dtype}");
+            assert_same(&got, |i| with_threads(threads, || reference(&m, 64, dtype, &prompt, &cfg, i)), &what);
+            // Rows ended at different times, so that the batch shrank.
+            let lengths: Vec<usize> = got.iter().map(|g| g.tokens.len()).collect();
+            assert!(
+                got.iter().any(|g| g.stop == StopReason::StopToken) && got.iter().any(|g| g.stop == StopReason::MaxTokens),
+                "{lengths:?}"
+            );
+            assert!(lengths.iter().filter(|&&n| n < 8).count() >= 3, "{what}: {lengths:?}");
+        }
+    }
+}
+
+#[test]
+fn constrained_rows_match_constrained_generation() {
+    let tok = CharTokenizer::from_text("{}[]\":,. 0123456789abcdetrufnls");
+    let schema = Arc::new(Schema::compile(&serde_json::json!({ "type": "object" })).unwrap());
+    let m = model(TransformerConfig::new(tok.vocab_size(), 32, 2, 4, 2, 128), 5);
+    let prompt = tok.encode("{\"a\": 1, \"b\": [1, 2]} {\"a\": ");
+    let cfg = sampled(24, 0, 11);
+    let stops = ["]".to_string()];
+    for threads in [1, 4] {
+        let template = JsonMachine::new(schema.clone());
+        let got = with_threads(threads, || {
+            let mut g = Generator::with_cache(&m, 128, DType::F32).unwrap();
+            g.sample_n_text(&tok, &prompt, &cfg, 5, &stops, Some(&template), |_, _| true).unwrap()
+        });
+        for (i, got) in got.iter().enumerate() {
+            let want = with_threads(threads, || {
+                let mut g = Generator::with_cache(&m, 128, DType::F32).unwrap();
+                let mut machine = template.clone();
+                let cfg = GenerationConfig { sampling: cfg.sampling.for_sample(i), ..cfg.clone() };
+                g.generate_text_guided(&tok, &prompt, &cfg, &stops, Some(&mut machine), |_| true).unwrap()
+            });
+            assert_eq!(
+                (&got.text, &got.generation.tokens, got.generation.stop),
+                (&want.text, &want.generation.tokens, want.generation.stop)
+            );
+            assert_eq!(got.generation.logprobs, want.generation.logprobs, "sample {i}");
+        }
+        assert!(got.iter().map(|g| &g.text).collect::<std::collections::HashSet<_>>().len() > 1, "samples differ");
+    }
+}
+
+#[test]
+fn text_samples_stream_and_stop_separately() {
+    let tok = CharTokenizer::from_text("abcdefgh ");
+    let m = model(TransformerConfig::new(tok.vocab_size(), 32, 2, 4, 2, 64), 8);
+    let prompt = tok.encode("abc abd");
+    let cfg = GenerationConfig { logprobs: None, eos_id: None, ..sampled(12, 0, 4) };
+    let stops = ["e".to_string()];
+    let mut streamed = vec![String::new(); 4];
+    // Sample 2 declines after its first piece.
+    let mut g = Generator::with_cache(&m, 64, DType::F32).unwrap();
+    let got = g
+        .sample_n_text(&tok, &prompt, &cfg, 4, &stops, None, |i, piece| {
+            streamed[i].push_str(piece);
+            i != 2
+        })
+        .unwrap();
+    for (i, got) in got.iter().enumerate() {
+        let mut fresh = Generator::with_cache(&m, 64, DType::F32).unwrap();
+        let cfg = GenerationConfig { sampling: cfg.sampling.for_sample(i), ..cfg.clone() };
+        let want = fresh.generate_text_while(&tok, &prompt, &cfg, &stops, |_| i != 2).unwrap();
+        assert_eq!((&got.text, &got.generation.tokens, got.generation.stop), (&want.text, &want.generation.tokens, want.generation.stop));
+        assert!(got.text.starts_with(&streamed[i]) && !got.text.contains('e'), "sample {i}");
+    }
+    assert_eq!(got[2].generation.stop, StopReason::Callback);
+    // The context ends at the prompt, ready for the next turn.
+    assert_eq!(g.history(), &prompt[..]);
+}
+
+#[test]
+fn one_sample_is_plain_generation() {
+    let m = model(TransformerConfig::new(13, 32, 2, 4, 2, 64), 6);
+    let cfg = sampled(10, 3, 21);
+    let mut a = Generator::with_cache(&m, 64, DType::F32).unwrap();
+    let mut b = Generator::with_cache(&m, 64, DType::F32).unwrap();
+    let one = a.sample_n(&[1, 2, 3], &cfg, 1).unwrap();
+    let plain = b.generate(&[1, 2, 3], &cfg, |_| true).unwrap();
+    assert_same(&one, |_| plain.clone(), "one sample");
+    // The sample stays in the context, as after `generate`.
+    assert_eq!(a.history(), b.history());
+    assert!(a.sample_n(&[4], &cfg, 0).unwrap().is_empty());
+}
+
+#[test]
+fn statistics_add_up_and_count_the_prompt_once() {
+    let m = model(TransformerConfig::new(13, 32, 2, 4, 2, 64), 6);
+    let cfg = sampled(10, 3, 5);
+    let got = Generator::with_cache(&m, 64, DType::F32).unwrap().sample_n(&[1, 2, 3, 4], &cfg, 5).unwrap();
+    let total = crate::inference::GenerationStats::total(got.iter().map(|g| &g.stats));
+    assert_eq!(total.prompt_tokens, 4);
+    assert_eq!(total.generated_tokens, got.iter().map(|g| g.tokens.len()).sum::<usize>());
+    assert!(got.iter().all(|g| g.logprobs.len() == g.tokens.len() && g.stats.decode_passes < g.tokens.len().max(1)));
+}
+
+#[test]
+fn recurrent_and_speculative_generators_sample_one_after_another() {
+    let tok_vocab = 20;
+    let hybrid = model(crate::testing::tiny_hybrid_config(tok_vocab, 64), 9);
+    let cfg = sampled(9, 2, 13);
+    let prompt = [5u32, 6, 7, 8, 9, 10];
+    let mut g = Generator::with_cache(&hybrid, 64, DType::F32).unwrap();
+    let got = g.sample_n(&prompt, &cfg, 3).unwrap();
+    for (i, got) in got.iter().enumerate() {
+        assert_eq!(got.tokens, reference(&hybrid, 64, DType::F32, &prompt, &cfg, i).tokens, "hybrid sample {i}");
+    }
+    // The context goes back to the prompt's last checkpoint.
+    assert!(g.history().len() < prompt.len() && prompt.starts_with(g.history()));
+
+    let attention = model(TransformerConfig::new(tok_vocab, 32, 2, 4, 2, 64), 10);
+    let draft = Generator::with_cache(&attention, 64, DType::F32).unwrap();
+    let spec = SpeculationConfig { max_draft: 3, lookup: Some(1), adaptive: false };
+    let mut g = Generator::with_cache(&attention, 64, DType::F32).unwrap();
+    g.set_speculator(Some(Speculator::new(spec, Some(crate::inference::Drafter::Model(draft))).unwrap())).unwrap();
+    // Greedy speculation reproduces plain decoding.
+    let greedy = GenerationConfig { sampling: SamplingConfig { repetition_penalty: 1.3, ..SamplingConfig::greedy() }, ..cfg };
+    let got = g.sample_n(&prompt, &greedy, 2).unwrap();
+    assert_same(&got, |i| reference(&attention, 64, DType::F32, &prompt, &greedy, i), "speculative");
+    assert!(got[0].stats.draft_tokens > 0);
+}
+
+#[test]
+fn compaction_fills_gaps_with_the_last_rows() {
+    let rows = |live: &[bool]| compaction(&live.iter().map(|&l| l.then_some(1)).collect::<Vec<_>>());
+    assert_eq!(rows(&[true, false, true, true, false, true]), [0, 5, 2, 3]);
+    assert_eq!(rows(&[false, false, true]), [2]);
+    assert_eq!(rows(&[true, true, false]), [0, 1]);
+}

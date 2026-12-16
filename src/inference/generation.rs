@@ -112,6 +112,23 @@ impl GenerationStats {
             self.accepted_tokens as f64 / self.draft_tokens as f64
         }
     }
+
+    /// The sum of every count and time of `stats`, e.g. of the samples of
+    /// [`Generator::sample_n`](super::Generator::sample_n), whose times add
+    /// up to the time spent on all of them.
+    pub fn total<'a>(stats: impl IntoIterator<Item = &'a GenerationStats>) -> Self {
+        stats.into_iter().fold(Self::default(), |t, s| Self {
+            prompt_tokens: t.prompt_tokens + s.prompt_tokens,
+            generated_tokens: t.generated_tokens + s.generated_tokens,
+            prefill_secs: t.prefill_secs + s.prefill_secs,
+            decode_secs: t.decode_secs + s.decode_secs,
+            vision_secs: t.vision_secs + s.vision_secs,
+            decode_passes: t.decode_passes + s.decode_passes,
+            draft_tokens: t.draft_tokens + s.draft_tokens,
+            accepted_tokens: t.accepted_tokens + s.accepted_tokens,
+            draft_secs: t.draft_secs + s.draft_secs,
+        })
+    }
 }
 
 /// Log-probability of a generated token under the model's distribution at

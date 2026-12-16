@@ -46,6 +46,13 @@ impl SamplingConfig {
         Self { temperature: 0.0, ..Self::UNFILTERED }
     }
 
+    /// The settings of sample `i` of several drawn for one prompt
+    /// ([`Generator::sample_n`](super::Generator::sample_n)): the seed, if
+    /// any, becomes [`derive_seed`]`(seed, i)`.
+    pub fn for_sample(&self, i: usize) -> Self {
+        Self { seed: self.seed.map(|s| derive_seed(s, i)), ..self.clone() }
+    }
+
     /// Copy with fields replaced by the matching keys of a JSON object.
     ///
     /// Unknown keys are ignored, and so are `null` and the `-1` that clients
@@ -357,6 +364,20 @@ pub const SAMPLE_TRIES: usize = 4;
 pub const SCAN_LIMIT: usize = 2048;
 /// Acceptable tokens [`Sampler::sample_where`] samples from after a scan.
 pub const SCAN_KEEP: usize = 16;
+
+/// Seed of sample `i` of several drawn with `seed`: `seed` itself for the
+/// first, so that a single sample is drawn as without asking for several,
+/// and a SplitMix64 step from `seed + i·γ` for the others, so that the
+/// samples of nearby seeds do not repeat one another.
+pub fn derive_seed(seed: u64, i: usize) -> u64 {
+    if i == 0 {
+        return seed;
+    }
+    let z = seed.wrapping_add((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    let z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    let z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
 
 /// Index of the largest value.
 pub fn argmax(values: &[f32]) -> u32 {

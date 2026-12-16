@@ -60,25 +60,10 @@ impl Generator<'_> {
         constraint: Option<&mut dyn Constraint>,
         mut on_text: impl FnMut(&str) -> bool,
     ) -> Result<TextGeneration> {
-        let mut text = StopText::new(stops.to_vec());
-        let (mut emitted, mut declined) = (0, false);
-        // Pass on the text up to `end` that was not passed on yet.
-        let mut emit = |text: &StopText, end: usize, emitted: &mut usize, declined: &mut bool| {
-            if end > *emitted && !*declined {
-                *declined = !on_text(&text.text()[*emitted..end]);
-                *emitted = end;
-            }
-            !*declined
-        };
+        let mut sink = TextSink::new(stops);
         let mut guide = constraint.map(|constraint| Guide { constraint, tokenizer });
-        let generation = self.generate_guided(prompt, cfg, guide.as_mut(), |t| {
-            let stopped = text.push(&tokenizer.decode_bytes(&[t]));
-            emit(&text, text.printable(), &mut emitted, &mut declined) && !stopped
-        })?;
-        // Text held back as a possible stop-string prefix is final now.
-        let end = text.finish().len();
-        emit(&text, end, &mut emitted, &mut declined);
-        Ok(TextGeneration { text: text.text().to_string(), generation })
+        let generation = self.generate_guided(prompt, cfg, guide.as_mut(), |t| sink.push(&tokenizer.decode_bytes(&[t]), &mut on_text))?;
+        Ok(TextGeneration { text: sink.finish(&mut on_text), generation })
     }
 
     /// Append `prompt` and sample up to `max_new_tokens`. `on_token` receives
@@ -207,5 +192,46 @@ impl Generator<'_> {
         let mut dists = draft.dists.map(Vec::into_iter);
         let guesses = draft.tokens.into_iter().map(|t| Some((t, dists.as_mut().and_then(Iterator::next))));
         Ok(rows.into_iter().zip(guesses.chain([None])).map(|(logits, guess)| Position { logits, guess }).collect())
+    }
+}
+
+/// The text of generated tokens, passed on in pieces as it becomes final:
+/// pieces never split a UTF-8 character and never contain any part of a
+/// stop string, at which the text ends.
+pub(super) struct TextSink {
+    text: StopText,
+    /// End of the text passed on.
+    emitted: usize,
+    /// The receiver asked to stop.
+    declined: bool,
+}
+
+impl TextSink {
+    pub(super) fn new(stops: &[String]) -> Self {
+        Self { text: StopText::new(stops.to_vec()), emitted: 0, declined: false }
+    }
+
+    /// Add the bytes of a token, passing new final text to `on_text`;
+    /// `false` once a stop string was found or `on_text` declined.
+    pub(super) fn push(&mut self, bytes: &[u8], on_text: &mut impl FnMut(&str) -> bool) -> bool {
+        let stopped = self.text.push(bytes);
+        self.emit(self.text.printable(), on_text) && !stopped
+    }
+
+    /// Pass on the text held back as a possible start of a stop string, and
+    /// return the whole text.
+    pub(super) fn finish(mut self, on_text: &mut impl FnMut(&str) -> bool) -> String {
+        let end = self.text.finish().len();
+        self.emit(end, on_text);
+        self.text.text().to_string()
+    }
+
+    /// Pass on the text up to `end` that was not passed on yet, unless the receiver declined before.
+    fn emit(&mut self, end: usize, on_text: &mut impl FnMut(&str) -> bool) -> bool {
+        if end > self.emitted && !self.declined {
+            self.declined = !on_text(&self.text.text()[self.emitted..end]);
+            self.emitted = end;
+        }
+        !self.declined
     }
 }
