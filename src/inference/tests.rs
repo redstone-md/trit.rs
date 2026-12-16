@@ -278,3 +278,23 @@ fn context_overflow_is_reported() {
     let mut g = Generator::new(&m, 4).unwrap();
     assert!(g.feed(&[1, 2, 3, 4, 5]).is_err());
 }
+
+#[test]
+fn logprobs_follow_the_model_distribution() {
+    // Probabilities 0.2, 0.6, 0.2: ties list the lower token first.
+    let lp = TokenLogprob::of(&[0.0, 3f32.ln(), 0.0], 2, 2);
+    assert!((lp.logprob - 0.2f32.ln()).abs() < 1e-6);
+    assert_eq!(lp.top.iter().map(|t| t.0).collect::<Vec<_>>(), [1, 0]);
+    assert!((lp.top[0].1 - 0.6f32.ln()).abs() < 1e-6);
+    let m = model();
+    let cfg = GenerationConfig { max_new_tokens: 5, sampling: SamplingConfig::greedy(), logprobs: Some(3), ..Default::default() };
+    let g = Generator::new(&m, 64).unwrap().generate(&[1, 2, 3], &cfg, |_| true).unwrap();
+    assert_eq!(g.logprobs.len(), g.tokens.len());
+    for (&t, lp) in g.tokens.iter().zip(&g.logprobs) {
+        // Greedy decoding picks the most likely token.
+        assert_eq!((lp.token, lp.top.len(), lp.top[0]), (t, 3, (t, lp.logprob)));
+        assert!(lp.top.windows(2).all(|w| w[0].1 >= w[1].1) && lp.logprob < 0.0);
+    }
+    let plain = Generator::new(&m, 64).unwrap().generate(&[1, 2, 3], &GenerationConfig { logprobs: None, ..cfg }, |_| true).unwrap();
+    assert_eq!((plain.tokens, plain.logprobs), (g.tokens, Vec::new()));
+}

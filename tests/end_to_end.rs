@@ -281,6 +281,7 @@ fn generator_streams_from_exported_model() {
         eos_id: None,
         stop_tokens: vec![],
         checkpoint_before: None,
+        logprobs: None,
     };
     let mut seen = 0;
     let out = gen

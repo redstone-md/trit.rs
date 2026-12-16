@@ -1,6 +1,7 @@
 //! Options, outcomes and statistics of a generation call.
 
 use super::SamplingConfig;
+use crate::kernels::softmax::log_sum_exp;
 use crate::stats::per_second;
 use crate::tokenizer::Tokenizer;
 use crate::{bail, Result};
@@ -19,6 +20,9 @@ pub struct GenerationConfig {
     /// resent conversation whose reply header is rendered differently (e.g.
     /// without an empty think block) still resumes from the checkpoint.
     pub checkpoint_before: Option<u32>,
+    /// Record the log-probability of every generated token and of this many
+    /// most likely tokens at its position ([`Generation::logprobs`]; `None`: none).
+    pub logprobs: Option<usize>,
 }
 
 impl GenerationConfig {
@@ -32,6 +36,11 @@ impl GenerationConfig {
         Ok(prompt_len.saturating_add(self.max_new_tokens).min(limit))
     }
 
+    /// Whether `token` ends generation (end-of-text or another stop token).
+    pub fn is_stop(&self, token: u32) -> bool {
+        Some(token) == self.eos_id || self.stop_tokens.contains(&token)
+    }
+
     /// Configuration that stops at `tokenizer`'s end-of-text token unless `ignore_eos`.
     pub fn for_tokenizer(max_new_tokens: usize, sampling: SamplingConfig, tokenizer: &dyn Tokenizer, ignore_eos: bool) -> Self {
         Self {
@@ -40,13 +49,21 @@ impl GenerationConfig {
             eos_id: if ignore_eos { None } else { tokenizer.eos_id() },
             stop_tokens: Vec::new(),
             checkpoint_before: None,
+            logprobs: None,
         }
     }
 }
 
 impl Default for GenerationConfig {
     fn default() -> Self {
-        Self { max_new_tokens: 256, sampling: SamplingConfig::default(), eos_id: None, stop_tokens: Vec::new(), checkpoint_before: None }
+        Self {
+            max_new_tokens: 256,
+            sampling: SamplingConfig::default(),
+            eos_id: None,
+            stop_tokens: Vec::new(),
+            checkpoint_before: None,
+            logprobs: None,
+        }
     }
 }
 
@@ -97,12 +114,46 @@ impl GenerationStats {
     }
 }
 
+/// Log-probability of a generated token under the model's distribution at
+/// its position (the softmax of the logits, before temperature, penalties
+/// and filters), with the most likely tokens there.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TokenLogprob {
+    /// The generated token.
+    pub token: u32,
+    /// Its natural-log probability.
+    pub logprob: f32,
+    /// The most likely tokens with their log-probabilities, most likely first.
+    pub top: Vec<(u32, f32)>,
+}
+
+impl TokenLogprob {
+    /// `token` drawn from `logits`, with the `top` most likely tokens.
+    pub fn of(logits: &[f32], token: u32, top: usize) -> Self {
+        let lse = log_sum_exp(logits);
+        let logprob = |t: u32| (t, logits[t as usize] - lse);
+        let top = top.min(logits.len());
+        let mut best = Vec::new();
+        if top > 0 {
+            // Most likely first; ties in token order.
+            let by_logit = |a: &u32, b: &u32| logits[*b as usize].total_cmp(&logits[*a as usize]).then(a.cmp(b));
+            best = (0..logits.len() as u32).collect();
+            best.select_nth_unstable_by(top - 1, by_logit);
+            best.truncate(top);
+            best.sort_unstable_by(by_logit);
+        }
+        Self { token, logprob: logprob(token).1, top: best.into_iter().map(logprob).collect() }
+    }
+}
+
 /// Result of [`Generator::generate`](super::Generator::generate).
 #[derive(Debug, Clone)]
 pub struct Generation {
     pub tokens: Vec<u32>,
     pub stop: StopReason,
     pub stats: GenerationStats,
+    /// One per token of `tokens` when [`GenerationConfig::logprobs`] is set, else none.
+    pub logprobs: Vec<TokenLogprob>,
 }
 
 /// Result of [`Generator::generate_text`](super::Generator::generate_text).

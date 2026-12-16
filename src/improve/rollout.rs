@@ -236,6 +236,7 @@ impl<'m> RolloutSampler<'m> {
             // Without a turn marker the prompt is fed as all but its last
             // token, then that token, where later replies resume.
             checkpoint_before: None,
+            logprobs: None,
         };
         let (tokenizer, stops) = (self.tokenizer, self.stops.clone());
         let generator = self.generator_for(ids.len())?;

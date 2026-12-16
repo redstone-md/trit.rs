@@ -6,6 +6,7 @@ use std::time::Instant;
 use super::speculative::Draft;
 use super::{
     Constraint, Distribution, Generation, GenerationConfig, GenerationStats, Generator, Guide, Sampler, StopReason, TextGeneration,
+    TokenLogprob,
 };
 use crate::tokenizer::{StopText, Tokenizer};
 use crate::Result;
@@ -109,8 +110,8 @@ impl Generator<'_> {
         stats.vision_secs = self.vision.take_encode_secs();
 
         let t1 = Instant::now();
-        let is_stop = |t: u32| Some(t) == cfg.eos_id || cfg.stop_tokens.contains(&t);
-        let mut out = Vec::new();
+        let is_stop = |t: u32| cfg.is_stop(t);
+        let (mut out, mut logprobs) = (Vec::new(), Vec::new());
         // Positions after the history whose logits are known; the cache holds
         // their guesses too (all but the last position have one).
         let mut ahead = VecDeque::from([Position { logits, guess: None }]);
@@ -133,6 +134,9 @@ impl Generator<'_> {
                     None => break StopReason::StopToken,
                 },
             };
+            if let Some(top) = cfg.logprobs {
+                logprobs.push(TokenLogprob::of(&next.logits, token, top));
+            }
             let kept = next.guess.as_ref().is_some_and(|(guess, _)| *guess == token);
             out.push(token);
             stats.accepted_tokens += kept as usize;
@@ -161,7 +165,7 @@ impl Generator<'_> {
         self.last_logits = ahead.pop_front().map(|p| p.logits);
         stats.generated_tokens = out.len();
         stats.decode_secs = t1.elapsed().as_secs_f64();
-        Ok(Generation { tokens: out, stop, stats })
+        Ok(Generation { tokens: out, stop, stats, logprobs })
     }
 
     /// Feed `token` with up to `max_guesses` guesses of the following tokens

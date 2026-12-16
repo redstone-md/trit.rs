@@ -16,7 +16,7 @@ pub mod speculative;
 pub mod tools;
 
 pub use chat::{ChatMessage, ChatSession, ChatTemplate, ReasoningSplitter, ReplyParts, Role, Thinking, ToolCall};
-pub use generation::{Generation, GenerationConfig, GenerationStats, StopReason, TextGeneration};
+pub use generation::{Generation, GenerationConfig, GenerationStats, StopReason, TextGeneration, TokenLogprob};
 pub use generator::Generator;
 pub use grammar::{Constraint, JsonMachine, Schema};
 pub use guide::Guide;

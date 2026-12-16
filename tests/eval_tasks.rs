@@ -87,8 +87,14 @@ fn a_resumed_sample_is_the_one_a_fresh_generator_draws() {
     let stops = vec![tok.token_id("<|im_end|>").unwrap(), tok.eos_id().unwrap()];
     for (k, sample) in rollouts.samples.iter().enumerate() {
         let sampling = SamplingConfig { seed: Some(cfg.sample_seed(&task, k)), ..cfg.sampling.clone() };
-        let gen_cfg =
-            GenerationConfig { max_new_tokens: MAX_NEW, sampling, eos_id: None, stop_tokens: stops.clone(), checkpoint_before: None };
+        let gen_cfg = GenerationConfig {
+            max_new_tokens: MAX_NEW,
+            sampling,
+            eos_id: None,
+            stop_tokens: stops.clone(),
+            checkpoint_before: None,
+            logprobs: None,
+        };
         let mut fresh = Generator::new(&model, ids.len() + MAX_NEW).unwrap();
         let out = fresh.generate(&ids, &gen_cfg, |_| true).unwrap();
         assert_eq!(out.tokens, sample.tokens, "sample {k}");
