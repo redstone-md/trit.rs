@@ -223,7 +223,7 @@ impl ChatTemplate {
         }
     }
 
-    /// Token opening a turn (see [`super::GenerationConfig::checkpoint_before`]).
+    /// Token opening a turn (see [`crate::inference::GenerationConfig::checkpoint_before`]).
     pub fn turn_start(&self, tokenizer: &dyn Tokenizer) -> Option<u32> {
         match self {
             Self::Plain { .. } => None,

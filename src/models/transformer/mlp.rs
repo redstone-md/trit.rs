@@ -31,8 +31,8 @@ impl Mlp {
         })
     }
 
-    /// The gated product `act(gate) · up` (after clamping) as raw values.
-    /// [`Self::activate`] with the model's activation kind.
+    /// The gated product `act(gate) · up` of one pair of raw values for the
+    /// activation `kind`, after clamping by `clamp`.
     pub(crate) fn activate_as(kind: ActivationKind, clamp: Option<f32>, gate: f32, up: f32) -> f32 {
         let (gate, up) = match clamp {
             Some(c) => (gate.min(c), up.clamp(-c, c)),

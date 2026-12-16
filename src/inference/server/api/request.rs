@@ -77,7 +77,7 @@ pub fn parse_messages(body: &Value, ordered: Option<&Json>) -> Result<Vec<ChatMe
 }
 
 /// The `messages` of a chat completion request and the images of their
-/// `image_url` parts (see [`message_content`]).
+/// `image_url` parts (see `message_content`).
 pub fn parse_conversation(body: &Value, ordered: Option<&Json>) -> Result<(Vec<ChatMessage>, Vec<ImageRef>)> {
     let mut images = Vec::new();
     let items = body["messages"].as_array().ok_or_else(|| TritError::config("'messages' must be an array"))?;

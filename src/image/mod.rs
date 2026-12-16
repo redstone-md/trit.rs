@@ -1,4 +1,4 @@
-//! Images for vision-language models: decoding ([`decode`]), Pillow-exact
+//! Images for vision-language models: decoding ([`decode()`]), Pillow-exact
 //! bicubic resizing ([`resize_bicubic`]) and the preprocessing of
 //! `transformers`' `Qwen2VLImageProcessor` (used by Qwen2-VL, Qwen3-VL and
 //! Qwen3.5): `smart_resize` to multiples of `patch × merge` within a pixel

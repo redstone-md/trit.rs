@@ -76,7 +76,7 @@ pub(crate) fn rows_per_task(rows: usize, cols: usize, tokens: usize) -> usize {
 
 /// Evaluate `f(state, j, out_column)` for every row `j` of a `rows × cols`
 /// weight matrix, writing a `[tokens, rows]` result in parallel tasks of at
-/// least [`MIN_TASK_MACS`] on the spinning [`pool`]; `init` creates per-task scratch.
+/// least `MIN_TASK_MACS` on the spinning [`pool`]; `init` creates per-task scratch.
 pub fn for_each_output<S>(
     rows: usize,
     cols: usize,

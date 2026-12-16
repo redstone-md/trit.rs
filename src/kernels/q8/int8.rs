@@ -1,4 +1,4 @@
-//! Integer path of the [`Q8Matrix`] product on x86-64: activations quantised
+//! Integer path of the [`crate::quant::Q8Matrix`] product on x86-64: activations quantised
 //! like the weights (int8 codes, one scale per [`Q8_BLOCK`] values) and every
 //! block reduced with one 32-lane integer dot product, as llama.cpp does for
 //! `Q8_0` weights. The `f32` path widens and converts every code instead,

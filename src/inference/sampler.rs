@@ -99,10 +99,10 @@ impl Sampler {
     /// Pick the next token among those that `accept` approves, or `None`
     /// when it approves none.
     ///
-    /// The sampled token is usually acceptable, so up to [`SAMPLE_TRIES`]
+    /// The sampled token is usually acceptable, so up to `SAMPLE_TRIES`
     /// samples are drawn, each time without the tokens rejected before.
     /// Then the most likely remaining tokens are checked in order (at most
-    /// [`SCAN_LIMIT`] of them) and the first [`SCAN_KEEP`] acceptable ones
+    /// `SCAN_LIMIT` of them) and the first `SCAN_KEEP` acceptable ones
     /// are sampled from; only if none of them is acceptable is the rest of
     /// the vocabulary scanned for the most likely acceptable token.
     pub fn sample_where(&mut self, logits: &[f32], history: &[u32], mut accept: impl FnMut(u32) -> bool) -> Option<u32> {

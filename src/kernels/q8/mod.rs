@@ -1,7 +1,7 @@
 //! Kernels for [`Q8Matrix`] weights (int8 codes, `f16` scale per 32 values).
 //! A weight costs one byte of memory traffic. On x86-64 with AVX2 the product
 //! quantises the activations the same way and reduces whole blocks with
-//! integer dot products ([`int8`]); elsewhere codes are widened to `f32`.
+//! integer dot products (module `int8`); elsewhere codes are widened to `f32`.
 
 #[cfg(target_arch = "x86_64")]
 mod int8;
