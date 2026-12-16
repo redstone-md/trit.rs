@@ -36,6 +36,7 @@ Quality:
   --ppl FILE          also compare perplexity on a text file (e.g. wiki.test.raw)
   --ppl-ctx L         scored window: trit --seq-len L; L+1 must be a multiple of 256 (default: 255)
   --ppl-chunks K      number of windows (default: every full window of the file)
+  --ppl-threads T     threads for the perplexity runs (default: the largest of --threads)
 
 Output:
   --out DIR           result directory (default: bench-results/<UTC timestamp>)
@@ -56,7 +57,7 @@ trit_bin=$repo_root/target/release/trit
 trit_src='' llama_dir='' model='' trit_model='' threads=''
 prompt=128 gen=128 reps=5 depth=1 pin=0 speed=1
 out='' csv=0 hash=1 dry=0 summarize_dir=''
-ppl_text='' ppl_ctx=255 ppl_chunks=''
+ppl_text='' ppl_ctx=255 ppl_chunks='' ppl_threads=''
 trit_extra=() llama_extra=()
 
 while [ $# -gt 0 ]; do
@@ -78,6 +79,7 @@ while [ $# -gt 0 ]; do
         --ppl) ppl_text=$2; shift ;;
         --ppl-ctx) ppl_ctx=$2; shift ;;
         --ppl-chunks) ppl_chunks=$2; shift ;;
+        --ppl-threads) ppl_threads=$2; shift ;;
         --out) out=$2; shift ;;
         --csv) csv=1 ;;
         --no-hash) hash=0 ;;
@@ -160,7 +162,8 @@ done
 trit_model=${trit_model:-$model}
 [ -f "$trit_model" ] || die "trit model not found: $trit_model"
 for v in "$prompt" "$gen" "$reps" "$ppl_ctx"; do positive "$v" || die "not a positive integer: $v"; done
-[ -z "$ppl_chunks" ] || is_uint "$ppl_chunks" || die "--ppl-chunks: not an integer: $ppl_chunks"
+[ -z "$ppl_chunks" ] || positive "$ppl_chunks" || die "--ppl-chunks: not a positive integer: $ppl_chunks"
+[ -z "$ppl_threads" ] || positive "$ppl_threads" || die "--ppl-threads: not a positive integer: $ppl_threads"
 [ -z "$ppl_text" ] || [ -f "$ppl_text" ] || die "perplexity text not found: $ppl_text"
 [ "$pin" = 0 ] || command -v taskset >/dev/null || die "--pin needs taskset (util-linux)"
 
@@ -304,7 +307,7 @@ speed_compare() {
 # trit: `perplexity --seq-len L --batch-size 1`; llama.cpp: strided mode, where
 # --ppl-stride L adds L/2 to -c and the context must come out at exactly L+1.
 ppl_compare() {
-    local t=${thread_list[${#thread_list[@]} - 1]} c=$((ppl_ctx + 1 - ppl_ctx / 2)) ntok
+    local t=${ppl_threads:-${thread_list[${#thread_list[@]} - 1]}} c=$((ppl_ctx + 1 - ppl_ctx / 2)) ntok
     local tlog="$out/logs/ppl-trit.log" llog="$out/logs/ppl-llama.log"
     [ $(((ppl_ctx + 1) % 256)) = 0 ] || warn "--ppl-ctx $ppl_ctx: llama.cpp pads contexts to multiples of 256, windows may differ"
     if [ -z "$ppl_chunks" ]; then
