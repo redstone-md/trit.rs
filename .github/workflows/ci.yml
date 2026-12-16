@@ -38,7 +38,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest]
+        # macos-latest is Apple silicon: the NEON and `sdot` kernels run natively.
+        os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -49,7 +50,9 @@ jobs:
         run: cargo check --all-targets
       - name: test
         run: cargo test --release
+      # Formatting does not depend on the platform.
       - name: fmt
+        if: runner.os == 'Linux'
         run: cargo fmt --check
       - name: clippy
         run: cargo clippy --all-targets -- -D warnings
@@ -63,8 +66,11 @@ jobs:
           TRIT_REQUIRE_GPU: 1
 
   cross:
-    name: aarch64 cross-compile
+    name: aarch64 (qemu)
     runs-on: ubuntu-latest
+    env:
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER: qemu-aarch64 -L /usr/aarch64-linux-gnu
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -72,10 +78,17 @@ jobs:
           targets: aarch64-unknown-linux-gnu
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu
-      - name: build
-        run: cargo build --target aarch64-unknown-linux-gnu
-        env:
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+      - run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu qemu-user
       - name: clippy
         run: cargo clippy --target aarch64-unknown-linux-gnu --all-targets -- -D warnings
+      # A CPU with `sdot`: the kernel tests cover both NEON variants, the rest
+      # runs on the `sdot` one.
+      - name: test (NEON with sdot)
+        run: cargo test --target aarch64-unknown-linux-gnu --lib --tests
+        env:
+          QEMU_CPU: max
+      # A Cortex-A72 (Raspberry Pi 4) has no `sdot`: detection must fall back.
+      - name: test (baseline NEON)
+        run: cargo test --target aarch64-unknown-linux-gnu --lib kernels
+        env:
+          QEMU_CPU: cortex-a72
