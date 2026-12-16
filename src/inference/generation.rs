@@ -23,12 +23,13 @@ pub struct GenerationConfig {
 
 impl GenerationConfig {
     /// Context needed to generate after a `prompt_len`-token prompt, capped at
-    /// `limit`; fails when the prompt leaves no room for new tokens.
+    /// `limit` (any larger `max_new_tokens` means "up to the context"); fails
+    /// when the prompt does not fit or leaves no room for new tokens.
     pub fn context_for(&self, prompt_len: usize, limit: usize) -> Result<usize> {
-        if self.max_new_tokens > 0 && prompt_len >= limit {
+        if prompt_len.saturating_add(usize::from(self.max_new_tokens > 0)) > limit {
             bail!(Config, "prompt of {prompt_len} tokens exceeds the context of {limit}");
         }
-        Ok((prompt_len + self.max_new_tokens).min(limit))
+        Ok(prompt_len.saturating_add(self.max_new_tokens).min(limit))
     }
 
     /// Configuration that stops at `tokenizer`'s end-of-text token unless `ignore_eos`.

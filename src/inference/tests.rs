@@ -205,6 +205,14 @@ fn context_sizing() {
     assert_eq!(cfg.context_for(5, 64).unwrap(), 15);
     assert_eq!(cfg.context_for(60, 64).unwrap(), 64);
     assert!(cfg.context_for(64, 64).is_err());
+    // A limit on new tokens past the context means "up to the context".
+    let unbounded = GenerationConfig { max_new_tokens: usize::MAX, ..Default::default() };
+    assert_eq!(unbounded.context_for(5, 64).unwrap(), 64);
+    assert!(unbounded.context_for(64, 64).is_err());
+    // Without new tokens the prompt may fill the context, but not exceed it.
+    let none = GenerationConfig { max_new_tokens: 0, ..Default::default() };
+    assert_eq!(none.context_for(64, 64).unwrap(), 64);
+    assert!(none.context_for(65, 64).unwrap_err().to_string().contains("prompt of 65 tokens exceeds the context of 64"));
 }
 
 #[test]
