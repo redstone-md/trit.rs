@@ -236,13 +236,17 @@ impl Sampler {
         residual.draw(self.rng.gen())
     }
 
-    /// `logits` with the repetition penalty applied.
+    /// `logits` with the repetition penalty applied once to every distinct
+    /// token of the last `repetition_window` (as llama.cpp and HF do,
+    /// however often the token occurs).
     fn penalized(&self, logits: &[f32], history: &[u32]) -> Vec<f32> {
         let c = &self.cfg;
         let mut logits = logits.to_vec();
         if c.repetition_penalty != 1.0 {
-            let start = history.len().saturating_sub(c.repetition_window);
-            for &t in &history[start..] {
+            let mut recent = history[history.len().saturating_sub(c.repetition_window)..].to_vec();
+            recent.sort_unstable();
+            recent.dedup();
+            for t in recent {
                 if let Some(l) = logits.get_mut(t as usize) {
                     *l = if *l > 0.0 { *l / c.repetition_penalty } else { *l * c.repetition_penalty };
                 }

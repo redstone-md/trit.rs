@@ -11,6 +11,22 @@ fn greedy_and_penalty() {
 }
 
 #[test]
+fn penalty_applies_once_per_distinct_token() {
+    let mut s = Sampler::new(SamplingConfig { repetition_penalty: 2.0, repetition_window: 4, ..SamplingConfig::greedy() });
+    // 2.0 / 2 = 1.0 > 0.9 however often token 0 was seen (not 2.0 / 2 / 2 = 0.5).
+    assert_eq!(s.sample(&[2.0, 0.9], &[0, 0]), 0);
+    assert_eq!(s.sample(&[2.0, 0.9], &[0; 6]), 0);
+    // Negative logits are multiplied once: -0.5 · 2 = -1.0 > -1.1.
+    assert_eq!(s.sample(&[-0.5, -1.1], &[0, 0, 0]), 0);
+    // Only the window counts: token 0 last seen 5 tokens ago is not penalised.
+    assert_eq!(s.sample(&[2.0, 1.5, 0.0], &[0, 2, 2, 2, 2]), 0);
+    assert_eq!(s.sample(&[2.0, 1.5, 0.0], &[2, 2, 2, 0, 2]), 1);
+    let d = Sampler::new(SamplingConfig { repetition_penalty: 1.1, ..SamplingConfig::UNFILTERED }).distribution(&[3.0, 1.0], &[0; 10]);
+    let expected = 1.0 / (1.0 + (1.0f32 - 3.0 / 1.1).exp());
+    assert!((d.prob(0) - expected).abs() < 1e-5, "{} vs {expected}", d.prob(0));
+}
+
+#[test]
 fn top_k_one_is_deterministic() {
     let mut s = Sampler::new(SamplingConfig { top_k: 1, seed: Some(3), ..SamplingConfig::UNFILTERED });
     for _ in 0..20 {
