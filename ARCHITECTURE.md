@@ -1,8 +1,7 @@
 # trit — architecture
 
-How the engine is put together, for contributors. The original design spec (v4, in
-Russian, partly historical) is preserved in [ARCHITECTURE.ru.md](ARCHITECTURE.ru.md);
-this document describes the system as built.
+How the engine is put together, for contributors: the system as built, not a plan.
+Русская версия: [ARCHITECTURE.ru.md](ARCHITECTURE.ru.md).
 
 ## Layout
 
@@ -28,6 +27,59 @@ src/
   cli/        the `trit` command
   storage.rs  owned or mmap byte storage, atomic writes, CRC-32
 ```
+
+## Layers
+
+```
+ CLI: tokenizer · tokenize · train · finetune · convert · generate · chat · serve
+      perplexity · plan · info · bench
+   │
+   ├── train::Trainer ── inference::Generator ── io (formats) ── tokenizer ── memory
+   │                                              TensorSource → SourceBuilder
+   ▼
+ models::Transformer   one description of the architecture, assembled by a ParamBuilder
+   ▼
+ nn       Module, BitLinear, PackedBitLinear, LoRA, RMSNorm, …; nn::functional (fused ops)
+   ▼
+ tensor   Tensor, autograd tape, broadcasting                      optim: AdamW, SGD
+   ▼
+ kernels  GEMM, planar2/q8/ternary, attention, 16-bit kernels      quant: absmean, packing
+```
+
+Main types per module:
+
+| Module | Contents |
+|---|---|
+| `tensor` | `Tensor` (Arc handle, contiguous row-major), the autograd engine, `no_grad`, broadcasting, `gradcheck` |
+| `kernels` | `gemm` and tiled f32 GEMM, `planar2`/`ternary`/`q8` integer kernels, `attention`, 16-bit (`half`) kernels, the spin `pool`, `softmax`/`vector`/`par` helpers |
+| `quant` | absmean/absmax quantization (one implementation for training and inference), `PackedTernary`, `HalfMatrix`, `Q8Matrix` |
+| `nn` | `Module` (parameters, buffers, children, `state_dict`, freezing), `Projection`, layers, LoRA, RoPE, `ParamBuilder`, `functional` |
+| `models` | `TransformerConfig` (presets nano…large), `Transformer` (with a `fingerprint()` for on-disk caches), attention variants, MoE, MLA, DeltaNet/KDA, vision towers, `KvCache` with checkpoints and `CacheState` snapshots |
+| `optim` | `Optimizer`, `GradientOptimizer<R: UpdateRule>` (shared bookkeeping), AdamW and SGD rules, `ParamGroup`, `LrScheduler`, `clip_grad_norm` |
+| `data` | `Dataset`, `DataLoader`, `Batch`, `TokenDataset` (mmap) |
+| `tokenizer` | `AnyTokenizer`: `BpeTokenizer` (byte-level, trainable), `CharTokenizer`, `HfBpeTokenizer` (`tokenizer.json`); `StreamDecoder` |
+| `io` | `TensorSource` implementations (`TritFile`, `HfModel`, `GgufModel`, `Checkpoint`, safetensors), `SourceBuilder`, `export_trit`, `load_model` |
+| `inference` | `Generator` (persistent KV cache, chunked prefill), `Sampler`, speculative decoding, constrained decoding, chat templates, `PromptCache`, the server |
+| `train` | `Trainer` (gradient accumulation, clipping, LR schedules, evaluation, save events) |
+| `memory` | `MemoryBudget` (RAM detection, pre-flight checks), `TrainingFootprint` (peak memory of a training step) |
+| `storage` | `ByteStorage` (owned or mmap), `MappedFile`, `write_atomic`, `crc32`, `Fnv64` (stable file-name hash) |
+
+## One source of truth
+
+* Quantization (absmean, absmax int8) has one implementation, used by training (through the
+  straight-through estimator) and by inference.
+* Softmax and log-sum-exp, dot and axpy (generic over the weight type) and parallel map/sum
+  live in `kernels::{softmax, vector, par}`; tensors, attention, the loss and the sampler
+  share them.
+* The architecture is described once and assembled through `ParamBuilder`; parameter names
+  are constants in `nn::names` and `models::names`, shared by assembly, `children()` and the
+  importers.
+* Defaults live in `TransformerConfig::DEFAULTS`, `SamplingConfig::DEFAULT`,
+  `AdamWConfig::DEFAULT`, `TrainerConfig::DEFAULT` and `PRESETS`; the CLI and serde read them
+  from there.
+* Optimizers differ only in their `UpdateRule`; text generation with stop strings is
+  `Generator::generate_text` for the CLI, chat and the server; the training memory estimate
+  is `TrainingFootprint` for the pre-flight check and for `trit plan`.
 
 ## The two faces of a weight
 
@@ -98,6 +150,47 @@ affects selection only), routed scaling, shared experts, dense-first layers and
 group-limited routing (`n_group`/`topk_group`). Selected experts compute in parallel
 batched passes.
 
+## The `.trit` file format
+
+```
+0x00  4   magic "TRIT"
+0x04  4   version (u32 LE): 5 is written, 2 to 5 are read
+0x08  8   header length N (u64 LE)
+0x10  N   JSON header
+...       zero padding to a 64-byte boundary
+data      tensor payloads, each 64-byte aligned
+```
+
+The JSON header holds `config` (the whole architecture, LoRA included, so the file is
+self-contained), `tokenizer` (compact form, tagged `char`, `bpe` or `hf`), `tensors` and
+`metadata` (string pairs such as the conversion `source`). A tensor record from a converted
+Bonsai model:
+
+```json
+"layers.0.mlp.gate_proj.weight": { "dtype": "ternary2", "shape": [6144, 2048],
+  "offset": 86098112, "nbytes": 3145728, "scale": 1.0, "crc32": 1645812231 }
+```
+
+* `ternary2` — the compute layout of [Planar2](#packed-ternary-layout-planar2): rows padded
+  to 128-weight blocks of 32 bytes, used straight from the mapping.
+* `ternary3` — archival one-hot 3-bit codes, 2 weights per byte; every byte is checked by
+  popcount at open and the tensor is repacked to `ternary2`.
+* Ternary tensors carry an absmean `scale` (1.0 when the scales are per block).
+* `<name>.block_scales` — an `f16` `[rows, ceil(cols / 128)]` companion of a tensor
+  ternarized in 128-column groups (Bonsai): weight = code · `scale` · block scale. Packed
+  embeddings and output heads use the same records.
+* `q8` — signed 8-bit codes with an `f16` scale per 32 values in a `<name>.block_scales`
+  companion (`--head-dtype q8`).
+* `f32` / `f16` / `bf16` — dense tensors; frozen 16-bit matrices are never widened to f32.
+* `crc32` — CRC-32 of the payload; a mismatch rejects the file.
+
+Versions: v3 added `ternary2` and the checksums, v4 block scales, v5 attention layouts and
+mixture-of-experts settings in the config; v2 files simply lack these.
+
+**Training checkpoints** are safetensors files: latent f32 weights as `model.*`, optimizer
+state as `optim.*`, and metadata `format = trit-checkpoint`, `config`, `step` and
+`tokenizer`.
+
 ## I/O and conversion economics
 
 `.trit` is mmap-first: ternary tensors are used in place without copying, per-tensor
@@ -120,3 +213,38 @@ semantics, fixture naming) precisely because reference and implementation share 
 
 Short decode-loop projections run on a custom spin thread pool (wake latency dominates
 at these sizes); data-parallel work like conversion and prefill batches uses rayon.
+
+## Design trade-offs
+
+* **2-bit compute layout plus CRC over 3-bit one-hot codes.** One-token decoding is bound by
+  memory bandwidth, so computation uses `ternary2` and integrity comes from a per-tensor
+  CRC-32 checked at open. The 3-bit layout detects any single bit flip by popcount, but
+  costs 50% more traffic and a decode step; it remains as an archival format.
+* **mmap over pre-loading.** Weights are used in place: no load-time copy, the OS pages them,
+  and a model can exceed free RAM at the cost of page faults.
+* **f16 and bf16 both.** Widening bf16 is a 16-bit shift (`vpslld`), as cheap as F16C's
+  `vcvtph2ps`, so frozen dense weights stay in whichever 16-bit format they arrived in.
+  Training runs in f32.
+* **A contiguous KV cache allocated up front** rather than a paged one: the whole context
+  (at most the model's maximum) is allocated when generation starts, after a pre-flight
+  check that refuses a context whose cache does not fit in RAM.
+* **Inference first.** The engine came before trained models: any BitNet-style checkpoint
+  can be served, and training reuses the same graph.
+* **Dense embeddings and head by default**, as in BitNet b1.58: every attention and MLP
+  projection is ternary, the head type is set in the config (`lm_head`; `--head-dtype` at
+  conversion), and tables that are already ternary in groups are packed.
+
+## Dependencies
+
+| Crate | Purpose |
+|---|---|
+| `memmap2` | memory-mapped `.trit`, GGUF, safetensors and token datasets |
+| `rayon` | data parallelism (conversion, prefill batches, element-wise ops, optimizers) |
+| `rand` | initialization, sampling, shuffling |
+| `serde`, `serde_json` | configs, format headers, tokenizers, the server's JSON |
+| `clap` | the CLI |
+| `png`, `zune-jpeg` | image decoding for vision-language models |
+| `wgpu`, `pollster` | the optional GPU backend (`--features gpu`) |
+
+The safetensors and GGUF readers, the tokenizers, the thread pool and the HTTP server are
+implemented in the crate.
