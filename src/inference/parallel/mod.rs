@@ -44,10 +44,11 @@ impl Generator<'_> {
     /// [`SamplingConfig::for_sample`](super::SamplingConfig::for_sample)`(i)`,
     /// so with one sample this is exactly `generate`.
     ///
-    /// The prompt is processed once and the samples are decoded together
-    /// (see [`parallel`](self)). Its processing counts in the statistics of
-    /// the first sample, and the time of decoding is shared among the
-    /// samples, so that the statistics of all add up
+    /// The prompt is processed once, its cache is copied into one row per
+    /// sample and the rows are decoded together, every forward pass feeding
+    /// each unfinished row its next token. The prompt's processing counts in
+    /// the statistics of the first sample, and the time of decoding is shared
+    /// among the samples, so that the statistics of all add up
     /// ([`GenerationStats::total`]).
     ///
     /// With one sample, the context then holds it as after `generate`; with
