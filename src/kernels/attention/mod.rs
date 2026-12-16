@@ -5,12 +5,19 @@
 //! inner axis means projections never need to be transposed, and the key/value
 //! slices can point straight into a KV cache (via `kv_batch_stride`).
 
+use std::ops::Range;
+
 use rayon::prelude::*;
 
 use super::softmax::softmax_inplace;
 use super::vector::{axpy, dot};
 use super::{half, pool};
 use crate::dtype::{Half, HALF_BYTES};
+
+#[cfg(test)]
+mod tests;
+#[cfg(target_arch = "x86_64")]
+mod x86;
 
 /// Geometry of one attention call.
 #[derive(Clone, Copy, Debug)]
@@ -98,12 +105,64 @@ impl AttentionShape {
     }
 }
 
+/// One attention task: query heads of one query row that share a kv head,
+/// against the key/value rows that row may see.
+pub struct Task<'a, F> {
+    /// The query heads, `d` elements each.
+    pub q: &'a [f32],
+    /// Head size.
+    pub d: usize,
+    /// Number of key/value rows.
+    pub keys: usize,
+    /// Element offset of the `i`-th key and value row.
+    pub at: F,
+    /// Factor of every score.
+    pub scale: f32,
+}
+
 /// Keys or values the forward kernel can read: `f32` or 16-bit storage.
 pub trait KvBuffer: Sync {
     /// `q · row`, where `row` holds `q.len()` elements starting at element `at`.
     fn dot(&self, q: &[f32], at: usize) -> f32;
     /// `out += a · row`, where `row` holds `out.len()` elements starting at `at`.
     fn axpy(&self, a: f32, at: usize, out: &mut [f32]);
+
+    /// Run task `t` with these keys and the values `v`: probabilities into
+    /// `p` (`t.keys` per head, at least that many for every head), outputs
+    /// into `o` (`t.d` per head). An override must give exactly the results
+    /// of [`attend_rows`], bit for bit.
+    #[inline]
+    fn attend<F: Fn(usize) -> usize>(&self, v: &Self, t: &Task<F>, p: &mut [f32], o: &mut [f32]) {
+        attend_rows(self, v, t, p, o)
+    }
+}
+
+/// [`KvBuffer::attend`] through one [`KvBuffer::dot`] per key and head and one
+/// [`KvBuffer::axpy`] per value and head, in key order. Every key and value
+/// row is read once for all heads of the task while it is in L1: at long
+/// contexts the keys and values of a kv head outgrow the L2 cache (4 MiB at 8K
+/// positions of Bonsai 2), and a sweep per query head would stream them from
+/// memory once per head.
+pub fn attend_rows<K: KvBuffer + ?Sized, F: Fn(usize) -> usize>(k: &K, v: &K, t: &Task<F>, p: &mut [f32], o: &mut [f32]) {
+    let (d, n) = (t.d, t.keys);
+    let p = &mut p[..o.len() / d * n];
+    o.fill(0.0);
+    if n == 0 {
+        return;
+    }
+    for i in 0..n {
+        let at = (t.at)(i);
+        for (qv, p) in t.q.chunks(d).zip(p.chunks_mut(n)) {
+            p[i] = t.scale * k.dot(qv, at);
+        }
+    }
+    p.chunks_mut(n).for_each(softmax_inplace);
+    for i in 0..n {
+        let at = (t.at)(i);
+        for (oh, p) in o.chunks_mut(d).zip(p.chunks(n)) {
+            v.axpy(p[i], at, oh);
+        }
+    }
 }
 
 impl KvBuffer for [f32] {
@@ -134,6 +193,16 @@ impl KvBuffer for HalfBuffer<'_> {
     fn axpy(&self, a: f32, at: usize, out: &mut [f32]) {
         half::axpy(self.half, a, &self.data[at * HALF_BYTES..], out)
     }
+
+    #[inline]
+    fn attend<F: Fn(usize) -> usize>(&self, v: &Self, t: &Task<F>, p: &mut [f32], o: &mut [f32]) {
+        #[cfg(target_arch = "x86_64")]
+        if half::has_simd() {
+            // SAFETY: AVX2, FMA and F16C were verified at runtime.
+            return unsafe { x86::attend(self, v, t, p, o) };
+        }
+        attend_rows(self, v, t, p, o)
+    }
 }
 
 /// Compute attention outputs `[B, Tq, Hq, D]`. When `probs` is given the
@@ -143,48 +212,33 @@ pub fn forward<K: KvBuffer + ?Sized>(s: &AttentionShape, q: &[f32], k: &K, v: &K
     assert_eq!(q.len(), s.q_numel());
     assert_eq!(out.len(), s.q_numel());
     // Query heads `i = r · Hq + h` from `first` on, one per `D` elements of
-    // `o`, all of one query row and kv head: probabilities into `p` (`Tk` per
-    // head), outputs into `o`. Every key and value row is read once for all
-    // of them while it is in L1: at long contexts the keys and values of a kv
-    // head outgrow the L2 cache (4 MiB at 8K positions of Bonsai 2), and a
-    // sweep per query head would stream them from memory once per head.
-    let heads = |first: usize, o: &mut [f32], p: &mut [f32]| {
+    // `o`, all of one query row and kv head, over the keys `keys` of that row.
+    let heads = |first: usize, keys: Range<usize>, o: &mut [f32], p: &mut [f32]| {
         let (r, h) = (first / hq, first % hq);
-        let (b, t) = (r / s.q_len, r % s.q_len);
-        let (keys, kvh) = (s.visible_range(t), h / s.group());
-        let qs = &q[first * d..first * d + o.len()];
-        for j in keys.clone() {
-            let at = s.kv_at(b, j, kvh);
-            for (qv, p) in qs.chunks(d).zip(p.chunks_mut(tk)) {
-                p[j] = s.scale * k.dot(qv, at);
-            }
-        }
-        for p in p.chunks_mut(tk) {
-            softmax_inplace(&mut p[keys.clone()]);
-            p[..keys.start].fill(0.0);
-            p[keys.end..].fill(0.0);
-        }
-        o.fill(0.0);
-        for j in keys {
-            let at = s.kv_at(b, j, kvh);
-            for (oh, p) in o.chunks_mut(d).zip(p.chunks(tk)) {
-                v.axpy(p[j], at, oh);
-            }
-        }
+        let (b, kvh) = (r / s.q_len, h / s.group());
+        let q = &q[first * d..first * d + o.len()];
+        let t = Task { q, d, keys: keys.len(), at: |i| s.kv_at(b, keys.start + i, kvh), scale: s.scale };
+        k.attend(v, &t, p, o);
     };
     match probs {
         Some(p) => {
             assert_eq!(p.len(), s.probs_numel());
-            out.par_chunks_mut(d).zip(p.par_chunks_mut(tk)).enumerate().for_each(|(i, (o, p))| heads(i, o, p));
+            out.par_chunks_mut(d).zip(p.par_chunks_mut(tk)).enumerate().for_each(|(i, (o, p))| {
+                let keys = s.visible_range(i / hq % s.q_len);
+                heads(i, keys.clone(), o, &mut p[keys.clone()]);
+                p[..keys.start].fill(0.0);
+                p[keys.end..].fill(0.0);
+            });
         }
         // Inference: one task per query row and kv head, so a single decoded
         // token still spreads over all threads.
         None => {
             let g = s.group();
             pool::for_each_chunk(out, g * d, |c, o| {
+                let keys = s.visible_range(c / s.kv_heads % s.q_len);
                 SCRATCH.with_borrow_mut(|p| {
-                    p.resize(g * tk, 0.0);
-                    heads(c * g, o, p);
+                    p.resize(g * keys.len(), 0.0);
+                    heads(c * g, keys, o, p);
                 })
             })
         }
@@ -192,7 +246,7 @@ pub fn forward<K: KvBuffer + ?Sized>(s: &AttentionShape, q: &[f32], k: &K, v: &K
 }
 
 thread_local! {
-    /// Per-thread probability row for inference attention.
+    /// Per-thread probability rows for inference attention.
     static SCRATCH: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -202,7 +256,7 @@ thread_local! {
 /// `indices.len()` must be `batch · q_len`; indexing, grouping and scaling are
 /// otherwise exactly [`forward`]'s.
 pub fn forward_indexed<K: KvBuffer + ?Sized>(s: &AttentionShape, q: &[f32], k: &K, v: &K, indices: &[&[u32]], out: &mut [f32]) {
-    let (hq, d) = (s.q_heads, s.head_dim);
+    let d = s.head_dim;
     assert_eq!(q.len(), s.q_numel());
     assert_eq!(out.len(), s.q_numel());
     assert_eq!(indices.len(), s.batch * s.q_len);
@@ -210,28 +264,14 @@ pub fn forward_indexed<K: KvBuffer + ?Sized>(s: &AttentionShape, q: &[f32], k: &
     // One task per query row and kv head, as in [`forward`]: the heads of the
     // group share the index list, so their reads of every selected row overlap
     // in cache.
-    pool::for_each_chunk(out, g * d, |u, out_row| {
+    pool::for_each_chunk(out, g * d, |u, o| {
         let (r, kvh) = (u / s.kv_heads, u % s.kv_heads);
-        let b = r / s.q_len;
-        let idx = indices[r];
-        let qbase = (r * hq + kvh * g) * d;
+        let (b, idx) = (r / s.q_len, indices[r]);
+        let q = &q[u * g * d..(u + 1) * g * d];
+        let t = Task { q, d, keys: idx.len(), at: |i| s.kv_at(b, idx[i] as usize, kvh), scale: s.scale };
         SCRATCH.with_borrow_mut(|p| {
             p.resize(g * idx.len(), 0.0);
-            let p = &mut p[..];
-            for (hh, p) in p.chunks_mut(idx.len()).enumerate() {
-                let qv = &q[qbase + hh * d..qbase + (hh + 1) * d];
-                for (j, &pos) in idx.iter().enumerate() {
-                    p[j] = s.scale * k.dot(qv, s.kv_at(b, pos as usize, kvh));
-                }
-                softmax_inplace(p);
-            }
-            out_row.fill(0.0);
-            for (j, &pos) in idx.iter().enumerate() {
-                let at = s.kv_at(b, pos as usize, kvh);
-                for hh in 0..g {
-                    v.axpy(p[hh * idx.len() + j], at, &mut out_row[hh * d..(hh + 1) * d]);
-                }
-            }
+            k.attend(v, &t, p, o);
         });
     });
 }
@@ -285,84 +325,4 @@ pub fn backward(s: &AttentionShape, q: &[f32], k: &[f32], v: &[f32], probs: &[f3
         }
     });
     (dq, dk, dv)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::testing::{assert_close, randn_vec};
-
-    #[test]
-    fn causal_first_token_copies_value() {
-        let s = AttentionShape::contiguous(1, 2, 2, 2, 1, 2, true);
-        let q = vec![1.0; 8];
-        let k = [0.5, 0.1, -0.3, 0.2];
-        let v = [1.0, 2.0, 3.0, 4.0];
-        let mut out = vec![0.0; 8];
-        forward(&s, &q, &k[..], &v[..], &mut out, None);
-        assert_eq!(&out[..4], &[1.0, 2.0, 1.0, 2.0]);
-        assert!(out[4] > 1.0 && out[4] < 3.0);
-    }
-
-    #[test]
-    fn decode_against_cache_matches_full() {
-        let (t, hq, hkv, d) = (5, 4, 2, 8);
-        let (q, k, v) = (randn_vec(t * hq * d, 2), randn_vec(t * hkv * d, 3), randn_vec(t * hkv * d, 4));
-        let full = AttentionShape::contiguous(1, t, t, hq, hkv, d, true);
-        let mut out = vec![0.0; q.len()];
-        forward(&full, &q, &k[..], &v[..], &mut out, None);
-
-        let last = AttentionShape::contiguous(1, 1, t, hq, hkv, d, true);
-        let mut out_last = vec![0.0; hq * d];
-        forward(&last, &q[(t - 1) * hq * d..], &k[..], &v[..], &mut out_last, None);
-        assert_close(&out_last, &out[(t - 1) * hq * d..], 1e-5);
-    }
-
-    #[test]
-    fn grouped_inference_heads_match_training_heads_bit_for_bit() {
-        // Inference sweeps the keys once for all query heads of a kv head,
-        // training once per query head: the same sums in the same order.
-        let (t, hq, hkv, d) = (6, 8, 2, 16);
-        let (q, k, v) = (randn_vec(t * hq * d, 11), randn_vec(t * hkv * d, 12), randn_vec(t * hkv * d, 13));
-        let s = AttentionShape::contiguous(1, t, t, hq, hkv, d, true).with_window(Some(3));
-        let (mut grouped, mut single) = (vec![0.0; q.len()], vec![0.0; q.len()]);
-        forward(&s, &q, &k[..], &v[..], &mut grouped, None);
-        forward(&s, &q, &k[..], &v[..], &mut single, Some(&mut vec![0.0; s.probs_numel()]));
-        assert_eq!(grouped, single);
-    }
-
-    #[test]
-    fn sliding_window_matches_explicit_truncation() {
-        let (t, hq, hkv, d, w) = (9, 2, 1, 8, 3);
-        let (q, k, v) = (randn_vec(t * hq * d, 8), randn_vec(t * hkv * d, 9), randn_vec(t * hkv * d, 10));
-        let windowed = AttentionShape::contiguous(1, t, t, hq, hkv, d, true).with_window(Some(w));
-        let mut out = vec![0.0; q.len()];
-        forward(&windowed, &q, &k[..], &v[..], &mut out, None);
-        // The last query sees exactly the last w + 1 keys.
-        let keep = (t - w - 1) * hkv * d;
-        let last = AttentionShape::contiguous(1, 1, w + 1, hq, hkv, d, true);
-        let mut want = vec![0.0; hq * d];
-        forward(&last, &q[(t - 1) * hq * d..], &k[keep..], &v[keep..], &mut want, None);
-        assert_close(&out[(t - 1) * hq * d..], &want, 1e-5);
-    }
-
-    #[test]
-    fn half_keys_and_values_match_f32() {
-        let (t, hq, hkv, d) = (7, 4, 2, 24);
-        let (q, k, v) = (randn_vec(t * hq * d, 5), randn_vec(t * hkv * d, 6), randn_vec(t * hkv * d, 7));
-        let s = AttentionShape::contiguous(1, t, t, hq, hkv, d, true);
-        let mut want = vec![0.0; q.len()];
-        forward(&s, &q, &k[..], &v[..], &mut want, None);
-        for half in [Half::F16, Half::BF16] {
-            let encode = |x: &[f32]| {
-                let mut bytes = vec![0; x.len() * HALF_BYTES];
-                half.encode_into(x, &mut bytes);
-                bytes
-            };
-            let (kb, vb) = (encode(&k), encode(&v));
-            let mut got = vec![0.0; q.len()];
-            forward(&s, &q, &HalfBuffer { data: &kb, half }, &HalfBuffer { data: &vb, half }, &mut got, None);
-            assert_close(&got, &want, if half == Half::F16 { 5e-3 } else { 3e-2 });
-        }
-    }
 }
