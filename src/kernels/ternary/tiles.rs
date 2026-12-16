@@ -46,6 +46,8 @@ pub(super) struct TileScratch {
     sums: Vec<i32>,
     /// Partial sums of every output (`Scaled`).
     partials: Vec<planar2::Partial>,
+    /// Outputs of one tile (`Scaled` whole rows of several tiles).
+    tile: Vec<f32>,
     /// Weight scales of every row of the task, each zero padded to
     /// [`SCALE_PAD`].
     ///
@@ -107,14 +109,11 @@ impl<'a> Planar2Tiles<'a> {
                 }
             }
             TileTokens::Scaled(operands) => {
-                // One pass over whole rows for one tile: the run kernel, which
-                // keeps every per-row step in registers (batch-1 decoding).
-                if let ([blocks], [(0, n)]) = (self.chunks.as_slice(), self.tiles.as_slice()) {
-                    let rows = out.len() / tokens;
-                    let scales = planar2::RowScales { blocks: w.block_scale_run(first, rows), tensor: w.scale() };
-                    let row_bytes = w.row_run(0, 1).len();
+                // Whole rows: the run kernel, which keeps every per-row step
+                // in registers, once per tile.
+                if let [blocks] = self.chunks.as_slice() {
                     debug_assert_eq!(blocks.len(), w.blocks());
-                    if planar2::scaled_rows(isa, w.row_run(first, rows), row_bytes, scales, &operands[0][..*n], out) {
+                    if self.run_tiles(isa, first, &operands[0], out, &mut scratch.tile) {
                         return;
                     }
                 }
@@ -155,5 +154,29 @@ impl<'a> Planar2Tiles<'a> {
                 out.iter_mut().zip(partials.iter()).for_each(|(y, p)| *y = planar2::finish(p));
             }
         }
+    }
+
+    /// [`planar2::scaled_rows`] of the rows from `first` (one `tokens`-long
+    /// column of `out` per row) for every tile in turn, through `tile` when
+    /// there are several; `false`, leaving `out` alone, where the instruction
+    /// set has no such kernel.
+    fn run_tiles(&self, isa: Isa, first: usize, xs: &[ScaledToken], out: &mut [f32], tile: &mut Vec<f32>) -> bool {
+        let (w, tokens) = (self.w, self.x.tokens());
+        let rows = out.len() / tokens;
+        let scales = planar2::RowScales { blocks: w.block_scale_run(first, rows), tensor: w.scale() };
+        let (run, row_bytes) = (w.row_run(first, rows), w.row_run(0, 1).len());
+        if let [(0, n)] = self.tiles.as_slice() {
+            return planar2::scaled_rows(isa, run, row_bytes, scales, &xs[..*n], out);
+        }
+        for &(t, n) in &self.tiles {
+            tile.resize(rows * n, 0.0);
+            if !planar2::scaled_rows(isa, run, row_bytes, scales, &xs[t..t + n], tile) {
+                return false;
+            }
+            for (col, outs) in out.chunks_mut(tokens).zip(tile.chunks(n)) {
+                col[t..t + n].copy_from_slice(outs);
+            }
+        }
+        true
     }
 }
