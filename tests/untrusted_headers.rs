@@ -61,3 +61,19 @@ fn huge_context_lengths_are_config_errors() {
         assert!(err.contains("max_seq_len 1099511627776 must be between 1 and"), "{}: {err}", path.display());
     }
 }
+
+/// A crate-format BPE tokenizer whose merge uses a token that does not exist
+/// is a JSON error, whether it is a `--tokenizer` file or embedded in a
+/// `.trit` header.
+#[test]
+fn bpe_merges_with_unknown_tokens_are_errors() {
+    let bad = serde_json::json!({"type": "bpe", "merges": [[99999, 1]], "specials": []});
+    let err = AnyTokenizer::from_json(&bad.to_string()).err().expect("bad merge accepted").to_string();
+    assert!(err.contains("BPE merge 0 uses unknown token id 99999"), "{err}");
+    let dir = TempDir::new("untrusted-bpe");
+    let trit = dir.file("m.trit");
+    export_trit(&trit, &Transformer::new(tiny_config(16)).unwrap(), None, &ExportOptions::default()).unwrap();
+    rewrite_trit_header(&trit, |h| h["tokenizer"] = bad);
+    let err = load_error(&trit);
+    assert!(err.contains("BPE merge 0 uses unknown token id 99999"), "{err}");
+}

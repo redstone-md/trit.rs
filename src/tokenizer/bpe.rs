@@ -46,7 +46,7 @@ impl Serialize for BpeTokenizer {
 impl<'de> Deserialize<'de> for BpeTokenizer {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let data = BpeData::deserialize(d)?;
-        Ok(Self::from_merges(data.merges, data.specials))
+        Self::checked(data.merges, data.specials).map_err(serde::de::Error::custom)
     }
 }
 
@@ -129,16 +129,27 @@ fn merge_pair(symbols: &mut Vec<u32>, pair: Pair, id: u32) -> bool {
 
 impl BpeTokenizer {
     /// Rebuild a tokenizer from its merge list.
+    ///
+    /// # Panics
+    ///
+    /// If a merge uses a token that does not exist before it (deserialising
+    /// reports that as an error instead).
     pub fn from_merges(merges: Vec<Pair>, specials: Vec<String>) -> Self {
+        Self::checked(merges, specials).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// [`Self::from_merges`] for untrusted merge lists: merge `r` may only
+    /// join the 256 bytes and the tokens of earlier merges.
+    fn checked(merges: Vec<Pair>, specials: Vec<String>) -> Result<Self, String> {
         let mut tokens: Vec<Vec<u8>> = (0..BYTE_VOCAB).map(|b| vec![b as u8]).collect();
         let mut ranks = HashMap::with_capacity(merges.len());
         for (r, &(a, b)) in merges.iter().enumerate() {
-            let mut t = tokens[a as usize].clone();
-            t.extend_from_slice(&tokens[b as usize]);
+            let token = |id: u32| tokens.get(id as usize).ok_or_else(|| format!("BPE merge {r} uses unknown token id {id}"));
+            let t = [token(a)?.as_slice(), token(b)?.as_slice()].concat();
             tokens.push(t);
             ranks.insert((a, b), r as u32);
         }
-        Self { merges, ranks, tokens, specials, cache: WordCache::default() }
+        Ok(Self { merges, ranks, tokens, specials, cache: WordCache::default() })
     }
 
     /// Learn merges from `texts` until the vocabulary has `vocab_size` entries
@@ -316,5 +327,18 @@ mod tests {
         let back: BpeTokenizer = serde_json::from_str(&json).unwrap();
         assert_eq!(back.encode("aaaa bbbb"), t.encode("aaaa bbbb"));
         assert_eq!(back.decode(&ids), format!("aa{EOS_TOKEN}bb"));
+    }
+
+    /// A merge may only join bytes and earlier merges: an id past them (from
+    /// a hand-edited or corrupt tokenizer file) is a JSON error, not a panic.
+    #[test]
+    fn merges_with_unknown_tokens_are_rejected() {
+        let parse = |merges: &str| serde_json::from_str::<BpeTokenizer>(&format!(r#"{{"merges":{merges},"specials":[]}}"#));
+        let ok = parse("[[97,98],[256,99]]").expect("merge 1 joins merge 0 and a byte");
+        assert_eq!(ok.token_bytes(257), Some(&b"abc"[..]));
+        for (merges, id) in [("[[99999,1]]", 99999), ("[[1,256]]", 256), ("[[97,98],[257,99]]", 257)] {
+            let err = parse(merges).err().expect("unknown token accepted").to_string();
+            assert!(err.contains(&format!("uses unknown token id {id}")), "{merges}: {err}");
+        }
     }
 }
