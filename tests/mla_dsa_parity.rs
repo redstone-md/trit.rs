@@ -60,3 +60,26 @@ fn dsa_cached_decode_matches_prefill() {
     let max = out.iter().zip(&reference).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
     assert!(max < 1e-4, "cached path diverges from prefill by {max}");
 }
+
+#[test]
+fn dsa_cached_decode_of_a_batch_matches_each_sequence() {
+    // Every batch entry attends over its own cache rows: a batch of two
+    // sequences decodes each exactly as a cache of one.
+    let model = build_fixture();
+    let other: [u32; 6] = [4, 8, 2, 6, 1, 9];
+    let decode = |seqs: &[&[u32; 6]]| {
+        let mut cache = KvCache::new(model.config(), seqs.len(), 64, trit::dtype::DType::F32).unwrap();
+        let tokens = |range: std::ops::Range<usize>| {
+            Tokens::new(seqs.iter().flat_map(|s| s[range.clone()].to_vec()).collect(), seqs.len(), range.len())
+        };
+        no_grad(|| model.forward(&tokens(0..3), Some(&mut cache)));
+        (3..6).flat_map(|pos| no_grad(|| model.forward(&tokens(pos..pos + 1), Some(&mut cache))).to_vec()).collect::<Vec<f32>>()
+    };
+    let (first, second) = (decode(&[&TOKENS]), decode(&[&other]));
+    let both = decode(&[&TOKENS, &other]);
+    let vocab = model.config().vocab_size;
+    for (step, rows) in both.chunks(2 * vocab).enumerate() {
+        assert_eq!(rows[..vocab], first[step * vocab..(step + 1) * vocab], "first sequence, step {step}");
+        assert_eq!(rows[vocab..], second[step * vocab..(step + 1) * vocab], "second sequence, step {step}");
+    }
+}

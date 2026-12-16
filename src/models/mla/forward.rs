@@ -126,12 +126,12 @@ impl Mla {
                 let ikeys = indexer_rows.as_ref().map_or(&[][..], |(ikeys, _, _)| &ikeys[..]);
                 let lists = self.dsa_lists(indexer_rows.as_ref(), b, t, t, |batch| &ikeys[batch * t * idim..(batch + 1) * t * idim], link);
                 for batch in 0..b {
-                    let shape = mqa_shape(heads, width, t, t, t * width, scale);
+                    let shape = mqa_shape(1, heads, width, t, t, t * width, scale);
                     let (q_off, k_off) = (batch * span, batch * t * width);
                     let kv = &rows_kv[k_off..k_off + t * width];
                     let (q, out) = (&queries[q_off..q_off + span], &mut attn[q_off..q_off + span]);
                     match &lists {
-                        Some(lists) => attention::forward_indexed(&shape, q, kv, kv, &batch_lists(lists, batch, t), out),
+                        Some(lists) => attention::forward_indexed(&shape, q, kv, kv, &batch_lists(lists, batch..batch + 1, t), out),
                         None => attention::forward(&shape, q, kv, kv, out, None),
                     }
                 }
@@ -145,14 +145,11 @@ impl Mla {
                 // Full-indexer layers score the fresh cache and publish the
                 // indices; shared layers reuse the last published selection.
                 let lists = self.dsa_lists(indexer_rows.as_ref(), b, t, kv_len, |batch| cache.indexer_keys(batch), link);
-                for batch in 0..b {
-                    let shape = mqa_shape(heads, width, t, kv_len, cache.batch_stride(), scale);
-                    let q_off = batch * span;
-                    let (q, out) = (&queries[q_off..q_off + span], &mut attn[q_off..q_off + span]);
-                    match &lists {
-                        Some(lists) => cache.attend_indexed(&shape, q, &batch_lists(lists, batch, t), out),
-                        None => cache.attend(&shape, q, out),
-                    }
+                // One call for all batch entries, each over its own cache rows.
+                let shape = mqa_shape(b, heads, width, t, kv_len, cache.batch_stride(), scale);
+                match &lists {
+                    Some(lists) => cache.attend_indexed(&shape, &queries, &batch_lists(lists, 0..b, t), &mut attn),
+                    None => cache.attend(&shape, &queries, &mut attn),
                 }
             }
         }
@@ -213,11 +210,11 @@ impl Mla {
 /// scaled combining weights `[rows, heads]` of the new rows.
 type IndexerRows = (Vec<f32>, Vec<f32>, Vec<f32>);
 
-/// Shape of the attention of one batch entry's `t` queries over `kv_len`
-/// rows shared by all `heads` (MQA of width `width`).
-fn mqa_shape(heads: usize, width: usize, t: usize, kv_len: usize, kv_batch_stride: usize, scale: f32) -> AttentionShape {
+/// Shape of the attention of `batch` entries' `t` queries over `kv_len`
+/// rows of each entry shared by all `heads` (MQA of width `width`).
+fn mqa_shape(batch: usize, heads: usize, width: usize, t: usize, kv_len: usize, kv_batch_stride: usize, scale: f32) -> AttentionShape {
     AttentionShape {
-        batch: 1,
+        batch,
         q_len: t,
         kv_len,
         q_heads: heads,
@@ -230,7 +227,7 @@ fn mqa_shape(heads: usize, width: usize, t: usize, kv_len: usize, kv_batch_strid
     }
 }
 
-/// The index lists of the `t` query rows of batch entry `batch`.
-fn batch_lists(lists: &[Vec<u32>], batch: usize, t: usize) -> Vec<&[u32]> {
-    lists[batch * t..(batch + 1) * t].iter().map(Vec::as_slice).collect()
+/// The index lists of the `t` query rows of each of the batch entries `batches`.
+fn batch_lists(lists: &[Vec<u32>], batches: std::ops::Range<usize>, t: usize) -> Vec<&[u32]> {
+    lists[batches.start * t..batches.end * t].iter().map(Vec::as_slice).collect()
 }
