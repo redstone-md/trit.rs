@@ -17,6 +17,7 @@ use super::metrics::Metrics;
 use super::policy::Policies;
 use super::scorecard::Scorecard;
 use super::sets::{Purpose, Split, TaskSets};
+use crate::models::Transformer;
 use crate::{bail, Result, TritError};
 
 /// Whether a family is worth improving.
@@ -58,15 +59,15 @@ pub struct BaseEval {
 }
 
 impl BaseEval {
-    /// Evaluate the base model of `policies` on the gate set of `cfg`:
-    /// greedily and with `K` samples per task.
-    pub fn measure(policies: &Policies, cfg: &ImproveConfig, mut progress: impl FnMut(usize, usize)) -> Result<Self> {
+    /// Evaluate `model`, the base model of `policies` ([`Policies::load`]
+    /// without an adapter), on the gate set of `cfg`: greedily and with `K`
+    /// samples per task.
+    pub fn measure(policies: &Policies, model: &Transformer, cfg: &ImproveConfig, mut progress: impl FnMut(usize, usize)) -> Result<Self> {
         let t0 = Instant::now();
         let tasks = TaskSets::new(policies.specs(), cfg.seed, &cfg.sets).split(Split::Gate)?;
-        let model = policies.load(None)?;
         let rollout = cfg.sampling.rollout(true, cfg.sampling.samples, Purpose::BaseSamples.seed(cfg.seed));
         let mut done = 0;
-        let rollouts = policies.answer(&model, &tasks, rollout, |_| {
+        let rollouts = policies.answer(model, &tasks, rollout, |_| {
             done += 1;
             progress(done, tasks.len());
             Ok(())
@@ -79,7 +80,7 @@ impl BaseEval {
                 levels.push(LevelReport { label: spec.label(level), family: spec.family.name().to_string(), level, metrics });
             }
         }
-        let perplexity = policies.perplexity(&model);
+        let perplexity = policies.perplexity(model);
         if let Some(p) = perplexity.filter(|p| !p.is_finite()) {
             bail!(Config, "the base model's perplexity of the guard text is {p}: the guard needs a finite one");
         }

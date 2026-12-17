@@ -76,10 +76,11 @@ impl SelfTrainer {
         // Another init may have started in the meantime.
         dir.check_empty()?;
         let mut this = Self::build(dir, cfg, specs)?.with_log(log);
+        let model = this.policies.load(None)?;
         let total = this.cfg.sets.gate * this.policies.specs().len();
         this.say(&format!("evaluating the base model on {total} gate tasks"));
         let log = &mut this.log;
-        let base = BaseEval::measure(&this.policies, &this.cfg, |done, n| {
+        let base = BaseEval::measure(&this.policies, &model, &this.cfg, |done, n| {
             if done.is_multiple_of(50) || done == n {
                 log(&format!("  base: {done}/{n} tasks"));
             }
