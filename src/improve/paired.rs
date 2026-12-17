@@ -55,6 +55,13 @@ impl Paired {
             p_worse: binomial_tail_half(n01 + n10, n10),
         })
     }
+
+    /// Whether [`Paired::delta`] reaches `share`, counted in whole tasks
+    /// (`n01 - n10` against `share` of them), so that a change of exactly
+    /// `share` does whatever counts it starts from.
+    pub fn reaches(&self, share: f64) -> bool {
+        self.n01 as f64 - self.n10 as f64 >= share * self.tasks as f64 - 1e-9
+    }
 }
 
 /// `P(X ≥ k)` for `X ~ Binomial(n, 1/2)`, computed exactly in log space (so

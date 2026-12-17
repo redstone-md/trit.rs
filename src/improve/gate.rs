@@ -139,7 +139,7 @@ impl Gate {
         let mut checks = vec![
             check(
                 "gain",
-                paired.delta >= c.min_delta && paired.p_better <= c.alpha,
+                paired.reaches(c.min_delta) && paired.p_better <= c.alpha,
                 format!(
                     "pass@1 {:.1}% -> {:.1}% ({:+.1} pp, need {:+.1}), {} gained / {} lost, p = {:.4} (need <= {})",
                     100.0 * paired.first,
@@ -180,7 +180,7 @@ impl Gate {
         if names.len() > 1 {
             for name in names {
                 let p = best.family(name).paired(&cand.family(name))?;
-                let ok = p.delta >= c.family_min_delta && p.p_worse > c.family_alpha;
+                let ok = p.reaches(c.family_min_delta) && p.p_worse > c.family_alpha;
                 let detail = format!(
                     "{:+.1} pp (limit {:+.1}), {} gained / {} lost, p(worse) = {:.4} (need > {})",
                     100.0 * p.delta,
@@ -340,6 +340,26 @@ mod tests {
         // A drop within the tolerance passes however significant.
         let tolerant = Gate::new(GateConfig { well_formed_tolerance: 0.02, ..GateConfig::default() });
         assert!(tolerant.decide(&best, &cand, &guards()).unwrap().accept);
+    }
+
+    /// A gain of exactly the least gain, or a family's drop of exactly its
+    /// limit, passes whatever the counts it starts from.
+    #[test]
+    fn limits_are_met_in_whole_tasks() {
+        let gate = Gate::default();
+        for k in 0..=294 {
+            // +6 of 300 tasks: +2 pp.
+            let d = gate.decide(&card(0, "a", &pattern(300, |i| i < k)), &card(0, "a", &pattern(300, |i| i < k + 6)), &guards()).unwrap();
+            assert!(d.checks[0].passed, "{k}: {}", d.checks[0].detail);
+        }
+        let join = |a: Scorecard, b: Scorecard| Scorecard { outcomes: [a.outcomes, b.outcomes].concat() };
+        for k in 9..=144 {
+            // Family b gains 6 of 150 and loses 9: -2 pp.
+            let best = join(card(0, "a", &pattern(100, |i| i < 40)), card(100, "b", &pattern(150, |i| i < k)));
+            let cand = join(card(0, "a", &pattern(100, |i| i < 70)), card(100, "b", &pattern(150, |i| (9..k + 6).contains(&i))));
+            let d = gate.decide(&best, &cand, &guards()).unwrap();
+            assert!(d.accept, "{k}: {:?}", d.reasons());
+        }
     }
 
     #[test]
