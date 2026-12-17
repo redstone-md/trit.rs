@@ -128,7 +128,7 @@ trit generate -m runs/tiny/model.trit -p "Once upon a time"
 | **Запуск** | `generate` и `chat`; спекулятивное декодирование с черновой моделью, MTP-головой или поиском по промпту; изображения для vision-моделей Qwen3.5 → [CLI](docs/ru/cli.md#генерация-чат-и-перплексия) · [Спекуляция](docs/ru/speculative.md) · [Изображения](docs/ru/vision.md) |
 | **Сервер** | OpenAI-совместимый API: стриминг, вызов инструментов, JSON-вывод, кэш промптов; с ним работают opencode, Continue, Cline, aider → [Сервер](docs/ru/server.md) |
 | **Обучение** | тернарные трансформеры с нуля на CPU; `trit plan` подбирает модель под бюджет памяти → [CLI](docs/ru/cli.md#обучение-с-нуля) · [Бюджеты](docs/ru/how-it-works.md#сколько-можно-обучить) |
-| **Дообучение** | LoRA на замороженных тернарных весах, на потоке токенов или размеченных примерах; файлы адаптеров в мегабайты; pass@k в&nbsp;`eval-tasks` → [Дообучение](docs/ru/training.md) |
+| **Дообучение** | LoRA на замороженных тернарных весах, на потоке токенов или размеченных примерах; файлы адаптеров в мегабайты; pass@k в&nbsp;`eval-tasks`; самоулучшение с гейтом в&nbsp;`improve` → [Дообучение](docs/ru/training.md) |
 | **Конвертация** | HuggingFace (bf16, FP8, MLX) и GGUF в `.trit`, потоково, никогда не держа всю модель в RAM → [Конвертация](docs/ru/conversion.md) |
 | **GPU** | опциональный бэкенд на wgpu (Vulkan, Metal, DX12) для тернарных проекций, с откатом на CPU → [GPU](docs/ru/gpu.md) |
 | **Raspberry&nbsp;Pi** | ядра NEON; локальный ассистент для кода на Pi 4 или 5 → [Raspberry Pi](docs/ru/raspberry-pi.md) |
@@ -219,7 +219,7 @@ fn main() {
 | [Конвертация моделей](docs/ru/conversion.md) | HuggingFace и GGUF в `.trit`, параметры хранения, токенизаторы |
 | [Поддерживаемые архитектуры](docs/ru/architectures.md) | Gemma 4, GLM, DeepSeek MLA/DSA, Qwen3/3.5, Kimi Linear; MoE, FP8, ограничения |
 | [Тернарные модели](docs/ru/models.md) | Bonsai (Qwen3, гибриды Qwen3.5/3.6, 27B), MoE Maple-Preview: конвертация, память, скорости |
-| [Дообучение и оценка](docs/ru/training.md) | LoRA на потоке токенов и на размеченных примерах, файлы адаптеров, `eval-tasks` |
+| [Дообучение и оценка](docs/ru/training.md) | LoRA на потоке токенов и на размеченных примерах, файлы адаптеров, `eval-tasks`, самоулучшение в `improve` |
 | [Сервер](docs/ru/server.md) | OpenAI-совместимый API, кэш промптов, вызов инструментов, рецепты для клиентов |
 | [Спекулятивное декодирование](docs/ru/speculative.md) | поиск по промпту, черновые модели, MTP-голова, замеры |
 | [Изображения](docs/ru/vision.md) | визуальная башня Qwen3.5: CLI, сервер, точность и скорость |

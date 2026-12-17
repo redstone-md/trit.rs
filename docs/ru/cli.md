@@ -14,6 +14,7 @@ LoRA, сконвертировать модели и запускать их в 
 | `plan` | находит самую большую модель, которую можно обучить в бюджете памяти | [Сколько можно обучить](how-it-works.md#сколько-можно-обучить) |
 | `finetune` | обучает LoRA-адаптеры на замороженных тернарных весах | [Дообучение и оценка](training.md) |
 | `eval-tasks` | измеряет точность на задачах с машинной проверкой (pass@1, pass@k, maj@k) | [Дообучение и оценка](training.md) |
+| `improve` | улучшает модель на задачах с машинной проверкой: раунды проверенных сэмплов, свежий LoRA-адаптер и статистический гейт | [Самоулучшение](training.md#самоулучшение-на-задачах-с-машинной-проверкой) |
 | `convert` | GGUF, HuggingFace-каталоги и чекпоинты в `.trit` (последние два — и в чекпоинт обучения), `.trit` в `.trit` | [Конвертация моделей](conversion.md) |
 | `generate` (псевдоним `run`), `chat` | генерация текста по промпту (и изображениям); интерактивный чат | [Генерация](#генерация-чат-и-перплексия), [Изображения](vision.md) |
 | `serve` | отвечает на запросы по HTTP (OpenAI-совместимое подмножество) | [Сервер](server.md) |
@@ -99,6 +100,16 @@ trit finetune -m model.trit -d data.bin --rank 8 --alpha 16 --targets q_proj,v_p
 trit eval-tasks -m runs/lora/model.trit --family arith:2x2-4x3 --n 50
 trit finetune -m model.trit -d data.bin --targets all --steps 500 --adapter-out lora.safetensors
 trit generate -m model.trit --adapter lora.safetensors -p "Once upon a time"
+```
+
+`trit improve` обучает такие адаптеры на собственных проверенных ответах модели на задачи с
+машинной проверкой и оставляет адаптер, только если его принимает статистический гейт
+([Самоулучшение](training.md#самоулучшение-на-задачах-с-машинной-проверкой)):
+
+```bash
+trit improve init -m model.trit --family arith:3x2-4x3 -o runs/arith
+trit improve run runs/arith --rounds 3
+trit improve eval runs/arith --set final
 ```
 
 ## Информация о модели и бенчмарки

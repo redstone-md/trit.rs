@@ -24,7 +24,8 @@ src/
   data/       token datasets (mmap), supervised fine-tuning examples, loaders with a
               resumable position
   train/      training loop: accumulation, clipping, schedules, evaluation
-  improve/    machine-checked task families, seeded rollouts, verifiers, pass@k/maj@k
+  improve/    machine-checked task families, seeded rollouts, verifiers, pass@k/maj@k,
+              self-improvement rounds (`trit improve`): task sets, gate, run directory
   memory/     RAM detection, pre-flight checks, training footprint (`trit plan`)
   gpu/        optional wgpu backend for ternary projections (decode and batches)
   cli/        the `trit` command
@@ -35,7 +36,7 @@ src/
 
 ```
  CLI: tokenizer · tokenize · train · finetune · convert · generate · chat · serve
-      perplexity · eval-tasks · plan · info · bench
+      perplexity · eval-tasks · improve · plan · info · bench
    │
    ├── train::Trainer ── inference::Generator ── io (formats) ── tokenizer ── memory
    │                                              TensorSource → SourceBuilder
@@ -64,7 +65,7 @@ Main types per module:
 | `io` | `TensorSource` implementations (`TritFile`, `HfModel`, `GgufModel`, `Checkpoint`, `Adapter`, safetensors), `SourceBuilder`, `export_trit`, `load_model`, `load_adapter`/`save_adapter` (LoRA adapters stored apart from their base) |
 | `inference` | `Generator` (persistent KV cache, chunked prefill, several samples of one prompt decoded in lockstep: `sample_n`, `sample_n_text`; token log-probabilities: `TokenLogprob`), `Sampler` and `SamplingConfig`, speculative decoding, constrained decoding, chat templates (`ChatTemplate`, `Thinking`, and `Layout`, the layout picked before the tokenizer is known), `PromptCache`, the server |
 | `train` | `Trainer` over any samples a `Batch` collates (gradient accumulation, clipping, LR schedules, evaluation, save events; it fails after `MAX_NONFINITE_STEPS` non-finite steps in a row) |
-| `improve` | `TaskFamily` (`families::Arith`), `TaskSpec`, `RolloutSampler` (a greedy reply and `K` seeded samples from one prefill), the strict `Answer:` verifier, `Metrics` (pass@1, pass@k, maj@k), `Evaluation` |
+| `improve` | `TaskFamily` (`families::Arith`, `families::Repeat`), `TaskSpec`, `RolloutSampler` (a greedy reply and `K` seeded samples from one prefill), the strict `Answer:` verifier, `Metrics` (pass@1, pass@k, maj@k), `Evaluation`; self-improvement: `SelfTrainer` (the rounds of a run: sample, select, train a fresh adapter, gate, confirm), `ImproveConfig`, `TaskSets` (disjoint task sets), `Policies` (the base model and its adapters), `BaseEval`, `Gate` (exact McNemar test and guards), `ReplayBuffer`, `Curriculum`, `Ledger` and `RunDir` (the run directory, `RunLock`) |
 | `memory` | `MemoryBudget` (RAM detection, pre-flight checks), `TrainingFootprint` (peak memory of a training step) |
 | `storage` | `ByteStorage` (owned or mmap), `MappedFile`, `write_atomic`, `crc32`, `Fnv64` (stable file-name hash) |
 

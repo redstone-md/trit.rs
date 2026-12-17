@@ -24,7 +24,8 @@ src/
   data/       датасеты токенов (mmap), примеры для обучения с учителем, загрузчики с
               возобновляемой позицией
   train/      цикл обучения: накопление, обрезка, расписания, оценка
-  improve/    семейства задач с машинной проверкой, прогоны по seed, проверка, pass@k/maj@k
+  improve/    семейства задач с машинной проверкой, прогоны по seed, проверка, pass@k/maj@k,
+              раунды самоулучшения (`trit improve`): наборы задач, гейт, каталог запуска
   memory/     определение RAM, проверки перед запуском, память обучения (`trit plan`)
   gpu/        опциональный бэкенд на wgpu для тернарных проекций (декодирование и пакеты)
   cli/        команда `trit`
@@ -35,7 +36,7 @@ src/
 
 ```
  CLI: tokenizer · tokenize · train · finetune · convert · generate · chat · serve
-      perplexity · eval-tasks · plan · info · bench
+      perplexity · eval-tasks · improve · plan · info · bench
    │
    ├── train::Trainer ── inference::Generator ── io (форматы) ── tokenizer ── memory
    │                                              TensorSource → SourceBuilder
@@ -64,7 +65,7 @@ src/
 | `io` | реализации `TensorSource` (`TritFile`, `HfModel`, `GgufModel`, `Checkpoint`, `Adapter`, safetensors), `SourceBuilder`, `export_trit`, `load_model`, `load_adapter`/`save_adapter` (LoRA-адаптеры, хранимые отдельно от базы) |
 | `inference` | `Generator` (постоянный KV-кэш, чанковый prefill, несколько сэмплов одного промпта, декодируемых в ногу: `sample_n`, `sample_n_text`; логарифмы вероятностей токенов: `TokenLogprob`), `Sampler` и `SamplingConfig`, спекулятивное декодирование, ограниченное декодирование, шаблоны чата (`ChatTemplate`, `Thinking` и `Layout`, раскладка, выбранная до того, как известен токенизатор), `PromptCache`, сервер |
 | `train` | `Trainer` для любых примеров, которые собирает `Batch` (накопление градиентов, обрезка, расписания LR, оценка, события сохранения; завершается ошибкой после `MAX_NONFINITE_STEPS` шагов подряд с неконечной нормой градиента) |
-| `improve` | `TaskFamily` (`families::Arith`), `TaskSpec`, `RolloutSampler` (жадный ответ и `K` сэмплов с seed из одного prefill), строгая проверка строки `Answer:`, `Metrics` (pass@1, pass@k, maj@k), `Evaluation` |
+| `improve` | `TaskFamily` (`families::Arith`, `families::Repeat`), `TaskSpec`, `RolloutSampler` (жадный ответ и `K` сэмплов с seed из одного prefill), строгая проверка строки `Answer:`, `Metrics` (pass@1, pass@k, maj@k), `Evaluation`; самоулучшение: `SelfTrainer` (раунды запуска: сэмплы, отбор, обучение свежего адаптера, гейт, подтверждение), `ImproveConfig`, `TaskSets` (непересекающиеся наборы задач), `Policies` (базовая модель и её адаптеры), `BaseEval`, `Gate` (точный тест Макнемара и защиты), `ReplayBuffer`, `Curriculum`, `Ledger` и `RunDir` (каталог запуска, `RunLock`) |
 | `memory` | `MemoryBudget` (определение RAM, проверки перед запуском), `TrainingFootprint` (пиковая память шага обучения) |
 | `storage` | `ByteStorage` (собственное или mmap), `MappedFile`, `write_atomic`, `crc32`, `Fnv64` (стабильный хэш имён файлов) |
 

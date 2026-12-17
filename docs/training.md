@@ -56,20 +56,22 @@ from the beginning.
 `trit eval-tasks` measures accuracy on generated, machine-checked tasks. `arith` asks for
 the product of two integers at levels `2x1`, `2x2`, `3x2`, `3x3`, `4x3`, `4x4`, `5x4` and
 `5x5` (digits per factor), selected as `arith` (all), `arith:4x3`, `arith:2x2-4x3` or
-`arith:2x2+4x3`. Each task (`--n`, 100 per level) is answered greedily and with `--samples`
-seeded samples (4, at `--temp 0.7`); the tasks and the samples' seeds derive from `--seed`,
-so the same command gives the same replies, verdicts and metrics (only the timings differ).
-A reply passes only if its last line is `Answer: <integer>` (thousands may be grouped:
-`1,601,250`) with nothing after it and the marker appears nowhere else; replies cut at
-`--max-new` (384 tokens) fail. Per level the table shows greedy pass@1, the per-sample pass
-rate, the shares of well-formed, leniently right (last integer) and cut replies, mean reply
-tokens, pass@k (the unbiased estimate) and maj@k (the share of tasks whose majority answer
-among the first k samples is right), for k = 2, 4, 8, … below `--samples` and `--samples`
-itself (no such columns with fewer than 2 samples). With the ChatML layout, models whose
-tokenizer knows `<think>` answer after a pre-filled empty reasoning block; `--think`
-pre-fills an open one so they reason first, except for models whose own chat template
-always pre-fills an empty block (Ternary-Bonsai). `--json` saves every reply with its
-tokens and verdict.
+`arith:2x2+4x3`; `repeat` asks to write back a string of random digits, which must be the
+whole reply, a level per length from `repeat:1` to `repeat:12` (a toy family that small
+models learn in seconds). Each task (`--n`, 100 per level) is answered greedily and with
+`--samples` seeded samples (4, at `--temp 0.7`); the tasks and the samples' seeds derive
+from `--seed`, so the same command gives the same replies, verdicts and metrics (only the
+timings differ). An `arith` reply passes only if its last line is `Answer: <integer>`
+(thousands may be grouped: `1,601,250`) with nothing after it and the marker appears nowhere
+else; replies cut at `--max-new` (384 tokens) fail. Per level the table shows greedy pass@1,
+the per-sample pass rate, the shares of well-formed, leniently right (last integer) and cut
+replies, mean reply tokens, pass@k (the unbiased estimate) and maj@k (the share of tasks
+whose majority answer among the first k samples is right), for k = 2, 4, 8, … below
+`--samples` and `--samples` itself (no such columns with fewer than 2 samples). With the
+ChatML layout, models whose tokenizer knows `<think>` answer after a pre-filled empty
+reasoning block; `--think` pre-fills an open one so they reason first, except for models
+whose own chat template always pre-fills an empty block (Ternary-Bonsai). `--json` saves
+every reply with its tokens and verdict.
 
 ## Adapter files
 
@@ -123,3 +125,63 @@ values of the base and of the adapter at the width of the base's dense values:
 `--dense-dtype` f16 (the default) for a base with f16 or bf16 dense values, f32 for one with
 f32 values. `--dense-dtype bf16` rounds the adapter's f16 values, and f32 storage keeps
 16-bit values but computes with other kernels, which can change the last bits.
+
+## Self-improvement on machine-checked tasks
+
+`trit improve` improves a model on task families by verified expert iteration: the model
+answers tasks that a verifier checks, a fresh LoRA adapter is trained on its right replies,
+and the adapter is kept only if a statistical gate on held-out tasks accepts it. A run lives
+in a directory:
+
+```bash
+trit improve init -m model.trit --family arith:3x2-4x3 -o runs/arith --guard-text general.txt
+trit improve run runs/arith --rounds 3
+trit improve status runs/arith
+trit improve eval runs/arith --set final
+```
+
+`init` writes the run's settings to `config.json` and evaluates the base model on the gate
+set (`--gate-n`, 300 tasks per family), greedily and with 4 samples per task, into
+`base_eval.json`; a table per level shows greedy pass@1, the share of verified samples,
+pass@4, the shares of well-formed and cut greedy replies and their mean length, and a line
+per family tells whether it is worth improving: a level is when its greedy pass@1 is at most
+85% and its pass@4 at least 10 points higher (`go.max_greedy`, `go.min_gap`). Without such a
+level `run` refuses to start, unless `--set go.enforce=false`. The base model must store no
+LoRA adapters, which every round's adapter would replace: improve the model they were
+trained on.
+
+Each round of `run` samples 192 tasks (`sampling.tasks`) of the levels the incumbent solves
+sometimes (an estimated per-sample accuracy from 20% to 80%), with the incumbent: the base
+model, or the last accepted adapter. It keeps up to two verified replies per task, mixes in
+replies that accepted rounds trained on (at most 30% of the mix, `replay.fraction`), trains
+a fresh adapter on the frozen base model (rank 16 on every projection), and judges it on the
+gate set against the incumbent: greedy pass@1 must rise by 2 points or more with an exact
+one-sided McNemar p-value of at most 0.05; the share of well-formed replies must not drop
+significantly, nor that of truncated ones rise by more than 2 points; replies must stay
+within 1.5 times the base model's mean length, the perplexity of the `--guard-text` within
+3% of the base model's, and with several families none may lose more than 2 points or drop
+significantly.
+A candidate that passes must also gain on a fresh confirm set (`--confirm-n`, 200 tasks per
+family, new in every round). An accepted adapter becomes the incumbent, and `best` points to
+its round. The run stops after its rounds (3, or `--rounds`) or after 2 rejected rounds in a
+row (`schedule.patience`).
+
+No two task sets share a prompt: one prompt in four of every level is kept for training, the
+others make up the gate set, the sealed test set (`--test-n`, 500 per family), a fresh set
+for `eval --set confirm` and the confirm set of every round. `--set key=value` changes
+settings (`samples=8,lr=2e-4`; see `config.json`), saved once a run starts. Those that
+define the sets and the base evaluation are fixed by `init`: the model, the tokenizer, the
+families, the seed, the layout, the set sizes, the guard text and the reply budget
+(`sampling.max_new_tokens`). A run whose `config.json` was edited to change them, or whose
+model, tokenizer or guard text changed since, is refused, naming what differs.
+
+Every phase of a round leaves a file in `round-001/` and the next (`round.json`,
+`rollouts.jsonl`, `train.jsonl`, `adapter.safetensors`, `gate.json`, `confirm.json`), and
+each finished round is a line of `rounds.jsonl`: a run killed at any point continues with
+`run --resume`, with the settings its round started with (remove the round's directory to
+start it over with new ones). One process at a time writes a run. `status` lists the rounds,
+their verdicts and replies each was trained on, and what holds the run if anything does;
+`eval` compares an adapter (`--adapter best` or `round-002`) with the base model on the gate
+set, on a fresh confirm set or on the sealed test set, greedily and with samples
+(`--set final`, the default, saved as `final.json`), with a 95% bootstrap interval of the
+difference.
