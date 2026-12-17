@@ -5,7 +5,7 @@
 //! metadata names the format, holds the [`LoraConfig`] and the
 //! [`Transformer::base_fingerprint`] of the model the adapter was trained
 //! on: megabytes where the model takes hundreds, and refused by any other
-//! base.
+//! base (a lossless conversion of it is the same base).
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -22,6 +22,11 @@ use crate::{bail, Result, TritError};
 /// Value of the `format` metadata entry of adapter files.
 pub const FORMAT: &str = "trit-lora";
 const FORMAT_KEY: &str = "format";
+/// Version of the format, in the `version` metadata entry. Files of the
+/// unreleased version 1 have none: their base fingerprint hashed the bytes
+/// the base was stored in, not its values, and compares with no model now.
+pub const VERSION: u32 = 2;
+const VERSION_KEY: &str = "version";
 /// Metadata entry with the JSON [`LoraConfig`].
 const CONFIG_KEY: &str = "lora_config";
 /// Metadata entry with the base fingerprint (16 hexadecimal digits).
@@ -42,6 +47,7 @@ pub fn save_adapter(path: impl AsRef<Path>, model: &Transformer, dtype: DType) -
     }
     let metadata = BTreeMap::from([
         (FORMAT_KEY.to_string(), FORMAT.to_string()),
+        (VERSION_KEY.to_string(), VERSION.to_string()),
         (CONFIG_KEY.to_string(), serde_json::to_string(config)?),
         (BASE_KEY.to_string(), format!("{:016x}", model.base_fingerprint())),
     ]);
@@ -86,6 +92,16 @@ impl Adapter {
         let meta = |key: &str| tensors.metadata().get(key).ok_or_else(|| err(&format!("not a LoRA adapter (no '{key}' metadata)")));
         if meta(FORMAT_KEY)? != FORMAT {
             return Err(err(&format!("not a LoRA adapter (format '{}', expected '{FORMAT}')", meta(FORMAT_KEY)?)));
+        }
+        match tensors.metadata().get(VERSION_KEY) {
+            Some(v) if *v == VERSION.to_string() => {}
+            Some(v) => return Err(err(&format!("LoRA adapter of format version {v}; this trit reads version {VERSION}"))),
+            None => {
+                return Err(err(
+                    "LoRA adapter of a development version of trit, whose base fingerprint depended on how the base was stored; \
+                     train it again (`trit finetune --adapter-out`)",
+                ))
+            }
         }
         let config: LoraConfig = serde_json::from_str(meta(CONFIG_KEY)?).map_err(|e| err(&format!("invalid LoRA config: {e}")))?;
         let base_fingerprint = u64::from_str_radix(meta(BASE_KEY)?, 16).map_err(|_| err("invalid base fingerprint"))?;
@@ -152,8 +168,11 @@ impl Adapter {
         let found = model.base_fingerprint();
         if found != self.base_fingerprint {
             return Err(self.error(format!(
-                "was trained on another base model (fingerprint {:016x}, this model {found:016x})",
-                self.base_fingerprint
+                "was trained on another base model, or on a conversion of this one that changes its weights \
+                 (base fingerprint {:016x}, this model {found:016x}): apply it to the model it was trained on or a \
+                 lossless conversion of it, or bake it into that model with `trit convert <that model> out.trit --adapter {}`",
+                self.base_fingerprint,
+                self.path.display()
             )));
         }
         Ok(())
@@ -241,14 +260,14 @@ mod tests {
         LoraConfig { rank: 2, alpha: 4.0, targets: vec!["q_proj".into(), "down_proj".into()], layers: None }
     }
 
-    /// Rewrite the adapter file at `path` with its tensors changed by `edit`.
-    fn rewrite(path: &Path, edit: impl FnOnce(&mut Vec<RawTensor>)) {
+    /// Rewrite the adapter file at `path` with its tensors and metadata changed by `edit`.
+    fn rewrite(path: &Path, edit: impl FnOnce(&mut Vec<RawTensor>, &mut BTreeMap<String, String>)) {
         let st = SafeTensors::open(path).unwrap();
         let mut tensors: Vec<RawTensor> =
             st.names().map(|n| RawTensor::from_tensor(n, &st.tensor(n).unwrap(), DType::F32).unwrap()).collect();
-        let metadata = st.metadata().clone();
+        let mut metadata = st.metadata().clone();
         drop(st);
-        edit(&mut tensors);
+        edit(&mut tensors, &mut metadata);
         safetensors::save(path, &tensors, &metadata).unwrap();
     }
 
@@ -308,9 +327,19 @@ mod tests {
         let err = Adapter::open(&path).err().unwrap().to_string();
         assert!(err.contains("not a LoRA adapter"), "{err}");
         save_adapter(&path, &model, DType::F16).unwrap();
-        rewrite(&path, |tensors| tensors.push(RawTensor::from_tensor("norm.weight", &Tensor::ones([32]), DType::F32).unwrap()));
+        rewrite(&path, |tensors, _| tensors.push(RawTensor::from_tensor("norm.weight", &Tensor::ones([32]), DType::F32).unwrap()));
         let err = Adapter::open(&path).err().unwrap().to_string();
         assert!(err.contains("'norm.weight' is not a LoRA adapter tensor"), "{err}");
+
+        // Files of the first, unreleased format recorded a base fingerprint of
+        // the stored bytes, which no model computes any more.
+        save_adapter(&path, &model, DType::F16).unwrap();
+        rewrite(&path, |_, metadata| drop(metadata.remove(VERSION_KEY)));
+        let err = Adapter::open(&path).err().unwrap().to_string();
+        assert!(err.contains("development version of trit") && err.contains("train it again"), "{err}");
+        rewrite(&path, |_, metadata| drop(metadata.insert(VERSION_KEY.into(), "3".into())));
+        let err = Adapter::open(&path).err().unwrap().to_string();
+        assert!(err.contains("format version 3; this trit reads version 2"), "{err}");
     }
 
     #[test]
@@ -320,7 +349,7 @@ mod tests {
         let path = dir.file("a.safetensors");
         save_adapter(&path, &adapt(&base, q_and_down()), DType::F32).unwrap();
         let mut dropped = String::new();
-        rewrite(&path, |tensors| dropped = tensors.remove(0).name);
+        rewrite(&path, |tensors, _| dropped = tensors.remove(0).name);
         let adapter = load_adapter(&path).unwrap();
         for init in [false, true] {
             let build =

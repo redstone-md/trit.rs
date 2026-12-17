@@ -45,10 +45,14 @@ pub fn par_zip_map(a: &[f32], b: &[f32], f: impl Fn(f32, f32) -> f32 + Sync) -> 
     out
 }
 
-/// `Σ f(x)`, in parallel for large inputs.
+/// `Σ f(x)`, in parallel for large inputs. The sums of the chunks are added
+/// in order, so the result is the same on any number of threads: rayon adds
+/// them in a tree shaped by where it steals work, which moves the last bits
+/// (of ternary scales, for instance, which must not vary from run to run).
 pub fn par_sum_by(src: &[f32], f: impl Fn(f32) -> f32 + Sync) -> f32 {
     if src.len() >= PAR_ELEMS {
-        src.par_chunks(SUM_CHUNK).map(|c| c.iter().map(|&x| f(x)).sum::<f32>()).sum()
+        let sums: Vec<f32> = src.par_chunks(SUM_CHUNK).map(|c| c.iter().map(|&x| f(x)).sum::<f32>()).collect();
+        sums.into_iter().sum()
     } else {
         src.iter().map(|&x| f(x)).sum()
     }
@@ -169,4 +173,19 @@ impl<'a> RowRuns<'a> {
 thread_local! {
     /// Columns of [`RowRuns::fill`] before they are transposed into place.
     static BLOCK: Cell<Vec<f32>> = const { Cell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parallel_sums_are_the_same_on_any_number_of_threads() {
+        let values: Vec<f32> = (0..3 * PAR_ELEMS + 7).map(|i| ((i * 7919 % 1013) as f32 - 506.0) * 1e-3).collect();
+        let in_order = values.chunks(SUM_CHUNK).map(|c| c.iter().sum::<f32>()).fold(0.0f32, |s, c| s + c);
+        for threads in [1, 2, 3, 4] {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+            assert_eq!(pool.install(|| par_sum_by(&values, |x| x)).to_bits(), in_order.to_bits(), "{threads} threads");
+        }
+    }
 }

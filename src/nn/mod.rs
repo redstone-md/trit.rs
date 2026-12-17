@@ -76,6 +76,29 @@ impl Buffer {
         }
     }
 
+    /// `[rows, cols]`.
+    pub fn shape(&self) -> [usize; 2] {
+        let (rows, cols) = match self {
+            Self::Packed(p) => p.shape(),
+            Self::Half(h) => h.shape(),
+            Self::Q8(q) => q.shape(),
+        };
+        [rows, cols]
+    }
+
+    /// The weight at row-major `index` as the forward pass computes with
+    /// it: a ternary level times its scale, or a 16-bit or 8-bit value
+    /// decoded.
+    pub fn value(&self, index: usize) -> f32 {
+        let [_, cols] = self.shape();
+        let (row, col) = (index / cols, index % cols);
+        match self {
+            Self::Packed(p) => p.value(row, col),
+            Self::Half(h) => h.value(row, col),
+            Self::Q8(q) => q.value(row, col),
+        }
+    }
+
     /// Bytes of storage (packed codes plus block scales, or 16-bit values).
     pub fn bytes(&self) -> usize {
         self.data().iter().map(|d| d.len()).sum()

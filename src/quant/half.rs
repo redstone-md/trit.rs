@@ -65,6 +65,11 @@ impl HalfMatrix {
         self.half().get(row, i)
     }
 
+    /// Element `(row, col)` as `f32`.
+    pub fn value(&self, row: usize, col: usize) -> f32 {
+        self.element(self.row(row), col)
+    }
+
     /// The 16-bit encoding of the elements.
     pub fn half(&self) -> Half {
         Half::of(self.dtype).expect("HalfMatrix holds a 16-bit dtype")

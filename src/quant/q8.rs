@@ -121,6 +121,11 @@ impl Q8Matrix {
         }
     }
 
+    /// Dequantised value at `(row, col)`, as [`Self::row_f32`] gives it.
+    pub fn value(&self, row: usize, col: usize) -> f32 {
+        self.row(row)[col] as f32 * Half::F16.get(self.row_scales(row), col / Q8_BLOCK)
+    }
+
     pub fn to_f32(&self) -> Vec<f32> {
         let mut out = vec![0.0; self.numel()];
         for (r, row) in out.chunks_exact_mut(self.cols.max(1)).enumerate().take(self.rows) {

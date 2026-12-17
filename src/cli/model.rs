@@ -49,7 +49,8 @@ pub struct ConvertArgs {
     #[arg(long)]
     pub no_vision: bool,
     /// Apply a LoRA adapter (`trit finetune --adapter-out`) trained on the
-    /// source and store it in the output.
+    /// source, or on a lossless conversion of it, and store it in the
+    /// output.
     #[arg(long)]
     pub adapter: Option<PathBuf>,
     /// Add a multi-token prediction head distributed separately, as the MLX

@@ -309,6 +309,11 @@ impl PackedTernary {
         self.layout.get(self.row(row), col)
     }
 
+    /// Dequantised weight at `(row, col)`, as [`Self::dequantize_row`] gives it.
+    pub fn value(&self, row: usize, col: usize) -> f32 {
+        self.get(row, col).to_i8() as f32 * self.scale_of(row, col / SCALE_BLOCK)
+    }
+
     /// Overwrite the weight at `(row, col)` (copy-on-write for mapped storage).
     pub fn set(&mut self, row: usize, col: usize, value: Ternary) {
         let rb = self.layout.row_bytes(self.cols);

@@ -175,10 +175,17 @@ pub fn quantize_absmean(w: &[f32]) -> (Vec<i8>, f32) {
     (w.iter().map(|&x| ternary_level(x, scale)).collect(), scale)
 }
 
-/// Fake-quantised weights: `RoundClip(w / s, -1, 1) * s`.
+/// The value a latent weight `w` takes in the forward pass with ternary
+/// scale `scale`: `RoundClip(w / scale, -1, 1) * scale`.
+#[inline]
+pub fn fake_quantize(w: f32, scale: f32) -> f32 {
+    ternary_level(w, scale) as f32 * scale
+}
+
+/// Fake-quantised weights ([`fake_quantize`] with their absmean scale).
 pub fn fake_quantize_absmean(w: &[f32]) -> (Vec<f32>, f32) {
     let scale = absmean_scale(w);
-    (par_map(w, |x| ternary_level(x, scale) as f32 * scale), scale)
+    (par_map(w, |x| fake_quantize(x, scale)), scale)
 }
 
 /// Symmetric absmax int8 quantisation of one row. `emit(level, scale)` turns

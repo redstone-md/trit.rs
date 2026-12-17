@@ -297,3 +297,39 @@ fn base_fingerprint_leaves_out_adapters_and_optional_parts() {
     assert_ne!(text.fingerprint(), vlm.fingerprint());
     assert_eq!(text.base_fingerprint(), vlm.base_fingerprint());
 }
+
+#[test]
+fn base_fingerprint_follows_the_values_the_weights_compute_with() {
+    use crate::dtype::DType;
+    use crate::io::{export_trit, load_model, Checkpoint, ExportOptions, LoadOptions};
+    crate::rng::manual_seed(22);
+    let dir = crate::testing::TempDir::new("base-fingerprint-values");
+    // MLP weights large enough for their absmean scales to be summed in parallel.
+    let mut cfg = TransformerConfig::new(64, 128, 1, 4, 2, 32);
+    (cfg.intermediate_size, cfg.tie_embeddings) = (256, false);
+    let path = dir.file("latent.safetensors");
+    Checkpoint::save(&path, &Transformer::new(cfg).unwrap(), None, 0, None).unwrap();
+    let load = |path: &std::path::Path| load_model(path, &LoadOptions::default()).unwrap().model;
+    let latent = load(&path);
+    let on_threads = |n| rayon::ThreadPoolBuilder::new().num_threads(n).build().unwrap().install(|| latent.base_fingerprint());
+    let base = on_threads(1);
+    assert_eq!(on_threads(3), base);
+    let export = |model: &Transformer, name: &str, opts: ExportOptions| {
+        export_trit(dir.file(name), model, None, &opts).unwrap();
+        load(&dir.file(name))
+    };
+    let f32_dense = ExportOptions { dense_dtype: DType::F32, ..Default::default() };
+
+    // Packed as the forward pass quantises them, with the dense values kept,
+    // the weights compute what the latent ones do, however stored.
+    let packed = export(&latent, "f32.trit", f32_dense.clone());
+    assert_ne!(packed.fingerprint(), latent.fingerprint());
+    assert_eq!(packed.base_fingerprint(), base);
+    // So do 16-bit values widened to f32.
+    let half = export(&latent, "f16.trit", ExportOptions::default());
+    assert_eq!(export(&half, "widened.trit", f32_dense).base_fingerprint(), half.base_fingerprint());
+    // Rounding to f16, or to 8 bits, changes them.
+    assert_ne!(half.base_fingerprint(), base);
+    let q8 = ExportOptions { head_dtype: Some(DType::Q8), ..Default::default() };
+    assert_ne!(export(&half, "q8.trit", q8).base_fingerprint(), half.base_fingerprint());
+}

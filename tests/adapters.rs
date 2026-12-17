@@ -7,66 +7,17 @@
 
 mod common;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
+use common::adapters::{adapted, base, data, finetune_args, load, outputs, randomize_b};
 use common::cli::{failure, logged, trit, trit_ok, trit_ok_with_input, Served};
-use common::models::{export_random, logits, qwen_like_tokenizer, tiny_chat_config, PROBE};
+use common::models::{export_random, qwen_like_tokenizer, tiny_chat_config};
 use common::server::post;
 use serde_json::json;
-use trit::data::Tokens;
 use trit::dtype::DType;
 use trit::io::{export_trit, load_adapter, load_model, save_adapter, ExportOptions, LoadOptions};
-use trit::nn::names::LORA_B;
 use trit::prelude::*;
 use trit::testing::{tiny_vision_config, TempDir};
-
-/// Bit patterns of the values of `t`.
-fn bits(t: &Tensor) -> Vec<u32> {
-    t.to_vec().iter().map(|v| v.to_bits()).collect()
-}
-
-/// Logits of [`PROBE`] in one pass and decoded one token at a time through
-/// a KV cache (the batch-1 decoding path), as bit patterns.
-fn outputs(model: &Transformer) -> (Vec<u32>, Vec<u32>) {
-    let decoded = no_grad(|| {
-        let mut cache = model.new_cache(1, PROBE.len(), DType::F32).unwrap();
-        PROBE.iter().flat_map(|&id| bits(&model.forward(&Tokens::single(&[id]), Some(&mut cache)))).collect()
-    });
-    (bits(&logits(model, &PROBE)), decoded)
-}
-
-/// The model at `path`, with the adapter file `adapter` applied.
-fn load(path: &Path, adapter: Option<&Path>) -> trit::Result<Transformer> {
-    Ok(load_model(path, &LoadOptions { adapter: adapter.map(Path::to_path_buf), ..Default::default() })?.model)
-}
-
-/// Draw the values of the `B` of every adapter of `model` with standard
-/// deviation `std` (fresh adapters, whose `B` is zero, change nothing).
-fn randomize_b(model: &Transformer, std: f32) {
-    for (_, b) in model.named_parameters().into_iter().filter(|(name, _)| name.ends_with(LORA_B)) {
-        b.copy_(&Tensor::randn(b.dims().to_vec()).mul_scalar(std)).unwrap();
-    }
-}
-
-/// The model at `base` with rank-16 adapters on every projection, the
-/// values of their `B` drawn with standard deviation `b_std` (0: fresh
-/// adapters).
-fn adapted(base: &Path, b_std: f32) -> Transformer {
-    let lora = LoraConfig { rank: 16, alpha: 32.0, targets: Vec::new(), layers: None };
-    let model = load_model(base, &LoadOptions { lora: Some(lora), ..Default::default() }).unwrap().model;
-    if b_std > 0.0 {
-        randomize_b(&model, b_std);
-    }
-    model
-}
-
-/// A tiny random base model (block-scaled int8 activations, as in Bonsai)
-/// exported to `dir/name`.
-fn base(dir: &TempDir, name: &str, seed: u64) -> PathBuf {
-    let path = dir.file(name);
-    export_random(&path, TransformerConfig { activation_blocks: true, ..tiny_chat_config() }, seed);
-    path
-}
 
 #[test]
 fn base_and_adapter_equal_the_exported_model_bit_for_bit() {
@@ -118,18 +69,11 @@ fn adapters_of_other_bases_are_refused() {
     assert!(err.contains("no adapter to train"), "{err}");
 }
 
-/// Every reply is decided by the question it answers.
-const DATA: &str = r#"{"messages": [{"role": "user", "content": "color?"}, {"role": "assistant", "content": "red"}]}
-{"messages": [{"role": "user", "content": "size?"}, {"role": "assistant", "content": "big"}]}
-{"prompt": "Q: day?\nA:", "completion": " sun<|im_end|>"}
-"#;
-
 #[test]
 fn finetune_writes_the_adapter_alone_and_the_commands_apply_it() {
     let dir = TempDir::new("adapter-cli");
     let (base, other) = (base(&dir, "base.trit", 9), base(&dir, "other.trit", 10));
-    let data = dir.file("train.jsonl");
-    std::fs::write(&data, DATA).unwrap();
+    let data = data(&dir);
     let (model_dir, adapter) = (dir.file("tuned"), dir.file("lora/a.safetensors"));
     let path = |p: &Path| p.to_str().unwrap().to_string();
     let (base_arg, data_arg, adapter_arg) = (path(&base), path(&data), path(&adapter));
@@ -223,18 +167,11 @@ fn chat_and_serve_apply_adapters() {
     assert_ne!(reply(&[&base_arg]), reply(&[&tuned_arg]));
 }
 
-/// Arguments of a `trit finetune` run of `steps` steps on `data` that only
-/// saves at its end.
-fn finetune_args<'a>(model: &'a str, data: &'a str, steps: &'a str) -> Vec<&'a str> {
-    vec!["finetune", "-m", model, "--sft", data, "--steps", steps, "--eval-every", "0", "--val-fraction", "0", "--log-every", "1"]
-}
-
 #[test]
 fn finetune_trains_an_adapter_further_on_a_base_that_stores_others() {
     let dir = TempDir::new("adapter-warm-start");
     let base = base(&dir, "base.trit", 11);
-    let data = dir.file("train.jsonl");
-    std::fs::write(&data, DATA).unwrap();
+    let data = data(&dir);
     // The base exported with adapters of rank 8 on q/k/v/o_proj, and an
     // adapter of rank 16 on every projection of it.
     let stored = load_model(&base, &LoadOptions { lora: Some(LoraConfig::default()), ..Default::default() }).unwrap().model;
@@ -258,8 +195,7 @@ fn finetune_trains_an_adapter_further_on_a_base_that_stores_others() {
 fn finetune_refuses_an_adapter_out_it_cannot_write_before_training() {
     let dir = TempDir::new("adapter-out-unwritable");
     let base = base(&dir, "base.trit", 12);
-    let data = dir.file("train.jsonl");
-    std::fs::write(&data, DATA).unwrap();
+    let data = data(&dir);
     let taken = dir.file("taken");
     std::fs::create_dir_all(&taken).unwrap();
     let [base_arg, data_arg, taken_arg] = [&base, &data, &taken].map(|p| p.to_str().unwrap().to_string());
