@@ -153,11 +153,14 @@ impl BaseEval {
 
 /// The verdict on `family` from its `levels`: a level qualifies when its
 /// greedy pass@1 is at most [`GoCriteria::max_greedy`] and its pass@K
-/// exceeds it by [`GoCriteria::min_gap`] or more.
+/// exceeds it by [`GoCriteria::min_gap`] or more. Shares of whole tasks
+/// meet a bound they equal however they round (as in [`Paired::reaches`]).
+///
+/// [`Paired::reaches`]: super::Paired::reaches
 fn go(family: &str, levels: &[LevelReport], criteria: &GoCriteria) -> FamilyGo {
     let qualifies = |m: &Metrics| {
         let (Some(greedy), Some(pass_k)) = (m.pass1(), m.pass_at.get(&m.samples)) else { return false };
-        greedy <= criteria.max_greedy && pass_k - greedy >= criteria.min_gap
+        greedy <= criteria.max_greedy + 1e-9 && pass_k - greedy >= criteria.min_gap - 1e-9
     };
     let levels: Vec<u32> = levels.iter().filter(|l| l.family == family && qualifies(&l.metrics)).map(|l| l.level).collect();
     FamilyGo { family: family.to_string(), go: !levels.is_empty(), levels }
@@ -166,6 +169,7 @@ fn go(family: &str, levels: &[LevelReport], criteria: &GoCriteria) -> FamilyGo {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::improve::metrics::fraction;
     use crate::improve::ReplyStats;
 
     fn level(family: &str, level: u32, greedy: f64, pass_k: f64) -> LevelReport {
@@ -202,5 +206,17 @@ mod tests {
         // Criteria changed since the base was evaluated apply.
         assert!(base.allows("b", &GoCriteria { max_greedy: 0.9, min_gap: 0.05, ..c }));
         assert!(!base.allows("a", &GoCriteria { min_gap: 0.25, ..c }));
+    }
+
+    /// 17 of 20 tasks right greedily and 19 within 4 samples: 85% and a gap
+    /// of 2 tasks, exactly the default bounds, which rounding misses.
+    #[test]
+    fn a_level_on_the_bounds_qualifies() {
+        let mut l = level("a", 1, fraction(17, 20), fraction(19, 20));
+        l.metrics.tasks = 20;
+        assert!(fraction(19, 20) - fraction(17, 20) < GoCriteria::default().min_gap, "rounding makes the gap smaller");
+        assert!(go("a", &[l.clone()], &GoCriteria::default()).go);
+        l.metrics.pass_at.insert(4, fraction(18, 20));
+        assert!(!go("a", &[l], &GoCriteria::default()).go);
     }
 }
