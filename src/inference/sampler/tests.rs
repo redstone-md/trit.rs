@@ -186,5 +186,7 @@ fn samples_derive_distinct_seeds() {
     assert_eq!(c.for_sample(0), c);
     let seeds: Vec<u64> = (0..4).flat_map(|s| (0..4).map(move |i| derive_seed(s, i))).collect();
     assert!(seeds.iter().enumerate().all(|(i, s)| !seeds[..i].contains(s)), "{seeds:?}");
+    // Pinned: recorded samples depend on these seeds.
+    assert_eq!(derive_seed(42, 3), 5_139_283_748_462_763_858);
     assert_eq!(SamplingConfig::DEFAULT.for_sample(3).seed, None);
 }

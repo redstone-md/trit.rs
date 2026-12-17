@@ -367,16 +367,13 @@ pub const SCAN_KEEP: usize = 16;
 
 /// Seed of sample `i` of several drawn with `seed`: `seed` itself for the
 /// first, so that a single sample is drawn as without asking for several,
-/// and a SplitMix64 step from `seed + i·γ` for the others, so that the
-/// samples of nearby seeds do not repeat one another.
+/// and output `i` of SplitMix64 seeded with `seed` for the others, so that
+/// the samples of nearby seeds do not repeat one another.
 pub fn derive_seed(seed: u64, i: usize) -> u64 {
     if i == 0 {
         return seed;
     }
-    let z = seed.wrapping_add((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-    let z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    let z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^ (z >> 31)
+    crate::rng::splitmix64(seed, i as u64)
 }
 
 /// Index of the largest value.

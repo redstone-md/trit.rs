@@ -57,6 +57,17 @@ pub fn fill_uniform(out: &mut [f32], lo: f32, hi: f32) {
     with_rng(|r| out.iter_mut().for_each(|v| *v = r.gen_range(lo..hi)))
 }
 
+/// Output `n` (from 1) of the SplitMix64 generator seeded with `state`:
+/// the state advanced by `n` golden-ratio increments, then mixed. For each
+/// `n` a bijection of `state` that spreads nearby states far apart; the
+/// same on every platform.
+pub fn splitmix64(state: u64, n: u64) -> u64 {
+    let z = state.wrapping_add(n.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    let z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    let z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
 fn box_muller(r: &mut StdRng) -> (f32, f32) {
     let u1: f32 = r.gen_range(f32::EPSILON..1.0);
     let u2: f32 = r.gen();
@@ -78,6 +89,12 @@ mod tests {
         let mut b = vec![0.0; 9];
         fill_normal(&mut b, 0.0, 1.0);
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn splitmix64_gives_the_reference_sequence() {
+        let outputs = [1, 2, 3].map(|n| splitmix64(0, n));
+        assert_eq!(outputs, [0xE220_A839_7B1D_CDAF, 0x6E78_9E6A_A1B9_65F4, 0x06C4_5D18_8009_454F]);
     }
 
     #[test]
