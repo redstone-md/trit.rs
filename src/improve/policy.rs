@@ -36,6 +36,15 @@ impl Policies {
         let opts = LoadOptions { no_vision: true, ..LoadOptions::default() };
         let (loaded, tokenizer) = load_with_tokenizer(&cfg.model, cfg.tokenizer.as_deref(), &opts)?;
         let tokenizer = tokenizer.ok_or_else(|| TritError::config("no tokenizer embedded in the model; set one"))?;
+        // Evaluated with them, it would not be the model each round's adapter is trained on.
+        if let Some(lora) = &loaded.model.config().lora {
+            bail!(
+                Config,
+                "{}: the model stores LoRA adapters ({lora}), which the adapter of every round would replace: improve the model \
+                 they were trained on",
+                cfg.model.display()
+            );
+        }
         let template = cfg.layout.resolve(&tokenizer);
         let guard = match &cfg.guard.path {
             Some(path) => {

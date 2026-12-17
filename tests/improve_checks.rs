@@ -1,6 +1,7 @@
 //! What `trit improve` checks and refuses, on runs of a random tiny model
 //! (none of them needs a round to gain anything, unlike `improve.rs`):
-//! settings and files changed by hand since the base model was evaluated.
+//! settings and files changed by hand since the base model was evaluated,
+//! and bases it cannot improve.
 
 mod common;
 
@@ -8,6 +9,7 @@ use common::models::{export_random, qwen_like_tokenizer};
 use trit::improve::ledger::files;
 use trit::improve::{ImproveConfig, SelfTrainer, SetSizes};
 use trit::inference::ChatTemplate;
+use trit::io::{export_trit, load_model, ExportOptions, LoadOptions};
 use trit::prelude::*;
 use trit::testing::{qwen_like_tokenizer_json, TempDir};
 
@@ -73,4 +75,17 @@ fn a_tokenizer_changed_in_place_is_refused() {
     assert!(matches!(reopened.policies().template(), ChatTemplate::ChatMl { .. }));
     let err = reopened.base_eval().unwrap_err().to_string();
     assert!(err.contains("tokenizer") && err.contains("tok.json") && err.contains("base_eval.json"), "{err}");
+}
+
+/// The adapter of every round would replace the adapters a model stores
+/// (a fine-tune), so the base evaluated would not be the model trained on.
+#[test]
+fn a_base_that_stores_adapters_is_refused() {
+    let dir = workspace("improve-stored-adapters");
+    let lora = LoraConfig { rank: 2, alpha: 4.0, targets: Vec::new(), layers: None };
+    let tuned = load_model(dir.file("base.trit"), &LoadOptions { lora: Some(lora), ..Default::default() }).unwrap().model;
+    export_trit(dir.file("tuned.trit"), &tuned, Some(&qwen_like_tokenizer()), &ExportOptions::default()).unwrap();
+    let cfg = ImproveConfig { model: dir.file("tuned.trit"), ..config(&dir, &[]) };
+    let err = SelfTrainer::init(dir.file("run"), cfg, |_| {}).err().unwrap().to_string();
+    assert!(err.contains("tuned.trit") && err.contains("stores LoRA adapters"), "{err}");
 }

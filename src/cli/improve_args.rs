@@ -32,7 +32,7 @@ pub enum ImproveCommand {
 #[derive(Args)]
 pub struct InitArgs {
     /// Base model (`.trit` file, GGUF file, training checkpoint or
-    /// HuggingFace directory); never changed.
+    /// HuggingFace directory) that stores no LoRA adapters; never changed.
     #[arg(short, long)]
     pub model: PathBuf,
     /// Tokenizer JSON, or a model whose tokenizer to use (overrides the one
