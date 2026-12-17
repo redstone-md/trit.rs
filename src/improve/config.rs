@@ -107,7 +107,9 @@ impl Layout {
     }
 }
 
-/// Tasks per family of the fixed evaluation sets.
+/// Tasks per family of the evaluation sets, which share no prompt with
+/// each other or with any round's training tasks (see
+/// [`TaskSets`](super::TaskSets)).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SetSizes {
@@ -115,7 +117,8 @@ pub struct SetSizes {
     pub gate: usize,
     /// The sealed test set T, evaluated only by `trit improve eval --set final`.
     pub test: usize,
-    /// The confirm set drawn afresh for every round that passes the gate.
+    /// The confirm set of a round that passes the gate, new in every round
+    /// (also the size of the fresh set of `trit improve eval --set confirm`).
     pub confirm: usize,
 }
 

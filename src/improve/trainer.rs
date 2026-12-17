@@ -17,6 +17,7 @@ use super::ledger::{files, read_lines, write_lines, Ledger, RoundRecord, RunDir}
 use super::metrics::ReplyStats;
 use super::phases::{ConfirmReport, GateReport};
 use super::policy::Policies;
+use super::sets::TaskSets;
 use super::task::{level_label, TaskSpec};
 use crate::{bail, Result, TritError};
 
@@ -66,6 +67,7 @@ impl SelfTrainer {
             bail!(Config, "{} already holds a run (see `trit improve run`)", dir.root().display());
         }
         cfg.validate()?;
+        TaskSets::new(&specs, cfg.seed, &cfg.sets).check(cfg.schedule.rounds)?;
         std::fs::create_dir_all(dir.root()).map_err(|e| TritError::io_at(dir.root(), e))?;
         let mut this = Self::build(dir, cfg, specs)?.with_log(log);
         let total = this.cfg.sets.gate * this.policies.specs().len();
@@ -155,6 +157,7 @@ impl SelfTrainer {
         let mut ledger = self.ledger()?;
         ledger.sync_best()?;
         let base = self.base_eval()?;
+        TaskSets::new(self.policies.specs(), self.cfg.seed, &self.cfg.sets).check(self.cfg.schedule.rounds)?;
         if !self.policies.specs().iter().any(|s| base.allows(s.family.name(), &self.cfg.go)) {
             bail!(Config, "no family qualifies for improvement on the base model (see base_eval.json, or set go.enforce=false)");
         }

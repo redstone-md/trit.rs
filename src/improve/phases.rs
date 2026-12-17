@@ -2,7 +2,6 @@
 //! samples, the training examples, the adapter, and the verdicts of the
 //! gate and of the confirm set.
 
-use std::collections::HashSet;
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
@@ -18,8 +17,8 @@ use super::rollout::TaskRollouts;
 use super::scorecard::Scorecard;
 use super::seed::derive_seed;
 use super::select::{SelectConfig, Selector, TrainRecord};
-use super::sets::{task_key, Purpose, TaskSets};
-use super::task::{Task, TaskSpec};
+use super::sets::{Purpose, Split, TaskSets};
+use super::task::{level_label, Task, TaskSpec};
 use super::trainer::SelfTrainer;
 use crate::io::{save_adapter, ExportOptions};
 use crate::{bail, Result, TritError};
@@ -108,9 +107,9 @@ pub struct ConfirmReport {
 }
 
 impl SelfTrainer {
-    /// The tasks of round `r`: levels from the curriculum, prompts outside
-    /// the gate, test and confirm sets.
-    pub(super) fn plan(&self, r: usize, ledger: &Ledger, base: &BaseEval) -> Result<RoundPlan> {
+    /// The tasks of round `r`: levels from the curriculum, prompts kept
+    /// for training.
+    pub(super) fn plan(&mut self, r: usize, ledger: &Ledger, base: &BaseEval) -> Result<RoundPlan> {
         let mut curriculum = Curriculum::new(self.cfg.curriculum.clone());
         curriculum.observe(&base.level_stats);
         for record in ledger.rounds() {
@@ -118,16 +117,25 @@ impl SelfTrainer {
         }
         let (specs, cfg) = (self.policies.specs(), &self.cfg);
         let allowed: Vec<&TaskSpec> = specs.iter().filter(|s| base.allows(s.family.name(), &cfg.go)).collect();
-        let quotas = curriculum.plan(&allowed, cfg.sampling.tasks);
-        let sets = TaskSets::new(specs, cfg.seed);
-        let evaluation = [
-            sets.spread(Purpose::Gate, cfg.sets.gate),
-            sets.spread(Purpose::Test, cfg.sets.test),
-            sets.spread(Purpose::Confirm(r), cfg.sets.confirm),
-        ];
-        let exclude: HashSet<String> = evaluation.iter().flatten().map(task_key).collect();
-        let tasks = sets.train(r, &quotas, &exclude)?;
-        Ok(RoundPlan { round: r, incumbent: ledger.best(), quotas, tasks, settings: RoundSettings::of(cfg) })
+        let planned = curriculum.plan(&allowed, cfg.sampling.tasks);
+        let tasks = TaskSets::new(specs, cfg.seed, &cfg.sets).train(r, &planned)?;
+        let mut quotas = Vec::new();
+        let mut short = Vec::new();
+        for q in planned {
+            let n = tasks.iter().filter(|t| t.family == q.family && t.level == q.level).count();
+            if n < q.tasks {
+                short.push(format!("{} has {n} prompts to train on, not {}", level_label(specs, &q.family, q.level), q.tasks));
+            }
+            quotas.extend((n > 0).then_some(LevelQuota { tasks: n, ..q }));
+        }
+        let settings = RoundSettings::of(cfg);
+        if tasks.is_empty() {
+            bail!(Config, "round {r}: no prompt to train on ({})", short.join("; "));
+        }
+        for line in short {
+            self.say(&format!("round {r}: {line}"));
+        }
+        Ok(RoundPlan { round: r, incumbent: ledger.best(), quotas, tasks, settings })
     }
 
     /// The plan round `r` was started with.
@@ -221,7 +229,7 @@ impl SelfTrainer {
     /// The candidate's greedy results on the gate set, its perplexity, and the verdict.
     pub(super) fn gate(&self, rd: &RoundDir, plan: &RoundPlan, base: &BaseEval) -> Result<GateReport> {
         let t0 = Instant::now();
-        let tasks = TaskSets::new(self.policies.specs(), self.cfg.seed).spread(Purpose::Gate, self.cfg.sets.gate);
+        let tasks = TaskSets::new(self.policies.specs(), self.cfg.seed, &self.cfg.sets).split(Split::Gate)?;
         let best = match plan.incumbent {
             Some(b) => self.dir.round(b).read::<GateReport>(files::GATE)?.candidate,
             None => base.gate.clone(),
@@ -240,7 +248,7 @@ impl SelfTrainer {
     /// Incumbent and candidate on round `r`'s fresh confirm set.
     pub(super) fn confirm(&self, r: usize, rd: &RoundDir, plan: &RoundPlan) -> Result<ConfirmReport> {
         let t0 = Instant::now();
-        let tasks = TaskSets::new(self.policies.specs(), self.cfg.seed).spread(Purpose::Confirm(r), self.cfg.sets.confirm);
+        let tasks = TaskSets::new(self.policies.specs(), self.cfg.seed, &self.cfg.sets).split(Split::Confirm(r))?;
         let max_new = plan.settings.sampling.max_new_tokens;
         let incumbent = self.policies.scorecard(&self.policies.load(self.adapter(plan.incumbent).as_deref())?, &tasks, max_new)?;
         let candidate = self.policies.scorecard(&self.policies.load(Some(&rd.file(files::ADAPTER)))?, &tasks, max_new)?;

@@ -14,7 +14,7 @@ use super::metrics::Metrics;
 use super::paired::{bootstrap_delta, Paired};
 use super::rollout::TaskRollouts;
 use super::scorecard::Scorecard;
-use super::sets::{Purpose, TaskSets};
+use super::sets::{Purpose, Split, TaskSets};
 use super::trainer::SelfTrainer;
 use crate::{bail, Result, TritError};
 
@@ -23,7 +23,8 @@ use crate::{bail, Result, TritError};
 pub enum EvalSet {
     /// The gate set (biased upwards: every round was judged on it).
     Gate,
-    /// A fresh set of the confirm set's size, never used by a gate.
+    /// A set of the confirm set's size that no gate used and no round
+    /// trained on.
     Confirm,
     /// The sealed test set, with samples: the number to report.
     Final,
@@ -122,12 +123,12 @@ impl SelfTrainer {
             bail!(Config, "round {round} has no adapter ({})", adapter.display());
         }
         let cfg = self.config();
-        let sets = TaskSets::new(self.policies().specs(), cfg.seed);
-        let tasks = match set {
-            EvalSet::Gate => sets.spread(Purpose::Gate, cfg.sets.gate),
-            EvalSet::Confirm => sets.spread(Purpose::Fresh, cfg.sets.confirm),
-            EvalSet::Final => sets.spread(Purpose::Test, cfg.sets.test),
-        };
+        let sets = TaskSets::new(self.policies().specs(), cfg.seed, &cfg.sets);
+        let tasks = sets.split(match set {
+            EvalSet::Gate => Split::Gate,
+            EvalSet::Confirm => Split::Fresh,
+            EvalSet::Final => Split::Test,
+        })?;
         if tasks.is_empty() {
             bail!(Config, "the {} set is empty (see sets.test)", set.name());
         }

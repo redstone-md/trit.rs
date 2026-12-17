@@ -1,23 +1,34 @@
-//! The task sets of a run, each drawn with its own seed from the run seed:
-//! the gate set, the sealed test set, the confirm set of every round, and
-//! every round's training tasks, which never repeat a prompt of the others.
+//! The task sets of a run. A hash drawn from the run seed keeps one prompt
+//! in [`TRAIN_SHARE`] of every level for training and the others for
+//! evaluation. The evaluation sets (the gate set, the sealed test set, a
+//! fresh set for `trit improve eval --set confirm` and the confirm set of
+//! every round) are consecutive blocks of one stream of distinct
+//! evaluation prompts per level, and a round's training tasks are distinct
+//! training prompts. However many rounds run and whatever settings change,
+//! no two sets share a prompt and no round trains on an evaluation prompt.
 
 use std::collections::HashSet;
 
-use super::curriculum::LevelQuota;
-use super::seed::derive_seed;
+use super::config::SetSizes;
+use super::curriculum::{share, LevelQuota};
+use super::seed::{derive_seed, name_hash};
 use super::task::{Task, TaskSpec};
 use crate::{bail, Result};
+
+/// One prompt in this many is kept for training, the others for evaluation.
+pub const TRAIN_SHARE: u64 = 4;
+
+/// Draws of a level in a row that bring no new prompt before it counts as
+/// exhausted.
+const MISS_LIMIT: usize = 10_000;
 
 /// What a seed is derived for, mixed into it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Purpose {
-    /// The gate set G.
-    Gate,
-    /// The sealed test set T.
-    Test,
-    /// The confirm set of a round.
-    Confirm(usize),
+    /// The stream of evaluation prompts.
+    Evaluation,
+    /// Which prompts are kept for training.
+    Partition,
     /// The training tasks of a round.
     Train(usize),
     /// The samples of a round.
@@ -28,53 +39,97 @@ pub enum Purpose {
     BaseSamples,
     /// Samples of a final evaluation.
     FinalSamples,
-    /// A confirm-sized set for `trit improve eval`, never used by a gate.
-    Fresh,
 }
 
 impl Purpose {
     /// The seed of this purpose in the run seeded with `seed`.
     pub fn seed(self, seed: u64) -> u64 {
         let parts: &[u64] = match self {
-            Self::Gate => &[1],
-            Self::Test => &[2],
-            Self::Confirm(r) => &[3, r as u64],
+            Self::Evaluation => &[1],
+            Self::Partition => &[10],
             Self::Train(r) => &[4, r as u64],
             Self::Samples(r) => &[5, r as u64],
             Self::Choices(r) => &[6, r as u64],
             Self::BaseSamples => &[7],
             Self::FinalSamples => &[8],
-            Self::Fresh => &[9],
         };
         derive_seed(seed, parts)
     }
+}
+
+/// An evaluation set of a run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Split {
+    /// The gate set G every round is judged on.
+    Gate,
+    /// The sealed test set T.
+    Test,
+    /// A set of the confirm set's size that no gate uses.
+    Fresh,
+    /// The confirm set of a round.
+    Confirm(usize),
 }
 
 /// Draws the task sets of a run.
 pub struct TaskSets<'a> {
     specs: &'a [TaskSpec],
     seed: u64,
+    sizes: SetSizes,
 }
 
 impl<'a> TaskSets<'a> {
-    /// The sets of the families `specs` in the run seeded with `seed`.
-    pub fn new(specs: &'a [TaskSpec], seed: u64) -> Self {
-        Self { specs, seed }
+    /// The sets of the families `specs`, of `sizes`, in the run seeded with `seed`.
+    pub fn new(specs: &'a [TaskSpec], seed: u64, sizes: &SetSizes) -> Self {
+        Self { specs, seed, sizes: sizes.clone() }
     }
 
-    /// `n` tasks per family for `purpose`, spread over each family's levels in turn.
-    pub fn spread(&self, purpose: Purpose, n: usize) -> Vec<Task> {
-        let seed = purpose.seed(self.seed);
-        self.specs
-            .iter()
-            .flat_map(|spec| (0..n).map(move |i| spec.family.task(spec.levels[i % spec.levels.len()], seed, i as u64)))
-            .collect()
+    /// The tasks of `split`: its size per family, spread over each
+    /// family's levels in turn. Fails when a level has too few evaluation
+    /// prompts for it.
+    pub fn split(&self, split: Split) -> Result<Vec<Task>> {
+        let n = match split {
+            Split::Gate => self.sizes.gate,
+            Split::Test => self.sizes.test,
+            Split::Fresh | Split::Confirm(_) => self.sizes.confirm,
+        };
+        let mut out = Vec::new();
+        for spec in self.specs {
+            let count = spec.levels.len();
+            let mut levels = Vec::new();
+            for (l, &level) in spec.levels.iter().enumerate() {
+                let (start, len) = (self.offset(split, count, l), share(n, count, l));
+                let (found, tasks) = self.evaluation_prompts(spec, level, start, len);
+                if found < start + len {
+                    bail!(Config, "{}", self.too_few(spec, level, l, found, split));
+                }
+                levels.push(tasks.into_iter());
+            }
+            out.extend((0..n).filter_map(|i| levels[i % count].next()));
+        }
+        Ok(out)
     }
 
-    /// The training tasks of `round`: `quotas` tasks per level, none whose
-    /// prompt is in `exclude` (see [`task_key`]) or repeated. Fails when a
-    /// level has too few distinct prompts left.
-    pub fn train(&self, round: usize, quotas: &[LevelQuota], exclude: &HashSet<String>) -> Result<Vec<Task>> {
+    /// Fails unless every level holds the evaluation sets of `rounds`
+    /// rounds and a prompt to train on, naming the first that does not.
+    pub fn check(&self, rounds: usize) -> Result<()> {
+        for spec in self.specs {
+            for &level in &spec.levels {
+                // Any stream of the level's prompts will do.
+                let seed = Purpose::Evaluation.seed(self.seed);
+                if !(0..MISS_LIMIT as u64).any(|i| self.for_training(&spec.family.task(level, seed, i))) {
+                    bail!(Config, "{}: none of its prompts is kept for training (with seed {})", spec.label(level), self.seed);
+                }
+            }
+        }
+        if rounds > 0 {
+            self.split(Split::Confirm(rounds))?;
+        }
+        self.split(Split::Fresh).map(|_| ())
+    }
+
+    /// The training tasks of `round`: `quotas` tasks per level, distinct
+    /// training prompts; fewer for a level that runs out of them.
+    pub fn train(&self, round: usize, quotas: &[LevelQuota]) -> Result<Vec<Task>> {
         let seed = Purpose::Train(round).seed(self.seed);
         let mut seen = HashSet::new();
         let mut out = Vec::new();
@@ -82,28 +137,73 @@ impl<'a> TaskSets<'a> {
             let Some(spec) = self.specs.iter().find(|s| s.family.name() == q.family) else {
                 bail!(Config, "no task family '{}' in this run", q.family);
             };
-            // Every level has many more prompts than a round needs, or few
-            // enough to run out: then give up after a fixed number of tries.
-            let tries = q.tasks.saturating_mul(50).saturating_add(1000) as u64;
-            let mut drawn = 0;
-            for i in 0..tries {
-                let task = spec.family.task(q.level, seed, i);
-                let key = task_key(&task);
-                if exclude.contains(&key) || !seen.insert(key) {
-                    continue;
-                }
-                out.push(task);
-                drawn += 1;
-                if drawn == q.tasks {
-                    break;
-                }
-            }
-            if drawn < q.tasks {
-                bail!(Config, "{}: only {drawn} of {} new prompts outside the evaluation sets", spec.label(q.level), q.tasks);
-            }
+            let fresh = |t: &Task| self.for_training(t) && seen.insert(prompt_hash(t));
+            out.extend(distinct(|i| spec.family.task(q.level, seed, i), fresh, 0, q.tasks).1);
         }
         Ok(out)
     }
+
+    /// The evaluation prompts `skip..skip + n` of `level` (see [`distinct`]).
+    fn evaluation_prompts(&self, spec: &TaskSpec, level: u32, skip: usize, n: usize) -> (usize, Vec<Task>) {
+        let seed = Purpose::Evaluation.seed(self.seed);
+        let mut seen = HashSet::new();
+        distinct(|i| spec.family.task(level, seed, i), |t| !self.for_training(t) && seen.insert(prompt_hash(t)), skip, n)
+    }
+
+    /// Whether the prompt of `task` is kept for training.
+    fn for_training(&self, task: &Task) -> bool {
+        derive_seed(Purpose::Partition.seed(self.seed), &[prompt_hash(task)]).is_multiple_of(TRAIN_SHARE)
+    }
+
+    /// Where `split` starts in the stream of evaluation prompts of level
+    /// `l` of `count`: after the gate, test and fresh sets, then the confirm
+    /// sets in order.
+    fn offset(&self, split: Split, count: usize, l: usize) -> usize {
+        let SetSizes { gate, test, confirm } = self.sizes;
+        let blocks = match split {
+            Split::Gate => [0, 0, 0],
+            Split::Test => [gate, 0, 0],
+            Split::Fresh => [gate, test, 0],
+            Split::Confirm(r) => [gate, test, confirm * r],
+        };
+        blocks.iter().map(|&n| share(n, count, l)).sum()
+    }
+
+    /// Why level `l` with `found` evaluation prompts cannot hold `split`.
+    fn too_few(&self, spec: &TaskSpec, level: u32, l: usize, found: usize, split: Split) -> String {
+        let count = spec.levels.len();
+        let [gate, test, confirm] = [self.sizes.gate, self.sizes.test, self.sizes.confirm].map(|n| share(n, count, l));
+        let rounds = match split {
+            Split::Confirm(r) => format!(", and {confirm} for the confirm set of each of {r} round{}", if r == 1 { "" } else { "s" }),
+            _ => String::new(),
+        };
+        format!(
+            "{} has {found} distinct prompts to evaluate on, too few for its share of the sets ({gate} gate, {test} test, {confirm} \
+             fresh{rounds}): lower the set sizes, or leave the level out",
+            spec.label(level)
+        )
+    }
+}
+
+/// Of the tasks `task(0)`, `task(1)`, ... that `keep`, how many were found
+/// up to `skip + n` and those after the first `skip`; fewer once
+/// [`MISS_LIMIT`] draws in a row are not kept.
+fn distinct(task: impl Fn(u64) -> Task, mut keep: impl FnMut(&Task) -> bool, skip: usize, n: usize) -> (usize, Vec<Task>) {
+    let (mut found, mut out, mut misses, mut i) = (0, Vec::new(), 0, 0);
+    while found < skip + n && misses < MISS_LIMIT {
+        let t = task(i);
+        i += 1;
+        if !keep(&t) {
+            misses += 1;
+            continue;
+        }
+        found += 1;
+        misses = 0;
+        if found > skip {
+            out.push(t);
+        }
+    }
+    (found, out)
 }
 
 /// The text of a task's prompt, for spotting repeats across sets.
@@ -111,61 +211,104 @@ pub fn task_key(task: &Task) -> String {
     task.messages.iter().map(|m| format!("{}\u{1}{}", m.role.name(), m.content)).collect::<Vec<_>>().join("\u{2}")
 }
 
+/// A hash of [`task_key`].
+pub fn prompt_hash(task: &Task) -> u64 {
+    name_hash(&task_key(task))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::improve::families::Repeat;
-    use crate::improve::TaskFamily;
-    use crate::inference::{ChatMessage, Role};
 
     fn specs(spec: &str) -> Vec<TaskSpec> {
-        vec![TaskSpec::parse(spec).unwrap()]
+        spec.split(',').map(|s| TaskSpec::parse(s).unwrap()).collect()
     }
 
-    fn quota(level: u32, tasks: usize) -> LevelQuota {
-        LevelQuota { family: "repeat".into(), level, tasks }
+    fn sizes(gate: usize, test: usize, confirm: usize) -> SetSizes {
+        SetSizes { gate, test, confirm }
+    }
+
+    fn quota(family: &str, level: u32, tasks: usize) -> LevelQuota {
+        LevelQuota { family: family.into(), level, tasks }
+    }
+
+    fn prompts(tasks: &[Task]) -> HashSet<u64> {
+        let set: HashSet<u64> = tasks.iter().map(prompt_hash).collect();
+        assert_eq!(set.len(), tasks.len(), "a prompt repeats within a set");
+        set
     }
 
     #[test]
-    fn sets_are_spread_over_levels_and_differ_by_purpose() {
-        let specs = [TaskSpec::parse("repeat:4-5").unwrap(), TaskSpec::parse("arith:2x1").unwrap()];
-        let sets = TaskSets::new(&specs, 3);
-        let gate = sets.spread(Purpose::Gate, 4);
+    fn splits_are_spread_over_levels_and_reproducible() {
+        let specs = specs("repeat:4-5,arith:2x1");
+        let sets = TaskSets::new(&specs, 3, &sizes(4, 3, 2));
+        let gate = sets.split(Split::Gate).unwrap();
         assert_eq!(
             gate.iter().map(|t| (t.family.as_str(), t.level)).collect::<Vec<_>>(),
             [("repeat", 4), ("repeat", 5), ("repeat", 4), ("repeat", 5), ("arith", 1), ("arith", 1), ("arith", 1), ("arith", 1)]
         );
-        assert_eq!(gate, sets.spread(Purpose::Gate, 4), "reproducible");
-        let test = sets.spread(Purpose::Test, 4);
-        assert!(gate.iter().zip(&test).all(|(g, t)| g.id != t.id));
-        assert_ne!(sets.spread(Purpose::Confirm(1), 4), sets.spread(Purpose::Confirm(2), 4));
-        let seeds: HashSet<u64> =
-            [Purpose::Gate, Purpose::Test, Purpose::Confirm(1), Purpose::Train(1), Purpose::Samples(1), Purpose::Fresh]
-                .iter()
-                .map(|p| p.seed(3))
-                .collect();
-        assert_eq!(seeds.len(), 6);
+        assert_eq!(gate, sets.split(Split::Gate).unwrap(), "reproducible");
+        assert_eq!(sets.split(Split::Test).unwrap().len(), 6);
+        assert_eq!(sets.split(Split::Confirm(7)).unwrap().len(), 4);
+        // A set does not depend on the sizes of the sets after it.
+        assert_eq!(TaskSets::new(&specs, 3, &sizes(4, 50, 9)).split(Split::Gate).unwrap(), gate);
+        assert_ne!(TaskSets::new(&specs, 4, &sizes(4, 3, 2)).split(Split::Gate).unwrap(), gate);
+        let seeds: HashSet<u64> = [Purpose::Evaluation, Purpose::Partition, Purpose::Train(1), Purpose::Samples(1), Purpose::Choices(1)]
+            .iter()
+            .map(|p| p.seed(3))
+            .collect();
+        assert_eq!(seeds.len(), 5);
+    }
+
+    /// On a level of 100 prompts, the evaluation sets of rounds 1 to 3 and
+    /// the training tasks of every round never share a prompt.
+    #[test]
+    fn no_two_sets_share_a_prompt_and_training_keeps_apart() {
+        let specs = specs("repeat:2");
+        let sets = TaskSets::new(&specs, 5, &sizes(12, 10, 6));
+        sets.check(3).unwrap();
+        let mut evaluated = HashSet::new();
+        for split in [Split::Gate, Split::Test, Split::Fresh, Split::Confirm(1), Split::Confirm(2), Split::Confirm(3)] {
+            let tasks = sets.split(split).unwrap();
+            for p in prompts(&tasks) {
+                assert!(evaluated.insert(p), "{split:?} repeats a prompt of an earlier set");
+            }
+        }
+        // A round asking for every prompt gets those kept for training, the
+        // same in every round.
+        let mut all: Vec<Task> = (0..10_000).map(|i| specs[0].family.task(2, 0, i)).collect();
+        all.sort_by_key(prompt_hash);
+        all.dedup_by_key(|t| prompt_hash(t));
+        assert_eq!(all.len(), 100);
+        let kept = sets.train(1, &[quota("repeat", 2, 100)]).unwrap();
+        assert_eq!(kept.len(), all.iter().filter(|t| sets.for_training(t)).count());
+        assert!((10..40).contains(&kept.len()) && evaluated.len() == 46, "{}", kept.len());
+        for round in 1..=3 {
+            let tasks = sets.train(round, &[quota("repeat", 2, 100)]).unwrap();
+            assert!(prompts(&tasks).is_disjoint(&evaluated));
+            assert_eq!(prompts(&tasks), prompts(&kept));
+            assert_eq!(sets.train(round, &[quota("repeat", 2, 10)]).unwrap().len(), 10);
+        }
+        assert!(sets.train(1, &[quota("arith", 1, 1)]).unwrap_err().to_string().contains("no task family 'arith'"));
     }
 
     #[test]
-    fn training_tasks_avoid_evaluation_prompts() {
-        let specs = specs("repeat:1-2");
-        let sets = TaskSets::new(&specs, 5);
-        // Single digits: ten prompts. Exclude seven of them.
-        let key = |digits: String| {
-            let messages = vec![ChatMessage::new(Role::User, Repeat::question(&digits))];
-            task_key(&Task { messages, ..Repeat.task(1, 0, 0) })
-        };
-        let exclude: HashSet<String> = (0..7).map(|d| key(d.to_string())).collect();
-        let tasks = sets.train(1, &[quota(1, 3), quota(2, 20)], &exclude).unwrap();
-        assert_eq!(tasks.len(), 23);
-        let ones: HashSet<&str> = tasks[..3].iter().map(|t| t.gold.as_str().unwrap()).collect();
-        assert_eq!(ones, HashSet::from(["7", "8", "9"]));
-        let keys: HashSet<String> = tasks.iter().map(task_key).collect();
-        assert_eq!(keys.len(), 23, "no prompt repeats");
-        assert_eq!(tasks, sets.train(1, &[quota(1, 3), quota(2, 20)], &exclude).unwrap());
-        let err = sets.train(1, &[quota(1, 4)], &exclude).unwrap_err().to_string();
-        assert!(err.contains("repeat:1: only 3 of 4 new prompts"), "{err}");
-        assert!(sets.train(1, &[LevelQuota { family: "arith".into(), level: 1, tasks: 1 }], &exclude).is_err());
+    fn levels_too_small_for_the_sets_are_refused() {
+        // Every repeat level with the default sizes: one digit has ten prompts.
+        let all = specs("repeat");
+        let err = TaskSets::new(&all, 0, &SetSizes::default()).check(3).unwrap_err().to_string();
+        assert!(
+            err.contains("repeat:1 has") && err.contains("(25 gate, 42 test, 17 fresh, and 17 for the confirm set of each of 3 rounds)"),
+            "{err}"
+        );
+        let arith = specs("arith:2x1");
+        let err = TaskSets::new(&arith, 0, &SetSizes::default()).split(Split::Test).unwrap_err().to_string();
+        assert!(err.contains("arith:2x1 has") && err.contains("(300 gate, 500 test, 200 fresh)"), "{err}");
+        // The end-to-end test's sets fit, for more rounds than it runs.
+        TaskSets::new(&specs("repeat:3"), 1, &sizes(200, 50, 60)).check(5).unwrap();
+        let one = specs("repeat:1");
+        let found = |seed| TaskSets::new(&one, seed, &sizes(1, 1, 1)).check(1);
+        let err = (0..100).find_map(|seed| found(seed).err()).unwrap().to_string();
+        assert!(err.contains("repeat:1"), "{err}");
     }
 }

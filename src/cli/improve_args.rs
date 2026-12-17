@@ -127,7 +127,8 @@ pub struct StatusArgs {
 pub struct EvalArgs {
     /// Run directory.
     pub dir: PathBuf,
-    /// Task set: `gate`, `confirm` (a fresh set of its size) or `final`
+    /// Task set: `gate`, `confirm` (a set of the confirm set's size that no
+    /// round trained on or was judged on) or `final`
     /// (the sealed test set, with samples; written to final.json).
     #[arg(long = "set", default_value = "final")]
     pub set: String,

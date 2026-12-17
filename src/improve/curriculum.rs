@@ -158,7 +158,7 @@ impl Curriculum {
 }
 
 /// Part `i` of `total` split into `parts` near-equal parts, earlier parts larger.
-fn share(total: usize, parts: usize, i: usize) -> usize {
+pub(super) fn share(total: usize, parts: usize, i: usize) -> usize {
     total / parts + usize::from(i < total % parts)
 }
 

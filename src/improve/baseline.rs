@@ -12,7 +12,7 @@ use super::eval::LevelReport;
 use super::metrics::Metrics;
 use super::policy::Policies;
 use super::scorecard::Scorecard;
-use super::sets::{Purpose, TaskSets};
+use super::sets::{Purpose, Split, TaskSets};
 use crate::Result;
 
 /// Whether a family is worth improving.
@@ -46,7 +46,7 @@ impl BaseEval {
     /// greedily and with `K` samples per task.
     pub fn measure(policies: &Policies, cfg: &ImproveConfig, mut progress: impl FnMut(usize, usize)) -> Result<Self> {
         let t0 = Instant::now();
-        let tasks = TaskSets::new(policies.specs(), cfg.seed).spread(Purpose::Gate, cfg.sets.gate);
+        let tasks = TaskSets::new(policies.specs(), cfg.seed, &cfg.sets).split(Split::Gate)?;
         let model = policies.load(None)?;
         let rollout = cfg.sampling.rollout(true, cfg.sampling.samples, Purpose::BaseSamples.seed(cfg.seed));
         let mut done = 0;

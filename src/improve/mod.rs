@@ -70,7 +70,7 @@ pub use rollout::{Rollout, RolloutConfig, RolloutSampler, TaskRollouts, Throughp
 pub use scorecard::{Outcome, Scorecard};
 pub use seed::{derive_seed, name_hash};
 pub use select::{Reward, SelectConfig, Selection, Selector, TrainRecord};
-pub use sets::{task_key, Purpose, TaskSets};
+pub use sets::{prompt_hash, task_key, Purpose, Split, TaskSets, TRAIN_SHARE};
 pub use task::{level_label, Problem, Task, TaskFamily, TaskSpec};
 pub use trainer::{SelfTrainer, Summary};
 pub use verify::{answer_line, last_integer, parse_integer, verify_integer, Verdict, ANSWER_MARKER};
