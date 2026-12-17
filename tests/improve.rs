@@ -291,18 +291,19 @@ fn settings_change_only_once_a_run_starts() {
     // No level can qualify: the run refuses to start.
     let cfg = config(&dir, &["go.min_gap=1"]);
     one_thread(|| {
-        let mut trainer = SelfTrainer::init(dir.file("run"), cfg.clone(), |_| {}).unwrap();
-        let saved = |trainer: &SelfTrainer| ImproveConfig::load(trainer.dir().file(files::CONFIG)).unwrap();
-        trainer.configure(&["train.lr=1e-3".into()]).unwrap();
+        let mut trainer = SelfTrainer::init(dir.file("run"), cfg, |_| {}).unwrap();
+        let path = trainer.dir().file(files::CONFIG);
+        let config = read(&path);
+        trainer.configure(&["train.lr=2e-3".into()]).unwrap();
         let err = trainer.run(false).unwrap_err().to_string();
         assert!(err.contains("no family qualifies"), "{err}");
-        assert_eq!(saved(&trainer), cfg);
+        assert!(read(&path) == config, "a refused run changed the settings");
         // A run that starts saves them, even with no round left to run.
         trainer.configure(&["go.enforce=false".into(), "schedule.rounds=0".into()]).unwrap();
         let summary = trainer.run(false).unwrap();
         assert!(summary.rounds.is_empty() && summary.stopped == "0 rounds done", "{summary:?}");
-        let c = saved(&trainer);
-        assert_eq!((c.train.lr, c.go.enforce, c.schedule.rounds), (1e-3, false, 0));
+        let c = ImproveConfig::load(&path).unwrap();
+        assert_eq!((c.train.lr, c.go.enforce, c.schedule.rounds), (2e-3, false, 0));
         assert_eq!(&c, trainer.config());
     });
 }
