@@ -7,9 +7,9 @@
 //! resumes to the same result, with the settings it started with.
 //!
 //! The data, not the rounding of the platform, sets what the base gets
-//! right: its weights are dense, it learns until it copies, and its guard
-//! text is the conversations it learnt; no assertion depends on how many
-//! tasks a round gains. Every run uses one thread, which makes training
+//! right: its weights are dense, the first initialisation that learns to
+//! copy is kept, and its guard text is the conversations it learnt; no
+//! assertion depends on how many tasks a round gains. Every run uses one thread, which makes training
 //! bit-exact and lets the tests run side by side.
 
 mod common;
@@ -40,6 +40,8 @@ const FAMILY: &str = "repeat:3";
 const PRETRAIN_SEED: u64 = 100;
 /// Tenths of the 3-digit answers of the pretraining data that are right.
 const RIGHT_TENTHS: u64 = 3;
+/// Seeds of the base's initialisation, tried in turn.
+const BASE_SEEDS: std::ops::RangeInclusive<u64> = 2..=25;
 
 /// Settings of every run besides the sets and the guard text: small rounds
 /// of short replies; a small adapter trained gently (faster, it moves the
@@ -73,10 +75,11 @@ struct Base {
     window: usize,
 }
 
-/// The base, trained once per test binary.
+/// The base, trained once per test binary: if no seed teaches it to copy,
+/// every test fails with the losses reached, without training again.
 fn base() -> &'static Base {
-    static BASE: OnceLock<Base> = OnceLock::new();
-    BASE.get_or_init(pretrain)
+    static BASE: OnceLock<std::result::Result<Base, String>> = OnceLock::new();
+    BASE.get_or_init(pretrain).as_ref().unwrap_or_else(|e| panic!("{e}"))
 }
 
 /// Run `f` on one thread (bit-exact training, no contention between tests).
@@ -97,11 +100,13 @@ fn conversation(level: u32, i: u64, right: bool) -> Vec<ChatMessage> {
 }
 
 /// 1000 steps on 1- to 3-digit strings; every fourth conversation is learnt
-/// whole and followed by the start of the next, as in the guard text. When
-/// the base learns to copy depends on rounding: one that has not by then
-/// (a loss on 2-digit answers of 0.1 or more) is trained again from the
-/// next seed. The seeds start at 2, the first that copies on x86-64.
-fn pretrain() -> Base {
+/// whole and followed by the start of the next, as in the guard text.
+/// Whether a base learns to copy by then (a loss on 2-digit answers below
+/// 0.1) depends on its initialisation and on rounding: on x86-64 half of
+/// the seeds do and most others stay at the loss of uniform digits, so one
+/// that does not is trained again from the next seed. The seeds start at
+/// 2, the first that copies on x86-64.
+fn pretrain() -> std::result::Result<Base, String> {
     let tok = qwen_like_tokenizer();
     let template = ChatTemplate::ChatMl { think: Thinking::Unsupported };
     let encoder = SftEncoder::new(&tok, template.clone());
@@ -124,7 +129,8 @@ fn pretrain() -> Base {
     let mut cfg = TransformerConfig::preset("nano", tok.vocab_size()).unwrap();
     cfg.projection = ProjectionKind::Dense;
     cfg.quantize_activations = false;
-    let model = (2..=5)
+    let mut losses = Vec::new();
+    let model = BASE_SEEDS
         .map(|seed| {
             manual_seed(seed);
             let model = Transformer::new(cfg.clone()).unwrap();
@@ -139,9 +145,11 @@ fn pretrain() -> Base {
         })
         .find(|model| {
             let mut loader = DataLoader::new(SftDataset::from_examples(pairs.clone()), 16);
-            one_thread(|| evaluate(model, &mut loader, usize::MAX, 0)).loss < 0.1
+            let loss = one_thread(|| evaluate(model, &mut loader, usize::MAX, 0)).loss;
+            losses.push(format!("{loss:.3}"));
+            loss < 0.1
         })
-        .expect("no seed taught the base to copy 2-digit strings");
+        .ok_or_else(|| format!("no seed of {BASE_SEEDS:?} taught the base to copy 2-digit strings: losses {}", losses.join(", ")))?;
     let dir = TempDir::new("improve-base");
     let path = dir.file("base.trit");
     export_trit(&path, &model, Some(&tok), &ExportOptions::default()).unwrap();
@@ -149,7 +157,7 @@ fn pretrain() -> Base {
     let window = tok.encode(&conversations[0]).len();
     let guard = conversations.concat();
     assert_eq!(tok.encode(&guard).len(), conversations.len() * window, "guard conversations of unequal length");
-    Base { model: std::fs::read(&path).unwrap(), guard, window }
+    Ok(Base { model: std::fs::read(&path).unwrap(), guard, window })
 }
 
 /// A directory holding the base model and the guard text.
