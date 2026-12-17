@@ -58,14 +58,20 @@ the product of two integers at levels `2x1`, `2x2`, `3x2`, `3x3`, `4x3`, `4x4`, 
 `5x5` (digits per factor), selected as `arith` (all), `arith:4x3`, `arith:2x2-4x3` or
 `arith:2x2+4x3`; `repeat` asks to write back a string of random digits, which must be the
 whole reply, a level per length from `repeat:1` to `repeat:12` (a toy family that small
-models learn in seconds, on which the tests of [`trit improve`](improve.md) run). Each task
-(`--n`, 100 per level) is answered greedily and with `--samples` seeded samples (4, at
-`--temp 0.7`); the tasks and the samples' seeds derive from `--seed`, so the same command
-gives the same replies, verdicts and metrics (only the timings differ). An `arith` reply
-passes only if its last line is `Answer: <integer>` (thousands may be grouped: `1,601,250`)
-with nothing after it and the marker appears nowhere else; replies cut at `--max-new` (384
-tokens) fail. Per level the table shows greedy pass@1, the per-sample pass rate, the shares
-of well-formed, leniently right (last integer) and cut replies, mean reply tokens, pass@k
+models learn in seconds, on which the tests of [`trit improve`](improve.md) run);
+`countdown` asks for an expression that makes a target from 2 to 4 given numbers, each used
+once (`countdown:2` to `countdown:4`); `extract` asks for the fields of a short note as a
+JSON object (`extract:json2` to `json6`) or as a call of an offered tool (`extract:call2` to
+`call6`). Each task (`--n`, 100 per level) is answered greedily and with `--samples` seeded
+samples (4, at `--temp 0.7`); the tasks and the samples' seeds derive from `--seed`, so the
+same command gives the same replies, verdicts and metrics (only the timings differ). An
+`arith` reply passes only if its last line is `Answer: <integer>` (thousands may be grouped:
+`1,601,250`) with nothing after it and the marker appears nowhere else, a `countdown`
+reply's last line is `Answer:` and the expression, and an `extract` reply is the object or
+the call alone; replies cut at `--max-new` (384 tokens) fail. Per level the table shows
+greedy pass@1, the per-sample pass rate, the shares of well-formed, leniently right (a
+looser reading: the last integer of an `arith` reply, the last expression of a `countdown`
+one, the last JSON object of an `extract` one) and cut replies, mean reply tokens, pass@k
 (the unbiased estimate) and maj@k (the share of tasks whose majority answer among the first
 k samples is right), for k = 2, 4, 8, … below `--samples` and `--samples` itself (no such
 columns with fewer than 2 samples). With the ChatML layout, models whose tokenizer knows

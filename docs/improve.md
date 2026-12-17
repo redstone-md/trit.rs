@@ -76,21 +76,33 @@ those of [`trit eval-tasks`](training.md):
 |---|---|---|---|
 | `arith` | `2x1`, `2x2`, `3x2`, `3x3`, `4x3`, `4x4`, `5x4`, `5x5` (digits of the two factors) | `What is 618 * 72? Think step by step briefly, then give the final answer on the last line as 'Answer: <number>'.` | the last line is `Answer:` and the product (thousands may be grouped: `1,601,250`), with nothing after it, and the marker appears nowhere else |
 | `repeat` | `1` to `12` (digits) | `Repeat exactly: 30418` | the reply is the digits alone (surrounding whitespace aside) |
+| `countdown` | `2` to `4` (how many numbers: 2 from 1–100 with a target from 10 to 200, 3 or 4 from 1–25 with a target from 10 to 100) | `Write an expression that equals 43 using each of the numbers 6, 15, 22 exactly once, with +, -, *, / and parentheses. Think step by step briefly. The last line of your reply must be 'Answer: ' followed by the expression alone, in plain text: no bold, no result, no period.` | the last line is `Answer:` and an expression that uses every given number exactly once, with `+ - * /` (also `−`, `×`, `÷`) and parentheses, and equals the target exactly (fractions along the way are fine); it may be followed by `= <number>`, which must then be the target; the marker appears nowhere else |
+| `extract` | `json2`, `json3`, `json4`, `json6` (a JSON object of 2 to 6 fields), `call2`, `call3`, `call4`, `call6` (a tool call with as many arguments), with more distractors and freer wording at each level | `Extract these fields from the note below and reply with only a JSON object:` then the fields with their types and descriptions, then the note (at `call` levels the tool is offered instead) | the reply is that object alone (a fence around it is fine), or one `<tool_call>` of the offered tool alone; it has exactly the asked keys, of the asked types; every value equals the note's (text ignoring case and spacing, codes ignoring case, numbers by value, dates as `YYYY-MM-DD`, times as `HH:MM`, `null` for what the note does not give); a call after reasoning comes after `</think>` |
 
 `--family` names one or more families, separated by commas, each with its levels: `arith`
 (all of them), `arith:4x3` (levels by name or number), `arith:2x2-4x3` (a range),
 `arith:2x2+4x3` (a union), `repeat:3`; for example `--family arith:3x2-4x3,repeat:6+8`. A
-family is named once (join its levels with `+`). `repeat` is a toy that small models learn
-in seconds: the end-to-end tests improve a tiny model on it. Replies cut at the reply budget
-fail, and a reply is well-formed when it has the expected shape, right or not (a last line
-`Answer:` with an integer, digits alone): the gate watches that share too.
+family is named once (join its levels with `+`); `extract` levels go by name only, the JSON
+ones first, so `extract:json2-json6` and `extract:call2-call6` each select one form. `repeat`
+is a toy that small models learn in seconds: the end-to-end tests improve a tiny model on
+it. Every `countdown` task has a solution, which the generator builds before it picks the
+target. On Bonsai 1.7B its greedy pass@1 is at most 10% at every level, yet each level meets
+the go criteria of `init` (below): 4 samples solve far more, pass@4 being 15 to 60 points
+higher. `extract` notes mix the asked values with distractors that the field descriptions
+rule out, and `call` levels offer the tool as `trit serve` offers a request's `tools`, so
+what they teach carries over. Replies that search take more tokens: for `countdown`, give
+`init` `--set sampling.max_new_tokens=768`. Replies cut at the reply budget fail, and a reply
+is well-formed when it has the expected shape, right or not (a last line `Answer:` with an
+integer, or with an expression and any `= <number>` after it, digits alone, one JSON object
+or tool call with the asked keys and types): the gate watches that share too.
 
-A level holds a finite number of distinct prompts (`repeat:1` has 10, `repeat:2` 100), and
-the sets below need distinct ones. A level with too few for its share of the gate, test and
-fresh sets is refused at `init`, with the numbers it lacks and the advice to lower the set
-sizes or leave the level out. One that holds them but not the confirm sets of every round is
-refused with the number of rounds that fit: ask for at most that many, at `init` with
-`--set schedule.rounds=N` (3 by default), at `run` with `--rounds`.
+A level holds a finite number of distinct prompts (`repeat:1` has 10, `repeat:2` 100,
+`countdown:2` about 9,700), and the sets below need distinct ones. A level with too few for
+its share of the gate, test and fresh sets is refused at `init`, with the numbers it lacks
+and the advice to lower the set sizes or leave the level out. One that holds them but not
+the confirm sets of every round is refused with the number of rounds that fit: ask for at
+most that many, at `init` with `--set schedule.rounds=N` (3 by default), at `run` with
+`--rounds`.
 
 ## The task sets
 
@@ -253,8 +265,9 @@ the set sizes, the guard text (the `guard` section) and the reply budget
 (`sampling.max_new_tokens`: a longer budget would be a gain the adapter did not make).
 `--set` refuses to change them, a `config.json` edited by hand to change them is refused,
 naming the setting, and so is a run whose model, tokenizer (with its chat template) or guard
-text changed on disk since `init` (their fingerprints are kept in `base_eval.json`). To
-change any of them, start a new run.
+text changed on disk since `init` (their fingerprints are kept in `base_eval.json`), or whose
+task families generate or verify differently since then (each family's version is kept
+there too). To change any of them, start a new run.
 
 ## Files of a run
 
@@ -343,10 +356,11 @@ set, with their output and times.
 - **Headroom, not knowledge.** The loop sharpens what the model can already do sometimes; a
   level it never solves gives no example to learn from, and a level it always solves has
   nothing left to gain. The go criteria check this before any round runs.
-- **Verifiers only.** The built-in families are `arith` and `repeat`; other skills need a
-  verifier of their own, written in Rust as a `TaskFamily`. A run of such a family is
-  started with `SelfTrainer::init_with` and reopened with `SelfTrainer::open_with`, as the
-  `trit improve` commands know only the built-in families ([Library](library.md)).
+- **Verifiers only.** The built-in families are `arith`, `countdown`, `extract` and
+  `repeat`; other skills need a verifier of their own, written in Rust as a `TaskFamily`. A
+  run of such a family is started with `SelfTrainer::init_with` and reopened with
+  `SelfTrainer::open_with`, as the `trit improve` commands know only the built-in families
+  ([Library](library.md)).
 - **Dense models only.** Mixture-of-experts models cannot be improved: their LoRA training is
   not implemented, so `init` evaluates them but `run` stops at the first round's training.
 - **Statistical power.** A small gate set cannot tell a small gain from luck: with 40 gate
@@ -363,7 +377,18 @@ set, with their output and times.
 - **Cost.** A round samples, trains and evaluates the model several times over: the small
   round of the [real run](improve-run.md) took 13 minutes on a 1.7B model and 4 vCPUs, and
   the default sizes several times as long. Sampling and the evaluations share one prefill
-  between the samples of a task.
+  between the samples of a task, then decode its replies one after another, so the cost
+  follows the length of the replies. Those of `countdown` are long: with the same model at
+  levels 2 to 4 and `sampling.max_new_tokens=768`, greedy replies averaged 330 tokens and
+  samples 430 (almost a third of them cut), so a task with its 4 samples generates about
+  2,050 tokens, three times as many as one of `arith`. On the 4 threads of that machine (38
+  tokens/s) such a task takes about a minute, and a base evaluation of the default 300 gate
+  tasks about 4½ hours, against an hour and a half for `arith`; on 2 threads of a shared
+  machine (15 tokens/s) it takes two and a half times as long. `extract` replies are short
+  (25 to 75 tokens) but its prompts long (80 to 250 tokens, 230 to 440 at `call` levels with
+  the tool): a task takes about 8 seconds on the 4 threads, a fifth of it prefill (20 seconds
+  on the 2 shared ones). While exploring, a smaller gate set (`--gate-n 100`) cuts the base
+  evaluation and the gate by two thirds, and `--confirm-n` and `sampling.tasks` the rest.
 - **Reproducibility.** Tasks, samples and the choices of training derive from `--seed`, so a
   rerun asks the same questions and samples with the same seeds. The end-to-end tests train
   on one thread, where a round resumed after an interruption writes the same files as one
