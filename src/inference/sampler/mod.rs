@@ -53,6 +53,12 @@ impl SamplingConfig {
         Self { seed: self.seed.map(|s| derive_seed(s, i)), ..self.clone() }
     }
 
+    /// The settings of the first `n` of several samples of one prompt:
+    /// [`SamplingConfig::for_sample`] of `0..n`.
+    pub fn samples(&self, n: usize) -> Vec<Self> {
+        (0..n).map(|i| self.for_sample(i)).collect()
+    }
+
     /// Copy with fields replaced by the matching keys of a JSON object.
     ///
     /// Unknown keys are ignored, and so are `null` and the `-1` that clients

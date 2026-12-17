@@ -5,7 +5,7 @@ use std::sync::Arc;
 use super::compaction;
 use crate::dtype::DType;
 use crate::inference::{
-    Generation, GenerationConfig, Generator, JsonMachine, SamplingConfig, Schema, SpeculationConfig, Speculator, StopReason,
+    Generation, GenerationConfig, Generator, JsonMachine, SamplingConfig, Schema, SpeculationConfig, Speculator, StopReason, TextGeneration,
 };
 use crate::memory::MemoryBudget;
 use crate::models::{Transformer, TransformerConfig};
@@ -35,6 +35,13 @@ fn assert_same(got: &[Generation], want: impl Fn(usize) -> Generation, what: &st
         assert_eq!((&got.tokens, got.stop), (&want.tokens, want.stop), "{what}, sample {i}");
         assert_eq!(got.logprobs, want.logprobs, "{what}, sample {i}");
     }
+}
+
+/// Text, tokens, stop and log-probabilities of `got` and `want` are equal.
+fn assert_same_text(got: &TextGeneration, want: &TextGeneration, what: &str) {
+    let (g, w) = (&got.generation, &want.generation);
+    assert_eq!((&got.text, &g.tokens, g.stop), (&want.text, &w.tokens, w.stop), "{what}");
+    assert_eq!(g.logprobs, w.logprobs, "{what}");
 }
 
 fn with_threads<R: Send>(threads: usize, f: impl FnOnce() -> R + Send) -> R {
@@ -136,6 +143,58 @@ fn text_samples_stream_and_stop_separately() {
 }
 
 #[test]
+fn rows_drawn_with_their_own_settings_match_generate_text() {
+    let tok = CharTokenizer::from_text("abcdefgh ");
+    let m = model(TransformerConfig::new(tok.vocab_size(), 32, 2, 4, 2, 64), 8);
+    let prompt = tok.encode("abc abd");
+    let cfg = GenerationConfig { logprobs: Some(2), ..sampled(12, 0, 0) };
+    let stops = ["e".to_string()];
+    let seeded = |seed, temperature| SamplingConfig { temperature, top_k: 0, seed: Some(seed), ..SamplingConfig::DEFAULT };
+    // Greedy beside seeded samples, the filters of `trit improve`'s rollouts, a repeated setting and a penalty.
+    let rollouts = SamplingConfig { temperature: 0.7, top_k: 0, top_p: 0.95, min_p: 0.05, seed: Some(9), ..SamplingConfig::DEFAULT };
+    let penalized = SamplingConfig { repetition_penalty: 1.3, ..SamplingConfig::greedy() };
+    let samplings = [SamplingConfig::greedy(), seeded(7, 1.2), rollouts, seeded(7, 1.2), penalized];
+    for threads in [1, 4] {
+        for dtype in [DType::F32, DType::F16] {
+            let what = format!("{threads} threads, {dtype}");
+            let got = with_threads(threads, || {
+                let mut g = Generator::with_cache(&m, 64, dtype).unwrap();
+                g.sample_each_text(&tok, &prompt, &cfg, &samplings, &stops, None, None, |_, _, _| true).unwrap()
+            });
+            for (i, (got, sampling)) in got.iter().zip(&samplings).enumerate() {
+                let cfg = GenerationConfig { sampling: sampling.clone(), ..cfg.clone() };
+                let mut fresh = Generator::with_cache(&m, 64, dtype).unwrap();
+                let want = with_threads(threads, || fresh.generate_text(&tok, &prompt, &cfg, &stops, |_| {}).unwrap());
+                assert_same_text(got, &want, &format!("{what}, sample {i}"));
+            }
+            assert_same_text(&got[1], &got[3], &format!("{what}: the same settings draw the same sample"));
+            let ends: Vec<StopReason> = got.iter().map(|g| g.generation.stop).collect();
+            let early = ends.iter().any(|s| matches!(s, StopReason::StopToken | StopReason::Callback));
+            assert!(early && ends.contains(&StopReason::MaxTokens), "{what}: {ends:?}");
+        }
+    }
+}
+
+#[test]
+fn one_sampling_is_generate_text() {
+    let tok = CharTokenizer::from_text("abcdefgh ");
+    let m = model(TransformerConfig::new(tok.vocab_size(), 32, 2, 4, 2, 64), 8);
+    let prompt = tok.encode("abc abd");
+    let cfg = sampled(12, 0, 0);
+    let sampling = SamplingConfig { seed: Some(5), ..cfg.sampling.clone() };
+    let stops = ["e".to_string()];
+    let mut a = Generator::with_cache(&m, 64, DType::F32).unwrap();
+    let mut b = Generator::with_cache(&m, 64, DType::F32).unwrap();
+    let one = a.sample_each_text(&tok, &prompt, &cfg, std::slice::from_ref(&sampling), &stops, None, None, |_, _, _| true).unwrap();
+    let plain = b.generate_text(&tok, &prompt, &GenerationConfig { sampling, ..cfg.clone() }, &stops, |_| {}).unwrap();
+    assert_eq!(one.len(), 1);
+    assert_same_text(&one[0], &plain, "one sampling");
+    // The sample stays in the context, as after `generate_text`.
+    assert_eq!(a.history(), b.history());
+    assert!(a.sample_each_text(&tok, &[1], &cfg, &[], &stops, None, None, |_, _, _| true).unwrap().is_empty());
+}
+
+#[test]
 fn samples_decoded_together_fit_the_budget_given() {
     let tok = CharTokenizer::from_text("abcdefgh ");
     let m = model(TransformerConfig::new(tok.vocab_size(), 32, 2, 4, 2, 64), 8);
@@ -192,6 +251,7 @@ fn recurrent_and_speculative_generators_sample_one_after_another() {
     let cfg = sampled(9, 2, 13);
     let prompt = [5u32, 6, 7, 8, 9, 10];
     let mut g = Generator::with_cache(&hybrid, 64, DType::F32).unwrap();
+    assert!(!g.batches_samples());
     let got = g.sample_n(&prompt, &cfg, 3).unwrap();
     for (i, got) in got.iter().enumerate() {
         assert_eq!(got.tokens, reference(&hybrid, 64, DType::F32, &prompt, &cfg, i).tokens, "hybrid sample {i}");
@@ -203,7 +263,9 @@ fn recurrent_and_speculative_generators_sample_one_after_another() {
     let draft = Generator::with_cache(&attention, 64, DType::F32).unwrap();
     let spec = SpeculationConfig { max_draft: 3, lookup: Some(1), adaptive: false };
     let mut g = Generator::with_cache(&attention, 64, DType::F32).unwrap();
+    assert!(g.batches_samples());
     g.set_speculator(Some(Speculator::new(spec, Some(crate::inference::Drafter::Model(draft))).unwrap())).unwrap();
+    assert!(!g.batches_samples());
     // Greedy speculation reproduces plain decoding.
     let greedy = GenerationConfig { sampling: SamplingConfig { repetition_penalty: 1.3, ..SamplingConfig::greedy() }, ..cfg };
     let got = g.sample_n(&prompt, &greedy, 2).unwrap();

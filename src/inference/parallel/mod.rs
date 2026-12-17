@@ -5,8 +5,9 @@
 //! every forward pass feeding each unfinished row its next token. A token
 //! gets the same result whatever batch it is in (the kernels split no sum
 //! by batch), so each row draws exactly the tokens that
-//! [`Generator::generate`] would with the sample's seed
-//! ([`SamplingConfig::for_sample`](super::SamplingConfig::for_sample)).
+//! [`Generator::generate`] would with the sample's settings (its seed
+//! derived by [`SamplingConfig::for_sample`], or settings of its own:
+//! [`Generator::sample_each_text`]).
 //!
 //! A row leaves the batch as soon as its sample ends
 //! ([`KvCache::retain_rows`]), the last rows moving into the places of ended
@@ -27,7 +28,7 @@ use std::time::Instant;
 
 use self::row::{GuideTemplate, Row};
 use super::decode::{Decoding, TextSink};
-use super::{Constraint, Generation, GenerationConfig, GenerationStats, Generator, TextGeneration, TokenLogprob};
+use super::{Constraint, Generation, GenerationConfig, GenerationStats, Generator, SamplingConfig, TextGeneration, TokenLogprob};
 use crate::data::Tokens;
 use crate::memory::MemoryBudget;
 use crate::models::KvCache;
@@ -52,7 +53,7 @@ impl Generator<'_> {
     /// more, it ends at the prompt (or, decoding one sample after another,
     /// before it at the latest checkpoint).
     pub fn sample_n(&mut self, prompt: &[u32], cfg: &GenerationConfig, n: usize) -> Result<Vec<Generation>> {
-        self.sample_rows(prompt, cfg, n, None, None, |_, _, _| true)
+        self.sample_rows(prompt, cfg, &cfg.sampling.samples(n), None, None, |_, _, _| true)
     }
 
     /// Text-level [`Generator::sample_n`]: the tokens of every sample satisfy
@@ -77,13 +78,35 @@ impl Generator<'_> {
         stops: &[String],
         constraint: Option<&dyn Constraint>,
         budget: Option<&MemoryBudget>,
+        on_text: impl FnMut(usize, &str, &[TokenLogprob]) -> bool,
+    ) -> Result<Vec<TextGeneration>> {
+        self.sample_each_text(tokenizer, prompt, cfg, &cfg.sampling.samples(n), stops, constraint, budget, on_text)
+    }
+
+    /// [`Generator::sample_n_text`] with sample `i` drawn with `samplings[i]`
+    /// (its temperature, filters, penalty and seed) rather than
+    /// `cfg.sampling.for_sample(i)`, `cfg.sampling` being unused: a greedy
+    /// sample beside seeded ones, for example. Sample `i` is what
+    /// [`Generator::generate_text_guided`] draws with
+    /// `GenerationConfig { sampling: samplings[i].clone(), ..cfg.clone() }`,
+    /// so with one sampling this is exactly that call.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sample_each_text(
+        &mut self,
+        tokenizer: &dyn Tokenizer,
+        prompt: &[u32],
+        cfg: &GenerationConfig,
+        samplings: &[SamplingConfig],
+        stops: &[String],
+        constraint: Option<&dyn Constraint>,
+        budget: Option<&MemoryBudget>,
         mut on_text: impl FnMut(usize, &str, &[TokenLogprob]) -> bool,
     ) -> Result<Vec<TextGeneration>> {
-        let mut sinks: Vec<TextSink> = (0..n).map(|_| TextSink::new(stops)).collect();
+        let mut sinks: Vec<TextSink> = samplings.iter().map(|_| TextSink::new(stops)).collect();
         // Log-probabilities of every sample's tokens given to its text (not of a stop token).
-        let mut given = vec![0; n];
+        let mut given = vec![0; samplings.len()];
         let guide = constraint.map(|constraint| GuideTemplate { constraint, tokenizer });
-        let generations = self.sample_rows(prompt, cfg, n, guide, budget, |i, t, logprobs| {
+        let generations = self.sample_rows(prompt, cfg, samplings, guide, budget, |i, t, logprobs| {
             given[i] = logprobs.len();
             sinks[i].push(&tokenizer.decode_bytes(&[t]), &mut |piece: &str| on_text(i, piece, logprobs))
         })?;
@@ -108,8 +131,10 @@ impl Generator<'_> {
         Ok(())
     }
 
-    /// Whether samples can be decoded as rows of one batch.
-    fn batches_samples(&self) -> bool {
+    /// Whether several samples decode as the rows of one batch: not with
+    /// speculative decoding or recurrent layers, which decode them one after
+    /// another, each resuming from the prompt.
+    pub fn batches_samples(&self) -> bool {
         self.speculator.is_none() && !self.cache.has_linear()
     }
 
@@ -119,23 +144,24 @@ impl Generator<'_> {
         self.cache.capacity().min(context.saturating_add(cfg.max_new_tokens))
     }
 
-    /// [`Generator::sample_n`] guided by copies of `guide`, passing every
-    /// new token of sample `i` to `on_token(i, token, logprobs)` with the
-    /// sample's log-probabilities so far (`false` ends the sample); samples
-    /// decoded together must fit in `budget` (`None`: the memory available).
+    /// One sample of `prompt` drawn with each of `samplings`, guided by
+    /// copies of `guide`, passing every new token of sample `i` to
+    /// `on_token(i, token, logprobs)` with the sample's log-probabilities so
+    /// far (`false` ends the sample); samples decoded together must fit in
+    /// `budget` (`None`: the memory available).
     fn sample_rows(
         &mut self,
         prompt: &[u32],
         cfg: &GenerationConfig,
-        n: usize,
+        samplings: &[SamplingConfig],
         guide: Option<GuideTemplate<'_>>,
         budget: Option<&MemoryBudget>,
         on_token: impl FnMut(usize, u32, &[TokenLogprob]) -> bool,
     ) -> Result<Vec<Generation>> {
-        if n > 1 && self.batches_samples() {
-            self.decode_rows(prompt, cfg, n, guide, budget, on_token)
+        if samplings.len() > 1 && self.batches_samples() {
+            self.decode_rows(prompt, cfg, samplings, guide, budget, on_token)
         } else {
-            self.decode_one_by_one(prompt, cfg, n, guide, on_token)
+            self.decode_one_by_one(prompt, cfg, samplings, guide, on_token)
         }
     }
 
@@ -144,17 +170,18 @@ impl Generator<'_> {
         &mut self,
         prompt: &[u32],
         cfg: &GenerationConfig,
-        n: usize,
+        samplings: &[SamplingConfig],
         guide: Option<GuideTemplate<'_>>,
         mut on_token: impl FnMut(usize, u32, &[TokenLogprob]) -> bool,
     ) -> Result<Vec<Generation>> {
+        let n = samplings.len();
         let context = [self.history.as_slice(), prompt].concat();
         // Images of the context, known once it was fed.
         let mut images = Vec::new();
         let mut samples = Vec::with_capacity(n);
-        for i in 0..n {
+        for (i, sampling) in samplings.iter().enumerate() {
             let fed = if i == 0 { context.len() - prompt.len() } else { self.resume_with_images(&context, &images) };
-            let cfg = GenerationConfig { sampling: cfg.sampling.for_sample(i), ..cfg.clone() };
+            let cfg = GenerationConfig { sampling: sampling.clone(), ..cfg.clone() };
             let mut owned = guide.map(|g| g.copy()).transpose()?;
             let mut guide = owned.as_mut().map(|g| g.guide());
             samples.push(self.generate_logged(&context[fed..], &cfg, guide.as_mut(), |t, logprobs| on_token(i, t, logprobs))?);
@@ -174,11 +201,12 @@ impl Generator<'_> {
         &mut self,
         prompt: &[u32],
         cfg: &GenerationConfig,
-        n: usize,
+        samplings: &[SamplingConfig],
         guide: Option<GuideTemplate<'_>>,
         budget: Option<&MemoryBudget>,
         mut on_token: impl FnMut(usize, u32, &[TokenLogprob]) -> bool,
     ) -> Result<Vec<Generation>> {
+        let n = samplings.len();
         let budget = budget.copied().unwrap_or_else(MemoryBudget::detect);
         self.check_samples(self.history.len() + prompt.len(), cfg, n, &budget)?;
         let t0 = Instant::now();
@@ -191,10 +219,12 @@ impl Generator<'_> {
         };
         let capacity = self.cache.capacity();
         let mut cache = self.cache.fork_rows(n, self.sample_room(self.history.len(), cfg))?;
-        let mut rows = (0..n)
-            .map(|i| {
+        let mut rows = samplings
+            .iter()
+            .enumerate()
+            .map(|(i, sampling)| {
                 let guide = guide.map(|g| g.copy()).transpose()?;
-                let decoding = Decoding::new(cfg, cfg.sampling.for_sample(i), capacity);
+                let decoding = Decoding::new(cfg, sampling.clone(), capacity);
                 Ok(Row::new(i, decoding, self.history.clone(), logits.clone(), guide))
             })
             .collect::<Result<Vec<_>>>()?;
