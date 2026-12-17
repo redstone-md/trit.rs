@@ -1,4 +1,4 @@
-use super::template::split_reasoning;
+use super::template::{split_reasoning, tools_system};
 use super::*;
 use crate::tokenizer::Tokenizer;
 
@@ -88,6 +88,23 @@ fn render_tools_and_calls() {
     m.tool_calls = vec![ToolCall { name: "f".into(), arguments: "{}".into() }];
     let text = open.render_with_tools(&[m], &tools);
     assert!(text.ends_with("<|im_start|>assistant\n<think>\nwhy\n</think>\n\nanswer\n<tool_call>\n{\"name\": \"f\", \"arguments\": {}}\n</tool_call><|im_end|>\n<|im_start|>assistant\n<think>\n"), "{text}");
+}
+
+/// A task that offers tools lays them out itself, in a system message, as
+/// a server lays out a request's tools.
+#[test]
+fn the_tools_prompt_as_a_system_message_renders_as_tools() {
+    let tools = [r#"{"type": "function", "function": {"name": "f"}}"#.to_string(), r#"{"type": "function"}"#.to_string()];
+    let plain = ChatTemplate::Plain { user: "User: ".into(), assistant: "Assistant:".into() };
+    let chatml = [Thinking::Skip, Thinking::Open, Thinking::Unsupported].map(|think| ChatTemplate::ChatMl { think });
+    for t in chatml.into_iter().chain([plain]) {
+        for system in [None, Some("Be brief.")] {
+            let user = ChatMessage::new(Role::User, "go");
+            let baked = [ChatMessage::new(Role::System, tools_system(system, &tools)), user.clone()];
+            let given: Vec<ChatMessage> = system.map(|s| ChatMessage::new(Role::System, s)).into_iter().chain([user]).collect();
+            assert_eq!(t.render(&baked), t.render_with_tools(&given, &tools), "{t:?}, system {system:?}");
+        }
+    }
 }
 
 #[test]

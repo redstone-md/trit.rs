@@ -315,8 +315,11 @@ impl ChatTemplate {
     }
 }
 
-/// Content of the system turn that lists `tools` (Hermes format).
-fn tools_system(system: Option<&str>, tools: &[String]) -> String {
+/// Content of the system turn that lists `tools` (Hermes format), after
+/// the conversation's own `system` message if it has one: a conversation
+/// whose system message holds it renders as [`ChatTemplate::render_with_tools`]
+/// renders the conversation without it.
+pub(crate) fn tools_system(system: Option<&str>, tools: &[String]) -> String {
     let mut out = system.map_or_else(String::new, |s| format!("{s}\n\n"));
     out.push_str(
         "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n\
