@@ -13,9 +13,8 @@ use super::replay::ReplayConfig;
 use super::rollout::RolloutConfig;
 use super::select::SelectConfig;
 use super::task::TaskSpec;
-use crate::inference::{ChatTemplate, SamplingConfig, Thinking};
+use crate::inference::{Layout, SamplingConfig};
 use crate::storage::{read_json, write_json};
-use crate::tokenizer::Tokenizer;
 use crate::{bail, Result, TritError};
 
 mod validate;
@@ -58,57 +57,6 @@ pub struct ImproveConfig {
     pub curriculum: CurriculumConfig,
     #[serde(default)]
     pub schedule: Schedule,
-}
-
-/// Prompt template of a run.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum TemplateKind {
-    /// ChatML when the tokenizer has its markers, else plain.
-    #[default]
-    Auto,
-    /// ChatML.
-    Chatml,
-    /// The plain user/assistant prefixes.
-    Plain,
-}
-
-/// How tasks are laid out as prompts.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct Layout {
-    pub template: TemplateKind,
-    /// User prefix of the plain template.
-    pub user_prefix: String,
-    /// Assistant prefix of the plain template.
-    pub assistant_prefix: String,
-    /// Let models that reason (`<think>`) do so; else an empty reasoning
-    /// block is pre-filled.
-    pub think: bool,
-}
-
-impl Default for Layout {
-    fn default() -> Self {
-        let (user_prefix, assistant_prefix) = (Self::USER_PREFIX.into(), Self::ASSISTANT_PREFIX.into());
-        Self { template: TemplateKind::Auto, user_prefix, assistant_prefix, think: false }
-    }
-}
-
-impl Layout {
-    /// Default user prefix of the plain template.
-    pub const USER_PREFIX: &'static str = "User: ";
-    /// Default assistant prefix of the plain template.
-    pub const ASSISTANT_PREFIX: &'static str = "Assistant:";
-
-    /// The template for `tokenizer`.
-    pub fn resolve(&self, tokenizer: &dyn Tokenizer) -> ChatTemplate {
-        let plain = ChatTemplate::Plain { user: self.user_prefix.clone(), assistant: self.assistant_prefix.clone() };
-        match self.template {
-            TemplateKind::Auto => ChatTemplate::detect(tokenizer, self.think, plain),
-            TemplateKind::Plain => plain,
-            TemplateKind::Chatml => ChatTemplate::ChatMl { think: Thinking::detect(tokenizer, self.think) },
-        }
-    }
 }
 
 /// Tasks per family of the evaluation sets, which share no prompt with

@@ -55,7 +55,7 @@ mod trainer;
 mod verify;
 
 pub use baseline::{BaseEval, FamilyGo};
-pub use config::{split_assignments, GoCriteria, GuardText, ImproveConfig, Layout, RoundSampling, Schedule, SetSizes, TemplateKind};
+pub use config::{split_assignments, GoCriteria, GuardText, ImproveConfig, RoundSampling, Schedule, SetSizes};
 pub use curriculum::{Curriculum, CurriculumConfig, LevelQuota, LevelStats};
 pub use eval::{EvalReport, EvalSettings, Evaluation, LevelReport};
 pub use gate::{Check, Confirmation, Decision, Gate, GateConfig, GuardStats, Perplexities};
@@ -76,3 +76,6 @@ pub use sets::{prompt_hash, task_key, Purpose, Split, TaskSets, TRAIN_SHARE};
 pub use task::{level_label, Problem, Task, TaskFamily, TaskSpec};
 pub use trainer::{SelfTrainer, Summary};
 pub use verify::{answer_line, last_integer, parse_integer, verify_integer, Verdict, ANSWER_MARKER};
+
+/// The prompt layout of a run ([`ImproveConfig::layout`]).
+pub use crate::inference::{Layout, TemplateKind};

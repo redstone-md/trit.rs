@@ -1,11 +1,13 @@
 //! Chat prompt templates, tool calls and reasoning (`<think>`) extraction.
 
+mod layout;
 mod reasoning;
 mod session;
 mod template;
 #[cfg(test)]
 mod tests;
 
+pub use layout::{Layout, TemplateKind};
 pub use reasoning::{ReasoningSplitter, ReplyParts};
 pub use session::ChatSession;
 pub use template::{ChatTemplate, Thinking};

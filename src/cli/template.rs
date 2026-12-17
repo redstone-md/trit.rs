@@ -2,8 +2,7 @@
 
 use clap::Args;
 
-use trit::improve::{Layout, TemplateKind};
-use trit::inference::ChatTemplate;
+use trit::inference::{ChatTemplate, Layout, TemplateKind};
 use trit::tokenizer::Tokenizer;
 
 /// Chat template choice.
