@@ -7,7 +7,7 @@ mod common;
 use std::path::Path;
 
 use common::adapters::{self, arg, finetune_args};
-use common::cli::{failure, trit};
+use common::cli::{failure, trit, trit_ok};
 use common::models::tiny_config;
 use serde_json::{json, Value};
 use trit::dtype::DType;
@@ -84,6 +84,24 @@ fn bpe_merges_with_unknown_tokens_are_errors() {
     assert!(err.contains("BPE merge 0 uses unknown token id 99999"), "{err}");
 }
 
+/// Change the LoRA settings in the JSON metadata entry `key` of the
+/// safetensors file at `path` to a rank of 2^40, and leave out its `q_proj`
+/// tensors; with `empty`, its `k_proj` tensors become of that rank too,
+/// holding no values.
+fn claim_huge_rank(path: &Path, key: &str, lora: impl Fn(&mut Value) -> &mut Value, empty: bool) {
+    rewrite_header(path, 0, 1, |h| {
+        let mut config: Value = serde_json::from_str(h["__metadata__"][key].as_str().unwrap()).unwrap();
+        lora(&mut config)["rank"] = (1u64 << 40).into();
+        h["__metadata__"][key] = config.to_string().into();
+        let tensors = h.as_object_mut().unwrap();
+        tensors.retain(|name, _| !name.contains("q_proj"));
+        for (name, entry) in tensors.iter_mut().filter(|(name, _)| empty && name.contains("k_proj")) {
+            entry["shape"] = if name.ends_with("lora_a") { json!([1u64 << 40, 0]) } else { json!([0, 1u64 << 40]) };
+            entry["data_offsets"] = json!([0, 0]);
+        }
+    });
+}
+
 /// Adapter files whose settings claim a rank of 2^40, which `trit finetune
 /// --adapter` sized the adapter tensors it lacked by (aborting on the
 /// allocation): the rank is checked against the tensors of the file, and
@@ -103,19 +121,34 @@ fn huge_adapter_ranks_are_refused() {
         (true, "holds no tensor 'layers.0.self_attn.q_proj.lora_a', which its LoRA settings (rank 1099511627776, "),
     ] {
         std::fs::copy(&adapter, &huge).unwrap();
-        rewrite_header(&huge, 0, 1, |h| {
-            let mut config: Value = serde_json::from_str(h["__metadata__"]["lora_config"].as_str().unwrap()).unwrap();
-            config["rank"] = (1u64 << 40).into();
-            h["__metadata__"]["lora_config"] = config.to_string().into();
-            let tensors = h.as_object_mut().unwrap();
-            tensors.retain(|name, _| !name.contains("q_proj"));
-            for (name, entry) in tensors.iter_mut().filter(|(name, _)| empty && name.contains("k_proj")) {
-                entry["shape"] = if name.ends_with("lora_a") { json!([1u64 << 40, 0]) } else { json!([0, 1u64 << 40]) };
-                entry["data_offsets"] = json!([0, 0]);
-            }
-        });
+        claim_huge_rank(&huge, "lora_config", |c| c, empty);
         let args = ["--adapter", &arg(&huge), "--adapter-out", &arg(&dir.file("out.safetensors"))];
         let out = trit(1, &[&finetune_args(&arg(&base), &arg(&data), "1")[..], &args].concat());
+        assert!(out.status.code().is_some(), "killed by a signal: {out:?}");
+        let (failed, err) = failure(out);
+        assert!(failed && err.contains(expected), "{err}");
+    }
+}
+
+/// The same for the checkpoint of a fine-tune, whose settings `trit
+/// finetune --resume` sized fresh adapters by before the checkpoint's
+/// tensors filled them: the adapters it resumes are read from the
+/// checkpoint, checked against its settings and never initialised.
+#[test]
+fn huge_ranks_of_resumed_fine_tunes_are_refused() {
+    let dir = TempDir::new("untrusted-resume-rank");
+    let (base, data, run) = (adapters::base(&dir, "base.trit", 4), adapters::data(&dir), dir.file("run"));
+    let [base, data, run_arg, huge] = [&base, &data, &run, &dir.file("huge.safetensors")].map(|p| arg(p));
+    let targets = ["--targets", "q_proj,k_proj", "--rank", "2"];
+    trit_ok(1, &[&finetune_args(&base, &data, "1")[..], &["-o", &run_arg], &targets].concat());
+    for (empty, expected) in [
+        (false, "tensor 'layers.0.self_attn.k_proj.lora_a' has shape [2, "),
+        (true, "holds no tensor 'layers.0.self_attn.q_proj.lora_a', which its LoRA settings (rank 1099511627776, "),
+    ] {
+        std::fs::copy(run.join("checkpoint.safetensors"), &huge).unwrap();
+        claim_huge_rank(Path::new(&huge), "config", |c| &mut c["lora"], empty);
+        let resume = ["-o", &arg(&dir.file("resumed")), "--resume", &huge];
+        let out = trit(1, &[&finetune_args(&base, &data, "2")[..], &resume].concat());
         assert!(out.status.code().is_some(), "killed by a signal: {out:?}");
         let (failed, err) = failure(out);
         assert!(failed && err.contains(expected), "{err}");

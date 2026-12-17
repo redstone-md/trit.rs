@@ -8,7 +8,7 @@ use clap::Args;
 use super::common::{describe, ModelArgs};
 use super::loaders::Loaders;
 use super::parse::{fraction, non_negative, positive};
-use super::resume::{checkpoint_lora, checkpoint_model, load_adapters, Resume};
+use super::resume::{checkpoint_model, load_adapters, Resume};
 use super::template::TemplateArgs;
 use trit::data::{Batch, Collate, DataPosition, Dataset, SftEncoder, TokenDataset};
 use trit::io::{export_trit, load_tokenizer, save_adapter, Checkpoint, ExportOptions, LoadOptions};
@@ -216,21 +216,17 @@ pub fn train(a: TrainArgs) -> Result<()> {
 pub fn finetune(a: FinetuneArgs) -> Result<()> {
     trit::manual_seed(a.batching.seed);
     let ckpt = a.resume.as_ref().map(|path| Checkpoint::open(path).map(|c| (path, c))).transpose()?;
-    // An `--adapter` brings its settings along and is trained further.
+    // An `--adapter` brings its settings along and is trained further, and
+    // so do the adapters of a checkpoint, which replace any the model
+    // stores, as those of an `--adapter` did when the run started.
     let train_adapter = a.model.adapter.is_some();
-    let lora = match &ckpt {
-        Some((path, ckpt)) => checkpoint_lora(path, ckpt)?,
-        None => LoraConfig { rank: a.rank, alpha: a.alpha, targets: lora_targets(a.targets.as_deref()), layers: a.lora_layers },
-    };
-    // The adapters of a checkpoint replace any the model stores, as those
-    // of an `--adapter` did when the run started.
-    let opts = LoadOptions {
-        lora: (!train_adapter).then_some(lora),
-        train_adapter,
-        drop_stored_adapters: ckpt.is_some(),
-        no_vision: true,
-        ..Default::default()
-    };
+    let lora = (ckpt.is_none() && !train_adapter).then(|| LoraConfig {
+        rank: a.rank,
+        alpha: a.alpha,
+        targets: lora_targets(a.targets.as_deref()),
+        layers: a.lora_layers,
+    });
+    let opts = LoadOptions { lora, train_adapter, resume: a.resume.clone(), no_vision: true, ..Default::default() };
     let (loaded, tokenizer) = a.model.load(&opts)?;
     let model = loaded.model;
     check_trainable(model.config())?;

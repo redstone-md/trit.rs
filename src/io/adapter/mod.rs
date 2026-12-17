@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use super::safetensors::{self, RawTensor, SafeTensors};
-use super::TensorSource;
+use super::{Checkpoint, TensorSource};
 use crate::dtype::DType;
 use crate::models::{Transformer, TransformerConfig};
 use crate::nn::names::{LORA_A, LORA_B};
@@ -146,13 +146,7 @@ impl Adapter {
         if let Some(range) = self.config.layers.filter(|range| range.start >= config.num_layers) {
             return Err(self.error(format!("adapts layers {range}, beyond the {} layers of this model", config.num_layers)));
         }
-        let config = TransformerConfig { lora: Some(self.config.clone()), ..config };
-        let source = Adapted { base, adapter: Some(self) };
-        // The adapter's own errors name it (see `Adapted::dense`).
-        let model = build(&source, config).map_err(|e| match e {
-            TritError::Shape(_) => self.error(format!("does not fit the model (an adapter of another base?): {e}")),
-            e => e,
-        })?;
+        let model = self.adapters().build(base, config, build)?;
         self.check_base(&model)?;
         let names = model.named_buffers().into_iter().map(|(name, _)| name).chain(model.parameter_names());
         let adapted: HashSet<String> = names.filter(|name| LoraConfig::is_adapter_param(name)).collect();
@@ -184,35 +178,106 @@ impl Adapter {
     }
 
     fn error(&self, msg: String) -> TritError {
-        TritError::config(format!("adapter {} {msg}", self.path.display()))
+        self.adapters().error(msg)
+    }
+
+    /// The adapter's tensors and settings, to build a model with.
+    fn adapters(&self) -> Adapters<'_> {
+        Adapters { tensors: self, config: &self.config, origin: self.describe() }
     }
 }
 
-/// Fails unless the tensors of an adapter file are those its settings
-/// `config` describe, before any model is built on them (a rank, say, sizes
-/// what the builder would initialise or check): the two factors of each
-/// adapted projection, `lora_a` of shape `[rank, in]` and `lora_b` of shape
-/// `[out, rank]`, as floating-point values. Their other sizes are the
-/// model's, checked when the adapter is built on one ([`Adapter::build`]),
-/// as is whether it holds every projection that its settings adapt there.
-fn check_tensors(tensors: &SafeTensors, config: &LoraConfig) -> std::result::Result<(), String> {
-    if config.rank == 0 {
-        return Err("LoRA settings of rank 0; an adapter has rank 1 or more".into());
+/// The tensors of the adapter file, by parameter name.
+impl TensorSource for Adapter {
+    fn describe(&self) -> String {
+        format!("adapter {}", self.path.display())
     }
+
+    fn dense(&self, name: &str) -> Option<Result<Tensor>> {
+        self.tensors.contains(name).then(|| self.tensors.tensor(name))
+    }
+
+    fn half(&self, name: &str) -> Option<Result<HalfMatrix>> {
+        self.tensors.half(name)
+    }
+}
+
+/// LoRA adapters to build a model with, in place of any its base stores:
+/// the tensors and settings of an adapter file or of a fine-tune
+/// checkpoint, which hold every adapter tensor of the model.
+pub(super) struct Adapters<'a> {
+    tensors: &'a dyn TensorSource,
+    config: &'a LoraConfig,
+    /// The file, as errors name it.
+    origin: String,
+}
+
+impl<'a> Adapters<'a> {
+    /// The adapters of the fine-tune checkpoint `ckpt`, read from `path`,
+    /// checked against its LoRA settings as those of an adapter file are
+    /// (see `check_factors`).
+    pub(super) fn of_checkpoint(path: &Path, ckpt: &'a Checkpoint) -> Result<Self> {
+        let Some(config) = &ckpt.config().lora else {
+            bail!(Config, "{} has no LoRA adapters; continue it with `trit train --resume`", path.display())
+        };
+        let factors = ckpt.model_shapes().filter(|(name, _)| LoraConfig::is_adapter_param(name)).collect();
+        check_factors(&factors, config).map_err(|msg| TritError::format_at(path, msg))?;
+        Ok(Self { tensors: ckpt, config, origin: format!("checkpoint {}", path.display()) })
+    }
+
+    /// Build the model of `config` with these adapters on it: `build` takes
+    /// the adapter tensors from them and every other tensor from `base`.
+    /// Their settings replace any in `config` (and their tensors any stored
+    /// in `base`).
+    pub(super) fn build(
+        &self,
+        base: &dyn TensorSource,
+        config: TransformerConfig,
+        build: impl FnOnce(&dyn TensorSource, TransformerConfig) -> Result<Transformer>,
+    ) -> Result<Transformer> {
+        let config = TransformerConfig { lora: Some(self.config.clone()), ..config };
+        // Their own errors name them (see `Adapted::dense`).
+        build(&Adapted { base, adapters: self }, config).map_err(|e| match e {
+            TritError::Shape(_) => self.error(format!("does not fit the model (trained on another base?): {e}")),
+            e => e,
+        })
+    }
+
+    fn error(&self, msg: String) -> TritError {
+        TritError::config(format!("{} {msg}", self.origin))
+    }
+}
+
+/// Fails unless the tensors of an adapter file are floating-point values,
+/// those its settings `config` describe (see `check_factors`).
+fn check_tensors(tensors: &SafeTensors, config: &LoraConfig) -> std::result::Result<(), String> {
     if let Some((name, (dtype, ..))) = tensors.raw_names().find_map(|name| Some((name, tensors.raw(name)?))) {
         return Err(format!("tensor '{name}' holds {dtype} values, not floating-point ones (F32, F16 or BF16)"));
     }
-    for name in tensors.names() {
+    check_factors(&tensors.names().map(|name| (name, tensors.shape(name).unwrap_or_default())).collect(), config)
+}
+
+/// Fails unless the adapter tensors of the shapes `factors` (by name) are
+/// those the settings `config` describe, before any model is built on them
+/// (a rank, say, sizes what the builder would initialise or check): the two
+/// factors of each adapted projection, `lora_a` of shape `[rank, in]` and
+/// `lora_b` of shape `[out, rank]`. Their other sizes are the model's,
+/// checked when the adapters are built on one ([`Adapters::build`]), as is
+/// whether they include every projection that their settings adapt there.
+fn check_factors(factors: &BTreeMap<&str, &[usize]>, config: &LoraConfig) -> std::result::Result<(), String> {
+    if config.rank == 0 {
+        return Err("LoRA settings of rank 0; an adapter has rank 1 or more".into());
+    }
+    for (&name, dims) in factors {
         let (projection, factor) = name.rsplit_once('.').unwrap_or(("", name));
         if !config.applies_to(projection) {
             return Err(format!("tensor '{name}' adapts a projection that its LoRA settings ({config}) do not"));
         }
         let (partner, rank_axis, layout) = if factor == LORA_A { (LORA_B, 0, "[rank, in]") } else { (LORA_A, 1, "[out, rank]") };
         let partner = join_path(projection, partner);
-        if !tensors.contains(&partner) {
+        if !factors.contains_key(partner.as_str()) {
             return Err(format!("holds '{name}' but not '{partner}': an adapted projection has both factors"));
         }
-        let dims = tensors.shape(name).unwrap_or_default();
         if dims.len() != 2 || dims[rank_axis] != config.rank {
             return Err(format!("tensor '{name}' has shape {dims:?}, not {layout} of the rank {} of its LoRA settings", config.rank));
         }
@@ -236,19 +301,14 @@ fn requantised_weight(model: &Transformer) -> Option<String> {
     })
 }
 
-/// The tensors of a base model with an adapter's in place of any it
-/// stores, or without an adapter none of those.
-pub(super) struct Adapted<'a> {
+/// The tensors of a base model with other adapters' in place of any it
+/// stores.
+struct Adapted<'a> {
     base: &'a dyn TensorSource,
-    adapter: Option<&'a Adapter>,
+    adapters: &'a Adapters<'a>,
 }
 
-impl<'a> Adapted<'a> {
-    /// The tensors of `base` but its adapters.
-    pub(super) fn without_adapters(base: &'a dyn TensorSource) -> Self {
-        Self { base, adapter: None }
-    }
-
+impl Adapted<'_> {
     /// The base's tensor `name`, unless it is an adapter tensor.
     fn base<T>(&self, name: &str, get: impl FnOnce(&dyn TensorSource) -> Option<T>) -> Option<T> {
         if LoraConfig::is_adapter_param(name) {
@@ -261,29 +321,24 @@ impl<'a> Adapted<'a> {
 
 impl TensorSource for Adapted<'_> {
     fn describe(&self) -> String {
-        match self.adapter {
-            Some(adapter) => format!("{} with adapter {}", self.base.describe(), adapter.path.display()),
-            None => format!("{} without its adapters", self.base.describe()),
-        }
+        format!("{} with {}", self.base.describe(), self.adapters.origin)
     }
 
-    /// Fails for an adapter tensor that the adapter lacks, so that no
+    /// Fails for an adapter tensor that the adapters lack, so that no
     /// builder initialises one in its place.
     fn dense(&self, name: &str) -> Option<Result<Tensor>> {
         if !LoraConfig::is_adapter_param(name) {
             return self.base.dense(name);
         }
-        let adapter = self.adapter?;
-        Some(if adapter.tensors.contains(name) {
-            adapter.tensors.tensor(name)
-        } else {
-            Err(adapter.error(format!("holds no tensor '{name}', which its LoRA settings ({}) adapt in this model", adapter.config)))
-        })
+        let adapters = self.adapters;
+        Some(adapters.tensors.dense(name).unwrap_or_else(|| {
+            Err(adapters.error(format!("holds no tensor '{name}', which its LoRA settings ({}) adapt in this model", adapters.config)))
+        }))
     }
 
     fn half(&self, name: &str) -> Option<Result<HalfMatrix>> {
         if LoraConfig::is_adapter_param(name) {
-            self.adapter?.tensors.half(name)
+            self.adapters.tensors.half(name)
         } else {
             self.base.half(name)
         }

@@ -67,17 +67,10 @@ pub fn checkpoint_model(ckpt: &Checkpoint) -> Result<Transformer> {
     Ok(model)
 }
 
-/// The LoRA configuration of a fine-tune checkpoint.
-pub fn checkpoint_lora(path: &Path, ckpt: &Checkpoint) -> Result<LoraConfig> {
-    ckpt.config()
-        .lora
-        .clone()
-        .ok_or_else(|| TritError::config(format!("{} has no LoRA adapters; continue it with `trit train --resume`", path.display())))
-}
-
 /// Copy the tensors of a fine-tune checkpoint into `model`: its base model
-/// with the checkpoint's adapters attached. Fails unless the base model is
-/// the one the checkpoint was fine-tuned on.
+/// with the checkpoint's adapters attached (`LoadOptions::resume`), into
+/// which this copies the rest of a checkpoint of a whole model. Fails
+/// unless the base model is the one the checkpoint was fine-tuned on.
 pub fn load_adapters(model: &Transformer, path: &Path, ckpt: &Checkpoint) -> Result<()> {
     let report = model.load_state_dict(&ckpt.model_state()?, false)?;
     let missing: Vec<&String> = report.missing.iter().filter(|n| LoraConfig::is_adapter_param(n)).collect();
@@ -128,7 +121,8 @@ mod tests {
         let ckpt = Checkpoint::open(&path).unwrap();
         let model = checkpoint_model(&ckpt).unwrap();
         assert_eq!(model.trainable_parameters().len(), model.named_parameters().len());
-        assert!(checkpoint_lora(&path, &ckpt).is_err());
+        let err = load_model(&path, &LoadOptions { resume: Some(path.clone()), ..Default::default() }).err().expect("no adapters");
+        assert!(err.to_string().contains("has no LoRA adapters; continue it with `trit train --resume`"), "{err}");
     }
 
     #[test]
@@ -152,15 +146,17 @@ mod tests {
 
         let ckpt = Checkpoint::open(&path).unwrap();
         assert!(checkpoint_model(&ckpt).err().expect("adapters alone").to_string().contains("--resume"));
-        assert_eq!(checkpoint_lora(&path, &ckpt).unwrap(), q_lora());
-        load_adapters(&load(&base, q_lora()), &path, &ckpt).unwrap();
+        let resume = |base: &Path| load_model(base, &LoadOptions { resume: Some(path.clone()), ..Default::default() }).unwrap().model;
+        let resumed = resume(&base);
+        assert_eq!(resumed.config().lora, Some(q_lora()));
+        load_adapters(&resumed, &path, &ckpt).unwrap();
         let other = LoraConfig { targets: vec!["v_proj".into()], ..q_lora() };
         assert!(load_adapters(&load(&base, other), &path, &ckpt).unwrap_err().to_string().contains("does not fit"));
 
         // Another base model of the same shapes takes the adapters, but is not the one they were trained on.
         let other = dir.file("other.trit");
         export_trit(&other, &Transformer::new(config(None)).unwrap(), None, &ExportOptions::default()).unwrap();
-        let err = load_adapters(&load(&other, q_lora()), &path, &ckpt).unwrap_err().to_string();
+        let err = load_adapters(&resume(&other), &path, &ckpt).unwrap_err().to_string();
         assert!(err.contains("fine-tuned on another base model"), "{err}");
     }
 }

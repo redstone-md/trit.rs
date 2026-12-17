@@ -17,7 +17,7 @@ pub mod trit_file;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use adapter::Adapted;
+use adapter::Adapters;
 pub use adapter::{load_adapter, save_adapter, Adapter};
 pub use checkpoint::{Checkpoint, TrainingState};
 pub use gguf::GgufModel;
@@ -323,8 +323,8 @@ pub struct LoadOptions {
     /// Attach LoRA adapters; missing adapter tensors are initialised. Every
     /// target must name a projection of the model, and a model that already
     /// has adapters only takes the same configuration (its trained adapters
-    /// are loaded), since any other would drop them (unless they are
-    /// dropped on purpose: `drop_stored_adapters`).
+    /// are loaded), since any other would drop them (as only an `adapter`
+    /// or a checkpoint to `resume` do).
     pub lora: Option<LoraConfig>,
     /// Apply the adapter file at this path (see [`adapter`]), which must
     /// have been trained on the model; it replaces any adapters stored in
@@ -333,11 +333,14 @@ pub struct LoadOptions {
     /// Load the tensors of `adapter` as `f32` tensors that can be trained
     /// further, instead of frozen 16-bit storage.
     pub train_adapter: bool,
-    /// Leave out the LoRA adapters stored in the model, so that `lora`
-    /// attaches fresh ones whatever their settings (or the model loads
-    /// without any): for resuming a fine-tune whose checkpoint holds the
-    /// adapters it trains, which may have replaced those of the model.
-    pub drop_stored_adapters: bool,
+    /// Resume the fine-tune whose checkpoint is at this path: attach its
+    /// LoRA adapters, with its settings, in place of any the model stores
+    /// (an `adapter` may have replaced those when the run started), as
+    /// `f32` tensors that can be trained further. The checkpoint must hold
+    /// every adapter tensor of the model: none is initialised, so its
+    /// settings size nothing that its tensors do not. Cannot be combined
+    /// with `lora` or `adapter`.
+    pub resume: Option<PathBuf>,
     /// For HuggingFace sources: keep latent weights instead of packing.
     pub latent: bool,
     /// Leave out the vision tower of a vision-language model (it is never
@@ -361,14 +364,16 @@ pub fn load_model(path: impl AsRef<Path>, opts: &LoadOptions) -> Result<LoadedMo
     if opts.lora.is_some() && opts.adapter.is_some() {
         bail!(Config, "an adapter brings its own LoRA settings: load with a LoRA config or an adapter, not both");
     }
+    if opts.resume.is_some() && (opts.lora.is_some() || opts.adapter.is_some()) {
+        bail!(Config, "a fine-tune checkpoint brings its own adapters: resume it without a LoRA config or an adapter");
+    }
     if opts.train_adapter && opts.adapter.is_none() {
         bail!(Config, "no adapter to train: train_adapter needs an adapter file");
     }
     let adapter = opts.adapter.as_ref().map(Adapter::open).transpose()?;
+    let resumed = opts.resume.as_ref().map(|path| Checkpoint::open(path).map(|ckpt| (path, ckpt))).transpose()?;
+    let resumed = resumed.as_ref().map(|(path, ckpt)| Adapters::of_checkpoint(path, ckpt)).transpose()?;
     let with_lora = |mut cfg: TransformerConfig| -> Result<TransformerConfig> {
-        if opts.drop_stored_adapters {
-            cfg.lora = None;
-        }
         if let Some(lora) = &opts.lora {
             if let Some(stored) = cfg.lora.as_ref().filter(|s| !s.same_adapters(lora)) {
                 bail!(
@@ -389,24 +394,25 @@ pub fn load_model(path: impl AsRef<Path>, opts: &LoadOptions) -> Result<LoadedMo
     };
     let build = |source: &dyn TensorSource, cfg: TransformerConfig, mode: TernaryMode| -> Result<Transformer> {
         let build = |source: &dyn TensorSource, cfg: TransformerConfig| -> Result<Transformer> {
-            // Adapters to train are tensors; an adapter file holds all of
-            // them (see `Adapter::build`), so only `lora` initialises any.
+            // Adapters to train are tensors; an adapter file or a
+            // checkpoint to resume holds all of them (see `Adapters`), so
+            // only `lora` initialises any.
             let mut b = SourceBuilder::new(source)
                 .trainable(opts.trainable)
                 .ternary_mode(mode)
-                .trainable_adapters(opts.lora.is_some() || opts.train_adapter)
+                .trainable_adapters(opts.lora.is_some() || opts.train_adapter || resumed.is_some())
                 .init_missing_adapters(opts.lora.is_some());
             let model = Transformer::build(cfg, &mut b)?;
-            if let Some(lora) = &opts.lora {
+            if let Some(lora) = model.config().lora.as_ref().filter(|_| opts.lora.is_some() || resumed.is_some()) {
                 lora.check_targets(&b.projections)?;
             }
             Ok(model)
         };
         let cfg = with_lora(cfg)?;
-        match &adapter {
-            Some(adapter) => adapter.build(source, cfg, build),
-            None if opts.drop_stored_adapters => build(&Adapted::without_adapters(source), cfg),
-            None => build(source, cfg),
+        match (&adapter, &resumed) {
+            (Some(adapter), _) => adapter.build(source, cfg, build),
+            (None, Some(resumed)) => resumed.build(source, cfg, build),
+            (None, None) => build(source, cfg),
         }
     };
     match format {

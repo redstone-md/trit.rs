@@ -157,16 +157,22 @@ fn lora_targets_must_name_projections() {
     assert!(load_model(&base, &lora_options(4, &["layers.1.mlp.up_proj"])).is_ok());
 }
 
+/// Give the `B` of every adapter of `model` non-zero values (fresh adapters,
+/// whose `B` is zero, change nothing).
+fn set_lora_b(model: &Transformer) {
+    for (name, t) in model.named_parameters() {
+        if name.ends_with("lora_b") {
+            t.data_mut().iter_mut().enumerate().for_each(|(i, v)| *v = 0.01 * (i % 7) as f32);
+        }
+    }
+}
+
 #[test]
 fn trained_adapters_are_never_silently_dropped() {
     let dir = TempDir::new("lora-keep");
     let base = packed_base(&dir, 8);
     let tuned = load_model(&base, &lora_options(4, &["q_proj", "v_proj"])).unwrap().model;
-    for (name, t) in tuned.named_parameters() {
-        if name.ends_with("lora_b") {
-            t.data_mut().iter_mut().enumerate().for_each(|(i, v)| *v = 0.01 * (i % 7) as f32);
-        }
-    }
+    set_lora_b(&tuned);
     let tuned_path = dir.file("tuned.trit");
     export_trit(&tuned_path, &tuned, None, &lossless()).unwrap();
 
@@ -182,13 +188,15 @@ fn trained_adapters_are_never_silently_dropped() {
     // The same adapters, in any target order, load as trained.
     let again = load_model(&tuned_path, &lora_options(4, &["v_proj", "q_proj"])).unwrap().model;
     assert_same_logits(&again, &tuned, 1e-6);
-    // Dropped on purpose, they give way to fresh adapters of any settings,
-    // or to none.
-    let plain = load_model(&base, &LoadOptions::default()).unwrap().model;
-    for opts in [lora_options(8, &["o_proj"]), LoadOptions::default()] {
-        let lora = opts.lora.clone();
-        let model = load_model(&tuned_path, &LoadOptions { drop_stored_adapters: true, ..opts }).unwrap().model;
-        assert_eq!(model.config().lora, lora);
-        assert_same_logits(&model, &plain, 1e-6);
-    }
+    // A fine-tune to resume brings its own adapters, which replace them
+    // whatever their settings.
+    let other = load_model(&base, &lora_options(8, &["o_proj"])).unwrap().model;
+    set_lora_b(&other);
+    let checkpoint = dir.file("other.safetensors");
+    Checkpoint::save(&checkpoint, &other, None, 3, None).unwrap();
+    let resumed = load_model(&tuned_path, &LoadOptions { resume: Some(checkpoint), ..Default::default() }).unwrap().model;
+    assert_eq!(resumed.config().lora, other.config().lora);
+    let adapters = resumed.parameter_names().into_iter().filter(|n| LoraConfig::is_adapter_param(n)).count();
+    assert_eq!(adapters, 2 * 2, "A and B of o_proj in two layers, as tensors to train");
+    assert_same_logits(&resumed, &other, 1e-6);
 }

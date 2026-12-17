@@ -161,6 +161,11 @@ impl Checkpoint {
         self.prefixed(MODEL_PREFIX)
     }
 
+    /// Parameter names and shapes of the model tensors, without reading them.
+    pub fn model_shapes(&self) -> impl Iterator<Item = (&str, &[usize])> {
+        self.file.names().filter_map(|n| Some((n.strip_prefix(MODEL_PREFIX)?, self.file.shape(n)?)))
+    }
+
     /// Optimiser state, if it was saved.
     pub fn optimizer_state(&self) -> Result<Option<StateDict>> {
         let sd = self.prefixed(OPTIM_PREFIX)?;
