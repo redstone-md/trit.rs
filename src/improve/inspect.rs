@@ -11,6 +11,7 @@ use rand::SeedableRng;
 use serde::{Deserialize, Serialize};
 
 use super::ledger::{files, read_lines, RunDir};
+use super::lock::RunActivity;
 use super::metrics::Metrics;
 use super::paired::{bootstrap_delta, Paired};
 use super::rollout::TaskRollouts;
@@ -130,7 +131,7 @@ impl SelfTrainer {
     /// round) or `final-round-00k.json`.
     pub fn evaluate(&self, set: EvalSet, round: usize) -> Result<SetEvaluation> {
         let t0 = Instant::now();
-        let _lock = self.dir().lock()?;
+        let _lock = self.dir().lock(RunActivity::Eval)?;
         let adapter = self.dir().adapter(round)?;
         self.base_eval()?;
         let cfg = self.config();

@@ -62,7 +62,7 @@ pub use gate::{Check, Confirmation, Decision, Gate, GateConfig, GuardStats, Perp
 pub use inspect::{parse_round, trained_samples, EvalSet, Sample, SetEvaluation};
 pub use learn::{train_adapter, AdapterTraining, TrainReport};
 pub use ledger::{Ledger, RoundRecord, RunDir};
-pub use lock::RunLock;
+pub use lock::{LockHolder, RunActivity, RunLock};
 pub use metrics::{majority, pass_at_k, report_ks, Metrics, ReplyStats};
 pub use paired::{binomial_tail_half, bootstrap_delta, Paired};
 pub use phases::{ConfirmReport, GateReport, RoundPlan, RoundSettings};

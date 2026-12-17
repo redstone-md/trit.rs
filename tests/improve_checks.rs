@@ -1,13 +1,14 @@
 //! What `trit improve` checks and refuses, on runs of a random tiny model
 //! (none of them needs a round to gain anything, unlike `improve.rs`):
 //! settings and files changed by hand since the base model was evaluated,
-//! and bases it cannot improve.
+//! bases it cannot improve, and what `trit improve` says about a run.
 
 mod common;
 
+use common::cli::trit_ok;
 use common::models::{export_random, qwen_like_tokenizer};
 use trit::improve::ledger::files;
-use trit::improve::{ImproveConfig, SelfTrainer, SetSizes};
+use trit::improve::{ImproveConfig, RunActivity, RunDir, SelfTrainer, SetSizes};
 use trit::inference::ChatTemplate;
 use trit::io::{export_trit, load_model, ExportOptions, LoadOptions};
 use trit::prelude::*;
@@ -88,4 +89,27 @@ fn a_base_that_stores_adapters_is_refused() {
     let cfg = ImproveConfig { model: dir.file("tuned.trit"), ..config(&dir, &[]) };
     let err = SelfTrainer::init(dir.file("run"), cfg, |_| {}).err().unwrap().to_string();
     assert!(err.contains("tuned.trit") && err.contains("stores LoRA adapters"), "{err}");
+}
+
+/// While a run is initialised (its config.json comes last) or evaluated,
+/// status says so, not that a round is in progress.
+#[test]
+fn status_tells_what_holds_a_run() {
+    let dir = workspace("improve-status");
+    let run = RunDir::new(dir.file("run"));
+    std::fs::create_dir_all(run.root()).unwrap();
+    let status = || trit_ok(1, &["improve", "status", run.root().to_str().unwrap()]);
+    let lock = run.lock(RunActivity::Init).unwrap();
+    let out = status();
+    assert!(out.contains("being initialised by ") && out.contains("which evaluates the base model"), "{out}");
+    drop(lock);
+    init(&dir, config(&dir, &[]));
+    let lock = run.lock(RunActivity::Eval).unwrap();
+    let out = status();
+    // Some systems keep a locked file, and what it says, from being read.
+    if cfg!(unix) {
+        assert!(out.contains(&format!("Being evaluated by process {}.", std::process::id())) && !out.contains("In progress"), "{out}");
+    }
+    drop(lock);
+    assert!(!status().contains("Being evaluated"));
 }

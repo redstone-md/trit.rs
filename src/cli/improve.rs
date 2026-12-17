@@ -6,8 +6,8 @@ use super::eval_tasks::{pct, W};
 use super::improve_args::{EvalArgs, ImproveArgs, ImproveCommand, InitArgs, RunArgs, StatusArgs};
 use trit::improve::ledger::files;
 use trit::improve::{
-    level_label, parse_round, trained_samples, BaseEval, EvalSet, ImproveConfig, Ledger, Metrics, Paired, RoundRecord, RunDir, SelfTrainer,
-    SetEvaluation, TaskSpec,
+    level_label, parse_round, trained_samples, BaseEval, EvalSet, ImproveConfig, Ledger, Metrics, Paired, RoundRecord, RunActivity, RunDir,
+    SelfTrainer, SetEvaluation, TaskSpec,
 };
 use trit::storage::{check_writable, write_json};
 use trit::Result;
@@ -55,6 +55,12 @@ fn run(a: RunArgs) -> Result<()> {
 
 fn status(a: StatusArgs) -> Result<()> {
     let dir = RunDir::new(&a.dir);
+    let holder = dir.holder();
+    // An init writes config.json last.
+    if let Some(holder) = holder.as_ref().filter(|_| !dir.file(files::CONFIG).exists()) {
+        println!("{}: being initialised by {holder}, which evaluates the base model.", a.dir.display());
+        return Ok(());
+    }
     let cfg = ImproveConfig::load(dir.file(files::CONFIG))?;
     let specs = cfg.specs()?;
     let base: BaseEval = dir.read(files::BASE_EVAL)?;
@@ -70,7 +76,8 @@ fn status(a: StatusArgs) -> Result<()> {
     );
     print_rounds(ledger.rounds(), &base, &specs);
     let next = ledger.next_round();
-    match dir.holder() {
+    match holder {
+        Some(holder) if holder.activity == Some(RunActivity::Eval) => println!("Being evaluated by {holder}."),
         Some(holder) => println!("In progress ({holder}): round {next}."),
         None if dir.round(next).path().exists() => {
             println!("Round {next} was interrupted: `trit improve run {} --resume` continues it.", a.dir.display())

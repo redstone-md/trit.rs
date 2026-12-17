@@ -1,7 +1,8 @@
 //! One process at a time writes a run: it holds the lock of `run.lock`
-//! (which holds its pid), released by the operating system when the
-//! process ends, however it ends.
+//! (which holds its pid and what it does), released by the operating
+//! system when the process ends, however it ends.
 
+use std::fmt;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::Write;
 use std::time::Duration;
@@ -14,6 +15,49 @@ use crate::{bail, Result, TritError};
 const LOCK_TRIES: u32 = 50;
 /// Wait between two tries of [`LOCK_TRIES`].
 const LOCK_RETRY: Duration = Duration::from_millis(10);
+
+/// What the process holding a run's lock does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunActivity {
+    /// Starts the run (`trit improve init`), evaluating the base model.
+    Init,
+    /// Runs rounds (`trit improve run`).
+    Run,
+    /// Evaluates an adapter (`trit improve eval`).
+    Eval,
+}
+
+impl RunActivity {
+    const ALL: [Self; 3] = [Self::Init, Self::Run, Self::Eval];
+
+    /// Its name in `run.lock`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Init => "init",
+            Self::Run => "run",
+            Self::Eval => "eval",
+        }
+    }
+}
+
+/// The process holding a run's lock, as far as `run.lock` tells.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockHolder {
+    /// Its pid (none where a locked file cannot be read).
+    pub pid: Option<u32>,
+    /// What it does (none where a locked file cannot be read).
+    pub activity: Option<RunActivity>,
+}
+
+impl fmt::Display for LockHolder {
+    /// `process 123`, or `another process`.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.pid {
+            Some(pid) => write!(f, "process {pid}"),
+            None => write!(f, "another process"),
+        }
+    }
+}
 
 /// The lock of a run directory, held until dropped.
 pub struct RunLock {
@@ -29,8 +73,9 @@ impl Drop for RunLock {
 }
 
 impl RunDir {
-    /// Lock the run for this process; fails while another holds it.
-    pub fn lock(&self) -> Result<RunLock> {
+    /// Lock the run for this process, which does `activity`; fails while
+    /// another holds it.
+    pub fn lock(&self, activity: RunActivity) -> Result<RunLock> {
         let path = self.file(files::LOCK);
         let at = |e| TritError::io_at(&path, e);
         let mut file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path).map_err(at)?;
@@ -45,27 +90,31 @@ impl RunDir {
                         std::thread::sleep(LOCK_RETRY);
                     }
                     holder => {
-                        let holder = holder.unwrap_or_else(|| "another process".into());
-                        bail!(Config, "{} is in use by {holder}: wait for it to finish", self.root().display())
+                        let holder = holder.unwrap_or(LockHolder { pid: None, activity: None });
+                        let doing = holder.activity.map_or(String::new(), |a| format!(", which runs `trit improve {}`", a.name()));
+                        bail!(Config, "{} is in use by {holder}{doing}: wait for it to finish", self.root().display())
                     }
                 },
                 Err(TryLockError::Error(e)) => return Err(at(e)),
             }
         }
         file.set_len(0).map_err(at)?;
-        write!(file, "{}", std::process::id()).map_err(at)?;
+        write!(file, "{} {}", std::process::id(), activity.name()).map_err(at)?;
         Ok(RunLock { file })
     }
 
-    /// The process holding the run's lock (`process 123`), if one does.
-    pub fn holder(&self) -> Option<String> {
+    /// The process holding the run's lock, if one does.
+    pub fn holder(&self) -> Option<LockHolder> {
         let path = self.file(files::LOCK);
         let file = File::open(&path).ok()?;
         match file.try_lock_shared() {
             Err(TryLockError::WouldBlock) => {
                 // Some systems keep a locked file from being read.
-                let pid = std::fs::read_to_string(&path).ok().and_then(|s| s.trim().parse::<u32>().ok());
-                Some(pid.map_or("another process".into(), |pid| format!("process {pid}")))
+                let text = std::fs::read_to_string(&path).unwrap_or_default();
+                let mut words = text.split_whitespace();
+                let pid = words.next().and_then(|w| w.parse().ok());
+                let activity = words.next().and_then(|w| RunActivity::ALL.into_iter().find(|a| a.name() == w));
+                Some(LockHolder { pid, activity })
             }
             Ok(()) => {
                 // As in `RunLock::drop`.
@@ -103,19 +152,20 @@ mod tests {
         let run = RunDir::new(dir.path());
         assert_eq!(run.holder(), None);
         run.check_empty().unwrap();
-        let lock = run.lock().unwrap();
-        let me = format!("process {}", std::process::id());
+        let lock = run.lock(RunActivity::Eval).unwrap();
+        let holder = run.holder().unwrap();
         if cfg!(unix) {
-            assert_eq!(run.holder().as_deref(), Some(me.as_str()));
-        } else {
-            assert!(run.holder().is_some());
+            assert_eq!(holder, LockHolder { pid: Some(std::process::id()), activity: Some(RunActivity::Eval) });
+            let err = run.lock(RunActivity::Run).err().unwrap().to_string();
+            let held = format!("is in use by process {}, which runs `trit improve eval`: wait", std::process::id());
+            assert!(err.contains(&held), "{err}");
         }
-        let err = run.lock().err().unwrap().to_string();
+        let err = run.lock(RunActivity::Run).err().unwrap().to_string();
         assert!(err.contains("is in use by") && err.contains("wait for it to finish"), "{err}");
         run.check_empty().unwrap();
         drop(lock);
         assert_eq!(run.holder(), None);
-        drop(run.lock().unwrap());
+        drop(run.lock(RunActivity::Run).unwrap());
         std::fs::write(dir.file("rounds.jsonl"), "").unwrap();
         assert!(run.check_empty().unwrap_err().to_string().contains("is not empty (it holds rounds.jsonl)"));
         std::fs::write(dir.file(files::CONFIG), "{}").unwrap();
@@ -128,14 +178,14 @@ mod tests {
     fn a_probe_of_the_holder_does_not_fail_a_lock() {
         let dir = TempDir::new("improve-lock-probe");
         let run = RunDir::new(dir.path());
-        drop(run.lock().unwrap());
+        drop(run.lock(RunActivity::Run).unwrap());
         let probe = File::open(run.file(files::LOCK)).unwrap();
         probe.try_lock_shared().unwrap();
         let release = std::thread::spawn(move || {
             std::thread::sleep(LOCK_RETRY * 5);
             probe.unlock().unwrap();
         });
-        drop(run.lock().unwrap());
+        drop(run.lock(RunActivity::Run).unwrap());
         release.join().unwrap();
     }
 
@@ -143,11 +193,11 @@ mod tests {
     fn a_copy_of_the_lock_file_does_not_keep_a_run_locked() {
         let dir = TempDir::new("improve-lock-copy");
         let run = RunDir::new(dir.path());
-        let lock = run.lock().unwrap();
+        let lock = run.lock(RunActivity::Run).unwrap();
         // What a process started meanwhile holds until its program starts.
         let copy = lock.file.try_clone().unwrap();
         drop(lock);
-        drop(run.lock().unwrap());
+        drop(run.lock(RunActivity::Run).unwrap());
         drop(copy);
     }
 }

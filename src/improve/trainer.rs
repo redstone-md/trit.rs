@@ -15,6 +15,7 @@ use super::config::ImproveConfig;
 use super::curriculum::LevelStats;
 use super::learn::TrainReport;
 use super::ledger::{files, read_lines, write_lines, Ledger, RoundRecord, RunDir};
+use super::lock::RunActivity;
 use super::metrics::ReplyStats;
 use super::phases::{ConfirmReport, GateReport};
 use super::policy::Policies;
@@ -71,7 +72,7 @@ impl SelfTrainer {
         let cfg = cfg.rooted(&cwd);
         TaskSets::new(&specs, cfg.seed, &cfg.sets).check(cfg.schedule.rounds)?;
         std::fs::create_dir_all(dir.root()).map_err(|e| TritError::io_at(dir.root(), e))?;
-        let lock = dir.lock()?;
+        let lock = dir.lock(RunActivity::Init)?;
         // Another init may have started in the meantime.
         dir.check_empty()?;
         let mut this = Self::build(dir, cfg, specs)?.with_log(log);
@@ -183,7 +184,7 @@ impl SelfTrainer {
     /// with `resume`. Settings [`SelfTrainer::configure`] changed are saved
     /// once the run starts.
     pub fn run(&mut self, resume: bool) -> Result<Summary> {
-        let _lock = self.dir.lock()?;
+        let _lock = self.dir.lock(RunActivity::Run)?;
         let mut ledger = self.ledger()?;
         ledger.sync_best()?;
         let base = self.base_eval()?;
