@@ -63,6 +63,7 @@ fn settings_are_bounded() {
         ("samples=2000", "sampling.samples must be from 1 to 1024"),
         ("max_new_tokens=100000000", "sampling.max_new_tokens must be from 1"),
         ("rounds=5000", "schedule.rounds must be at most 1000"),
+        ("patience=0", "schedule.patience must be from 1 to 1000, not 0"),
         ("guard.seq_len=0", "guard.seq_len must be from 1"),
         ("train.rank=1000000000", "train.rank must be from 1 to 4096"),
         ("grad_accum=100000000", "train.grad_accum must be from 1 to 4096"),

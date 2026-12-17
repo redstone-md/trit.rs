@@ -47,6 +47,7 @@ impl ImproveConfig {
             at_most("sets.test", sets.test, Self::MAX_TASKS),
             count("sets.confirm", sets.confirm, Self::MAX_TASKS),
             at_most("schedule.rounds", self.schedule.rounds, Self::MAX_ROUNDS),
+            count("schedule.patience", self.schedule.patience, Self::MAX_ROUNDS),
             count("sampling.tasks", s.tasks, Self::MAX_TASKS),
             count("sampling.samples", s.samples, Self::MAX_SAMPLES),
             count("sampling.max_new_tokens", s.max_new_tokens, max_seq),
