@@ -1,17 +1,28 @@
 //! Samples decoded together as the rows of one batch
 //! ([`Generator::sample_n`]) draw exactly the tokens of batch-1 generation
-//! with each sample's seed, for packed ternary models (the int8 tile
-//! kernels) and for the architectures whose caches have more than keys and
-//! values: MLA with the DSA indexer, Gemma 4 KV sharing with per-layer
-//! inputs, and mixtures of experts.
+//! with each sample's seed, at 1 and 4 threads and with every type of KV
+//! cache: for packed ternary models (the int8 tile kernels), alone, with an
+//! adapter file (16-bit low-rank factors) and with an 8-bit output head, and
+//! for the architectures whose caches have more than keys and values: MLA
+//! with the DSA indexer, Gemma 4 KV sharing with per-layer inputs, and
+//! mixtures of experts.
 
+mod common;
+
+use std::path::PathBuf;
+
+use common::adapters::{adapter_file, load};
 use trit::dtype::DType;
 use trit::inference::{Generation, StopReason};
 use trit::io::{HfModel, SourceBuilder};
 use trit::nn::ProjectionKind;
 use trit::prelude::*;
+use trit::testing::TempDir;
 
 const CONTEXT: usize = 48;
+/// Rows of a batch: more than a tile of six rows of the dense kernels.
+const ROWS: usize = 9;
+const THREADS: [usize; 2] = [1, 4];
 
 fn fixture(name: &str) -> Transformer {
     let hf = HfModel::open(format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))).expect("fixture opens");
@@ -21,16 +32,16 @@ fn fixture(name: &str) -> Transformer {
     Transformer::build(cfg, &mut SourceBuilder::new(&hf)).expect("fixture builds")
 }
 
-/// A random model packed for inference: 2-bit ternary weights and int8
-/// activations scaled per 128 inputs (as Bonsai).
-fn packed() -> Transformer {
+/// A random model packed for inference in `dir`: 2-bit ternary weights and
+/// int8 activations scaled per 128 inputs (as Bonsai), its embeddings and
+/// output head stored as `head` (`None`: as other dense tensors, `f16`).
+fn packed_file(dir: &TempDir, head: Option<DType>) -> PathBuf {
     manual_seed(17);
     let mut cfg = TransformerConfig::new(61, 256, 2, 4, 2, 128);
     cfg.activation_blocks = true;
-    let dir = trit::testing::TempDir::new("parallel-sampling");
     let path = dir.file("model.trit");
-    export_trit(&path, &Transformer::new(cfg).unwrap(), None, &ExportOptions::default()).unwrap();
-    load_model(&path, &LoadOptions::default()).unwrap().model
+    export_trit(&path, &Transformer::new(cfg).unwrap(), None, &ExportOptions { head_dtype: head, ..Default::default() }).unwrap();
+    path
 }
 
 fn config(eos: Option<u32>) -> GenerationConfig {
@@ -38,19 +49,31 @@ fn config(eos: Option<u32>) -> GenerationConfig {
     GenerationConfig { max_new_tokens: 16, sampling, eos_id: eos, logprobs: Some(2), ..Default::default() }
 }
 
-fn check(name: &str, model: &Transformer, n: usize, threads: usize, eos: Option<u32>) -> Vec<Generation> {
+/// `n` samples of `model` decoded together on `threads` threads with a
+/// `cache` of keys and values, each checked against batch-1 generation.
+fn check(name: &str, model: &Transformer, n: usize, threads: usize, cache: DType, eos: Option<u32>) -> Vec<Generation> {
     let vocab = model.config().vocab_size as u32;
     let prompt: Vec<u32> = (0..9).map(|i| (i * 7 + 3) % vocab).collect();
     let cfg = config(eos);
     let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
-    let got = pool.install(|| Generator::with_cache(model, CONTEXT, DType::F32).unwrap().sample_n(&prompt, &cfg, n).unwrap());
+    let got = pool.install(|| Generator::with_cache(model, CONTEXT, cache).unwrap().sample_n(&prompt, &cfg, n).unwrap());
+    let what = format!("{name}, {threads} threads, {cache} cache");
     for (i, got) in got.iter().enumerate() {
         let cfg = GenerationConfig { sampling: cfg.sampling.for_sample(i), ..cfg.clone() };
-        let want = pool.install(|| Generator::with_cache(model, CONTEXT, DType::F32).unwrap().generate(&prompt, &cfg, |_| true).unwrap());
-        assert_eq!((&got.tokens, got.stop), (&want.tokens, want.stop), "{name}, {threads} threads, sample {i}");
-        assert_eq!(got.logprobs, want.logprobs, "{name}, {threads} threads, sample {i}");
+        let want = pool.install(|| Generator::with_cache(model, CONTEXT, cache).unwrap().generate(&prompt, &cfg, |_| true).unwrap());
+        assert_eq!((&got.tokens, got.stop), (&want.tokens, want.stop), "{what}, sample {i}");
+        assert_eq!(got.logprobs, want.logprobs, "{what}, sample {i}");
     }
     got
+}
+
+/// [`check`] with an end of sequence that ends some rows early while the
+/// others go on, so that the batch shrinks and its rows move.
+fn check_ragged(name: &str, model: &Transformer, threads: usize, cache: DType) {
+    let eos = ending_some(&check(name, model, ROWS, threads, cache, None));
+    let got = check(name, model, ROWS, threads, cache, Some(eos));
+    let ended = got.iter().filter(|g| g.stop == StopReason::StopToken).count();
+    assert!(ended > 0 && ended < got.len(), "{name}: some rows end early, others go on: {ended} of {}", got.len());
 }
 
 /// A token that some of `samples` drew and others did not: as the end of
@@ -63,12 +86,38 @@ fn ending_some(samples: &[Generation]) -> u32 {
 
 #[test]
 fn packed_ternary_rows_match_batch_one_decoding() {
-    let model = packed();
-    for threads in [1, 4] {
-        let eos = ending_some(&check("packed", &model, 9, threads, None));
-        let got = check("packed", &model, 9, threads, Some(eos));
-        let ended = got.iter().filter(|g| g.stop == StopReason::StopToken).count();
-        assert!(ended > 0 && ended < got.len(), "some rows end early, others go on: {ended} of {}", got.len());
+    let dir = TempDir::new("parallel-sampling-packed");
+    let model = load(&packed_file(&dir, None), None).unwrap();
+    for threads in THREADS {
+        for cache in [DType::F32, DType::F16, DType::BF16] {
+            check_ragged("packed", &model, threads, cache);
+        }
+    }
+}
+
+#[test]
+fn rows_of_a_packed_model_with_an_adapter_file_match_batch_one_decoding() {
+    let dir = TempDir::new("parallel-sampling-adapter");
+    let base = packed_file(&dir, None);
+    // Frozen 16-bit factors through the fused low-rank kernel, as a round's incumbent is loaded.
+    let adapter = adapter_file(&dir, &base, 0.05, DType::F16);
+    let model = load(&base, Some(&adapter)).unwrap();
+    let tokens = |samples: Vec<Generation>| samples.into_iter().map(|g| g.tokens).collect::<Vec<_>>();
+    let plain = check("base", &load(&base, None).unwrap(), ROWS, 1, DType::F32, None);
+    assert_ne!(tokens(check("adapted", &model, ROWS, 1, DType::F32, None)), tokens(plain), "the adapter changes the samples");
+    for threads in THREADS {
+        for cache in [DType::F32, DType::F16] {
+            check_ragged("adapted", &model, threads, cache);
+        }
+    }
+}
+
+#[test]
+fn rows_of_a_packed_model_with_a_q8_head_match_batch_one_decoding() {
+    let dir = TempDir::new("parallel-sampling-q8-head");
+    let model = load(&packed_file(&dir, Some(DType::Q8)), None).unwrap();
+    for threads in THREADS {
+        check_ragged("q8 head", &model, threads, DType::F32);
     }
 }
 
@@ -76,8 +125,8 @@ fn packed_ternary_rows_match_batch_one_decoding() {
 fn rows_of_other_architectures_match_batch_one_decoding() {
     for name in ["mla_dsa_tiny", "gemma4tiny_kvshare", "glm4moe_tiny"] {
         let model = fixture(name);
-        for threads in [1, 4] {
-            check(name, &model, 5, threads, Some(model.config().vocab_size as u32 / 2));
+        for threads in THREADS {
+            check(name, &model, ROWS, threads, DType::F32, Some(model.config().vocab_size as u32 / 2));
         }
     }
 }
