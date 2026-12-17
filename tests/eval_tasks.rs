@@ -2,8 +2,9 @@
 //! `.trit` with a Qwen-like tokenizer: rollouts are reproducible, a sample
 //! drawn after a resumed prefill or as a row is the one a fresh generator
 //! draws and the one drawn for the bare prompt, replies decoded together
-//! are those decoded one by one, every stored verdict can be recomputed, and
-//! `trit eval-tasks` writes the same report twice.
+//! are those decoded one by one, every stored verdict can be recomputed (for
+//! every built-in task family), and `trit eval-tasks` writes the same report
+//! twice.
 
 mod common;
 
@@ -14,8 +15,8 @@ use serde_json::Value;
 use common::models::{export_random, qwen_like_tokenizer};
 use trit::dtype::DType;
 use trit::improve::{
-    families::Arith, EvalReport, Evaluation, Metrics, Reply, Rollout, RolloutConfig, RolloutSampler, Task, TaskFamily, TaskRollouts,
-    TaskSpec, Throughput,
+    families, families::Arith, EvalReport, Evaluation, Metrics, Reply, Rollout, RolloutConfig, RolloutSampler, Task, TaskFamily,
+    TaskRollouts, TaskSpec, Throughput,
 };
 use trit::inference::{ChatTemplate, GenerationConfig, Generator, SamplingConfig, Thinking};
 use trit::io::{load_model, LoadOptions};
@@ -232,16 +233,55 @@ fn evaluation_reports_levels_and_recomputable_verdicts() {
 /// opens a reasoning block, else the whole reply; failed when cut.
 fn assert_verdicts_recompute(report: &EvalReport, template: &ChatTemplate) {
     for t in &report.tasks {
+        let family = families::by_name(&t.task.family).unwrap();
         for r in t.replies() {
             let answer = if template.reasoning() {
                 r.text.split_once("</think>").map_or("", |(_, answer)| answer.trim_start())
             } else {
                 r.text.as_str()
             };
-            let verdict = Arith.verify(&t.task, answer);
+            let verdict = family.verify(&t.task, answer);
             assert_eq!(r.verdict, if r.truncated { verdict.truncated() } else { verdict }, "{:?}", r.text);
         }
     }
+}
+
+/// A random model solves nothing: this checks the plumbing of every family
+/// (prompt layout, system messages, verdicts, determinism), not skill.
+#[test]
+fn every_family_runs_on_a_tiny_model_with_recomputable_verdicts() {
+    let dir = TempDir::new("eval-tasks-families");
+    let (path, tok) = (dir.file("tiny-4k.trit"), qwen_like_tokenizer());
+    // Byte-level tokens: a `call6` prompt is about 1,800 of them.
+    let config4k = TransformerConfig { max_seq_len: 4096, ..TransformerConfig::preset("tiny", tok.vocab_size()).unwrap() };
+    export_random(&path, config4k, 42);
+    let model = load_model(&path, &LoadOptions::default()).unwrap().model;
+    let specs = ["arith:1", "repeat:2", "countdown:2+4", "extract:json2+call6"].map(|s| TaskSpec::parse(s).unwrap());
+    let eval = Evaluation { specs: specs.into(), tasks_per_level: 2, seed: 6 };
+    let run = || eval.run(&mut RolloutSampler::new(&model, &tok, template(), config(2)), |_, _, _| {}).unwrap();
+    let report = run();
+    let labels: Vec<&str> = report.levels.iter().map(|l| l.label.as_str()).collect();
+    assert_eq!(labels, ["arith:2x1", "repeat:2", "countdown:2", "countdown:4", "extract:json2", "extract:call6"]);
+    assert!(report.tasks.iter().all(|t| t.replies().count() == 3));
+    // As written to the report file: the verdicts recompute and every task
+    // keeps what its family needs to pass a right reply.
+    let stored: EvalReport = serde_json::from_str(&serde_json::to_string(&report).unwrap()).unwrap();
+    assert_verdicts_recompute(&stored, &template());
+    // Greedy replies swapped for reference ones, which only their own family passes.
+    let mut solved = stored.clone();
+    for t in &mut solved.tasks {
+        let family = families::by_name(&t.task.family).unwrap();
+        let text = family.reference_reply(&t.task).unwrap();
+        let verdict = family.verify(&t.task, &text);
+        assert!(verdict.passed, "{:?}", t.task);
+        let greedy = t.greedy.as_mut().unwrap();
+        (greedy.text, greedy.truncated, greedy.verdict) = (text, false, verdict);
+    }
+    assert_verdicts_recompute(&solved, &template());
+    let call = report.tasks.iter().find(|t| t.task.family == "extract" && t.task.level == 8).unwrap();
+    assert!(template().render(&call.task.messages).contains("<tools>"));
+    let untimed = |r: EvalReport| EvalReport { throughput: Default::default(), secs: 0.0, ..r };
+    assert_eq!(untimed(run()), untimed(report));
 }
 
 #[test]
