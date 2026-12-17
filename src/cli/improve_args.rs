@@ -95,8 +95,9 @@ pub struct RunArgs {
     #[arg(long, value_parser = positive)]
     pub rounds: Option<usize>,
     /// Change settings, `key=value` (e.g. `samples=8,lr=2e-4`); saved in
-    /// config.json once the run starts. Those fixing the task sets cannot
-    /// change.
+    /// config.json once the run starts. Those fixed by `trit improve init`
+    /// (the task sets, the guard text, the layout and the reply budget)
+    /// cannot change.
     #[arg(long = "set", value_name = "KEY=VALUE")]
     pub settings: Vec<String>,
     /// Continue a round an earlier run left unfinished.

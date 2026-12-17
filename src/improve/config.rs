@@ -173,7 +173,8 @@ pub struct RoundSampling {
     pub top_k: usize,
     pub top_p: f32,
     pub min_p: f32,
-    /// Most tokens per reply; longer replies are cut and fail.
+    /// Most tokens per reply; longer replies are cut and fail. Fixed once a
+    /// run is initialised.
     pub max_new_tokens: usize,
 }
 
@@ -223,9 +224,11 @@ impl Default for Schedule {
 }
 
 impl ImproveConfig {
-    /// Keys that define the task sets and the base evaluation: fixed once a
-    /// run is initialised.
-    pub const FIXED: [&'static str; 7] = ["model", "tokenizer", "families", "seed", "layout", "sets", "guard"];
+    /// Settings (sections, or single keys) that define the task sets and
+    /// the base evaluation: fixed once a run is initialised, since every
+    /// round is judged against results measured with them (the reply
+    /// budget included: a longer one is no gain of the adapter).
+    pub const FIXED: [&'static str; 8] = ["model", "tokenizer", "families", "seed", "layout", "sets", "guard", "sampling.max_new_tokens"];
 
     /// Default settings for improving `model` on `families`.
     pub fn new(model: impl Into<PathBuf>, families: Vec<String>) -> Self {
@@ -297,8 +300,7 @@ impl ImproveConfig {
         let mut keys = Vec::new();
         for a in assignments.iter().flat_map(|a| split_assignments(a)) {
             let key = next.set(&a)?;
-            let section = key.split('.').next().unwrap_or_default();
-            if !fixed && Self::FIXED.contains(&section) {
+            if !fixed && Self::FIXED.iter().any(|f| key == *f || key.strip_prefix(f).is_some_and(|k| k.starts_with('.'))) {
                 bail!(Config, "'{key}' is fixed when a run is initialised (see `trit improve init`)");
             }
             keys.push(key);
@@ -411,6 +413,8 @@ mod tests {
         assert!(err(&mut c, "top_p=1.5", true).contains("'top_p' must be between 0 and 1"));
         assert!(err(&mut c, "seed=3", false).contains("'seed' is fixed"));
         assert!(err(&mut c, "sets.gate=3", false).contains("'sets.gate' is fixed"));
+        assert!(err(&mut c, "max_new_tokens=64", false).contains("'sampling.max_new_tokens' is fixed"));
+        c.apply(&["sampling.tasks=64".into(), "train.max_len=64".into()], false).unwrap();
         c.apply(&["seed=3".into()], true).unwrap();
         assert_eq!(c.seed, 3);
     }
