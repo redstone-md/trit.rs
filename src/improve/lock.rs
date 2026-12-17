@@ -10,7 +10,15 @@ use crate::{bail, Result, TritError};
 
 /// The lock of a run directory, held until dropped.
 pub struct RunLock {
-    _file: File,
+    file: File,
+}
+
+impl Drop for RunLock {
+    /// Unlocked here, not when the file closes: a process started meanwhile
+    /// shares the file until its program starts, and with it the lock.
+    fn drop(&mut self) {
+        self.file.unlock().ok();
+    }
 }
 
 impl RunDir {
@@ -29,7 +37,7 @@ impl RunDir {
         }
         file.set_len(0).map_err(at)?;
         write!(file, "{}", std::process::id()).map_err(at)?;
-        Ok(RunLock { _file: file })
+        Ok(RunLock { file })
     }
 
     /// The process holding the run's lock (`process 123`), if one does.
@@ -42,7 +50,12 @@ impl RunDir {
                 let pid = std::fs::read_to_string(&path).ok().and_then(|s| s.trim().parse::<u32>().ok());
                 Some(pid.map_or("another process".into(), |pid| format!("process {pid}")))
             }
-            _ => None,
+            Ok(()) => {
+                // As in `RunLock::drop`.
+                file.unlock().ok();
+                None
+            }
+            Err(TryLockError::Error(_)) => None,
         }
     }
 
@@ -90,5 +103,17 @@ mod tests {
         assert!(run.check_empty().unwrap_err().to_string().contains("is not empty (it holds rounds.jsonl)"));
         std::fs::write(dir.file(files::CONFIG), "{}").unwrap();
         assert!(run.check_empty().unwrap_err().to_string().contains("already holds a run"));
+    }
+
+    #[test]
+    fn a_copy_of_the_lock_file_does_not_keep_a_run_locked() {
+        let dir = TempDir::new("improve-lock-copy");
+        let run = RunDir::new(dir.path());
+        let lock = run.lock().unwrap();
+        // What a process started meanwhile holds until its program starts.
+        let copy = lock.file.try_clone().unwrap();
+        drop(lock);
+        drop(run.lock().unwrap());
+        drop(copy);
     }
 }
