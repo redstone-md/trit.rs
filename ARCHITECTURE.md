@@ -238,10 +238,10 @@ mixture-of-experts settings in the config; v2 files simply lack these.
 **Training checkpoints** are safetensors files: latent f32 weights as `model.*`, optimizer
 state as `optim.*`, and metadata `format = trit-checkpoint`, `config`, `step`, `tokenizer`
 and `data` (the `DataPosition` of the training data: shuffle seed, samples per epoch, batch
-size, epoch and cursor). A LoRA fine-tune of a model with packed weights keeps only its
-adapters (`contents = trainable`) and `model_fingerprint`, which identifies the base model
-the run must continue on; any other model with packed weights is refused (it is saved with
-`export_trit`).
+size, epoch, cursor and the order of shuffled epochs). A LoRA fine-tune of a model with
+packed weights keeps only its adapters (`contents = trainable`) and `model_fingerprint`,
+which identifies the base model the run must continue on; any other model with packed
+weights is refused (it is saved with `export_trit`).
 
 ## I/O and conversion economics
 

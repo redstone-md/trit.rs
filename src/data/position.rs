@@ -19,6 +19,18 @@ pub struct DataPosition {
     pub epoch: usize,
     /// Samples already taken from the current epoch.
     pub cursor: usize,
+    /// How shuffled epochs are ordered: [`Self::ORDER`], or 0 (no entry) in
+    /// positions of development versions, which shuffled every epoch from
+    /// the one before.
+    #[serde(default)]
+    pub order: u32,
+}
+
+impl DataPosition {
+    /// The order of shuffled epochs: the dataset order shuffled by a seed of
+    /// the epoch's own (see `DataLoader::reshuffle`). The first epoch is
+    /// ordered as by development versions.
+    pub const ORDER: u32 = 1;
 }
 
 impl<D: Dataset> DataLoader<D> {
@@ -30,12 +42,15 @@ impl<D: Dataset> DataLoader<D> {
             batch_size: self.batch_size,
             epoch: self.epoch,
             cursor: self.cursor,
+            order: DataPosition::ORDER,
         }
     }
 
     /// Continue from `pos`, the position of a loader over the same samples
     /// with the same shuffle seed: the next batches are the ones that loader
-    /// would have produced (with this loader's batch size).
+    /// would have produced (with this loader's batch size). Fails for other
+    /// samples or seeds (a configuration error), and for a position whose
+    /// epoch was shuffled in another order (a format error).
     pub fn seek(&mut self, pos: &DataPosition) -> Result<()> {
         let samples = self.order.len();
         if pos.samples != samples {
@@ -47,6 +62,17 @@ impl<D: Dataset> DataLoader<D> {
         }
         if pos.cursor > samples {
             bail!(Config, "the saved data position {} is past the end of its epoch ({samples} samples)", pos.cursor);
+        }
+        // Data in dataset order, and the first epoch of shuffled data, are
+        // ordered as by development versions; the rest of a later epoch
+        // taken in another order would repeat some samples and leave out
+        // others.
+        if pos.order != DataPosition::ORDER && seed.is_some() && pos.epoch > 0 {
+            let version = match pos.order {
+                0 => "a development version of trit".to_string(),
+                n => format!("another version of trit (order {n})"),
+            };
+            bail!(Format, "the saved data position comes from {version}, which shuffled the epochs after the first in another order");
         }
         // The order of an epoch depends on the seed and the epoch alone, so
         // that a position in any epoch is reached at once.
@@ -124,6 +150,43 @@ mod tests {
         assert_eq!(next_ids(&mut sought, 30), next_ids(&mut stepped, 30));
         // Every epoch has an order of its own.
         assert_ne!(first[..12], first[12..24]);
+    }
+
+    /// Development versions saved positions without their order, and
+    /// shuffled every epoch after the first otherwise: such a position
+    /// continues in the first epoch, or in data in dataset order, and is
+    /// refused in a later epoch of shuffled data, where the rest of the
+    /// epoch would repeat some samples and leave out others.
+    #[test]
+    fn positions_of_development_versions_continue_where_their_order_holds() {
+        let saved = |pos: &DataPosition| serde_json::to_string(pos).unwrap();
+        let development = |pos: &DataPosition| {
+            let json = saved(pos).replace(&format!(r#","order":{}"#, DataPosition::ORDER), "");
+            assert!(!json.contains("order"), "{json}");
+            serde_json::from_str::<DataPosition>(&json).unwrap()
+        };
+        // 12 batches per epoch: 2 batches end in the first epoch, 22 in the second.
+        for seed in [Some(7), None] {
+            let mut original = loader(seed, 4);
+            next_ids(&mut original, 2);
+            let first = original.position();
+            assert_eq!(serde_json::from_str::<DataPosition>(&saved(&first)).unwrap(), first);
+            let mut resumed = loader(seed, 4);
+            resumed.seek(&development(&first)).unwrap();
+            assert_eq!(resumed.position(), first);
+            assert_eq!(next_ids(&mut resumed, 20), next_ids(&mut original, 20));
+
+            let second = original.position();
+            assert_eq!((second.epoch, second.cursor), (1, 40));
+            loader(seed, 4).seek(&second).unwrap();
+            let refused = loader(seed, 4).seek(&development(&second));
+            if seed.is_some() {
+                let err = refused.unwrap_err().to_string();
+                assert!(err.contains("comes from a development version of trit, which shuffled the epochs after the first"), "{err}");
+            } else {
+                refused.unwrap();
+            }
+        }
     }
 
     #[test]

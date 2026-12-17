@@ -46,13 +46,16 @@ impl Resume {
     }
 }
 
-/// The warning for a saved data position that does not fit the data.
+/// The warning for a saved data position that does not fit the data (a
+/// configuration error, which other flags may explain) or that this version
+/// cannot continue (a format error).
 fn data_mismatch(e: TritError) -> String {
     let reason = match e {
-        TritError::Config(m) => m,
+        TritError::Config(m) => format!("{m} (other --data or --sft, --seq-len, --val-fraction or --seed?)"),
+        TritError::Format(m) => m,
         other => other.to_string(),
     };
-    format!("warning: {reason} (other --data or --sft, --seq-len, --val-fraction or --seed?); the data restarts from its beginning")
+    format!("warning: {reason}; the data restarts from its beginning")
 }
 
 /// The model of a `trit train` checkpoint, ready to train: a LoRA fine-tune
@@ -91,7 +94,7 @@ pub fn load_adapters(model: &Transformer, path: &Path, ckpt: &Checkpoint) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
-    use trit::data::TokenDataset;
+    use trit::data::{DataPosition, TokenDataset};
     use trit::io::{export_trit, load_model, ExportOptions, LoadOptions};
     use trit::models::TransformerConfig;
     use trit::testing::TempDir;
@@ -129,8 +132,16 @@ mod tests {
     fn data_mismatch_names_the_seeds() {
         let tokens = TokenDataset::from_tokens((0..64).collect(), 4);
         let pos = DataLoader::new(tokens.clone(), 2).shuffle(1234).position();
-        let warning = data_mismatch(DataLoader::new(tokens, 2).shuffle(3).seek(&pos).unwrap_err());
+        let warning = data_mismatch(DataLoader::new(tokens.clone(), 2).shuffle(3).seek(&pos).unwrap_err());
         assert!(warning.starts_with("warning: the saved data position is for data shuffled with seed 1234, but"), "{warning}");
+        assert!(warning.ends_with("--seed?); the data restarts from its beginning"), "{warning}");
+
+        // No flag explains a position of a development version.
+        let old = DataPosition { epoch: 1, order: 0, ..pos };
+        let warning = data_mismatch(DataLoader::new(tokens, 2).shuffle(1234).seek(&old).unwrap_err());
+        let expected = "warning: the saved data position comes from a development version of trit, which shuffled the epochs \
+                        after the first in another order; the data restarts from its beginning";
+        assert_eq!(warning, expected);
     }
 
     #[test]
