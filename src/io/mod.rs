@@ -17,8 +17,8 @@ pub mod trit_file;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use adapter::Adapters;
 pub use adapter::{load_adapter, save_adapter, Adapter};
+use adapter::{Adapted, Adapters};
 pub use checkpoint::{Checkpoint, TrainingState};
 pub use gguf::GgufModel;
 pub use hf::HfModel;
@@ -323,9 +323,13 @@ pub struct LoadOptions {
     /// Attach LoRA adapters; missing adapter tensors are initialised. Every
     /// target must name a projection of the model, and a model that already
     /// has adapters only takes the same configuration (its trained adapters
-    /// are loaded), since any other would drop them (as only an `adapter`
-    /// or a checkpoint to `resume` do).
+    /// are loaded), since any other would drop them (as only an `adapter`,
+    /// a checkpoint to `resume` or `fresh_adapters` do).
     pub lora: Option<LoraConfig>,
+    /// Initialise every adapter of `lora`, in place of any the model
+    /// stores, whatever their settings (as an `adapter` file replaces
+    /// them): to train new adapters on the model. Needs `lora`.
+    pub fresh_adapters: bool,
     /// Apply the adapter file at this path (see [`adapter`]), which must
     /// have been trained on the model; it replaces any adapters stored in
     /// the model and cannot be combined with `lora`.
@@ -370,13 +374,16 @@ pub fn load_model(path: impl AsRef<Path>, opts: &LoadOptions) -> Result<LoadedMo
     if opts.train_adapter && opts.adapter.is_none() {
         bail!(Config, "no adapter to train: train_adapter needs an adapter file");
     }
+    if opts.fresh_adapters && opts.lora.is_none() {
+        bail!(Config, "no adapters to initialise: fresh_adapters needs a LoRA config");
+    }
     let adapter = opts.adapter.as_ref().map(Adapter::open).transpose()?;
     let resumed = opts.resume.as_ref().map(|path| Checkpoint::open(path).map(|ckpt| (path, ckpt))).transpose()?;
     let resumed = resumed.as_ref().map(|(path, ckpt)| Adapters::of_checkpoint(path, ckpt)).transpose()?;
     let with_lora = |mut cfg: TransformerConfig| -> Result<TransformerConfig> {
         if let Some(lora) = &opts.lora {
             // Opening the file checked the stored settings: flags can give the same.
-            if let Some(stored) = cfg.lora.as_ref().filter(|s| !s.same_adapters(lora)) {
+            if let Some(stored) = cfg.lora.as_ref().filter(|s| !opts.fresh_adapters && !s.same_adapters(lora)) {
                 bail!(
                     Config,
                     "the model already has trained LoRA adapters ({stored}) that adapters with {lora} would drop; \
@@ -417,6 +424,7 @@ pub fn load_model(path: impl AsRef<Path>, opts: &LoadOptions) -> Result<LoadedMo
         match (&adapter, &resumed) {
             (Some(adapter), _) => adapter.build(source, cfg, build),
             (None, Some(resumed)) => resumed.build(source, cfg, build),
+            (None, None) if opts.fresh_adapters => build(&Adapted::without_adapters(source), cfg),
             (None, None) => build(source, cfg),
         }
     };

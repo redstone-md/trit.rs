@@ -237,7 +237,7 @@ impl<'a> Adapters<'a> {
         }
         let config = TransformerConfig { lora: Some(self.config.clone()), ..config };
         // Their own errors name them (see `Adapted::dense`).
-        build(&Adapted { base, adapters: self }, config).map_err(|e| match e {
+        build(&Adapted { base, adapters: Some(self) }, config).map_err(|e| match e {
             TritError::Shape(_) => self.error(format!("does not fit the model (trained on another base?): {e}")),
             e => e,
         })
@@ -301,13 +301,19 @@ fn requantised_weight(model: &Transformer) -> Option<String> {
 }
 
 /// The tensors of a base model with other adapters' in place of any it
-/// stores.
-struct Adapted<'a> {
+/// stores, or without adapters none of those.
+pub(super) struct Adapted<'a> {
     base: &'a dyn TensorSource,
-    adapters: &'a Adapters<'a>,
+    adapters: Option<&'a Adapters<'a>>,
 }
 
-impl Adapted<'_> {
+impl<'a> Adapted<'a> {
+    /// The tensors of `base` but its adapters, so that a builder
+    /// initialises fresh ones in their place.
+    pub(super) fn without_adapters(base: &'a dyn TensorSource) -> Self {
+        Self { base, adapters: None }
+    }
+
     /// The base's tensor `name`, unless it is an adapter tensor.
     fn base<T>(&self, name: &str, get: impl FnOnce(&dyn TensorSource) -> Option<T>) -> Option<T> {
         if LoraConfig::is_adapter_param(name) {
@@ -320,16 +326,20 @@ impl Adapted<'_> {
 
 impl TensorSource for Adapted<'_> {
     fn describe(&self) -> String {
-        format!("{} with {}", self.base.describe(), self.adapters.origin)
+        match self.adapters {
+            Some(adapters) => format!("{} with {}", self.base.describe(), adapters.origin),
+            None => format!("{} without its adapters", self.base.describe()),
+        }
     }
 
-    /// Fails for an adapter tensor that the adapters lack, so that no
-    /// builder initialises one in its place.
+    /// Fails for an adapter tensor that other adapters lack, so that no
+    /// builder initialises one in its place (without adapters, a builder
+    /// initialises every one).
     fn dense(&self, name: &str) -> Option<Result<Tensor>> {
         if !LoraConfig::is_adapter_param(name) {
             return self.base.dense(name);
         }
-        let adapters = self.adapters;
+        let adapters = self.adapters?;
         Some(adapters.tensors.dense(name).unwrap_or_else(|| {
             Err(adapters.error(format!("holds no tensor '{name}', which its LoRA settings ({}) adapt in this model", adapters.config)))
         }))
@@ -337,7 +347,7 @@ impl TensorSource for Adapted<'_> {
 
     fn half(&self, name: &str) -> Option<Result<HalfMatrix>> {
         if LoraConfig::is_adapter_param(name) {
-            self.adapters.tensors.half(name)
+            self.adapters?.tensors.half(name)
         } else {
             self.base.half(name)
         }

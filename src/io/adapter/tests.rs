@@ -261,3 +261,44 @@ fn trainable_adapters_are_loaded_never_initialised() {
     let err = Transformer::build(cfg, &mut SourceBuilder::new(&base).trainable_adapters(true)).err().unwrap();
     assert!(matches!(&err, TritError::MissingTensor(name) if name.starts_with("layers.0.self_attn.q_proj.lora_a")), "{err}");
 }
+
+/// Fresh adapters of any settings replace those a base stores (as an
+/// adapter file does), which LoRA settings alone keep or refuse. They need
+/// LoRA settings, and so come with neither an adapter file nor a checkpoint
+/// to resume.
+#[test]
+fn fresh_adapters_replace_those_of_the_base() {
+    let dir = TempDir::new("adapter-fresh");
+    let base = base(&dir);
+    let tuned = dir.file("tuned.safetensors");
+    Checkpoint::save(&tuned, &adapt(&base, q_and_down()), None, 0, None).unwrap();
+    let load = |lora: Option<LoraConfig>, fresh_adapters| {
+        crate::io::load_model(&tuned, &LoadOptions { lora, fresh_adapters, ..Default::default() }).map(|m| m.model)
+    };
+    let b_values = |model: &Transformer| -> Vec<f32> {
+        model.named_parameters().into_iter().filter(|(name, _)| name.ends_with(LORA_B)).flat_map(|(_, b)| b.to_vec()).collect()
+    };
+    let other = LoraConfig { rank: 3, ..q_and_down() };
+    let err = load(Some(other.clone()), false).err().unwrap().to_string();
+    assert!(err.contains("already has trained LoRA adapters"), "{err}");
+    assert!(b_values(&load(Some(q_and_down()), false).unwrap()).iter().any(|&b| b != 0.0), "the stored adapters are kept");
+
+    for lora in [other, q_and_down()] {
+        let model = load(Some(lora.clone()), true).unwrap();
+        assert_eq!(model.config().lora.as_ref(), Some(&lora));
+        assert_eq!(model.base_fingerprint(), adapt(&base, q_and_down()).base_fingerprint());
+        let b = b_values(&model);
+        assert!(!b.is_empty() && b.iter().all(|&b| b == 0.0), "{lora}: fresh adapters start at zero");
+    }
+
+    let path = dir.file("a.safetensors");
+    save_adapter(&path, &adapt(&base, q_and_down()), DType::F32).unwrap();
+    for opts in [
+        LoadOptions { fresh_adapters: true, ..Default::default() },
+        LoadOptions { fresh_adapters: true, adapter: Some(path.clone()), ..Default::default() },
+        LoadOptions { fresh_adapters: true, resume: Some(tuned.clone()), ..Default::default() },
+    ] {
+        let err = crate::io::load_model(&tuned, &opts).err().unwrap().to_string();
+        assert!(err.contains("fresh_adapters needs a LoRA config"), "{err}");
+    }
+}
