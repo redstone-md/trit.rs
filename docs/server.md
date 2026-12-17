@@ -333,9 +333,9 @@ prompt's processing counts in choice 0's), then one usage chunk for the whole re
 **Limits.**
 
 * Choices sampled together each get a KV cache with room for the prompt and `max_tokens`
-  (the rest of the context when it is not set, as in a chat request without it). When the
-  memory available once the prompt was resumed from the prompt cache cannot hold them, the
-  request gets 400 before any response starts, streamed or not, e.g. for 64 choices of a
+  (the rest of the context for a chat request without `max_tokens`). When the memory
+  available once the prompt was resumed from the prompt cache cannot hold them, the request
+  gets 400 before any response starts, streamed or not, e.g. for 64 choices of a
   262144-token context at 1 KiB per token: `not enough memory for KV cache of the samples:
   need 16.00 GiB, available 15.12 GiB; ask for fewer choices ('n') or a lower
   'max_tokens'`. In the library, `ServerConfig::choices_ram` sets that bound instead.
