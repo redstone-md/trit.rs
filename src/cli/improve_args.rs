@@ -118,7 +118,7 @@ impl RunArgs {
 pub struct StatusArgs {
     /// Run directory.
     pub dir: PathBuf,
-    /// Verified replies to show per round.
+    /// Replies each round trained on to show.
     #[arg(long, default_value_t = 3)]
     pub samples: usize,
 }
@@ -129,7 +129,8 @@ pub struct EvalArgs {
     pub dir: PathBuf,
     /// Task set: `gate`, `confirm` (a set of the confirm set's size that no
     /// round trained on or was judged on) or `final`
-    /// (the sealed test set, with samples; written to final.json).
+    /// (the sealed test set, with samples; written to final.json for the
+    /// best adapter, to final-round-00k.json for another).
     #[arg(long = "set", default_value = "final")]
     pub set: String,
     /// Adapter to evaluate: a round (`round-002` or `2`) or `best`.

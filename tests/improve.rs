@@ -23,7 +23,9 @@ use common::cli::{failure, trit, trit_ok};
 use common::models::qwen_like_tokenizer;
 use trit::data::{DataLoader, Example, SftDataset, SftEncoder};
 use trit::improve::ledger::files;
-use trit::improve::{derive_seed, families::Repeat, EvalSet, ImproveConfig, Ledger, RoundRecord, RunDir, SelfTrainer, TaskFamily};
+use trit::improve::{
+    derive_seed, families::Repeat, trained_samples, EvalSet, ImproveConfig, Ledger, RoundRecord, RunDir, SelfTrainer, TaskFamily,
+};
 use trit::inference::{ChatMessage, ChatTemplate, Role, Thinking};
 use trit::io::{export_trit, ExportOptions};
 use trit::nn::ProjectionKind;
@@ -221,8 +223,14 @@ fn an_honest_run_improves_and_an_interrupted_round_resumes_exactly() {
         assert!(rounds[1].replayed > 0);
     }
 
-    // `best` holds the last accepted adapter, which the sealed test set confirms.
+    // Each round trained on verified replies, its own and those it replayed.
     let run = trainer.dir();
+    for r in rounds {
+        let trained = trained_samples(run, r.round, usize::MAX).unwrap();
+        assert!(trained.len() == r.examples && trained.iter().all(|s| s.passed), "{trained:?}");
+    }
+
+    // `best` holds the last accepted adapter, which the sealed test set confirms.
     let adapter = |r: usize| run.round(r).file(files::ADAPTER);
     assert_eq!(read(run.file(files::BEST).join(files::ADAPTER)), read(adapter(best)));
     let fin = one_thread(|| trainer.evaluate(EvalSet::Final, best)).unwrap();
@@ -342,6 +350,9 @@ fn training_on_wrong_answers_is_rejected() {
     assert!(!round.accepted && summary.best.is_none(), "{round:?}");
     assert!(round.reasons.iter().any(|r| r.starts_with("gain")), "{:?}", round.reasons);
     assert!(!trainer.dir().file(files::BEST).exists());
+    // Status shows the wrong replies it trained on.
+    let trained = trained_samples(trainer.dir(), 1, usize::MAX).unwrap();
+    assert!(trained.len() == round.examples && trained.iter().all(|s| !s.passed), "{trained:?}");
 }
 
 #[test]
@@ -416,9 +427,13 @@ fn a_killed_run_resumes_from_the_command_line() {
     let out = trit_ok(1, &["improve", "run", run, "--resume"]);
     assert!(out.contains("Stopped: 1 round done"), "{out}");
     assert_eq!(Ledger::open(RunDir::new(run)).unwrap().rounds().len(), 1);
+    // With no round left to run, it still lists those of the run.
+    let out = trit_ok(1, &["improve", "run", run]);
+    assert!(out.contains("Stopped: 1 round done") && out.lines().any(|l| l.starts_with("1 ")), "{out}");
 
     let status = trit_ok(1, &["improve", "status", run, "--samples", "2"]);
     assert!(status.contains("verdict") && status.contains("Best:"), "{status}");
+    assert!(status.contains("round-001 (") && status.contains("was trained on replies such as:"), "{status}");
     let json = dir.file("final.json");
     let out = trit_ok(1, &["improve", "eval", run, "--set", "final", "--adapter", "round-001", "--json", json.to_str().unwrap()]);
     assert!(out.contains("final set, 50 tasks") && out.contains("greedy pass@1"), "{out}");

@@ -59,7 +59,7 @@ pub use config::{split_assignments, GoCriteria, GuardText, ImproveConfig, Layout
 pub use curriculum::{Curriculum, CurriculumConfig, LevelQuota, LevelStats};
 pub use eval::{EvalReport, EvalSettings, Evaluation, LevelReport};
 pub use gate::{Check, Confirmation, Decision, Gate, GateConfig, GuardStats, Perplexities};
-pub use inspect::{parse_round, passed_samples, EvalSet, Sample, SetEvaluation};
+pub use inspect::{parse_round, trained_samples, EvalSet, Sample, SetEvaluation};
 pub use learn::{train_adapter, AdapterTraining, TrainReport};
 pub use ledger::{Ledger, RoundRecord, RunDir};
 pub use lock::RunLock;

@@ -1,6 +1,7 @@
 //! Looking into a run: replies its rounds were trained on, and evaluations
 //! of an adapter against the base model, the sealed test set included.
 
+use std::collections::HashMap;
 use std::str::FromStr;
 use std::time::Instant;
 
@@ -14,6 +15,7 @@ use super::metrics::Metrics;
 use super::paired::{bootstrap_delta, Paired};
 use super::rollout::TaskRollouts;
 use super::scorecard::Scorecard;
+use super::select::TrainRecord;
 use super::sets::{Purpose, Split, TaskSets};
 use super::trainer::SelfTrainer;
 use crate::{bail, Result, TritError};
@@ -82,22 +84,32 @@ pub struct SetEvaluation {
 pub struct Sample {
     /// The question asked.
     pub question: String,
-    /// The verified reply.
+    /// The reply.
     pub reply: String,
+    /// The verifier passed it (training on rewards that are not the
+    /// verifier's, it need not have).
+    pub passed: bool,
 }
 
-/// Up to `n` passed samples of `round`, chosen at random (the same each time).
-pub fn passed_samples(dir: &RunDir, round: usize, n: usize) -> Result<Vec<Sample>> {
-    let rollouts: Vec<TaskRollouts> = read_lines(&dir.round(round).file(files::ROLLOUTS))?;
-    let mut passed: Vec<Sample> = rollouts
+/// Up to `n` of the replies `round` trained on (its own examples, not
+/// those it replayed), chosen at random (the same each time).
+pub fn trained_samples(dir: &RunDir, round: usize, n: usize) -> Result<Vec<Sample>> {
+    let rd = dir.round(round);
+    let records: Vec<TrainRecord> = read_lines(&rd.file(files::TRAIN))?;
+    let rollouts: Vec<TaskRollouts> = read_lines(&rd.file(files::ROLLOUTS))?;
+    let tasks: HashMap<u64, &TaskRollouts> = rollouts.iter().map(|t| (t.task.id, t)).collect();
+    let mut trained: Vec<Sample> = records
         .iter()
-        .flat_map(|r| {
-            r.samples.iter().filter(|s| s.verdict.passed).map(|s| Sample { question: r.task.question().into(), reply: s.text.clone() })
+        .filter(|r| !r.replay)
+        .filter_map(|r| {
+            let t = tasks.get(&r.task)?;
+            let s = t.samples.iter().find(|s| s.tokens == r.completion_ids)?;
+            Some(Sample { question: t.task.question().into(), reply: s.text.clone(), passed: s.verdict.passed })
         })
         .collect();
-    passed.shuffle(&mut StdRng::seed_from_u64(round as u64));
-    passed.truncate(n);
-    Ok(passed)
+    trained.shuffle(&mut StdRng::seed_from_u64(round as u64));
+    trained.truncate(n);
+    Ok(trained)
 }
 
 /// The round named `name`: `round-002`, `2`, or `best` (also when `None`).

@@ -6,7 +6,7 @@ use super::eval_tasks::{pct, W};
 use super::improve_args::{EvalArgs, ImproveArgs, ImproveCommand, InitArgs, RunArgs, StatusArgs};
 use trit::improve::ledger::files;
 use trit::improve::{
-    level_label, parse_round, passed_samples, BaseEval, EvalSet, ImproveConfig, Ledger, Metrics, Paired, RoundRecord, RunDir, SelfTrainer,
+    level_label, parse_round, trained_samples, BaseEval, EvalSet, ImproveConfig, Ledger, Metrics, Paired, RoundRecord, RunDir, SelfTrainer,
     SetEvaluation, TaskSpec,
 };
 use trit::storage::{check_writable, write_json};
@@ -47,7 +47,8 @@ fn run(a: RunArgs) -> Result<()> {
     let summary = trainer.run(a.resume)?;
     let base = trainer.base_eval()?;
     let specs = trainer.config().specs()?;
-    print_rounds(&summary.rounds, &base, &specs);
+    // Every round of the run, not only those of this call.
+    print_rounds(trainer.ledger()?.rounds(), &base, &specs);
     println!("Stopped: {}. Best: {}.", summary.stopped, policy_name(summary.best));
     Ok(())
 }
@@ -78,13 +79,14 @@ fn status(a: StatusArgs) -> Result<()> {
     }
     println!("Best: {}.", policy_name(ledger.best()));
     for record in ledger.rounds() {
-        let samples = passed_samples(&dir, record.round, a.samples)?;
+        let samples = trained_samples(&dir, record.round, a.samples)?;
         if samples.is_empty() {
             continue;
         }
         println!("\n{} ({}) was trained on replies such as:", RunDir::round_name(record.round), verdict(record));
         for s in samples {
-            println!("  Q: {}\n  A: {}", one_line(&s.question), one_line(&s.reply));
+            let failed = if s.passed { "" } else { "  (fails the verifier)" };
+            println!("  Q: {}\n  A: {}{failed}", one_line(&s.question), one_line(&s.reply));
         }
     }
     Ok(())
