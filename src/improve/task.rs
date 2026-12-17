@@ -27,6 +27,11 @@ impl Problem {
     pub fn user(question: impl Into<String>, gold: Value) -> Self {
         Self { messages: vec![ChatMessage::new(Role::User, question)], gold }
     }
+
+    /// A problem posed as a system message and a user message.
+    pub fn with_system(system: impl Into<String>, question: impl Into<String>, gold: Value) -> Self {
+        Self { messages: vec![ChatMessage::new(Role::System, system), ChatMessage::new(Role::User, question)], gold }
+    }
 }
 
 /// A problem of a family's difficulty level, identified by the seed it was drawn from.
@@ -58,7 +63,8 @@ pub trait TaskFamily: Send + Sync {
     /// Name used in specs (`arith:4x3`) and recorded in tasks.
     fn name(&self) -> &str;
 
-    /// Difficulty levels, easiest first.
+    /// Difficulty levels, easiest first (a family of several forms may
+    /// list a ladder per form).
     fn levels(&self) -> RangeInclusive<u32>;
 
     /// Draw a problem of `level` (clamped to [`TaskFamily::levels`]) from `rng`.

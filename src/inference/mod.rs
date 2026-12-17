@@ -16,6 +16,7 @@ pub mod server;
 pub mod speculative;
 pub mod tools;
 
+pub(crate) use chat::{tools_system, TOOL_CALL_CLOSE, TOOL_CALL_OPEN};
 pub use chat::{ChatMessage, ChatSession, ChatTemplate, Layout, ReasoningSplitter, ReplyParts, Role, TemplateKind, Thinking, ToolCall};
 pub use generation::{Generation, GenerationConfig, GenerationStats, StopReason, TextGeneration, TokenLogprob};
 pub use generator::Generator;

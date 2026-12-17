@@ -10,6 +10,7 @@ mod tests;
 pub use layout::{Layout, TemplateKind};
 pub use reasoning::{ReasoningSplitter, ReplyParts};
 pub use session::ChatSession;
+pub(crate) use template::tools_system;
 pub use template::{ChatTemplate, Thinking};
 
 const IM_START: &str = "<|im_start|>";

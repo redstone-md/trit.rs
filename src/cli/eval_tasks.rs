@@ -25,8 +25,11 @@ pub struct EvalTasksArgs {
     /// `arith:2x2-4x3` or `arith:2x2+4x3`, levels by name or number;
     /// several separated by commas. Families: `arith` (products, levels
     /// `2x1` to `5x5` digits per factor), `repeat` (writing back 1 to 12
-    /// digits, levels by their number) and `countdown` (an expression that
-    /// makes a target from 2 to 4 given numbers, levels by their count).
+    /// digits, levels by their number), `countdown` (an expression that
+    /// makes a target from 2 to 4 given numbers, levels by their count) and
+    /// `extract` (the fields of a note as a JSON object, levels `json2` to
+    /// `json6`, or as a call of an offered tool, `call2` to `call6`; levels
+    /// by name only).
     #[arg(long, value_delimiter = ',', required = true)]
     pub family: Vec<String>,
     /// Tasks per level.
