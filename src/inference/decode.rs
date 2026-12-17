@@ -216,6 +216,17 @@ pub(super) enum Step {
     Drawn { token: u32, budget: usize, more: bool },
 }
 
+/// What a [`Decoding::draw`] did, before its token is passed on.
+pub(super) enum Draw {
+    /// The sequence ended before drawing a token.
+    Ended(StopReason),
+    /// It drew a stop token, which ends it without being passed on or fed.
+    Stopped(u32),
+    /// It drew `token`, to be passed on: at most `budget` tokens, this one
+    /// included, could still be drawn.
+    Token { token: u32, budget: usize },
+}
+
 impl Step {
     /// The token drawn, if any.
     pub(super) fn token(&self) -> Option<u32> {
@@ -258,15 +269,30 @@ impl<'c> Decoding<'c> {
         guess: Option<&(u32, Option<Distribution>)>,
         on_token: &mut impl FnMut(u32, &[TokenLogprob]) -> bool,
     ) -> Step {
+        let draw = self.draw(logits, history, guide, guess);
+        self.pass_on(draw, on_token)
+    }
+
+    /// [`Decoding::step`] up to passing the token on: the limit check, the
+    /// choice (guide, guess or sampler), its log-probability and the push.
+    /// It reads and changes only this sequence, so that several sequences
+    /// may draw at once.
+    pub(super) fn draw(
+        &mut self,
+        logits: &[f32],
+        history: &[u32],
+        guide: Option<&mut Guide<'_>>,
+        guess: Option<&(u32, Option<Distribution>)>,
+    ) -> Draw {
         if let Some(stop) = self.limit(history.len()) {
-            return Step::Ended(stop);
+            return Draw::Ended(stop);
         }
         let is_stop = |t: u32| self.cfg.is_stop(t);
         let budget = (self.cfg.max_new_tokens - self.tokens.len()).min(self.capacity - history.len());
         let token = match (guide, guess) {
             (Some(g), _) => match g.choose(&mut self.sampler, logits, history, budget, is_stop) {
                 Some(t) => t,
-                None => return Step::Ended(StopReason::StopToken),
+                None => return Draw::Ended(StopReason::StopToken),
             },
             (None, Some((guess, Some(q)))) => self.sampler.verify(logits, history, *guess, q),
             (None, _) => self.sampler.sample(logits, history),
@@ -276,9 +302,19 @@ impl<'c> Decoding<'c> {
         }
         self.tokens.push(token);
         if is_stop(token) {
-            return Step::Stopped(token);
+            return Draw::Stopped(token);
         }
-        Step::Drawn { token, budget, more: on_token(token, &self.logprobs) }
+        Draw::Token { token, budget }
+    }
+
+    /// Pass the token of `draw`, if any, on to `on_token` with the
+    /// log-probabilities recorded so far.
+    pub(super) fn pass_on(&self, draw: Draw, on_token: &mut impl FnMut(u32, &[TokenLogprob]) -> bool) -> Step {
+        match draw {
+            Draw::Ended(stop) => Step::Ended(stop),
+            Draw::Stopped(token) => Step::Stopped(token),
+            Draw::Token { token, budget } => Step::Drawn { token, budget, more: on_token(token, &self.logprobs) },
+        }
     }
 
     /// The outcome: the tokens drawn, ended by `stop`, with `stats`, whose

@@ -15,6 +15,9 @@
 //! not by streaming the weights, so a row kept in it costs a forward pass
 //! nearly as much as a whole token: far more than copying the cached
 //! positions of the row that moves (none when the ended rows are the last).
+//! Between passes, rows without a constraint draw their next tokens on
+//! several threads, each with its own sampler, and the tokens are passed
+//! on in the order of the rows.
 //!
 //! Recurrent layers (whose states cannot be forked) and speculative
 //! decoding (whose guesses follow one sequence) decode the samples one
@@ -26,10 +29,11 @@ mod tests;
 
 use std::time::Instant;
 
-use self::row::{GuideTemplate, Row};
+use self::row::{GuideTemplate, OwnedGuide, Row};
 use super::decode::{Decoding, TextSink};
 use super::{Constraint, Generation, GenerationConfig, GenerationStats, Generator, SamplingConfig, TextGeneration, TokenLogprob};
 use crate::data::Tokens;
+use crate::kernels::pool;
 use crate::memory::MemoryBudget;
 use crate::models::KvCache;
 use crate::tensor::NoGradGuard;
@@ -219,20 +223,30 @@ impl Generator<'_> {
         };
         let capacity = self.cache.capacity();
         let mut cache = self.cache.fork_rows(n, self.sample_room(self.history.len(), cfg))?;
-        let mut rows = samplings
+        let mut rows: Vec<Row> = samplings
             .iter()
             .enumerate()
-            .map(|(i, sampling)| {
-                let guide = guide.map(|g| g.copy()).transpose()?;
-                let decoding = Decoding::new(cfg, sampling.clone(), capacity);
-                Ok(Row::new(i, decoding, self.history.clone(), logits.clone(), guide))
-            })
-            .collect::<Result<Vec<_>>>()?;
+            .map(|(i, sampling)| Row::new(i, Decoding::new(cfg, sampling.clone(), capacity), self.history.clone(), logits.clone()))
+            .collect();
+        // The constraint of every row, if any.
+        let mut guides: Vec<OwnedGuide> = match guide {
+            Some(g) => samplings.iter().map(|_| g.copy()).collect::<Result<_>>()?,
+            None => Vec::new(),
+        };
         // The sample in every row of the cache.
         let mut slots: Vec<usize> = (0..n).collect();
         while !slots.is_empty() {
             let t = Instant::now();
-            let feed: Vec<Option<u32>> = slots.iter().map(|&i| rows[i].step(&mut on_token)).collect();
+            let feed: Vec<Option<u32>> = if guides.is_empty() {
+                // Each row draws with its own sampler from its own logits: in
+                // parallel, it draws what it would one after another. The
+                // tokens are passed on in order on this thread.
+                let mut going: Vec<&mut Row> = rows.iter_mut().filter(|r| r.going()).collect();
+                pool::for_each_chunk(&mut going, 1, |_, row| row[0].draw());
+                slots.iter().map(|&i| rows[i].deliver(&mut on_token)).collect()
+            } else {
+                slots.iter().map(|&i| rows[i].step(&mut guides[i].guide(), &mut on_token)).collect()
+            };
             let keep = compaction(&feed);
             if !keep.is_empty() && keep.len() < feed.len() {
                 cache.retain_rows(&keep);
