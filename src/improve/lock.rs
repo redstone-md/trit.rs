@@ -4,9 +4,16 @@
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::Write;
+use std::time::Duration;
 
 use super::ledger::{files, RunDir};
 use crate::{bail, Result, TritError};
+
+/// Tries to lock a run that only [`RunDir::holder`] holds, which it does for
+/// a moment to probe the lock, [`LOCK_RETRY`] apart.
+const LOCK_TRIES: u32 = 50;
+/// Wait between two tries of [`LOCK_TRIES`].
+const LOCK_RETRY: Duration = Duration::from_millis(10);
 
 /// The lock of a run directory, held until dropped.
 pub struct RunLock {
@@ -27,13 +34,23 @@ impl RunDir {
         let path = self.file(files::LOCK);
         let at = |e| TritError::io_at(&path, e);
         let mut file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path).map_err(at)?;
-        match file.try_lock() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => {
-                let holder = self.holder().unwrap_or_else(|| "another process".into());
-                bail!(Config, "{} is in use by {holder}: wait for it to finish", self.root().display())
+        let mut tries = 1;
+        loop {
+            match file.try_lock() {
+                Ok(()) => break,
+                Err(TryLockError::WouldBlock) => match self.holder() {
+                    // Held shared by `holder` (`trit improve status`) only.
+                    None if tries < LOCK_TRIES => {
+                        tries += 1;
+                        std::thread::sleep(LOCK_RETRY);
+                    }
+                    holder => {
+                        let holder = holder.unwrap_or_else(|| "another process".into());
+                        bail!(Config, "{} is in use by {holder}: wait for it to finish", self.root().display())
+                    }
+                },
+                Err(TryLockError::Error(e)) => return Err(at(e)),
             }
-            Err(TryLockError::Error(e)) => return Err(at(e)),
         }
         file.set_len(0).map_err(at)?;
         write!(file, "{}", std::process::id()).map_err(at)?;
@@ -103,6 +120,23 @@ mod tests {
         assert!(run.check_empty().unwrap_err().to_string().contains("is not empty (it holds rounds.jsonl)"));
         std::fs::write(dir.file(files::CONFIG), "{}").unwrap();
         assert!(run.check_empty().unwrap_err().to_string().contains("already holds a run"));
+    }
+
+    /// `holder` holds the lock shared for a moment to probe it: a lock
+    /// taken meanwhile waits for the probe instead of failing.
+    #[test]
+    fn a_probe_of_the_holder_does_not_fail_a_lock() {
+        let dir = TempDir::new("improve-lock-probe");
+        let run = RunDir::new(dir.path());
+        drop(run.lock().unwrap());
+        let probe = File::open(run.file(files::LOCK)).unwrap();
+        probe.try_lock_shared().unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(LOCK_RETRY * 5);
+            probe.unlock().unwrap();
+        });
+        drop(run.lock().unwrap());
+        release.join().unwrap();
     }
 
     #[test]
