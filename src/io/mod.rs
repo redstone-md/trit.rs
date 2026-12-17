@@ -70,6 +70,7 @@ pub struct SourceBuilder<'a> {
     source: &'a dyn TensorSource,
     trainable: bool,
     ternary_mode: TernaryMode,
+    trainable_adapters: bool,
     init_missing_adapters: bool,
     /// Paths of the projections built so far.
     projections: Vec<String>,
@@ -94,7 +95,14 @@ impl<'a> SourceBuilder<'a> {
     }
 
     pub fn new(source: &'a dyn TensorSource) -> Self {
-        Self { source, trainable: false, ternary_mode: TernaryMode::Latent, init_missing_adapters: false, projections: Vec::new() }
+        Self {
+            source,
+            trainable: false,
+            ternary_mode: TernaryMode::Latent,
+            trainable_adapters: false,
+            init_missing_adapters: false,
+            projections: Vec::new(),
+        }
     }
 
     /// Mark loaded tensors as requiring gradients.
@@ -108,8 +116,17 @@ impl<'a> SourceBuilder<'a> {
         self
     }
 
-    /// Initialise LoRA adapters that the source does not contain (and keep
-    /// those it does as trainable tensors, not frozen 16-bit storage).
+    /// Keep the LoRA adapters of the source as `f32` tensors that can be
+    /// trained, not frozen 16-bit storage.
+    pub fn trainable_adapters(mut self, trainable: bool) -> Self {
+        self.trainable_adapters = trainable;
+        self
+    }
+
+    /// Initialise the LoRA adapters that the source does not contain, as
+    /// tensors to train (and so keep those it does as such tensors too).
+    /// Their shapes come from the configuration alone: never for adapters
+    /// that a file must hold, whose settings only its tensors bound.
     pub fn init_missing_adapters(mut self, init: bool) -> Self {
         self.init_missing_adapters = init;
         self
@@ -180,7 +197,7 @@ impl ParamBuilder for SourceBuilder<'_> {
     }
 
     fn adapter(&mut self, path: &str, shape: [usize; 2], init: Init) -> Result<Matrix> {
-        if !self.trainable && !self.init_missing_adapters {
+        if !self.trainable && !self.trainable_adapters && !self.init_missing_adapters {
             if let Some(h) = self.source.half(path) {
                 let h = h?;
                 check_shape(path, h.shape(), shape)?;
@@ -364,8 +381,11 @@ pub fn load_model(path: impl AsRef<Path>, opts: &LoadOptions) -> Result<LoadedMo
         let build = |source: &dyn TensorSource, cfg: TransformerConfig| -> Result<Transformer> {
             // Adapters to train are tensors; an adapter file holds all of
             // them (see `Adapter::build`), so only `lora` initialises any.
-            let train_adapters = opts.lora.is_some() || opts.train_adapter;
-            let mut b = SourceBuilder::new(source).trainable(opts.trainable).ternary_mode(mode).init_missing_adapters(train_adapters);
+            let mut b = SourceBuilder::new(source)
+                .trainable(opts.trainable)
+                .ternary_mode(mode)
+                .trainable_adapters(opts.lora.is_some() || opts.train_adapter)
+                .init_missing_adapters(opts.lora.is_some());
             let model = Transformer::build(cfg, &mut b)?;
             if let Some(lora) = &opts.lora {
                 lora.check_targets(&b.projections)?;

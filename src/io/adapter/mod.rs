@@ -14,7 +14,8 @@ use super::safetensors::{self, RawTensor, SafeTensors};
 use super::TensorSource;
 use crate::dtype::DType;
 use crate::models::{Transformer, TransformerConfig};
-use crate::nn::{Buffer, LoraConfig, Module, ParamKind};
+use crate::nn::names::{LORA_A, LORA_B};
+use crate::nn::{join_path, Buffer, LoraConfig, Module, ParamKind};
 use crate::quant::{HalfMatrix, PackedTernary, Q8Matrix, TernaryLayout};
 use crate::tensor::Tensor;
 use crate::{bail, Result, TritError};
@@ -84,7 +85,7 @@ pub struct Adapter {
 impl Adapter {
     /// Open the adapter file at `path`, checking that it is one: a
     /// safetensors file of LoRA tensors with the metadata [`save_adapter`]
-    /// writes.
+    /// writes, the tensors those its settings describe (see `check_tensors`).
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         let tensors = SafeTensors::open(path)?;
@@ -108,9 +109,10 @@ impl Adapter {
         if let Some(name) = tensors.names().chain(tensors.raw_names()).find(|name| !LoraConfig::is_adapter_param(name)) {
             return Err(err(&format!("tensor '{name}' is not a LoRA adapter tensor")));
         }
-        if tensors.is_empty() {
+        if tensors.is_empty() && tensors.raw_names().next().is_none() {
             return Err(err("holds no adapter tensors"));
         }
+        check_tensors(&tensors, &config).map_err(|msg| err(&msg))?;
         Ok(Self { path: path.to_path_buf(), config, base_fingerprint, tensors })
     }
 
@@ -141,12 +143,14 @@ impl Adapter {
         config: TransformerConfig,
         build: impl FnOnce(&dyn TensorSource, TransformerConfig) -> Result<Transformer>,
     ) -> Result<Transformer> {
+        if let Some(range) = self.config.layers.filter(|range| range.start >= config.num_layers) {
+            return Err(self.error(format!("adapts layers {range}, beyond the {} layers of this model", config.num_layers)));
+        }
         let config = TransformerConfig { lora: Some(self.config.clone()), ..config };
         let source = Adapted { base, adapter: self };
+        // The adapter's own errors name it (see `Adapted::dense`).
         let model = build(&source, config).map_err(|e| match e {
-            TritError::Shape(_) | TritError::MissingTensor(_) | TritError::Config(_) => {
-                self.error(format!("does not fit the model (an adapter of another base?): {e}"))
-            }
+            TritError::Shape(_) => self.error(format!("does not fit the model (an adapter of another base?): {e}")),
             e => e,
         })?;
         self.check_base(&model)?;
@@ -154,11 +158,6 @@ impl Adapter {
         let adapted: HashSet<String> = names.filter(|name| LoraConfig::is_adapter_param(name)).collect();
         if let Some(name) = self.tensors.names().find(|name| !adapted.contains(*name)) {
             return Err(self.error(format!("tensor '{name}' belongs to no adapted projection of the model")));
-        }
-        // A builder that initialises missing adapter tensors must not fill
-        // the gaps of an adapter.
-        if let Some(name) = adapted.iter().find(|name| !self.tensors.contains(name)) {
-            return Err(self.error(format!("holds no tensor '{name}' of the model's adapted projections")));
         }
         Ok(model)
     }
@@ -187,6 +186,38 @@ impl Adapter {
     fn error(&self, msg: String) -> TritError {
         TritError::config(format!("adapter {} {msg}", self.path.display()))
     }
+}
+
+/// Fails unless the tensors of an adapter file are those its settings
+/// `config` describe, before any model is built on them (a rank, say, sizes
+/// what the builder would initialise or check): the two factors of each
+/// adapted projection, `lora_a` of shape `[rank, in]` and `lora_b` of shape
+/// `[out, rank]`, as floating-point values. Their other sizes are the
+/// model's, checked when the adapter is built on one ([`Adapter::build`]),
+/// as is whether it holds every projection that its settings adapt there.
+fn check_tensors(tensors: &SafeTensors, config: &LoraConfig) -> std::result::Result<(), String> {
+    if config.rank == 0 {
+        return Err("LoRA settings of rank 0; an adapter has rank 1 or more".into());
+    }
+    if let Some((name, (dtype, ..))) = tensors.raw_names().find_map(|name| Some((name, tensors.raw(name)?))) {
+        return Err(format!("tensor '{name}' holds {dtype} values, not floating-point ones (F32, F16 or BF16)"));
+    }
+    for name in tensors.names() {
+        let (projection, factor) = name.rsplit_once('.').unwrap_or(("", name));
+        if !config.applies_to(projection) {
+            return Err(format!("tensor '{name}' adapts a projection that its LoRA settings ({config}) do not"));
+        }
+        let (partner, rank_axis, layout) = if factor == LORA_A { (LORA_B, 0, "[rank, in]") } else { (LORA_A, 1, "[out, rank]") };
+        let partner = join_path(projection, partner);
+        if !tensors.contains(&partner) {
+            return Err(format!("holds '{name}' but not '{partner}': an adapted projection has both factors"));
+        }
+        let dims = tensors.shape(name).unwrap_or_default();
+        if dims.len() != 2 || dims[rank_axis] != config.rank {
+            return Err(format!("tensor '{name}' has shape {dims:?}, not {layout} of the rank {} of its LoRA settings", config.rank));
+        }
+    }
+    Ok(())
 }
 
 /// A latent ternary weight of `model` whose values are already ternary in
@@ -225,13 +256,18 @@ impl TensorSource for Adapted<'_> {
         format!("{} with adapter {}", self.base.describe(), self.adapter.path.display())
     }
 
+    /// Fails for an adapter tensor that the adapter lacks, so that no
+    /// builder initialises one in its place.
     fn dense(&self, name: &str) -> Option<Result<Tensor>> {
-        if LoraConfig::is_adapter_param(name) {
-            let tensors = &self.adapter.tensors;
-            tensors.contains(name).then(|| tensors.tensor(name))
-        } else {
-            self.base.dense(name)
+        if !LoraConfig::is_adapter_param(name) {
+            return self.base.dense(name);
         }
+        let adapter = self.adapter;
+        Some(if adapter.tensors.contains(name) {
+            adapter.tensors.tensor(name)
+        } else {
+            Err(adapter.error(format!("holds no tensor '{name}', which its LoRA settings ({}) adapt in this model", adapter.config)))
+        })
     }
 
     fn half(&self, name: &str) -> Option<Result<HalfMatrix>> {
@@ -252,130 +288,4 @@ impl TensorSource for Adapted<'_> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::io::{Checkpoint, SourceBuilder};
-    use crate::nn::names::LORA_B;
-    use crate::testing::TempDir;
-
-    /// A random model without adapters, saved as `base.safetensors` in `dir`.
-    fn base(dir: &TempDir) -> Checkpoint {
-        crate::rng::manual_seed(3);
-        let path = dir.file("base.safetensors");
-        Checkpoint::save(&path, &Transformer::new(TransformerConfig::new(40, 32, 2, 4, 2, 64)).unwrap(), None, 0, None).unwrap();
-        Checkpoint::open(&path).unwrap()
-    }
-
-    /// The model of `base` with `lora` adapters whose `B` is random.
-    fn adapt(base: &Checkpoint, lora: LoraConfig) -> Transformer {
-        let cfg = TransformerConfig { lora: Some(lora), ..base.config().clone() };
-        let model = Transformer::build(cfg, &mut SourceBuilder::new(base).init_missing_adapters(true)).unwrap();
-        for (_, b) in model.named_parameters().into_iter().filter(|(name, _)| name.ends_with(LORA_B)) {
-            b.copy_(&Tensor::randn(b.dims().to_vec())).unwrap();
-        }
-        model
-    }
-
-    fn q_and_down() -> LoraConfig {
-        LoraConfig { rank: 2, alpha: 4.0, targets: vec!["q_proj".into(), "down_proj".into()], layers: None }
-    }
-
-    /// Rewrite the adapter file at `path` with its tensors and metadata changed by `edit`.
-    fn rewrite(path: &Path, edit: impl FnOnce(&mut Vec<RawTensor>, &mut BTreeMap<String, String>)) {
-        let st = SafeTensors::open(path).unwrap();
-        let mut tensors: Vec<RawTensor> =
-            st.names().map(|n| RawTensor::from_tensor(n, &st.tensor(n).unwrap(), DType::F32).unwrap()).collect();
-        let mut metadata = st.metadata().clone();
-        drop(st);
-        edit(&mut tensors, &mut metadata);
-        safetensors::save(path, &tensors, &metadata).unwrap();
-    }
-
-    #[test]
-    fn adapters_round_trip_with_their_settings() {
-        let dir = TempDir::new("adapter-roundtrip");
-        let model = adapt(&base(&dir), q_and_down());
-        let path = dir.file("a.safetensors");
-        let bytes = save_adapter(&path, &model, DType::F32).unwrap();
-        assert_eq!(bytes, std::fs::metadata(&path).unwrap().len());
-
-        let adapter = load_adapter(&path).unwrap();
-        assert_eq!(adapter.config(), model.config().lora.as_ref().unwrap());
-        assert_eq!(adapter.base_fingerprint(), model.base_fingerprint());
-        assert_eq!(adapter.tensors.len(), 2 * 2 * 2, "q_proj and down_proj of two layers");
-        for (name, t) in model.named_parameters().into_iter().filter(|(n, _)| LoraConfig::is_adapter_param(n)) {
-            assert_eq!(adapter.tensors.tensor(&name).unwrap().to_vec(), t.to_vec(), "{name}");
-        }
-    }
-
-    #[test]
-    fn adapters_replace_those_of_the_base() {
-        let dir = TempDir::new("adapter-replace");
-        let base = base(&dir);
-        let model = adapt(&base, q_and_down());
-        let path = dir.file("a.safetensors");
-        save_adapter(&path, &model, DType::F32).unwrap();
-        // The base now stores adapters of another rank on every projection.
-        let tuned = dir.file("tuned.safetensors");
-        Checkpoint::save(&tuned, &adapt(&base, LoraConfig { rank: 3, targets: Vec::new(), ..q_and_down() }), None, 0, None).unwrap();
-        let tuned = Checkpoint::open(&tuned).unwrap();
-
-        let built = load_adapter(&path)
-            .unwrap()
-            .build(&tuned, tuned.config().clone(), |source, cfg| Transformer::build(cfg, &mut SourceBuilder::new(source)))
-            .unwrap();
-        assert_eq!(built.config().lora, model.config().lora);
-        assert_eq!(built.parameter_names(), model.parameter_names());
-        for ((name, a), (_, b)) in built.named_parameters().iter().zip(model.named_parameters()) {
-            assert_eq!(a.to_vec(), b.to_vec(), "{name}");
-        }
-    }
-
-    #[test]
-    fn only_adapter_files_open() {
-        let dir = TempDir::new("adapter-reject");
-        let base = base(&dir);
-        let model = adapt(&base, q_and_down());
-        let path = dir.file("x.safetensors");
-        assert!(save_adapter(&path, &model, DType::Ternary2).is_err());
-        let plain = Transformer::build(base.config().clone(), &mut SourceBuilder::new(&base)).unwrap();
-        let err = save_adapter(&path, &plain, DType::F16).unwrap_err().to_string();
-        assert!(err.contains("no LoRA adapters"), "{err}");
-
-        // A checkpoint is no adapter, nor is an adapter file with other tensors.
-        Checkpoint::save(&path, &model, None, 0, None).unwrap();
-        let err = Adapter::open(&path).err().unwrap().to_string();
-        assert!(err.contains("not a LoRA adapter"), "{err}");
-        save_adapter(&path, &model, DType::F16).unwrap();
-        rewrite(&path, |tensors, _| tensors.push(RawTensor::from_tensor("norm.weight", &Tensor::ones([32]), DType::F32).unwrap()));
-        let err = Adapter::open(&path).err().unwrap().to_string();
-        assert!(err.contains("'norm.weight' is not a LoRA adapter tensor"), "{err}");
-
-        // Files of the first, unreleased format recorded a base fingerprint of
-        // the stored bytes, which no model computes any more.
-        save_adapter(&path, &model, DType::F16).unwrap();
-        rewrite(&path, |_, metadata| drop(metadata.remove(VERSION_KEY)));
-        let err = Adapter::open(&path).err().unwrap().to_string();
-        assert!(err.contains("development version of trit") && err.contains("train it again"), "{err}");
-        rewrite(&path, |_, metadata| drop(metadata.insert(VERSION_KEY.into(), "3".into())));
-        let err = Adapter::open(&path).err().unwrap().to_string();
-        assert!(err.contains("format version 3; this trit reads version 2"), "{err}");
-    }
-
-    #[test]
-    fn adapters_short_of_a_tensor_are_refused_even_to_builders_that_fill_gaps() {
-        let dir = TempDir::new("adapter-short");
-        let base = base(&dir);
-        let path = dir.file("a.safetensors");
-        save_adapter(&path, &adapt(&base, q_and_down()), DType::F32).unwrap();
-        let mut dropped = String::new();
-        rewrite(&path, |tensors, _| dropped = tensors.remove(0).name);
-        let adapter = load_adapter(&path).unwrap();
-        for init in [false, true] {
-            let build =
-                |source: &dyn TensorSource, cfg| Transformer::build(cfg, &mut SourceBuilder::new(source).init_missing_adapters(init));
-            let err = adapter.build(&base, base.config().clone(), build).err().unwrap().to_string();
-            assert!(err.contains(&dropped), "{init}: {err}");
-        }
-    }
-}
+mod tests;

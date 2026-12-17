@@ -1,14 +1,17 @@
-//! Crafted `.trit` and checkpoint headers: values that no tensor data
-//! bounds (the context length, an embedded tokenizer) are reported as
-//! errors, never an allocation abort or a panic.
+//! Crafted `.trit`, checkpoint and adapter headers: values that no tensor
+//! data bounds (the context length, an embedded tokenizer, a LoRA rank) are
+//! reported as errors, never an allocation abort or a panic.
 
 mod common;
 
 use std::path::Path;
 
+use common::adapters::{self, arg, finetune_args};
+use common::cli::{failure, trit};
 use common::models::tiny_config;
-use serde_json::Value;
-use trit::io::{export_trit, load_model, Checkpoint, ExportOptions, LoadOptions};
+use serde_json::{json, Value};
+use trit::dtype::DType;
+use trit::io::{export_trit, load_model, save_adapter, Checkpoint, ExportOptions, LoadOptions};
 use trit::prelude::*;
 use trit::testing::TempDir;
 
@@ -79,4 +82,42 @@ fn bpe_merges_with_unknown_tokens_are_errors() {
     rewrite_trit_header(&trit, |h| h["tokenizer"] = bad);
     let err = load_error(&trit);
     assert!(err.contains("BPE merge 0 uses unknown token id 99999"), "{err}");
+}
+
+/// Adapter files whose settings claim a rank of 2^40, which `trit finetune
+/// --adapter` sized the adapter tensors it lacked by (aborting on the
+/// allocation): the rank is checked against the tensors of the file, and
+/// those it lacks are reported, never initialised.
+#[test]
+fn huge_adapter_ranks_are_refused() {
+    let dir = TempDir::new("untrusted-rank");
+    let (base, data) = (adapters::base(&dir, "base.trit", 3), adapters::data(&dir));
+    let lora = LoraConfig { rank: 2, alpha: 4.0, targets: vec!["q_proj".into(), "k_proj".into()], layers: None };
+    let model = load_model(&base, &LoadOptions { lora: Some(lora), ..Default::default() }).unwrap().model;
+    let (adapter, huge) = (dir.file("a.safetensors"), dir.file("huge.safetensors"));
+    save_adapter(&adapter, &model, DType::F32).unwrap();
+    // Without q_proj tensors, and with k_proj ones of rank 2, or of rank
+    // 2^40 holding no values.
+    for (empty, expected) in [
+        (false, "tensor 'layers.0.self_attn.k_proj.lora_a' has shape [2, "),
+        (true, "holds no tensor 'layers.0.self_attn.q_proj.lora_a', which its LoRA settings (rank 1099511627776, "),
+    ] {
+        std::fs::copy(&adapter, &huge).unwrap();
+        rewrite_header(&huge, 0, 1, |h| {
+            let mut config: Value = serde_json::from_str(h["__metadata__"]["lora_config"].as_str().unwrap()).unwrap();
+            config["rank"] = (1u64 << 40).into();
+            h["__metadata__"]["lora_config"] = config.to_string().into();
+            let tensors = h.as_object_mut().unwrap();
+            tensors.retain(|name, _| !name.contains("q_proj"));
+            for (name, entry) in tensors.iter_mut().filter(|(name, _)| empty && name.contains("k_proj")) {
+                entry["shape"] = if name.ends_with("lora_a") { json!([1u64 << 40, 0]) } else { json!([0, 1u64 << 40]) };
+                entry["data_offsets"] = json!([0, 0]);
+            }
+        });
+        let args = ["--adapter", &arg(&huge), "--adapter-out", &arg(&dir.file("out.safetensors"))];
+        let out = trit(1, &[&finetune_args(&arg(&base), &arg(&data), "1")[..], &args].concat());
+        assert!(out.status.code().is_some(), "killed by a signal: {out:?}");
+        let (failed, err) = failure(out);
+        assert!(failed && err.contains(expected), "{err}");
+    }
 }
