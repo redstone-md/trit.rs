@@ -11,7 +11,8 @@ src/
   nn/         modules (Linear/BitLinear/PackedBitLinear/Embedding/…), fused ops, LoRA
   optim/      AdamW, SGD, schedulers, gradient clipping
   quant/      absmean scaling, 2-bit packing, block-scaled grouped quantization, q8
-  kernels/    SIMD GEMM: planar2 ternary tiles, f32 GEMM, attention; runtime ISA dispatch
+  kernels/    SIMD GEMM: planar2 ternary tiles, f32 and cache-blocked tiled GEMM, the
+              ternary backward, attention; runtime ISA dispatch
   models/     transformer inference: dense GQA, MoE, MLA, Gemma hybrid, Gated DeltaNet, KDA
   tokenizer/  byte-level BPE (trainable), HF tokenizer.json import incl. DeepSeek chains
   io/         .trit format (mmap, CRC-32), safetensors, checkpoints, streaming GGUF
@@ -20,8 +21,10 @@ src/
     prompt_cache/  contexts kept in memory and on disk across requests and restarts
     server/        OpenAI-compatible HTTP server
   image/      PNG/JPEG decoding and the preprocessing of vision-language models
-  data/       token datasets (mmap) and loaders
+  data/       token datasets (mmap), supervised fine-tuning examples, loaders with a
+              resumable position
   train/      training loop: accumulation, clipping, schedules, evaluation
+  improve/    machine-checked task families, seeded rollouts, verifiers, pass@k/maj@k
   memory/     RAM detection, pre-flight checks, training footprint (`trit plan`)
   gpu/        optional wgpu backend for ternary projections (decode and batches)
   cli/        the `trit` command
@@ -32,7 +35,7 @@ src/
 
 ```
  CLI: tokenizer · tokenize · train · finetune · convert · generate · chat · serve
-      perplexity · plan · info · bench
+      perplexity · eval-tasks · plan · info · bench
    │
    ├── train::Trainer ── inference::Generator ── io (formats) ── tokenizer ── memory
    │                                              TensorSource → SourceBuilder
@@ -51,16 +54,17 @@ Main types per module:
 | Module | Contents |
 |---|---|
 | `tensor` | `Tensor` (Arc handle, contiguous row-major), the autograd engine, `no_grad`, broadcasting, `gradcheck` |
-| `kernels` | `gemm` and tiled f32 GEMM, `planar2`/`ternary`/`q8` integer kernels, `attention`, 16-bit (`half`) kernels, the spin `pool`, `softmax`/`vector`/`par` helpers |
+| `kernels` | `gemm` and the cache-blocked `tiled` f32 GEMM (`PanelSource` operands), `planar2`/`ternary`/`q8` integer kernels, the ternary backward `dx += dy · W`, `attention`, 16-bit (`half`) kernels, the spin `pool`, `softmax`/`vector`/`par` helpers |
 | `quant` | absmean/absmax quantization (one implementation for training and inference), `PackedTernary`, `HalfMatrix`, `Q8Matrix` |
 | `nn` | `Module` (parameters, buffers, children, `state_dict`, freezing), `Projection`, layers, LoRA, RoPE, `ParamBuilder`, `functional` |
 | `models` | `TransformerConfig` (presets nano…large), `Transformer` (with a `fingerprint()` for on-disk caches), attention variants, MoE, MLA, DeltaNet/KDA, vision towers, `KvCache` with checkpoints and `CacheState` snapshots |
 | `optim` | `Optimizer`, `GradientOptimizer<R: UpdateRule>` (shared bookkeeping), AdamW and SGD rules, `ParamGroup`, `LrScheduler`, `clip_grad_norm` |
-| `data` | `Dataset`, `DataLoader`, `Batch`, `TokenDataset` (mmap) |
+| `data` | `Dataset`, `DataLoader` (shuffling, epochs, a `DataPosition` to resume from), `Batch`, `TokenDataset` (mmap), `SftRecord`/`SftEncoder`/`SftDataset` and `Example` (prompt targets are `IGNORE_TARGET`) |
 | `tokenizer` | `AnyTokenizer`: `BpeTokenizer` (byte-level, trainable), `CharTokenizer`, `HfBpeTokenizer` (`tokenizer.json`); `StreamDecoder` |
 | `io` | `TensorSource` implementations (`TritFile`, `HfModel`, `GgufModel`, `Checkpoint`, safetensors), `SourceBuilder`, `export_trit`, `load_model` |
-| `inference` | `Generator` (persistent KV cache, chunked prefill), `Sampler`, speculative decoding, constrained decoding, chat templates, `PromptCache`, the server |
-| `train` | `Trainer` (gradient accumulation, clipping, LR schedules, evaluation, save events) |
+| `inference` | `Generator` (persistent KV cache, chunked prefill), `Sampler` and `SamplingConfig`, speculative decoding, constrained decoding, chat templates (`ChatTemplate`, `Thinking`), `PromptCache`, the server |
+| `train` | `Trainer` over any samples a `Batch` collates (gradient accumulation, clipping, LR schedules, evaluation, save events; it fails after `MAX_NONFINITE_STEPS` non-finite steps in a row) |
+| `improve` | `TaskFamily` (`families::Arith`), `TaskSpec`, `RolloutSampler` (a greedy reply and `K` seeded samples from one prefill), the strict `Answer:` verifier, `Metrics` (pass@1, pass@k, maj@k), `Evaluation` |
 | `memory` | `MemoryBudget` (RAM detection, pre-flight checks), `TrainingFootprint` (peak memory of a training step) |
 | `storage` | `ByteStorage` (owned or mmap), `MappedFile`, `write_atomic`, `crc32`, `Fnv64` (stable file-name hash) |
 
@@ -76,7 +80,9 @@ Main types per module:
   importers.
 * Defaults live in `TransformerConfig::DEFAULTS`, `SamplingConfig::DEFAULT`,
   `AdamWConfig::DEFAULT`, `TrainerConfig::DEFAULT` and `PRESETS`; the CLI and serde read them
-  from there.
+  from there. The allowed ranges of sampling settings are one table in `SamplingConfig`:
+  `validate` checks the CLI flags (and the server's defaults at start), `with_overrides` the
+  fields of a request.
 * Optimizers differ only in their `UpdateRule`; text generation with stop strings is
   `Generator::generate_text` for the CLI, chat and the server; the training memory estimate
   is `TrainingFootprint` for the pre-flight check and for `trit plan`.
@@ -110,6 +116,29 @@ four activation rows while it is hot in registers; larger batches chunk by L1-re
 activation footprints. Decode (one token) is purely memory-bound: the whole matrix is
 streamed per token, which is why ternary inference scales with bandwidth rather than
 FLOPs — and why the GPU backend exists.
+
+## The tiled GEMM and the ternary backward
+
+Token-at-a-time kernels stream every activation row past each weight row: right for
+decoding, but a vision tower's thousand patches or a backward pass over a batch are then
+bound by cache traffic. `kernels::tiled` computes `C = A · Bᵀ` as BLIS does: `B` is consumed
+in panels of `NR` = 16 rows by `KC` = 256 columns, widened to f32 once into a 16 KiB
+`k`-major buffer that stays in L1, and every `MR` = 6 rows of `A` are multiplied against it
+in a register-blocked micro-kernel (6 × 16 accumulators). The kernel is written once in
+portable Rust, compiled a second time with AVX2 + FMA on x86-64 and vectorised to NEON on
+AArch64; CPUs with AVX-512F run a kernel twice as wide over two panels at once. Every kernel
+with fused multiply-adds gives the same bits. A `PanelSource` packs the panels from f32
+rows or columns, f16/bf16 or q8 matrices.
+
+A LoRA step back-propagates through every frozen projection and the tied vocabulary head,
+so `dx += dy · W` through ternary weights is most of a fine-tuning step.
+`kernels::ternary::backward` runs it as a deep tiled product (`matmul_add` walks the depth
+in its outer loop, so every panel of a task reuses one cached block of `dy`) with `Wᵀ` as
+the right operand, decoding each panel straight from the 2-bit codes: a panel that starts
+on a multiple of 16 covers consecutive codes of one bit pair of one byte run and one
+128-column scale block, so each of its rows is a byte slice shifted, masked and scaled once.
+The result differs from the row-by-row reference only in the order of the sums.
+`TRIT_ISA=scalar` selects the portable micro-kernel and scalar panel decoding.
 
 ## GPU backend (`--features gpu`)
 
@@ -161,9 +190,11 @@ batched passes.
 data      tensor payloads, each 64-byte aligned
 ```
 
-The JSON header holds `config` (the whole architecture, LoRA included, so the file is
-self-contained), `tokenizer` (compact form, tagged `char`, `bpe` or `hf`), `tensors` and
-`metadata` (string pairs such as the conversion `source`). A tensor record from a converted
+The JSON header holds `config` (the whole architecture, LoRA included — rank, alpha,
+targets and an optional `layers` range such as `"14.."` — so the file is self-contained),
+`tokenizer` (compact form, tagged `char`, `bpe` or `hf`; an `hf` tokenizer may carry the
+model's Jinja `chat_template`), `tensors` and `metadata` (string pairs such as the
+conversion `source`). A tensor record from a converted
 Bonsai model:
 
 ```json
@@ -188,8 +219,12 @@ Versions: v3 added `ternary2` and the checksums, v4 block scales, v5 attention l
 mixture-of-experts settings in the config; v2 files simply lack these.
 
 **Training checkpoints** are safetensors files: latent f32 weights as `model.*`, optimizer
-state as `optim.*`, and metadata `format = trit-checkpoint`, `config`, `step` and
-`tokenizer`.
+state as `optim.*`, and metadata `format = trit-checkpoint`, `config`, `step`, `tokenizer`
+and `data` (the `DataPosition` of the training data: shuffle seed, samples per epoch, batch
+size, epoch and cursor). A LoRA fine-tune of a model with packed weights keeps only its
+adapters (`contents = trainable`) and `model_fingerprint`, which identifies the base model
+the run must continue on; any other model with packed weights is refused (it is saved with
+`export_trit`).
 
 ## I/O and conversion economics
 
@@ -211,7 +246,9 @@ semantics, fixture naming) precisely because reference and implementation share 
 ## Threading
 
 Short decode-loop projections run on a custom spin thread pool (wake latency dominates
-at these sizes); data-parallel work like conversion and prefill batches uses rayon.
+at these sizes); data-parallel work like conversion and prefill batches uses rayon. The
+server reads every connection on its own thread (at most 64 at once) and generates on one
+thread, one request at a time.
 
 ## Design trade-offs
 
