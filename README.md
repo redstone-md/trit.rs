@@ -18,8 +18,9 @@ an HTTP server — on an ordinary CPU, with no external BLAS and no GPU required
   RoPE, RMSNorm, embedding, cross-entropy, dropout, BCE/MSE.
 * **optim** — AdamW (decoupled weight decay), SGD (momentum/Nesterov), parameter groups,
   cosine/linear warmup, `clip_grad_norm`, state serialization.
-* **data / tokenizer** — mmap token datasets, `DataLoader` with shuffling and epochs,
-  trainable byte-level BPE, character tokenizer and HuggingFace `tokenizer.json` support
+* **data / tokenizer** — mmap token datasets, supervised fine-tuning examples (JSON Lines,
+  prompts left out of the loss), `DataLoader` with shuffling, epochs and a resumable
+  position, trainable byte-level BPE, character tokenizer and HuggingFace `tokenizer.json` support
   (byte-level BPE: GPT-2, Qwen2/Qwen3, Llama 3, DeepSeek) with ids matching the
   `tokenizers` library (post-processors are not applied: put the BOS token that Llama 3
   adds into the prompt yourself).
@@ -28,9 +29,10 @@ an HTTP server — on an ordinary CPU, with no external BLAS and no GPU required
   with M-RoPE for images in the prompt.
 * **kernels** — f32 GEMM, fused 2-bit ternary kernels (AVX2 `maddubs` / AVX-VNNI `vpdpbusd`,
   NEON `sdot` against int8 activations and FMA against f32; tiles of up to 4 tokens —
-  speculative verification, prefill — share every unpacked weight block), f16/bf16
-  kernels (F16C on x86-64, NEON on AArch64), attention with an f16/bf16/f32 KV cache; short
-  decode loops run on a custom spin thread pool, the rest on rayon.
+  speculative verification, prefill — share every unpacked weight block), a cache-blocked
+  tiled f32 GEMM (vision encoders, LoRA input gradients decoded straight from the 2-bit
+  codes), f16/bf16 kernels (F16C on x86-64, NEON on AArch64), attention with an f16/bf16/f32
+  KV cache; short decode loops run on a custom spin thread pool, the rest on rayon.
 * **io** — safetensors, training checkpoints, packed `.trit` (mmap, zero-copy for `ternary2`
   and f16/bf16 tensors, CRC-32 integrity), streaming GGUF import, streaming HuggingFace
   conversion (sharded, bf16 and FP8 checkpoints) that never materializes the whole model
@@ -38,6 +40,8 @@ an HTTP server — on an ordinary CPU, with no external BLAS and no GPU required
 * **inference** — greedy/sampling with temperature, top-k/top-p/min-p, repetition penalty,
   speculative decoding (draft model, MTP head, prompt lookup), prompt caching across
   server restarts.
+* **improve** — machine-checked task families, seeded rollouts and pass@1/pass@k/maj@k
+  metrics (`trit eval-tasks`).
 * **gpu** (optional, `--features gpu`) — portable wgpu backend (Vulkan/Metal/DX12) for the
   W2A8 projections of one token or a batch (prefill, speculative verification, MoE experts):
   the same packed 2-bit weights, uploaded once, decoded in shader registers and reused across
@@ -67,14 +71,16 @@ Binary: `target/release/trit` (the package is named `tritlm`; the binary and the
 are called `trit`). Tests: `cargo test`. Requires Rust 1.91 or newer.
 
 SIMD kernels are picked at runtime: AVX2+FMA(+F16C) on x86-64 (the ternary int8 kernel uses
-AVX-VNNI `vpdpbusd` when available: Alder Lake, Sapphire Rapids, Zen 5), NEON on AArch64
+AVX-VNNI `vpdpbusd` when available: Alder Lake, Sapphire Rapids, Zen 5; the tiled f32 GEMM
+uses AVX-512F when available), NEON on AArch64
 (Raspberry Pi 4/5, Apple silicon, Graviton), using ARMv8.2 `sdot` where present (the
 Cortex-A76 of the Pi 5). `trit bench` prints the selected ISA; `TRIT_ISA` (`scalar`,
 `avx2`, `avxvnni`, `neon`, `neondot`) forces a simpler available one for the ternary and q8
 weight kernels — e.g. to compare them. It covers the integer kernels of both and the
 ternary kernel over f32 activations (with an ISA other than `avx2`/`avxvnni` that one
-decodes each row to f32 first). All other kernels (f16/bf16, dense f32, attention, the q8
-dot over f32 activations) ignore it.
+decodes each row to f32 first). The input gradient through ternary weights in LoRA
+training follows it only for `scalar` (portable micro-kernel and panel decoding). All other
+kernels (f16/bf16, dense and tiled f32, attention, the q8 dot over f32 activations) ignore it.
 
 Optional GPU support (Vulkan/Metal/DX12 through wgpu), see [GPU](docs/gpu.md):
 
@@ -114,8 +120,12 @@ trit tokenizer -i corpus/ -o tok.json --vocab-size 4096
 trit tokenize -i corpus/ -o data.bin --tokenizer tok.json
 ```
 
+Files named with `-i` are always read; directories are searched for `.txt`, `.md`, `.text`,
+`.csv`, `.json` and `.jsonl` files (hidden entries are skipped). `--tokenizer` also takes a
+model (`.trit`, GGUF, checkpoint, HuggingFace directory) whose tokenizer to use.
+
 Train a ternary model from scratch (the checkpoint and `model.trit` appear in `runs/tiny`),
-then continue training:
+then continue training from the saved step and the next unseen batch:
 
 ```bash
 trit train -d data.bin --tokenizer tok.json --preset tiny --seq-len 256 -b 16 --steps 2000 -o runs/tiny
@@ -141,11 +151,13 @@ Serve over HTTP (OpenAI-compatible subset, see [Server](docs/server.md)):
 trit serve -m runs/tiny/model.trit --port 8080
 ```
 
-LoRA on top of frozen ternary weights (the base can be a `.trit` file, a checkpoint or a
-HuggingFace directory):
+LoRA on top of frozen ternary weights (the base can be a `.trit` file, a GGUF file, a
+checkpoint or a HuggingFace directory; supervised examples, layer ranges, resuming and
+evaluation: [Fine-tuning and evaluation](#fine-tuning-and-evaluation)):
 
 ```bash
 trit finetune -m model.trit -d data.bin --rank 8 --alpha 16 --targets q_proj,v_proj --steps 500 -o runs/lora
+trit eval-tasks -m runs/lora/model.trit --family arith:2x2-4x3 --n 50
 ```
 
 Find the largest model that can be trained in a memory budget (the peak-memory formula of a
@@ -162,6 +174,53 @@ number of threads:
 trit info model.trit --tensors
 trit bench --preset small
 ```
+
+## Fine-tuning and evaluation
+
+`trit finetune` trains LoRA adapters on frozen weights (mixture-of-experts models are
+inference only). `-d data.bin` learns every token of a token stream; `--sft data.jsonl`
+learns only the completions of supervised examples, one JSON object per line:
+
+```json
+{"messages": [{"role": "user", "content": "2+2?"}, {"role": "assistant", "content": "4"}]}
+{"prompt": "Q: 2+2?\nA:", "completion": " 4\n"}
+{"prompt_ids": [101, 102, 103], "completion_ids": [104, 2]}
+```
+
+`messages` (with optional `tools`) is an OpenAI chat laid out with the chat template —
+`--template`, `--no-think`, `--user-prefix`, `--assistant-prefix`, which apply only with
+`--sft` — whose last message is the assistant reply to learn, up to its end-of-turn marker.
+`prompt`/`completion` text is encoded as it is, with nothing added; token ids are taken as
+they are. Examples longer than `--seq-len` + 1 tokens are skipped, the last
+`--val-fraction` of them is held out, and each is used once per epoch.
+
+```bash
+trit finetune -m model.trit --sft train.jsonl --targets all --lora-layers 14.. --steps 500 -o runs/lora
+trit finetune -m model.trit --sft train.jsonl --resume runs/lora/checkpoint.safetensors --steps 1000 -o runs/lora
+```
+
+`--targets` names the projections to adapt (default `q_proj,k_proj,v_proj,o_proj`, `all`
+for every one; an unknown name is an error listing the model's projections).
+`--lora-layers` adapts a range of decoder layers (`14..`, `..8`, `4..12`, `3`; the end is
+exclusive), and back-propagation stops below it, so upper ranges train faster in less
+memory. `checkpoint.safetensors` is written every `--save-every` steps and at the end,
+`model.trit` (base and adapters) at the end. With a packed base (anything but a training
+checkpoint) the checkpoint holds only the adapters, the optimizer state, the step and the
+data position; `--resume` continues such a run on the same base and data, with the rank,
+alpha, targets and layer range of the checkpoint.
+
+`trit eval-tasks` measures accuracy on generated, machine-checked tasks. `arith` asks for
+the product of two integers at levels `2x1`, `2x2`, `3x2`, `3x3`, `4x3`, `4x4`, `5x4` and
+`5x5` (digits per factor), selected as `arith` (all), `arith:4x3`, `arith:2x2-4x3` or
+`arith:2x2+4x3`. Each task (`--n`, 100 per level) is answered greedily and with
+`--samples` seeded samples (4, at `--temp 0.7`), so the same `--seed` gives the same
+report. A reply passes only if its last line is `Answer: <integer>` (thousands may be
+grouped: `1,601,250`) with nothing after it and the marker appears nowhere else; replies
+cut at `--max-new` (384 tokens) fail. Per level the table shows greedy pass@1, the
+per-sample pass rate, the shares of well-formed, leniently right (last integer) and cut
+replies, mean reply tokens, and unbiased pass@k and maj@k (k = 2, 4, 8, … below
+`--samples`, and `--samples`). Models that know `<think>` answer after a pre-filled empty reasoning block;
+`--think` lets them reason first. `--json` saves every reply with its tokens and verdict.
 
 ## Benchmarks
 
@@ -219,7 +278,8 @@ trit convert path/to/hf-model latent.safetensors   # checkpoint with latent weig
 ```
 
 A `.trit` file converts to another `.trit` but not to a latent checkpoint: its packed
-weights cannot be turned back into latent ones.
+weights cannot be turned back into latent ones. The same holds for GGUF files and ternary
+MLX packs, whose projections always load packed.
 
 Conversion streams tensors one row at a time — a 15.7B model converts in minutes without
 ever holding it wholly in RAM. Projections become packed 2-bit ternary with per-128-group
@@ -229,8 +289,9 @@ ternary in groups (Bonsai, ternary MLX packs) carry over losslessly; embedding a
 head tables that are ternary in groups are packed to 2 bits too. `--ternary-dtype ternary3`
 stores the archival 3-bit layout instead (repacked to 2 bits on load).
 
-The model's `tokenizer.json` is embedded in the `.trit` file in a compact form; wherever
-`--tokenizer` is accepted, a HuggingFace `tokenizer.json` works too. Only byte-level BPE
+The model's `tokenizer.json` is embedded in the `.trit` file in a compact form, with its
+chat template; wherever `--tokenizer` is accepted, a HuggingFace `tokenizer.json` or a model
+works too. Only byte-level BPE
 tokenizers are supported (GPT-2, Qwen2/Qwen3, Llama 3, DeepSeek): with other kinds
 (SentencePiece-style with `byte_fallback`, as in Llama 2 and Mistral) the weights load and
 the tokenizer is skipped with a warning.
@@ -335,7 +396,7 @@ A whole language model (see `examples/tiny_lm.rs`):
 ```rust
 let model = Transformer::new(TransformerConfig::preset("tiny", tokenizer.vocab_size())?)?;
 let mut trainer = Trainer::new(&model, Box::new(optimizer), Box::new(schedule), TrainerConfig::default());
-trainer.fit(&mut train_loader, Some(&mut val_loader), |event| { /* logging, saving */ });
+trainer.fit(&mut train_loader, Some(&mut val_loader), |event| { /* logging, saving */ })?;
 
 export_trit("model.trit", &model, Some(&tokenizer), &ExportOptions::default())?;
 let packed = load_model("model.trit", &LoadOptions::default())?.model;
@@ -386,8 +447,9 @@ the rustdoc (`cargo doc --open`) covers the full surface.
 * **Formats.** `.trit` (v5) is `TRIT` + version + a JSON header (config, tokenizer, tensor
   table) + 64-byte-aligned payloads, memory-mapped so that `ternary2` and 16-bit weights are
   never copied. GGUF and safetensors import streaming; every source converts to `.trit`,
-  and every source but a `.trit` file (whose packed weights cannot be turned back into
-  latent ones) to a latent training checkpoint. The format is specified in
+  and HuggingFace directories and checkpoints also to a latent training checkpoint
+  (`.trit` files, GGUF files and ternary MLX packs load their projections packed, which
+  cannot be turned back into latent weights). The format is specified in
   [ARCHITECTURE.md](ARCHITECTURE.md#the-trit-file-format).
 
 ## How much can be trained
@@ -424,7 +486,9 @@ projections only); a practical range for from-scratch training over days to week
   (`--host 0.0.0.0`), and put it behind your own auth proxy in multi-user environments.
 * **Trainer gradient skips**: when a non-finite gradient norm is detected, the optimizer
   step is skipped for that batch (and gradients are zeroed) rather than poisoning the
-  latent weights — visible as a flat loss step in the log, not a failure.
+  latent weights; the step still counts toward `--steps`. After 20 such steps in a row the
+  run fails with `training diverged: no finite gradient norm in 20 consecutive steps (up
+  to step N); lower the learning rate`, without the final save.
 
 ## Contributing and license
 
