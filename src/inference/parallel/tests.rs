@@ -7,8 +7,10 @@ use crate::dtype::DType;
 use crate::inference::{
     Generation, GenerationConfig, Generator, JsonMachine, SamplingConfig, Schema, SpeculationConfig, Speculator, StopReason,
 };
+use crate::memory::MemoryBudget;
 use crate::models::{Transformer, TransformerConfig};
 use crate::tokenizer::{CharTokenizer, Tokenizer};
+use crate::TritError;
 
 fn model(config: TransformerConfig, seed: u64) -> Transformer {
     crate::rng::manual_seed(seed);
@@ -74,7 +76,7 @@ fn constrained_rows_match_constrained_generation() {
         let mut streamed = vec![(String::new(), Vec::new()); 5];
         let got = with_threads(threads, || {
             let mut g = Generator::with_cache(&m, 128, DType::F32).unwrap();
-            g.sample_n_text(&tok, &prompt, &cfg, 5, &stops, Some(&template), |i, piece, logprobs| {
+            g.sample_n_text(&tok, &prompt, &cfg, 5, &stops, Some(&template), None, |i, piece, logprobs| {
                 // The text so far is spelled by the tokens whose log-probabilities come with it.
                 let (text, last) = &mut streamed[i];
                 text.push_str(piece);
@@ -116,7 +118,7 @@ fn text_samples_stream_and_stop_separately() {
     // Sample 2 declines after its first piece.
     let mut g = Generator::with_cache(&m, 64, DType::F32).unwrap();
     let got = g
-        .sample_n_text(&tok, &prompt, &cfg, 4, &stops, None, |i, piece, _| {
+        .sample_n_text(&tok, &prompt, &cfg, 4, &stops, None, None, |i, piece, _| {
             streamed[i].push_str(piece);
             i != 2
         })
@@ -131,6 +133,31 @@ fn text_samples_stream_and_stop_separately() {
     assert_eq!(got[2].generation.stop, StopReason::Callback);
     // The context ends at the prompt, ready for the next turn.
     assert_eq!(g.history(), &prompt[..]);
+}
+
+#[test]
+fn samples_decoded_together_fit_the_budget_given() {
+    let tok = CharTokenizer::from_text("abcdefgh ");
+    let m = model(TransformerConfig::new(tok.vocab_size(), 32, 2, 4, 2, 64), 8);
+    let (prompt, cfg) = (tok.encode("abc abd"), sampled(6, 0, 3));
+    let texts = |g: &mut Generator, n: usize, budget: Option<&MemoryBudget>| {
+        let mut pieces = 0;
+        let got = g.sample_n_text(&tok, &prompt, &cfg, n, &[], None, budget, |_, _, _| (pieces += 1, true).1);
+        (got.map(|samples| samples.into_iter().map(|s| (s.text, s.generation.tokens)).collect::<Vec<_>>()), pieces)
+    };
+    // A budget below the memory available refuses the samples, before any work.
+    let mut g = Generator::with_cache(&m, 64, DType::F32).unwrap();
+    let tight = MemoryBudget { total: 1, available: 1 };
+    let (refused, pieces) = texts(&mut g, 3, Some(&tight));
+    assert!(matches!(refused, Err(TritError::OutOfMemory { .. })) && pieces == 0, "{refused:?}");
+    assert!(g.history().is_empty());
+    // One above it is the bound instead, and the samples are those drawn without one.
+    let roomy = MemoryBudget { total: u64::MAX, available: u64::MAX };
+    let want = texts(&mut Generator::with_cache(&m, 64, DType::F32).unwrap(), 3, None).0.unwrap();
+    assert_eq!(texts(&mut g, 3, Some(&roomy)).0.unwrap(), want);
+    // A single sample needs no cache of its own.
+    let mut g = Generator::with_cache(&m, 64, DType::F32).unwrap();
+    assert_eq!(texts(&mut g, 1, Some(&tight)).0.unwrap()[..], want[..1]);
 }
 
 #[test]

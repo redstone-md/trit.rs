@@ -12,7 +12,7 @@ use super::api::{self, Dialect, Finished, SpelledToken};
 use super::front::{self, Peer};
 use super::http::{ChunkedResponse, EventStream};
 use super::{Answer, Failure, Job, Server, PEER_CHECK_INTERVAL};
-use crate::inference::{Constraint, Generation, GenerationConfig, StopReason, TextGeneration, TokenLogprob};
+use crate::inference::{CacheHit, Constraint, Generation, GenerationConfig, StopReason, TextGeneration, TokenLogprob};
 use crate::memory::{format_bytes, MemoryBudget};
 use crate::tokenizer::Tokenizer;
 use crate::{Result, TritError};
@@ -81,19 +81,51 @@ fn too_large(e: TritError) -> TritError {
     }
 }
 
+/// A job ready to generate: its prompt resumed from the longest cached
+/// prefix, and its choices known to fit in memory.
+pub(super) struct Prepared {
+    /// Prompt tokens reused, from where.
+    cached: usize,
+    hit: CacheHit,
+    resume_secs: f64,
+    /// The memory the caches of several choices may take, which they were
+    /// checked against: generation checks against it again, not against
+    /// the memory available by then.
+    budget: Option<MemoryBudget>,
+}
+
 impl Server<'_> {
-    /// Generate the choices of `job` from the longest cached prefix of its
-    /// prompt, calling `on_text(choice, piece, tokens)` with new text and,
-    /// when their log-probabilities are asked for, the choice's tokens so
-    /// far (those of the text given so far, and maybe some more).
+    /// Resume the prompt of `job` from the longest cached prefix (which may
+    /// save the live context in memory), then refuse its choices if their
+    /// caches need more memory than they may take: once, before a response
+    /// starts, which could only report it as an event.
+    pub(super) fn prepare(&mut self, job: &Job) -> Result<Prepared> {
+        let t0 = Instant::now();
+        let resumed = self.cache.resume(&mut self.generator, &job.ids, &job.images);
+        let resume_secs = t0.elapsed().as_secs_f64();
+        let budget = (job.n > 1).then(|| {
+            let configured = self.config.choices_ram.map(|bytes| MemoryBudget { total: bytes, available: bytes });
+            configured.unwrap_or_else(MemoryBudget::detect)
+        });
+        if let Some(budget) = &budget {
+            // The context the choices continue: the cached prefix, then the rest of the prompt.
+            let context = self.generator.history().len() + job.ids.len() - resumed.tokens;
+            self.generator.check_samples(context, &job.cfg, job.n, budget).map_err(too_large)?;
+        }
+        Ok(Prepared { cached: resumed.tokens, hit: resumed.hit, resume_secs, budget })
+    }
+
+    /// Generate the choices of the `prepared` `job`, calling
+    /// `on_text(choice, piece, tokens)` with new text and, when their
+    /// log-probabilities are asked for, the choice's tokens so far (those
+    /// of the text given so far, and maybe some more).
     pub(super) fn generate(
         &mut self,
         job: &Job,
+        prepared: &Prepared,
         mut on_text: impl FnMut(usize, &str, Option<&[SpelledToken]>) -> bool,
     ) -> Result<Vec<Finished>> {
-        let t0 = Instant::now();
-        let resumed = self.cache.resume(&mut self.generator, &job.ids, &job.images);
-        let (cached, resume_secs) = (resumed.tokens, t0.elapsed().as_secs_f64());
+        let Prepared { cached, hit, resume_secs, ref budget } = *prepared;
         let constraint = job.constraint.as_ref().map(|c| c as &dyn Constraint);
         let (prompt, tok) = (&job.ids[cached..], self.tokenizer);
         let asked = job.cfg.logprobs.is_some();
@@ -101,7 +133,7 @@ impl Server<'_> {
         let mut spelled = vec![Vec::new(); job.n];
         let outs = self
             .generator
-            .sample_n_text(tok, prompt, &job.cfg, job.n, &job.stops, constraint, |i, piece, logprobs| {
+            .sample_n_text(tok, prompt, &job.cfg, job.n, &job.stops, constraint, budget.as_ref(), |i, piece, logprobs| {
                 spell(tok, &mut spelled[i], logprobs);
                 on_text(i, piece, asked.then_some(spelled[i].as_slice()))
             })
@@ -110,7 +142,7 @@ impl Server<'_> {
         self.log(format_args!(
             "prompt {} tokens, {cached} cached ({:?}, restored in {resume_secs:.2}s), {:.2}s prefill; {} generated{}; {} contexts saved in memory ({})",
             job.ids.len(),
-            resumed.hit,
+            hit,
             stats.prefill_secs,
             stats.generated_tokens,
             if job.n > 1 { format!(" in {} choices", job.n) } else { String::new() },
@@ -140,14 +172,9 @@ impl Server<'_> {
     /// Run `job` and answer in `choices`: a JSON body, or an event stream
     /// written to `out` (then `Ok(None)`).
     pub(super) fn execute(&mut self, job: &Job, mut choices: Choices, out: &TcpStream) -> Answer {
-        // Choices too large for memory are refused before any work, and
-        // before a stream starts, which could only report it as an event.
-        if job.n > 1 {
-            let budget = self.config.choices_ram.map_or_else(MemoryBudget::detect, |bytes| MemoryBudget { total: bytes, available: bytes });
-            self.generator.check_samples(job.ids.len(), &job.cfg, job.n, &budget).map_err(too_large)?;
-        }
+        let prepared = self.prepare(job)?;
         if !job.stream {
-            return self.execute_whole(job, choices, out);
+            return self.execute_whole(job, &prepared, choices, out);
         }
         let Ok(mut events) = EventStream::start(out) else { return Ok(None) };
         self.streaming = true;
@@ -155,7 +182,7 @@ impl Server<'_> {
         let prefill: Vec<Value> = (0..job.n).flat_map(|i| choices.delta(i, &job.prefill, None)).collect();
         if send_all(&mut events, choices.head()) && send_all(&mut events, prefill) {
             // Stop generating as soon as the client is gone.
-            match self.generate(job, |i, piece, tokens| send_all(&mut events, choices.delta(i, piece, tokens))) {
+            match self.generate(job, &prepared, |i, piece, tokens| send_all(&mut events, choices.delta(i, piece, tokens))) {
                 Ok(done) => {
                     send_all(&mut events, choices.tail(&done));
                 }
@@ -177,10 +204,10 @@ impl Server<'_> {
     /// more). A client that only shut down its sending side may still be
     /// reading: the response is then started at once, in chunked encoding,
     /// and a closed socket answers that with a reset, which the next check sees.
-    fn execute_whole(&mut self, job: &Job, mut choices: Choices, out: &TcpStream) -> Answer {
+    fn execute_whole(&mut self, job: &Job, prepared: &Prepared, mut choices: Choices, out: &TcpStream) -> Answer {
         let (mut pieces, mut started, mut gone) = (0usize, None, false);
         let result = catch_unwind(AssertUnwindSafe(|| {
-            self.generate(job, |_, _, _| {
+            self.generate(job, prepared, |_, _, _| {
                 pieces += 1;
                 if !gone && pieces.is_multiple_of(PEER_CHECK_INTERVAL) {
                     gone = match front::peer(out) {

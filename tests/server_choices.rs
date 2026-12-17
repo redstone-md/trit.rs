@@ -187,6 +187,13 @@ fn choices_too_large_for_memory_are_refused_before_any_response() {
     }
     // One choice needs no cache of its own, nor do choices sampled one after another.
     assert_eq!(post(addr, "/v1/chat/completions", &chat(1, 1, true)).status, 200);
+    // A bound above the memory available is the bound all the same: the
+    // choices generate, with no refusal while they do.
+    let roomy = serve_configured(tokenizer, plain(), CONTEXT, Guesses::None, |c| ServerConfig { choices_ram: Some(u64::MAX), ..c });
+    for stream in [false, true] {
+        let reply = post(roomy, "/v1/chat/completions", &chat(2, 1, stream));
+        assert!(reply.status == 200 && !reply.body.contains("\"error\""), "{}", reply.body);
+    }
     let one_by_one = serve_configured(tokenizer, plain(), CONTEXT, Guesses::Head, tight);
     let reply = post(one_by_one, "/v1/chat/completions", &chat(2, 1, false));
     assert_eq!((reply.status, reply.json()["choices"].as_array().map(Vec::len)), (200, Some(2)), "{}", reply.body);

@@ -69,7 +69,8 @@ pub struct ServerConfig {
     /// Contexts kept for reuse besides the live one.
     pub cache: PromptCacheConfig,
     /// Most bytes the caches of a request's choices sampled together may
-    /// take (`None`: the memory available when the request comes).
+    /// take (`None`: the memory available once the request's prompt was
+    /// resumed from the prompt cache), whatever memory is available.
     pub choices_ram: Option<u64>,
 }
 
@@ -185,7 +186,8 @@ impl<'m> Server<'m> {
     pub fn warm(&mut self, body: &[u8]) -> Result<(usize, usize)> {
         let (mut job, _) = self.chat_job(body).map_err(|f| TritError::config(f.2))?;
         (job.cfg.max_new_tokens, job.n) = (0, 1);
-        let done = self.generate(&job, |_, _, _| true)?;
+        let prepared = self.prepare(&job)?;
+        let done = self.generate(&job, &prepared, |_, _, _| true)?;
         self.cache.flush();
         Ok((done[0].prompt_tokens, done[0].cached_tokens))
     }

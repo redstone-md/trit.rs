@@ -52,7 +52,7 @@ impl Generator<'_> {
     /// more, it ends at the prompt (or, decoding one sample after another,
     /// before it at the latest checkpoint).
     pub fn sample_n(&mut self, prompt: &[u32], cfg: &GenerationConfig, n: usize) -> Result<Vec<Generation>> {
-        self.sample_rows(prompt, cfg, n, None, |_, _, _| true)
+        self.sample_rows(prompt, cfg, n, None, None, |_, _, _| true)
     }
 
     /// Text-level [`Generator::sample_n`]: the tokens of every sample satisfy
@@ -64,7 +64,9 @@ impl Generator<'_> {
     ///
     /// Every sample, the first included, follows a copy of `constraint`
     /// ([`Constraint::fork`]), which is left as it is; fails when it cannot
-    /// be copied.
+    /// be copied. Samples decoded together fail first when their caches
+    /// need more memory than `budget` has (`None`: the memory available
+    /// now; see [`Generator::check_samples`]).
     #[allow(clippy::too_many_arguments)]
     pub fn sample_n_text(
         &mut self,
@@ -74,13 +76,14 @@ impl Generator<'_> {
         n: usize,
         stops: &[String],
         constraint: Option<&dyn Constraint>,
+        budget: Option<&MemoryBudget>,
         mut on_text: impl FnMut(usize, &str, &[TokenLogprob]) -> bool,
     ) -> Result<Vec<TextGeneration>> {
         let mut sinks: Vec<TextSink> = (0..n).map(|_| TextSink::new(stops)).collect();
         // Log-probabilities of every sample's tokens given to its text (not of a stop token).
         let mut given = vec![0; n];
         let guide = constraint.map(|constraint| GuideTemplate { constraint, tokenizer });
-        let generations = self.sample_rows(prompt, cfg, n, guide, |i, t, logprobs| {
+        let generations = self.sample_rows(prompt, cfg, n, guide, budget, |i, t, logprobs| {
             given[i] = logprobs.len();
             sinks[i].push(&tokenizer.decode_bytes(&[t]), &mut |piece: &str| on_text(i, piece, logprobs))
         })?;
@@ -118,17 +121,19 @@ impl Generator<'_> {
 
     /// [`Generator::sample_n`] guided by copies of `guide`, passing every
     /// new token of sample `i` to `on_token(i, token, logprobs)` with the
-    /// sample's log-probabilities so far (`false` ends the sample).
+    /// sample's log-probabilities so far (`false` ends the sample); samples
+    /// decoded together must fit in `budget` (`None`: the memory available).
     fn sample_rows(
         &mut self,
         prompt: &[u32],
         cfg: &GenerationConfig,
         n: usize,
         guide: Option<GuideTemplate<'_>>,
+        budget: Option<&MemoryBudget>,
         on_token: impl FnMut(usize, u32, &[TokenLogprob]) -> bool,
     ) -> Result<Vec<Generation>> {
         if n > 1 && self.batches_samples() {
-            self.decode_rows(prompt, cfg, n, guide, on_token)
+            self.decode_rows(prompt, cfg, n, guide, budget, on_token)
         } else {
             self.decode_one_by_one(prompt, cfg, n, guide, on_token)
         }
@@ -163,16 +168,19 @@ impl Generator<'_> {
         Ok(samples)
     }
 
-    /// The samples as rows of one batch, decoded in lockstep.
+    /// The samples as rows of one batch, decoded in lockstep, once their
+    /// caches were found to fit in `budget` (`None`: the memory available).
     fn decode_rows(
         &mut self,
         prompt: &[u32],
         cfg: &GenerationConfig,
         n: usize,
         guide: Option<GuideTemplate<'_>>,
+        budget: Option<&MemoryBudget>,
         mut on_token: impl FnMut(usize, u32, &[TokenLogprob]) -> bool,
     ) -> Result<Vec<Generation>> {
-        self.check_samples(self.history.len() + prompt.len(), cfg, n, &MemoryBudget::detect())?;
+        let budget = budget.copied().unwrap_or_else(MemoryBudget::detect);
+        self.check_samples(self.history.len() + prompt.len(), cfg, n, &budget)?;
         let t0 = Instant::now();
         let logits = self.feed_prompt(prompt, cfg.checkpoint_before)?;
         let prefill = GenerationStats {
