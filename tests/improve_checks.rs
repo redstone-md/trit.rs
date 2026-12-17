@@ -5,7 +5,7 @@
 
 mod common;
 
-use common::cli::trit_ok;
+use common::cli::{failure, trit, trit_ok};
 use common::models::{export_random, qwen_like_tokenizer};
 use trit::improve::ledger::files;
 use trit::improve::{ImproveConfig, RunActivity, RunDir, SelfTrainer, SetSizes};
@@ -112,4 +112,16 @@ fn status_tells_what_holds_a_run() {
     }
     drop(lock);
     assert!(!status().contains("Being evaluated"));
+}
+
+/// `eval` of a directory that holds no run names its missing config.json,
+/// not a round to name.
+#[test]
+fn eval_of_a_directory_without_a_run_names_its_config() {
+    let dir = TempDir::new("improve-no-run");
+    let missing = dir.file("no-run");
+    for adapter in ["best", "2"] {
+        let (failed, err) = failure(trit(1, &["improve", "eval", missing.to_str().unwrap(), "--adapter", adapter]));
+        assert!(failed && err.contains("config.json") && !err.contains("round"), "{err}");
+    }
 }

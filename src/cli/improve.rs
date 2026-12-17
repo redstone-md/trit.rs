@@ -104,8 +104,9 @@ fn eval(a: EvalArgs) -> Result<()> {
     if let Some(path) = &a.json {
         check_writable(path)?;
     }
-    // The round and its adapter are checked before the model loads.
+    // The run, the round and its adapter are checked before the model loads.
     let dir = RunDir::new(&a.dir);
+    ImproveConfig::load(dir.file(files::CONFIG))?;
     let round = parse_round(Some(&a.adapter), Ledger::open(dir.clone())?.best())?;
     dir.adapter(round)?;
     let trainer = SelfTrainer::open(&a.dir)?;
