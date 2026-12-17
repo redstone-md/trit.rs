@@ -111,7 +111,7 @@ impl Policies {
 
     /// Prompt ids of `task`, as rollouts lay it out.
     pub fn prompt(&self, task: &Task) -> Result<Vec<u32>> {
-        prompt_ids(&self.tokenizer, &self.template, task)
+        prompt_ids(&self.tokenizer, &self.template, &task.messages)
     }
 
     /// The family that verifies `task`.

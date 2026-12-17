@@ -69,7 +69,7 @@ pub use paired::{binomial_tail_half, bootstrap_delta, Paired};
 pub use phases::{ConfirmReport, GateReport, RoundPlan, RoundSettings};
 pub use policy::Policies;
 pub use replay::{ReplayBuffer, ReplayConfig};
-pub use rollout::{Rollout, RolloutConfig, RolloutSampler, TaskRollouts};
+pub use rollout::{Reply, Rollout, RolloutConfig, RolloutSampler, TaskRollouts};
 pub use scorecard::{Outcome, Scorecard};
 pub use seed::{derive_seed, name_hash};
 pub use select::{Reward, SelectConfig, Selection, Selector, TrainRecord};

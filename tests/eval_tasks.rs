@@ -1,8 +1,8 @@
 //! Task evaluation on a tiny random model of the `tiny` preset, exported to
 //! `.trit` with a Qwen-like tokenizer: rollouts are reproducible, a sample
-//! drawn after a resumed prefill is the one a fresh generator draws, every
-//! stored verdict can be recomputed, and `trit eval-tasks` writes the same
-//! report twice.
+//! drawn after a resumed prefill is the one a fresh generator draws and the
+//! one drawn for the bare prompt, every stored verdict can be recomputed, and
+//! `trit eval-tasks` writes the same report twice.
 
 mod common;
 
@@ -11,7 +11,9 @@ use std::path::Path;
 use serde_json::Value;
 
 use common::models::{export_random, qwen_like_tokenizer};
-use trit::improve::{families::Arith, EvalReport, Evaluation, Metrics, RolloutConfig, RolloutSampler, TaskFamily, TaskSpec};
+use trit::improve::{
+    families::Arith, EvalReport, Evaluation, Metrics, Reply, Rollout, RolloutConfig, RolloutSampler, TaskFamily, TaskSpec,
+};
 use trit::inference::{ChatTemplate, GenerationConfig, Generator, SamplingConfig, Thinking};
 use trit::io::{load_model, LoadOptions};
 use trit::prelude::*;
@@ -92,6 +94,31 @@ fn a_resumed_sample_is_the_one_a_fresh_generator_draws() {
         let out = fresh.generate(&ids, &gen_cfg, |_| true).unwrap();
         assert_eq!(out.tokens, sample.tokens, "sample {k}");
     }
+}
+
+#[test]
+fn a_bare_prompt_gets_the_reply_its_task_gets() {
+    let dir = TempDir::new("eval-tasks-reply");
+    let (model, tok) = (load_tiny(&dir), qwen_like_tokenizer());
+    let cfg = config(3);
+    let tasks = TaskSpec::parse("arith:2x1+3x2").unwrap().tasks(2, 9);
+    let mut sampler = RolloutSampler::new(&model, &tok, template(), cfg.clone());
+    let rollouts: Vec<_> = tasks.iter().map(|t| sampler.rollouts(&Arith, t).unwrap()).collect();
+    let reply = |r: &Rollout| Reply { text: r.text.clone(), tokens: r.tokens.clone(), truncated: r.truncated };
+    // The last task's prompt first and the samples before the greedy reply:
+    // every reply starts from a reset cache, whatever it held.
+    let before = sampler.throughput().clone();
+    let mut prompts = 0;
+    for (task, r) in tasks.iter().zip(&rollouts).rev() {
+        let prompt = sampler.prompt(task).unwrap();
+        for (k, sample) in r.samples.iter().enumerate().rev() {
+            assert_eq!(sampler.reply(&prompt, Some(cfg.sample_seed(task, k))).unwrap(), reply(sample), "task {}, sample {k}", task.id);
+        }
+        assert_eq!(sampler.reply(&prompt, None).unwrap(), reply(r.greedy.as_ref().unwrap()), "task {}", task.id);
+        prompts += r.replies().count() * prompt.len();
+    }
+    let fed = sampler.throughput().since(&before);
+    assert_eq!((fed.prefill_tokens, fed.resumed_tokens), (prompts, 0));
 }
 
 #[test]

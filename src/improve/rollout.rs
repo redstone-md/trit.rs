@@ -7,7 +7,7 @@ use super::task::{Task, TaskFamily};
 use super::throughput::Throughput;
 use super::verify::Verdict;
 use crate::dtype::DType;
-use crate::inference::{ChatTemplate, GenerationConfig, Generator, SamplingConfig, StopReason};
+use crate::inference::{ChatMessage, ChatTemplate, GenerationConfig, Generator, SamplingConfig, StopReason, TextGeneration};
 use crate::models::{KvCache, Transformer};
 use crate::tokenizer::Tokenizer;
 use crate::Result;
@@ -51,6 +51,24 @@ impl Default for RolloutConfig {
             max_new_tokens: Self::DEFAULT_MAX_NEW_TOKENS,
             seed: 0,
         }
+    }
+}
+
+/// A reply as generated, before any verdict.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reply {
+    /// The reply (reasoning included), without stop strings.
+    pub text: String,
+    /// Generated token ids, exactly; the stop token that ended the reply included.
+    pub tokens: Vec<u32>,
+    /// Cut short by the token limit or a full context.
+    pub truncated: bool,
+}
+
+impl From<TextGeneration> for Reply {
+    fn from(out: TextGeneration) -> Self {
+        let truncated = matches!(out.generation.stop, StopReason::MaxTokens | StopReason::ContextFull);
+        Self { text: out.text, tokens: out.generation.tokens, truncated }
     }
 }
 
@@ -151,7 +169,16 @@ impl<'m> RolloutSampler<'m> {
 
     /// Prompt ids of `task`: its messages laid out by the template, ready for the reply.
     pub fn prompt(&self, task: &Task) -> Result<Vec<u32>> {
-        prompt_ids(self.tokenizer, &self.template, task)
+        prompt_ids(self.tokenizer, &self.template, &task.messages)
+    }
+
+    /// The reply to the prompt `ids` alone, its cache reset first: greedy
+    /// without a `seed`, else drawn with the sampler's settings and `seed`.
+    /// The reply to a task's prompt is the one [`RolloutSampler::rollouts`]
+    /// gives it with that seed.
+    pub fn reply(&mut self, ids: &[u32], seed: Option<u64>) -> Result<Reply> {
+        self.generator_for(ids.len())?.reset();
+        Ok(self.generate(ids, seed)?.into())
     }
 
     /// Answer `task` greedily (if configured) and with `K` samples, each
@@ -165,31 +192,58 @@ impl<'m> RolloutSampler<'m> {
         Ok(TaskRollouts { task: task.clone(), prompt_tokens: ids.len(), greedy, samples })
     }
 
-    /// One reply to the prompt `ids` of `task`: greedy without a `seed`.
+    /// One reply to the prompt `ids` of `task` with `family`'s verdict:
+    /// greedy without a `seed`.
     fn rollout(&mut self, family: &dyn TaskFamily, task: &Task, ids: &[u32], seed: Option<u64>) -> Result<Rollout> {
-        let sampling = match seed {
+        let out = self.generate(ids, seed)?;
+        Ok(self.judged(family, task, seed, out))
+    }
+
+    /// How a reply is drawn: greedily without a `seed`, else with the
+    /// sampler's settings and `seed`.
+    fn sampling(&self, seed: Option<u64>) -> SamplingConfig {
+        match seed {
             Some(s) => SamplingConfig { seed: Some(s), ..self.cfg.sampling.clone() },
             None => SamplingConfig::greedy(),
-        };
-        let cfg = GenerationConfig {
+        }
+    }
+
+    /// How every reply is generated, drawn greedily unless its sampling is
+    /// replaced ([`RolloutSampler::sampling`]): at most the reply budget,
+    /// ended by the stop tokens, without log-probabilities.
+    fn generation(&self) -> GenerationConfig {
+        GenerationConfig {
             max_new_tokens: self.cfg.max_new_tokens,
-            sampling,
+            sampling: SamplingConfig::greedy(),
             eos_id: None,
             stop_tokens: self.stop_tokens.clone(),
             // Without a turn marker the prompt is fed as all but its last
             // token, then that token, where later replies resume.
             checkpoint_before: None,
             logprobs: None,
-        };
+        }
+    }
+
+    /// The reply to the prompt `ids` drawn with `seed` (greedy without one),
+    /// counted in the throughput. The cache goes back to the prompt first:
+    /// all of it is fed after a reset, else only its last token.
+    fn generate(&mut self, ids: &[u32], seed: Option<u64>) -> Result<TextGeneration> {
+        let cfg = GenerationConfig { sampling: self.sampling(seed), ..self.generation() };
         let (tokenizer, stops) = (self.tokenizer, self.stops.clone());
         let generator = self.generator_for(ids.len())?;
         // 0 after a reset; then everything but the last prompt token is kept.
         let start = generator.resume_from(ids);
         let out = generator.generate_text(tokenizer, &ids[start..], &cfg, &stops, |_| {})?;
         self.throughput.add(&out.generation.stats, start > 0);
-        let truncated = matches!(out.generation.stop, StopReason::MaxTokens | StopReason::ContextFull);
-        let verdict = judge(family, task, &self.template, &out.text, truncated);
-        Ok(Rollout { seed, text: out.text, tokens: out.generation.tokens, truncated, verdict })
+        Ok(out)
+    }
+
+    /// The reply `out` to `task`, drawn with `seed`, with `family`'s
+    /// verdict (failed when truncated).
+    fn judged(&self, family: &dyn TaskFamily, task: &Task, seed: Option<u64>, out: TextGeneration) -> Rollout {
+        let Reply { text, tokens, truncated } = out.into();
+        let verdict = judge(family, task, &self.template, &text, truncated);
+        Rollout { seed, text, tokens, truncated, verdict }
     }
 
     /// The generator, with room for a `prompt_len`-token prompt and a reply
@@ -206,11 +260,11 @@ impl<'m> RolloutSampler<'m> {
     }
 }
 
-/// Prompt ids of `task` laid out by `template`, ready for the reply: what
-/// a [`RolloutSampler`] samples replies to, and so what they are trained
-/// after.
-pub(super) fn prompt_ids(tokenizer: &dyn Tokenizer, template: &ChatTemplate, task: &Task) -> Result<Vec<u32>> {
-    tokenizer.encode_prompt(&template.render(&task.messages))
+/// Prompt ids of `messages` laid out by `template`, ready for the reply:
+/// what a [`RolloutSampler`] samples replies to, and so what they are
+/// trained after.
+pub(super) fn prompt_ids(tokenizer: &dyn Tokenizer, template: &ChatTemplate, messages: &[ChatMessage]) -> Result<Vec<u32>> {
+    tokenizer.encode_prompt(&template.render(messages))
 }
 
 /// What `family` makes of `reply` to `task` prompted with `template`: only

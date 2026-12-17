@@ -8,7 +8,9 @@ use crate::stats::per_second;
 /// Tokens processed and the time it took.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Throughput {
-    /// Prompt tokens prefilled: each task's prompt once.
+    /// Prompt tokens prefilled: a task's prompt once per
+    /// [`RolloutSampler::rollouts`](super::RolloutSampler::rollouts), a bare
+    /// prompt once per [`RolloutSampler::reply`](super::RolloutSampler::reply).
     pub prefill_tokens: usize,
     /// Time spent prefilling prompts.
     pub prefill_secs: f64,
