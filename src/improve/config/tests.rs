@@ -37,6 +37,13 @@ fn bad_settings_are_refused() {
     assert!(err(&mut c, "seed=3", false).contains("'seed' is fixed"));
     assert!(err(&mut c, "sets.gate=3", false).contains("'sets.gate' is fixed"));
     assert!(err(&mut c, "max_new_tokens=64", false).contains("'sampling.max_new_tokens' is fixed"));
+    // Nor through their section, even by leaving them out of it.
+    assert!(err(&mut c, r#"sampling={"max_new_tokens":64}"#, false).contains("'sampling.max_new_tokens' is fixed"));
+    assert!(err(&mut c, r#"guard={"tokens":5}"#, false).contains("'guard' is fixed"));
+    c.apply(&["max_new_tokens=64".into()], true).unwrap();
+    assert!(err(&mut c, r#"sampling={"samples":8}"#, false).contains("'sampling.max_new_tokens' is fixed"));
+    c.apply(&[r#"sampling={"samples":8,"max_new_tokens":64}"#.into()], false).unwrap();
+    assert_eq!((c.sampling.samples, c.sampling.max_new_tokens), (8, 64));
     assert!(err(&mut c, "max_greedy=85", false).contains("go.max_greedy must be in [0, 1]"));
     c.apply(&["sampling.tasks=64".into(), "train.max_len=64".into()], false).unwrap();
     c.apply(&["seed=3".into()], true).unwrap();

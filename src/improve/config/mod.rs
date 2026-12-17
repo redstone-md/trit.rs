@@ -1,6 +1,7 @@
 //! Settings of a self-improvement run, stored as its `config.json`, and
 //! `key=value` overrides of them.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -237,21 +238,36 @@ impl ImproveConfig {
     }
 
     /// Apply `key=value` assignments (see [`ImproveConfig::set`]); with
-    /// `fixed` false, keys of [`ImproveConfig::FIXED`] are refused. Returns
-    /// the full keys set. Nothing changes unless every assignment applies.
+    /// `fixed` false, the settings of [`ImproveConfig::FIXED`] cannot
+    /// change, whether named (`seed=3`) or assigned with their section
+    /// (`sampling={...}`). Returns the full keys set. Nothing changes
+    /// unless every assignment applies.
     pub fn apply(&mut self, assignments: &[String], fixed: bool) -> Result<Vec<String>> {
+        let refuse = |key: &str| TritError::config(format!("'{key}' is fixed when a run is initialised (see `trit improve init`)"));
         let mut next = self.clone();
         let mut keys = Vec::new();
         for a in assignments.iter().flat_map(|a| split_assignments(a)) {
             let key = next.set(&a)?;
             if !fixed && Self::FIXED.iter().any(|f| key == *f || key.strip_prefix(f).is_some_and(|k| k.starts_with('.'))) {
-                bail!(Config, "'{key}' is fixed when a run is initialised (see `trit improve init`)");
+                return Err(refuse(&key));
             }
             keys.push(key);
+        }
+        if !fixed {
+            if let Some(key) = fixed_change(&self.fixed_settings()?, &next.fixed_settings()?) {
+                return Err(refuse(key));
+            }
         }
         next.validate()?;
         *self = next;
         Ok(keys)
+    }
+
+    /// The value of every setting of [`ImproveConfig::FIXED`] it has, by key.
+    pub fn fixed_settings(&self) -> Result<BTreeMap<String, Value>> {
+        let tree = serde_json::to_value(self)?;
+        let at = |key: &str| key.split('.').try_fold(&tree, |node, p| node.get(p)).cloned();
+        Ok(Self::FIXED.iter().filter_map(|&key| Some((key.to_string(), at(key)?))).collect())
     }
 
     /// Set one value, `key=value`: `key` is a path (`gate.alpha`) or a name
@@ -288,6 +304,12 @@ pub fn split_assignments(text: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// The first setting of [`ImproveConfig::FIXED`] whose value differs
+/// between two [`ImproveConfig::fixed_settings`].
+pub(crate) fn fixed_change(a: &BTreeMap<String, Value>, b: &BTreeMap<String, Value>) -> Option<&'static str> {
+    ImproveConfig::FIXED.into_iter().find(|&key| a.get(key) != b.get(key))
 }
 
 /// The path of the setting `key` names in the config `tree`.
