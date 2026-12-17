@@ -309,8 +309,11 @@ impl Parser<'_> {
         Ok(Json::Number(String::from_utf8_lossy(&self.s[start..self.i]).into_owned()))
     }
 
+    /// The four hex digits of a `\u` escape (`from_str_radix` alone would
+    /// also take a sign, as in `\u+041`, which no JSON reader accepts).
     fn hex4(&mut self) -> Result<u32> {
-        let hex = self.s.get(self.i..self.i + 4).and_then(|h| std::str::from_utf8(h).ok()).and_then(|h| u32::from_str_radix(h, 16).ok());
+        let hex = self.s.get(self.i..self.i + 4).filter(|h| h.iter().all(u8::is_ascii_hexdigit));
+        let hex = hex.and_then(|h| std::str::from_utf8(h).ok()).and_then(|h| u32::from_str_radix(h, 16).ok());
         let Some(v) = hex else { return Err(self.error("invalid \\u escape")) };
         self.i += 4;
         Ok(v)
@@ -418,6 +421,10 @@ mod tests {
     fn strings_and_errors() {
         assert_eq!(Json::parse(r#""\ud83d\ude00 \u00e9 \/""#).unwrap(), Json::String("😀 é /".into()));
         for bad in ["", "{", "[1,]", "{\"a\" 1}", "01x", "\"\\ud800\"", "\"a\u{1}\"", "1 2", "nul", "-", "1.", "1e"] {
+            assert!(Json::parse(bad).is_err(), "{bad:?}");
+        }
+        // `u32::from_str_radix` takes a sign; a `\u` escape takes four hex digits.
+        for bad in [r#""\u+041""#, r#""\uD83D\u+DE0""#, r#"{"\u+061": 1}"#] {
             assert!(Json::parse(bad).is_err(), "{bad:?}");
         }
         let deep = "[".repeat(200) + &"]".repeat(200);
