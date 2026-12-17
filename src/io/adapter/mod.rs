@@ -143,9 +143,6 @@ impl Adapter {
         config: TransformerConfig,
         build: impl FnOnce(&dyn TensorSource, TransformerConfig) -> Result<Transformer>,
     ) -> Result<Transformer> {
-        if let Some(range) = self.config.layers.filter(|range| range.start >= config.num_layers) {
-            return Err(self.error(format!("adapts layers {range}, beyond the {} layers of this model", config.num_layers)));
-        }
         let model = self.adapters().build(base, config, build)?;
         self.check_base(&model)?;
         let names = model.named_buffers().into_iter().map(|(name, _)| name).chain(model.parameter_names());
@@ -228,13 +225,16 @@ impl<'a> Adapters<'a> {
     /// Build the model of `config` with these adapters on it: `build` takes
     /// the adapter tensors from them and every other tensor from `base`.
     /// Their settings replace any in `config` (and their tensors any stored
-    /// in `base`).
+    /// in `base`); a layer range past the model's layers is refused.
     pub(super) fn build(
         &self,
         base: &dyn TensorSource,
         config: TransformerConfig,
         build: impl FnOnce(&dyn TensorSource, TransformerConfig) -> Result<Transformer>,
     ) -> Result<Transformer> {
+        if let Some(range) = self.config.layers.filter(|range| range.start >= config.num_layers) {
+            return Err(self.error(format!("adapts layers {range}, beyond the {} layers of this model", config.num_layers)));
+        }
         let config = TransformerConfig { lora: Some(self.config.clone()), ..config };
         // Their own errors name them (see `Adapted::dense`).
         build(&Adapted { base, adapters: self }, config).map_err(|e| match e {

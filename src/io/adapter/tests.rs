@@ -1,5 +1,5 @@
 use super::*;
-use crate::io::{Checkpoint, SourceBuilder};
+use crate::io::{Checkpoint, LoadOptions, SourceBuilder};
 use crate::nn::names::LORA_B;
 use crate::testing::TempDir;
 
@@ -190,6 +190,9 @@ fn adapters_short_of_a_projection_are_refused_even_to_builders_that_fill_gaps() 
     }
 }
 
+/// Adapters of an adapter file, or of a fine-tune checkpoint to resume,
+/// whose layer range starts past the last layer of the model are refused
+/// naming the file once.
 #[test]
 fn adapters_of_layers_beyond_the_model_are_refused() {
     let dir = TempDir::new("adapter-layers");
@@ -201,9 +204,22 @@ fn adapters_of_layers_beyond_the_model_are_refused() {
         tensors.retain(|t| t.name.starts_with("layers.1."));
         tensors.iter_mut().for_each(|t| t.name = t.name.replace("layers.1.", "layers.5."));
     });
+    let refused = |err: String, origin: &str, path: &Path, layers: &str| {
+        let expected = format!("{origin} {} adapts layers {layers}, beyond the 2 layers of this model", path.display());
+        assert!(err.contains(&expected) && err.matches(&*path.display().to_string()).count() == 1, "{err}");
+    };
     let build = |source: &dyn TensorSource, cfg| Transformer::build(cfg, &mut SourceBuilder::new(source));
-    let err = load_adapter(&path).unwrap().build(&base, base.config().clone(), build).err().unwrap().to_string();
-    assert!(err.contains("adapts layers 5.., beyond the 2 layers of this model"), "{err}");
+    let err = load_adapter(&path).unwrap().build(&base, base.config().clone(), build).err().unwrap();
+    refused(err.to_string(), "adapter", &path, "5..");
+
+    // The fine-tune of a deeper model, resumed on this one.
+    let lora = LoraConfig { layers: Some("3..".parse().unwrap()), ..q_and_down() };
+    let deep = Transformer::new(TransformerConfig { num_layers: 4, lora: Some(lora), ..base.config().clone() }).unwrap();
+    let ckpt = dir.file("deep.safetensors");
+    Checkpoint::save(&ckpt, &deep, None, 0, None).unwrap();
+    let opts = LoadOptions { resume: Some(ckpt.clone()), ..Default::default() };
+    let err = crate::io::load_model(dir.file("base.safetensors"), &opts).err().unwrap();
+    refused(err.to_string(), "checkpoint", &ckpt, "3..");
 }
 
 /// A builder that keeps adapters as tensors to train initialises none, so
