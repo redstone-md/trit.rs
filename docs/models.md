@@ -7,7 +7,9 @@ is most meaningful for checkpoints that were trained ternary. This page covers t
 trit has been run on: the PrismML Bonsai family (Qwen3 and Qwen3.5/3.6 based) and the
 Maple-Preview mixture of experts. Speeds marked *measured* were taken on an x86 host
 shared with other jobs; Raspberry Pi 5 figures are *estimates* (memory bandwidth divided
-by the bytes of weights read per token), not measurements.
+by the bytes of weights read per token), not measurements. How conversion works in general:
+[Converting models](conversion.md); every supported family: [Supported
+architectures](architectures.md).
 
 ## Ternary Qwen3 (PrismML Bonsai)
 
@@ -102,7 +104,8 @@ The first four layers of Maple match an independent torch implementation of its
 `modeling_maple.py` to within 3·10⁻⁵ in the logits (f32 activations, 645 tokens).
 Qwen3-MoE (`Qwen3MoeForCausalLM`) imports the same way but only makes sense for ternary
 checkpoints: ternarising a regular bf16 model without further training destroys its
-quality. MoE training is not supported (inference only).
+quality. MoE training is not supported (inference only). The routing schemes of other
+families (DeepSeek, GLM): [Supported architectures](architectures.md#mixture-of-experts).
 
 ## LoRA adapters on converted models
 
