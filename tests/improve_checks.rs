@@ -7,8 +7,9 @@ mod common;
 use common::models::{export_random, qwen_like_tokenizer};
 use trit::improve::ledger::files;
 use trit::improve::{ImproveConfig, SelfTrainer, SetSizes};
+use trit::inference::ChatTemplate;
 use trit::prelude::*;
-use trit::testing::TempDir;
+use trit::testing::{qwen_like_tokenizer_json, TempDir};
 
 /// A random model of one layer for [`qwen_like_tokenizer`] in `dir/base.trit`.
 fn workspace(name: &str) -> TempDir {
@@ -54,4 +55,22 @@ fn fixed_settings_changed_by_hand_are_refused() {
     // Paths written by hand, relative to the run, name the same files.
     ImproveConfig { model: "../base.trit".into(), ..cfg }.save(&path).unwrap();
     opened().base_eval().unwrap();
+}
+
+/// A tokenizer file replaced in place changes the prompts the base model
+/// was evaluated on (here from the plain template to ChatML).
+#[test]
+fn a_tokenizer_changed_in_place_is_refused() {
+    let dir = workspace("improve-tokenizer");
+    let tok = dir.file("tok.json");
+    let mut plain: serde_json::Value = serde_json::from_str(&qwen_like_tokenizer_json()).unwrap();
+    plain["added_tokens"] = serde_json::json!([]);
+    std::fs::write(&tok, plain.to_string()).unwrap();
+    let trainer = init(&dir, ImproveConfig { tokenizer: Some(tok.clone()), ..config(&dir, &[]) });
+    assert!(matches!(trainer.policies().template(), ChatTemplate::Plain { .. }));
+    std::fs::write(&tok, qwen_like_tokenizer_json()).unwrap();
+    let reopened = SelfTrainer::open(trainer.dir().root()).unwrap();
+    assert!(matches!(reopened.policies().template(), ChatTemplate::ChatMl { .. }));
+    let err = reopened.base_eval().unwrap_err().to_string();
+    assert!(err.contains("tokenizer") && err.contains("tok.json") && err.contains("base_eval.json"), "{err}");
 }

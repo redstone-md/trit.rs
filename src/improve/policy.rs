@@ -60,8 +60,16 @@ impl Policies {
 
     /// A hash of the tokens of the guard text, if one is set.
     pub fn guard_fingerprint(&self) -> Option<u64> {
-        let ids = self.guard.as_ref()?;
-        Some(ids.iter().fold(name_hash(""), |h, &id| derive_seed(h, &[id.into()])))
+        Some(fold_ids(name_hash(""), self.guard.as_ref()?))
+    }
+
+    /// A hash of the prompt ids of `tasks`: it changes with the tokenizer
+    /// and with the template they are laid out with.
+    pub fn prompt_fingerprint(&self, tasks: &[Task]) -> Result<u64> {
+        tasks.iter().try_fold(name_hash(""), |h, task| {
+            let ids = self.prompt(task)?;
+            Ok(fold_ids(derive_seed(h, &[ids.len() as u64]), &ids))
+        })
     }
 
     /// The tokenizer.
@@ -137,4 +145,9 @@ impl Policies {
         let mut loader = DataLoader::new(TokenDataset::from_tokens(ids.clone(), seq), 1).drop_last(false);
         Some(f64::from(crate::train::evaluate(model, &mut loader, usize::MAX, 0).loss).exp())
     }
+}
+
+/// `h` with the token `ids` mixed in, one after the other.
+fn fold_ids(h: u64, ids: &[u32]) -> u64 {
+    ids.iter().fold(h, |h, &id| derive_seed(h, &[id.into()]))
 }

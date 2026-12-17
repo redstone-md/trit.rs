@@ -46,6 +46,9 @@ pub struct BaseEval {
     pub model_fingerprint: u64,
     /// [`Policies::guard_fingerprint`] of the guard text measured.
     pub guard_fingerprint: Option<u64>,
+    /// [`Policies::prompt_fingerprint`] of the gate set: the tokenizer and
+    /// the template its prompts were laid out with.
+    pub prompt_fingerprint: u64,
     /// The settings fixed by `trit improve init` it was measured with, the
     /// reply budget among them, but the files
     /// ([`ImproveConfig::fixed_settings`]).
@@ -87,14 +90,15 @@ impl BaseEval {
             perplexity,
             model_fingerprint: policies.fingerprint(),
             guard_fingerprint: policies.guard_fingerprint(),
+            prompt_fingerprint: policies.prompt_fingerprint(&tasks)?,
             settings: cfg.fixed_settings(false)?,
             secs: t0.elapsed().as_secs_f64(),
         })
     }
 
-    /// Fails unless `policies` have the model and the guard text this
-    /// evaluation measured, and `cfg` its fixed settings (`path` is its
-    /// file, beside the run's config.json).
+    /// Fails unless `policies` have the model, the guard text and the
+    /// tokenizer (with its template) this evaluation measured, and `cfg`
+    /// its fixed settings (`path` is its file, beside the run's config.json).
     pub fn check(&self, policies: &Policies, cfg: &ImproveConfig, path: &Path) -> Result<()> {
         let differs =
             |what: String| TritError::config(format!("{what}: not the one {} measured (its fingerprint differs)", path.display()));
@@ -116,6 +120,14 @@ impl BaseEval {
                 value(&self.settings),
                 path.display()
             );
+        }
+        let gate = TaskSets::new(policies.specs(), cfg.seed, &cfg.sets).split(Split::Gate)?;
+        if self.prompt_fingerprint != policies.prompt_fingerprint(&gate)? {
+            let tokenizer = match &cfg.tokenizer {
+                Some(path) => format!("tokenizer {}", path.display()),
+                None => format!("tokenizer of model {}", cfg.model.display()),
+            };
+            return Err(differs(format!("{tokenizer} (with the chat template it brings)")));
         }
         Ok(())
     }
@@ -180,6 +192,7 @@ mod tests {
             perplexity: None,
             model_fingerprint: 0,
             guard_fingerprint: None,
+            prompt_fingerprint: 0,
             settings: BTreeMap::new(),
             secs: 0.0,
         };
