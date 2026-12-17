@@ -28,7 +28,10 @@ one doctest with tied frequencies wrong) and rename without errors; the 2B loses
 former default) the 4B breaks the indentation of the rename (tabs instead of spaces), the
 2B and 9B start reasoning in comments, and the acceptance of the 2B draft's guesses drops
 from 85–99% to 63–65%. That is why the penalty is now off by default (1.0); for prose it can
-be turned on with `--repeat-penalty 1.1`.
+be turned on with `--repeat-penalty 1.1`. These 1.1 figures were measured before 0.3.0,
+when a token that occurred k times in the window was penalised k times over; the penalty
+now applies once per distinct token, as in llama.cpp, which is milder on frequent tokens;
+the figures have not been measured again.
 
 ## Speed on a Pi (estimate)
 

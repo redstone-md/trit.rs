@@ -20,16 +20,21 @@ trit serve -m bonsai-8b.trit --host 0.0.0.0 --port 8080 --ctx 8192 --no-think
 | `GET /v1/models`, `GET /v1/models/{id}` | the model id is the file name without its extension; the `model` field of requests may be anything |
 | `GET /health` | liveness check (no key needed) |
 
-The `/v1` prefix is optional. Unknown fields (`presence_penalty`, `store`, …) are ignored;
-errors come in the OpenAI format `{"error": {"message", "type"}}` (400, e.g., for a
-`tool_choice` naming an unknown function or an invalid JSON schema). Requests are served one
-at a time; a request has 60 s to arrive in full, and a non-streaming generation stops when
-the client disconnects. A chat request without `max_tokens` generates to the end of the
-reply (bounded by the context). The sampling flags of `trit serve` (`--temp`,
+The `/v1` prefix is optional. Unknown fields (`presence_penalty`, `store`, …) are ignored,
+but a known one of the wrong type or out of range is not; errors come in the OpenAI format
+`{"error": {"message", "type"}}` (400, e.g., for a `tool_choice` naming an unknown function,
+an invalid JSON schema, `n` other than 1, a message without `content`, a negative
+`temperature`, `top_p` or `min_p` outside 0–1, a `repetition_penalty` that is not above 0).
+Counts (`max_tokens`, `top_k`, `seed`, …) are non-negative integers (`5.0` too); `-1` means
+the default for `seed`, `top_k` and `repeat_last_n`. Generation requests are served one at
+a time (see Network below); a non-streaming generation stops when the client disconnects,
+but a client that only shut down its sending side (as `nc -N` does) still gets the whole
+reply, sent in chunked encoding. A chat request without `max_tokens` generates to the end
+of the reply (bounded by the context). The sampling flags of `trit serve` (`--temp`,
 `--repeat-penalty`, …) are the defaults, which a request can override field by field. The
-repetition penalty defaults to 1.0 (off, as in llama.cpp): it spoils indentation in code
-and lowers the share of accepted `--lookup`/`--draft` guesses (see
-[Raspberry Pi](raspberry-pi.md)).
+repetition penalty (applied once to each distinct token among the last `repeat_last_n`,
+64) defaults to 1.0 (off, as in llama.cpp): it spoils indentation in code and lowers the
+share of accepted `--lookup`/`--draft` guesses (see [Raspberry Pi](raspberry-pi.md)).
 
 * **Chat template** — `--template auto|plain|chatml`: `auto` picks ChatML when the tokenizer
   has `<|im_start|>`/`<|im_end|>` (Qwen), else the `--user-prefix`/`--assistant-prefix`
@@ -38,8 +43,11 @@ and lowers the share of accepted `--lookup`/`--draft` guesses (see
   template); the reasoning is returned separately in `message.reasoning_content` (as in
   DeepSeek/vLLM) and the answer in `content`. `--no-think` pre-fills an empty
   `<think>\n\n</think>\n\n` block — the layout of the Ternary-Bonsai template, which was
-  trained without reasoning, so **run Bonsai with `--no-think`**. The template is not read
-  from the `.trit` file; this flag selects the family.
+  trained without reasoning. The model's own Jinja template, which `trit convert` keeps in
+  the `.trit` file (from GGUF or HuggingFace), is not run, but when it always pre-fills that
+  empty block, as Bonsai's does, so does the server. `.trit` files converted by earlier
+  versions keep no template: **run Bonsai ones with `--no-think`** (or convert them again);
+  at startup the server prints a note when it guesses that replies start with reasoning.
 * **Prompt cache** — coding assistants resend the whole conversation every turn, and the
   server computes only what it has not seen: the prefix comes from the current KV cache
   (`--ctx` tokens, by default the model's maximum but at most 8192), from other
@@ -54,11 +62,16 @@ and lowers the share of accepted `--lookup`/`--draft` guesses (see
   `--api-key KEY` the server requires exactly that key (`Authorization: Bearer KEY` or
   `x-api-key: KEY`) on every route but `/health`.
 * **Network** — by default the server listens on `127.0.0.1` only; `--host 0.0.0.0` exposes it
-  on the local network. Requests are served one at a time (on the 4 cores of a Pi,
-  decoding two in parallel would only slow both down), and sockets have read and write
-  timeouts. Every response carries `Access-Control-Allow-Origin: *` unless
-  `TRIT_CORS_ORIGIN` names an origin, so a web page in a local browser can call the server;
-  see the [operational notes](../README.md#operational-notes).
+  on the local network. Every connection is read on its own thread (at most 64 at once;
+  more get 503), which answers `/health`, `/v1/models`, CORS preflights and key and routing
+  errors itself, so an idle or slow client delays nobody; generation requests are served
+  one at a time by one generation thread (on the 4 cores of a Pi, decoding two in parallel
+  would only slow both down). A request has 60 s to arrive in full (408). The key is checked
+  right after the headers, before the body is read; a body may have 32 MiB (413), and the
+  bodies held by all connections 64 MiB (503, retry later). Every response carries
+  `Access-Control-Allow-Origin: *` unless `TRIT_CORS_ORIGIN` names an origin, so a web page
+  in a local browser can call the server; see the
+  [operational notes](../README.md#operational-notes).
 * **Speculative decoding** — `--draft small.trit` or `--mtp`, and/or `--lookup` (see
   [Speculative decoding](speculative.md)): greedy answers are the same, including tool calls
   and JSON under constraints; acceptance is reported in `timings.draft_n` /
@@ -190,7 +203,12 @@ which the server returns as OpenAI `message.tool_calls` (an `id` like `call_…`
 `type: "function"`, `function.arguments` as a JSON string) with
 `finish_reason: "tool_calls"`; text outside the calls goes to `content` (`null` if there is
 none). Tool results (`role: "tool"`) go back to the model as `<tool_response>` blocks,
-consecutive ones in one turn.
+consecutive ones in one turn. A `<tool_call>` that the model opens inside its reasoning
+ends the reasoning and is returned as a call; a call cut off before its `arguments` object
+starts is dropped rather than shown as text. The legacy `functions`/`function_call` fields
+work too: the reply makes at most one call, returned as `message.function_call`
+(`delta.function_call` when streaming) with `finish_reason: "function_call"`, and
+`role: "function"` messages are taken as tool results.
 
 **Constrained decoding.** Small models often get JSON wrong, so every sampled token is
 checked by an automaton: once the model has opened `<tool_call>`, only an object
@@ -202,7 +220,11 @@ ignored. Usually the model picks an admissible token anyway (on Bonsai-1.7B deco
 the same ~14 tok/s with and without the constraint); if not, the token is masked and sampled
 again, and then the most likely candidates are tried in turn. The reply can end only once
 the JSON is complete; if few tokens remain before `max_tokens` or the end of the context,
-the server appends the shortest valid completion itself, so a call always parses.
+the server appends the shortest valid completion itself, so a call always parses. When the
+reply must be a call (`tool_choice` `"required"` or a function) or JSON (`response_format`)
+and even the shortest one cannot fit `max_tokens` or the context, the request fails at once
+with 400 (`max_tokens N is too small: the reply must be a tool call or JSON value of at
+least M tokens`).
 
 | `tool_choice` | Behaviour |
 |---|---|
