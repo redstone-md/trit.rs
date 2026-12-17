@@ -1,0 +1,73 @@
+# Сборка
+
+*[English version](../building.md) · [README](../../README.ru.md)*
+
+trit — один крейт на Rust, сборка которого по умолчанию зависит только от крейтов на Rust:
+без BLAS, без исходников на C, без GPU SDK. Здесь описаны релизная сборка, опциональная
+поддержка GPU, выбор SIMD-ядер во время выполнения, кросс-сборка для Raspberry Pi и проверка
+ARM-ядер на x86-машине.
+
+## Релизная сборка
+
+```bash
+cargo build --release
+```
+
+Бинарник: `target/release/trit` (пакет называется `tritlm`; бинарник и библиотека —
+`trit`). Тесты: `cargo test`. Нужен Rust 1.91 или новее.
+
+## SIMD-ядра
+
+SIMD-ядра выбираются во время выполнения: AVX2+FMA(+F16C) на x86-64 (тернарное int8-ядро
+использует AVX-VNNI `vpdpbusd`, если он есть: Alder Lake, Sapphire Rapids, Zen 5; тайловый
+f32 GEMM использует AVX-512F, если он есть), NEON на
+AArch64 (Raspberry Pi 4/5, Apple silicon, Graviton) с ARMv8.2 `sdot`, где он есть
+(Cortex-A76 в Pi 5). `trit bench` печатает выбранный ISA; `TRIT_ISA` (`scalar`, `avx2`,
+`avxvnni`, `neon`, `neondot`) принудительно выбирает более простой из доступных для ядер
+тернарных и q8-весов — например, чтобы сравнить их. Это касается целочисленных ядер обоих и
+тернарного ядра с f32-активациями (с ISA, отличным от `avx2`/`avxvnni`, оно сначала
+декодирует каждую строку в f32). Градиент по входу через тернарные веса при обучении LoRA
+следует ему только для `scalar` (переносимое микроядро и декодирование панелей). Все
+остальные ядра (f16/bf16, плотные и тайловые f32, внимания, q8-скалярное произведение с
+f32-активациями) его не учитывают.
+
+Как устроены ядра: [Как это работает](how-it-works.md) и
+[ARCHITECTURE.ru.md](../../ARCHITECTURE.ru.md#упакованная-тернарная-раскладка-planar2).
+
+## GPU (опционально)
+
+Опциональная поддержка GPU (Vulkan/Metal/DX12 через wgpu), см. [GPU](gpu.md):
+
+```bash
+cargo build --release --features gpu
+```
+
+`gpu` — единственная feature крейта; без неё в сборке нет ни кода для GPU, ни
+GPU-зависимостей.
+
+## Raspberry Pi и другие платы AArch64
+
+Кросс-сборка для Raspberry Pi (64-битная ОС) на x86-машине:
+
+```bash
+rustup target add aarch64-unknown-linux-gnu
+CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc cargo build --release --target aarch64-unknown-linux-gnu
+```
+
+Бинарник: `target/aarch64-unknown-linux-gnu/release/trit`. На самой Pi достаточно
+`cargo build --release`; для Pi 4 собирайте с `RUSTFLAGS="-C target-cpu=native"` (или
+`cortex-a72` при кросс-сборке), чтобы ядро промпта не выгружало аккумуляторы на стек, см.
+[ядро на Cortex-A72](raspberry-pi.md#ядро-на-cortex-a72).
+
+## Проверка NEON-ядер на x86
+
+NEON-ядра можно проверить на x86-машине под эмуляцией QEMU в пользовательском режиме
+(`apt install gcc-aarch64-linux-gnu qemu-user`), как это делает CI: у `QEMU_CPU=max` есть
+`sdot`, у `QEMU_CPU=cortex-a72` (Pi 4) — только базовый NEON.
+
+```bash
+export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
+export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER=qemu-aarch64
+export QEMU_LD_PREFIX=/usr/aarch64-linux-gnu  # и для процессов, которые запускают тесты
+QEMU_CPU=max cargo test --target aarch64-unknown-linux-gnu --lib --tests
+```
