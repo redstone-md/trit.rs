@@ -75,12 +75,16 @@ fn convert_refuses_impossible_targets_before_loading() {
     let (packed, ckpt) = (path("m.trit"), path("m.safetensors"));
     export_trit(&packed, &model, None, &ExportOptions::default()).unwrap();
     Checkpoint::save(&ckpt, &model, None, 0, None).unwrap();
+    // Its magic number is enough: the refusal comes before any parsing.
+    let gguf = path("m.gguf");
+    std::fs::write(&gguf, b"GGUF\x03\0\0\0\0\0\0\0").unwrap();
 
     for (args, refusal) in [
         (vec![ckpt.clone(), path("out.gguf")], "no GGUF export"),
         (vec![ckpt.clone(), path("out")], "`.trit` model or a `.safetensors` checkpoint"),
         (vec![ckpt.clone(), path("missing/out.trit")], "does not exist"),
         (vec![packed.clone(), path("back.safetensors")], "cannot be turned back into latent weights"),
+        (vec![gguf, path("g.safetensors"), "--adapter".into(), path("a.safetensors")], "GGUF model load packed"),
         (vec![ckpt.clone(), path("c.safetensors"), "--mtp".into(), path("head.safetensors")], "--mtp"),
     ] {
         let e = convert_args(&args).to_trit().unwrap_err().to_string();

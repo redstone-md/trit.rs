@@ -5,7 +5,7 @@ mod common;
 
 use std::collections::BTreeMap;
 
-use common::models::{assert_same_logits, lossless, tiny_config, PROBE};
+use common::models::{assert_same_logits, group_ternary, lossless, tiny_config, PROBE};
 use trit::data::Tokens;
 use trit::dtype::DType;
 use trit::io::safetensors::{self, RawTensor};
@@ -81,15 +81,6 @@ fn group_ternary_qwen3_import() {
     });
     std::fs::write(dir.file(trit::io::hf::CONFIG_FILE), config.to_string()).unwrap();
     // Ternarise every matrix in 128-column groups with its own magnitude.
-    let group_ternary = |t: &Tensor| -> Tensor {
-        let v: Vec<f32> = t
-            .to_vec()
-            .chunks(t.size(1))
-            .flat_map(|row| row.chunks(128).enumerate().map(|(g, c)| (0.01 * (1 + g % 7) as f32, c.to_vec())).collect::<Vec<_>>())
-            .flat_map(|(m, chunk)| chunk.into_iter().map(move |x| if x.abs() < 0.01 { 0.0 } else { m * x.signum() }))
-            .collect();
-        Tensor::from_vec(v, t.shape().clone())
-    };
     let tensors: Vec<RawTensor> = source
         .named_parameters()
         .into_iter()

@@ -3,17 +3,19 @@
 //! stored as bf16, a checkpoint exported with its dense values kept) is the
 //! same base and takes the adapter, one that changes the weights (rounded
 //! to f16 or to 8 bits) refuses it and names the way out, baking the
-//! adapter into the model it was trained on.
+//! adapter into the model it was trained on. `trit convert` stores an
+//! adapter trained on a HuggingFace directory in a checkpoint of its latent
+//! weights, unless those compute otherwise (projections ternary in groups).
 
 mod common;
 
 use std::path::Path;
 
-use common::adapters::{adapted, arg, base, hf_base, load, outputs, randomize_b};
+use common::adapters::{adapted, arg, base, data, finetune_args, hf_base, load, outputs, randomize_b};
 use common::cli::{failure, trit, trit_ok};
 use common::models::{assert_same_logits, lossless, tiny_chat_config};
 use trit::dtype::DType;
-use trit::io::{export_trit, load_model, save_adapter, Checkpoint, ExportOptions, LoadOptions};
+use trit::io::{export_trit, load_adapter, load_model, save_adapter, Checkpoint, ExportOptions, LoadOptions};
 use trit::prelude::*;
 use trit::testing::TempDir;
 
@@ -45,7 +47,7 @@ fn adapters_apply_to_lossless_conversions_of_their_base() {
     assert_same_logits(&load(&widened, Some(&adapter)).unwrap(), &load(&trit_base, Some(&adapter)).unwrap(), 1e-5);
 
     // A bf16 HuggingFace directory converted with bf16 values computes the same.
-    let (hf, hf_adapter) = (hf_base(&dir, "hf", 16, DType::BF16), dir.file("hf.safetensors"));
+    let (hf, hf_adapter) = (hf_base(&dir, "hf", 16, DType::BF16, false), dir.file("hf.safetensors"));
     train_adapter(&hf, &hf_adapter);
     let converted = export(&dir, "hf.trit", &load(&hf, None).unwrap(), &bf16);
     assert_eq!(outputs(&load(&converted, Some(&hf_adapter)).unwrap()), outputs(&load(&hf, Some(&hf_adapter)).unwrap()));
@@ -83,4 +85,40 @@ fn conversions_that_change_the_weights_refuse_the_adapter_which_bakes_into_its_o
     let baked = load(Path::new(&baked), None).unwrap();
     assert_eq!(baked.config().lora, adapted(&base, 0.0).config().lora);
     assert_eq!(baked.base_fingerprint(), load(Path::new(&q8), None).unwrap().base_fingerprint());
+}
+
+#[test]
+fn convert_stores_an_adapter_trained_on_the_source_in_its_checkpoint() {
+    let dir = TempDir::new("adapter-checkpoint");
+    let (hf, data) = (hf_base(&dir, "hf", 19, DType::BF16, false), data(&dir));
+    let names = ["a.safetensors", "c.safetensors", "via-checkpoint.trit", "direct.trit"];
+    let [adapter, ckpt, via_ckpt, direct] = names.map(|n| arg(&dir.file(n)));
+    let (hf_arg, data_arg) = (arg(&hf), arg(&data));
+    // `trit finetune` trains the adapter on the directory loaded packed...
+    let finetune = [&finetune_args(&hf_arg, &data_arg, "2")[..], &["--targets", "all", "--rank", "4", "--adapter-out", &adapter]].concat();
+    trit_ok(1, &finetune);
+    // ... and `trit convert` stores it in a checkpoint of the latent weights.
+    trit_ok(1, &["convert", &hf_arg, &ckpt, "--adapter", &adapter]);
+    let latent = load(Path::new(&ckpt), None).unwrap();
+    assert!(latent.named_buffers().is_empty());
+    assert_eq!(latent.config().lora.as_ref(), Some(load_adapter(&adapter).unwrap().config()));
+    // Packed again, it is the source with the adapter.
+    trit_ok(1, &["convert", &ckpt, &via_ckpt, "--dense-dtype", "bf16"]);
+    trit_ok(1, &["convert", &hf_arg, &direct, "--adapter", &adapter, "--dense-dtype", "bf16"]);
+    assert_eq!(outputs(&load(Path::new(&via_ckpt), None).unwrap()), outputs(&load(Path::new(&direct), None).unwrap()));
+}
+
+#[test]
+fn convert_refuses_an_adapter_for_latent_weights_that_compute_otherwise() {
+    let dir = TempDir::new("adapter-checkpoint-grouped");
+    // Projections ternary in groups pack as they are, but latent weights are
+    // quantised with one scale per tensor: as a checkpoint, the model changes.
+    let (hf, data) = (hf_base(&dir, "hf", 20, DType::F16, true), data(&dir));
+    let [hf_arg, data_arg, adapter, ckpt, packed] =
+        [hf, data, dir.file("a.safetensors"), dir.file("c.safetensors"), dir.file("p.trit")].map(|p| arg(&p));
+    trit_ok(1, &[&finetune_args(&hf_arg, &data_arg, "1")[..], &["--adapter-out", &adapter]].concat());
+    let (failed, err) = failure(trit(1, &["convert", &hf_arg, &ckpt, "--adapter", &adapter]));
+    assert!(failed && err.contains("such as 'layers.0.") && err.contains("are ternary in groups and computed with one scale"), "{err}");
+    assert!(!Path::new(&ckpt).exists());
+    trit_ok(1, &["convert", &hf_arg, &packed, "--adapter", &adapter]);
 }

@@ -21,7 +21,8 @@ pub struct ConvertArgs {
     /// Source: HuggingFace directory, GGUF file, checkpoint or `.trit` file.
     pub input: PathBuf,
     /// Destination: `*.trit` (packed inference model) or `*.safetensors`
-    /// (training checkpoint with latent weights; not from a `.trit` source).
+    /// (training checkpoint with latent weights; not from a `.trit` or GGUF
+    /// source).
     pub output: PathBuf,
     /// Tokenizer to embed: a tokenizer JSON or a model whose tokenizer to copy.
     #[arg(long)]
@@ -96,12 +97,19 @@ impl ConvertArgs {
             bail!(Config, "cannot write {out}: directory {} does not exist", dir.display());
         }
         if !to_trit {
-            if ModelFormat::detect(&self.input)? == ModelFormat::Trit {
-                bail!(
-                    Config,
-                    "{}: a packed .trit model cannot be turned back into latent weights (convert it to `.trit` only)",
-                    self.input.display()
-                );
+            let input = self.input.display();
+            match ModelFormat::detect(&self.input)? {
+                ModelFormat::Trit => {
+                    bail!(Config, "{input}: a packed .trit model cannot be turned back into latent weights (convert it to `.trit` only)")
+                }
+                // `GgufModel` packs every projection, whatever its type.
+                ModelFormat::Gguf => {
+                    bail!(
+                        Config,
+                        "{input}: the projections of a GGUF model load packed, not as latent weights (convert it to `.trit` only)"
+                    )
+                }
+                ModelFormat::Checkpoint | ModelFormat::HuggingFace => {}
             }
             if self.mtp.is_some() {
                 bail!(Config, "--mtp adds a head to `.trit` output only");

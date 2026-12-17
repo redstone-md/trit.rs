@@ -14,8 +14,8 @@ use super::safetensors::{self, RawTensor, SafeTensors};
 use super::TensorSource;
 use crate::dtype::DType;
 use crate::models::{Transformer, TransformerConfig};
-use crate::nn::{Buffer, LoraConfig, Module};
-use crate::quant::{HalfMatrix, PackedTernary, Q8Matrix};
+use crate::nn::{Buffer, LoraConfig, Module, ParamKind};
+use crate::quant::{HalfMatrix, PackedTernary, Q8Matrix, TernaryLayout};
 use crate::tensor::Tensor;
 use crate::{bail, Result, TritError};
 
@@ -167,10 +167,16 @@ impl Adapter {
     fn check_base(&self, model: &Transformer) -> Result<()> {
         let found = model.base_fingerprint();
         if found != self.base_fingerprint {
+            let regrouped = requantised_weight(model).map_or(String::new(), |name| {
+                format!(
+                    "; the latent weights of this model, such as '{name}', are ternary in groups and computed with \
+                     one scale per tensor, unlike packed"
+                )
+            });
             return Err(self.error(format!(
                 "was trained on another base model, or on a conversion of this one that changes its weights \
-                 (base fingerprint {:016x}, this model {found:016x}): apply it to the model it was trained on or a \
-                 lossless conversion of it, or bake it into that model with `trit convert <that model> out.trit --adapter {}`",
+                 (base fingerprint {:016x}, this model {found:016x}{regrouped}): apply it to the model it was trained on \
+                 or a lossless conversion of it, or bake it into that model with `trit convert <that model> out.trit --adapter {}`",
                 self.base_fingerprint,
                 self.path.display()
             )));
@@ -181,6 +187,20 @@ impl Adapter {
     fn error(&self, msg: String) -> TritError {
         TritError::config(format!("adapter {} {msg}", self.path.display()))
     }
+}
+
+/// A latent ternary weight of `model` whose values are already ternary in
+/// groups, as those of a model ternarised in groups (Bonsai) loaded as
+/// latent weights for a checkpoint: the forward pass quantises latent
+/// weights again with one absmean scale per tensor, so such a model
+/// computes with other values than packed, as `trit finetune` loads it.
+fn requantised_weight(model: &Transformer) -> Option<String> {
+    model.named_params().into_iter().find_map(|p| {
+        let t = &p.tensor;
+        let grouped = p.kind == ParamKind::Ternary
+            && PackedTernary::from_ternary_groups(&t.data(), t.size(0), t.size(1), TernaryLayout::COMPUTE).is_ok_and(|g| g.is_some());
+        grouped.then_some(p.name)
+    })
 }
 
 /// The tensors of a base model with an adapter's in place of any it stores.

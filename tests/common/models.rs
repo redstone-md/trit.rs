@@ -50,3 +50,15 @@ pub fn export_random(path: &Path, cfg: TransformerConfig, seed: u64) {
     manual_seed(seed);
     export_trit(path, &Transformer::new(cfg).unwrap(), Some(&qwen_like_tokenizer()), &ExportOptions::default()).unwrap();
 }
+
+/// The 2-D tensor `t` ternary in 128-column groups, each group with its own
+/// magnitude (as PrismML Bonsai): values below 0.01 become zero.
+pub fn group_ternary(t: &Tensor) -> Tensor {
+    let v: Vec<f32> = t
+        .to_vec()
+        .chunks(t.size(1))
+        .flat_map(|row| row.chunks(128).enumerate().map(|(g, c)| (0.01 * (1 + g % 7) as f32, c.to_vec())).collect::<Vec<_>>())
+        .flat_map(|(m, chunk)| chunk.into_iter().map(move |x| if x.abs() < 0.01 { 0.0 } else { m * x.signum() }))
+        .collect();
+    Tensor::from_vec(v, t.shape().clone())
+}

@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use super::models::{export_random, logits, tiny_chat_config, PROBE};
+use super::models::{export_random, group_ternary, logits, tiny_chat_config, PROBE};
 use trit::data::Tokens;
 use trit::dtype::DType;
 use trit::io::safetensors::{self, RawTensor};
@@ -63,8 +63,9 @@ pub fn base(dir: &TempDir, name: &str, seed: u64) -> PathBuf {
 
 /// A random model of [`tiny_chat_config`] initialised from `seed`, saved as a
 /// HuggingFace (Llama) directory `dir/name` with its weights stored as
-/// `dtype` and the tokenizer of the fine-tuning tests.
-pub fn hf_base(dir: &TempDir, name: &str, seed: u64, dtype: DType) -> PathBuf {
+/// `dtype` and the tokenizer of the fine-tuning tests. With `grouped`, its
+/// projections are [ternary in groups](group_ternary) (as Bonsai).
+pub fn hf_base(dir: &TempDir, name: &str, seed: u64, dtype: DType, grouped: bool) -> PathBuf {
     manual_seed(seed);
     let (path, cfg) = (dir.file(name), tiny_chat_config());
     std::fs::create_dir_all(&path).unwrap();
@@ -77,8 +78,9 @@ pub fn hf_base(dir: &TempDir, name: &str, seed: u64, dtype: DType) -> PathBuf {
     std::fs::write(path.join(hf::CONFIG_FILE), config.to_string()).unwrap();
     std::fs::write(path.join(hf::TOKENIZER_FILE), qwen_like_tokenizer_json()).unwrap();
     let model = Transformer::new(cfg).unwrap();
+    let stored = |name: &str, t: &Tensor| if grouped && name.ends_with("_proj.weight") { group_ternary(t) } else { t.clone() };
     let tensors: Vec<RawTensor> =
-        model.named_parameters().iter().map(|(n, t)| RawTensor::from_tensor(HfModel::hf_name(n), t, dtype).unwrap()).collect();
+        model.named_parameters().iter().map(|(n, t)| RawTensor::from_tensor(HfModel::hf_name(n), &stored(n, t), dtype).unwrap()).collect();
     safetensors::save(path.join("model.safetensors"), &tensors, &BTreeMap::new()).unwrap();
     path
 }
