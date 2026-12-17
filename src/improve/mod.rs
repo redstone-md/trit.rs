@@ -2,7 +2,8 @@
 //!
 //! A [`TaskFamily`] generates problems of increasing difficulty whose answers
 //! a deterministic verifier checks, such as multiplying numbers
-//! ([`families::Arith`]). A [`RolloutSampler`] answers each [`Task`] greedily
+//! ([`families::Arith`]) or reaching a target from given numbers
+//! ([`families::Countdown`]). A [`RolloutSampler`] answers each [`Task`] greedily
 //! and with `K` seeded samples from one prefill; [`Metrics`] turns the
 //! verdicts into pass@1, per-sample accuracy, pass@k, maj@k, the share of
 //! well-formed replies, a lenient accuracy, reply lengths and truncations;

@@ -46,8 +46,8 @@ pub struct InitArgs {
     #[arg(long)]
     pub think: bool,
     /// Task families and levels to improve (e.g. `arith:3x2-4x3` or
-    /// `repeat:3`), separated by commas: those of `trit eval-tasks`,
-    /// `arith` and `repeat`.
+    /// `countdown:3-4`), separated by commas: those of `trit eval-tasks`,
+    /// `arith`, `countdown` and `repeat`.
     #[arg(long, value_delimiter = ',', required = true)]
     pub family: Vec<String>,
     /// Run directory to create.
