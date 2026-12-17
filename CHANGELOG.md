@@ -83,10 +83,77 @@ All notable changes to this project are documented here. The format follows
   per-tensor weights with per-token activations, within `1e-5` of the largest
   output with block scales, and batch outputs identical to single-token ones.
   No GPU speed figures yet.
+- **`trit eval-tasks`**: accuracy on machine-checked task families. `arith`
+  asks for the product of two integers at levels `2x1`, `2x2`, `3x2`, `3x3`,
+  `4x3`, `4x4`, `5x4` and `5x5` (digits per factor); `--family` takes
+  `arith`, one level (`arith:4x3`), a range (`arith:2x2-4x3`) or a union
+  (`arith:2x2+4x3`), several separated by commas. Each task is answered
+  greedily and with `--samples` seeded samples (default 4) from one
+  prefill, so a seed always gives the same report (defaults: `--n 100` tasks
+  per level, `--temp 0.7`, `--top-k 0`, `--top-p 0.95`, `--min-p 0.05`,
+  `--max-new 384`). A reply passes only when its last line is `Answer:`
+  and the integer, plain or in correct groups of thousands with nothing
+  after it, and the marker appears nowhere else; cut replies fail, and the
+  last integer anywhere is only reported, as a lenient reading. A table per level gives greedy pass@1,
+  the per-sample pass rate, the shares of well-formed, leniently right and
+  cut replies, mean reply tokens, unbiased pass@k and maj@k; `--json`
+  writes every reply with its token ids and verdict. Models that know
+  `<think>` answer after a pre-filled empty reasoning block (`--think` lets
+  them reason; only the answer is checked). The settings and the `--json`
+  path are checked before the model loads. Library: `trit::improve`.
+- **`trit finetune --sft`**: supervised fine-tuning on JSON Lines examples,
+  learning only the completions (`--data` still learns every token; one of
+  the two is required). A line is `{"messages": [..], "tools": [..]}` (an
+  OpenAI chat laid out with the chat template, its last message the
+  assistant reply to learn; images are refused), `{"prompt": "..",
+  "completion": ".."}` (text as it is, with no template or end-of-turn
+  marker added) or `{"prompt_ids": [..], "completion_ids": [..]}` (token
+  ids as they are). Prompts and padding are left out of the loss, and the
+  vocabulary head runs only from the first to the last learnt position.
+  Examples longer than `--seq-len` + 1 tokens are skipped with a note, the
+  last `--val-fraction` of them is held out, each is used once per epoch,
+  and gradient accumulation weights micro-batches by their learnt targets
+  (token windows train bit for bit as before). The chat template flags lay
+  out `messages` records and conflict with `--data`; with the plain
+  template a reply is learnt through the stop string that ends it (a
+  newline and the trimmed user prefix). Errors name the file and the line.
+  Library: `data::{Example, SftDataset, SftRecord, SftEncoder,
+  IGNORE_TARGET}`, `ChatTemplate::split_reply`.
+- **`trit finetune --lora-layers RANGE`** adapts only a range of decoder
+  layers (`14..`, `..8`, `4..12`, or one layer `3`; the end is exclusive),
+  and back-propagation stops below its first layer (see Performance). It is
+  stored as `layers` in the LoRA config (left out when unset, so other
+  files stay the same byte for byte) and shown in the model description
+  (`... on all projections of layers 1..`); a range that selects no layer,
+  or targets with no projection inside it, are refused.
+- **`trit finetune --targets all`** adapts every projection (attention, MLP,
+  an untied head), stored as the empty target list that earlier builds
+  already read so; `all` used to match nothing and panic.
+- **`trit finetune --resume`**: a fine-tune of a packed base (`.trit`, GGUF
+  or HuggingFace model) saves checkpoints of the LoRA adapters alone, with
+  the optimizer state, step and data position (`saved checkpoint ... (step
+  N, LoRA adapters only)`); before, its periodic saves were skipped without
+  a word. `trit finetune -m <base> --resume <checkpoint>` (with `--data` or
+  `--sft` again) continues with the checkpoint's rank, alpha, targets and
+  layer range, restores the optimizer and the data position, and refuses a
+  base other than the one it was trained on (`model_fingerprint`). `trit
+  info` marks such files `contents: LoRA adapters only`; checkpoints of
+  other packed models are refused.
 - `TRIT_CORS_ORIGIN` sets the server's `Access-Control-Allow-Origin` (default
   `*`, as before).
 - Model descriptions (`trit info`, `run`, `serve`, `bench`, `train`) show the
   KV cache size per token and which layers share it.
+- Every `--tokenizer` flag takes a tokenizer JSON or a model whose tokenizer
+  to use (`.trit`, GGUF, checkpoint, HuggingFace directory).
+- `trit bench --train` also times the input gradient through frozen ternary
+  weights, as in LoRA fine-tuning, at 64, 256 and 512 tokens.
+- Library: `inference::ChatSession` (the chat loop of `trit chat`),
+  `Generator::resume_from`, `SamplingConfig::validate`,
+  `kernels::tiled::matmul_add` (`C += A·Bᵀ`), `data::DataPosition` with
+  `DataLoader::position`/`seek`, `Checkpoint::save_training`,
+  `LoraConfig::layers`, `io::load_tokenizer`, `io::TensorEntry`,
+  `storage::check_writable`, `Shape::checked_numel`,
+  `TokenDataset::check_vocab`.
 - `scripts/bench/compare.sh` compares trit with llama.cpp on the same GGUF in
   interleaved runs (best and median tok/s, matched perplexity scoring), and
   `scripts/bench/fetch.sh` fetches the pinned model, text and llama.cpp; the
@@ -131,12 +198,179 @@ than the kernels. Numbers to quote will come from a quiet machine
   whole output file — payloads encode and write one tensor at a time under an
   analytically-planned layout. Measured: a 15.7B-param MoE GGUF converts in
   25 seconds on a 6-core CPU.
+- **LoRA input gradients through packed ternary weights** (`dy · W` through
+  every frozen projection and the tied head, three quarters of a
+  fine-tuning step by `perf`) run on the cache-blocked tiled GEMM, decoding
+  16-column panels straight from the 2-bit codes (AVX2 + F16C on x86-64,
+  portable code elsewhere or with `TRIT_ISA=scalar`), instead of
+  dequantising the whole matrix per task and adding it row by row; only the
+  order of the sums changes (within `1e-5` relative). Measured on a shared
+  4-vCPU host, Bonsai-1.7B `trit finetune -t 2`, 64-token sequences, batch
+  1, LoRA r=8 on q/k/v/o, best step of 3 runs: 4.60 → 12.18 tok/s (2.64×)
+  at a load average of 6.5–9, 3.57 → 8.09 (2.26×) at 12–15. `trit bench
+  --train --dim 2048 -t 2`: 64 tokens 30.6 → 5.9–7.6 ms, 256 tokens 102–134
+  → 25–28 ms, 512 tokens 377–414 → 43–66 ms.
+- **AVX-512 micro-kernel for tiled f32 products** (LoRA input gradients,
+  vision encoders): an 8×32 tile in 16 zmm accumulators, picked when the CPU
+  has `avx512f`, bit-identical to the AVX2 kernel. `trit bench --train --dim
+  2048`, best of 5 interleaved runs, 256 tokens: 25.92 → 17.08 ms on 1
+  thread (82.8 → 125.7 GFLOP/s), 14.14 → 10.36 ms on 2 (151.8 → 207.2).
+  Bonsai-1.7B `trit finetune -t 2`, best step of 6 interleaved runs (load
+  average 3–9): 7.79 s before the tiled GEMM, 3.18 s with AVX2 (2.45×),
+  2.84 s with AVX-512 (2.74×, 22.5 tok/s).
+- **`--lora-layers`** trains faster in less memory: with a frozen base, the
+  layers below the first adapted one record no autograd graph. Bonsai-1.7B
+  as above, best step of 3 runs (load average 6–7): every layer 13.48
+  tok/s, `--lora-layers 14..` 19.18 tok/s (1.42×); the memory estimate at 64
+  tokens drops from 3.21 to 2.98 GiB (activations 486 → 262 MiB, optimizer
+  24.5 → 12.3 MiB).
+- A resumed run frees the optimizer state read from its checkpoint once the
+  optimizer holds it, instead of keeping a second copy of the moments that
+  the training memory check does not count.
 
 ### Fixed
 
-- The `.trit`, safetensors and GGUF readers use checked arithmetic for
-  offsets and sizes, so a hostile header whose values wrap `usize` is rejected
-  instead of passing the bounds checks.
+- **Untrusted model files.** The `.trit`, safetensors and GGUF readers use
+  checked arithmetic for offsets and sizes, so a hostile header whose values
+  wrap `usize` is rejected instead of passing the bounds checks; this covers
+  GGUF row byte sizes too. GGUF metadata arrays nest at most four levels (a
+  crafted ~600 KB file overflowed the stack), and every GGUF tensor of any
+  rank is checked for a block-aligned encoding, no empty dimension and data
+  inside the file (3-D fused expert tensors were not). Safetensors
+  `data_offsets` must be two integers and shapes lists of integers, and a
+  tensor of a known dtype must span exactly its element count times its
+  element size (`"data_offsets": []` and short FP8 scale grids panicked). An
+  empty FP8 scale grid is reported, and `trit::io::gguf::dequantize_row`
+  requires whole output blocks and a row of exactly their bytes.
+- **Model configs with absurd sizes or missing MLA keys** are refused before
+  anything is allocated: 1 ≤ `max_seq_len` ≤ 2²⁰ and 1 ≤ `num_layers` ≤ 2¹⁶
+  (a 61 KB `.trit` claiming 2⁴⁰ positions, or `train --ctx 10000000000`,
+  aborted on a multi-terabyte rotary table); MLA needs a positive
+  `kv_lora_rank` and `v_head_dim`, a positive even `qk_rope_head_dim` and no
+  rank or width above 65536; missing MLA or indexer widths are format errors
+  naming the key.
+- **BPE tokenizers whose merges name unknown ids** are a JSON error naming
+  the merge instead of a panic in every command that loads one.
+- **Diverged training stops.** Steps skipped for a non-finite gradient norm
+  did not count, so once every batch was non-finite `Trainer::fit` looped
+  forever. They now count toward `--steps`, and after 20 in a row the run
+  fails with `training diverged: no finite gradient norm in 20 consecutive
+  steps (up to step N); lower the learning rate`, without the final save.
+  `--lr`, `--min-lr`, `--weight-decay` and `--grad-clip` must be finite and
+  not negative.
+- **`trit train --resume` continues at its step and data position.**
+  Resumed runs restarted the shuffled data and retrained batches they had
+  seen. Checkpoints now store the data position (metadata `data`) and the
+  run continues with the next unseen batch, matching an uninterrupted run's
+  losses step for step; a position for other data (`--data`/`--sft`, `--seq-len`,
+  `--val-fraction`, `--seed`) prints a warning and restarts the data. A
+  checkpoint without optimizer state (e.g. from `convert`) continues from
+  its step with fresh moments instead of restarting at step 1, a LoRA
+  checkpoint of a latent base keeps the base frozen instead of silently
+  training everything, and a malformed optimizer step counter is refused.
+- **Failed checkpoint saves** are reported when they happen (`warning:
+  saving at step N failed, training continues: ...`) instead of at the end
+  of the run, or never when the run then diverged.
+- **LoRA targets** that match no projection (a typo, `lm_head` on a tied
+  model) were ignored, and backward panicked when none matched; now the
+  error lists them and the model's projections. A model with LoRA adapters
+  takes only the same rank, alpha, targets and layer range, instead of
+  silently dropping its trained adapters.
+- **Ternary-Bonsai answers outside the reasoning by default.** Its chat
+  template starts every reply with an empty `<think>\n\n</think>` block, but
+  `chat` and `serve` pre-filled an open `<think>\n` unless `--no-think` was
+  given, so tool requests came back as `reasoning_content` without
+  `tool_calls`. The HuggingFace tokenizer now keeps the model's chat
+  template (GGUF `tokenizer.chat_template`, `chat_template.jinja` or
+  `tokenizer_config.json`), converted `.trit` files embed it, and reasoning
+  is skipped by default when it pre-fills an empty block unconditionally.
+  `.trit` files converted earlier carry none: starting one with reasoning
+  pre-filled prints a note to pass `--no-think` or to convert it again.
+- **Tool calls written inside the reasoning**: with reasoning pre-filled, a
+  `<tool_call>` opened before `</think>` was neither constrained nor parsed.
+  Where calls are allowed it now ends the reasoning and is reported as a
+  call; where they are not, it is refused there as in the answer.
+- **Forced tool calls and JSON replies with a small `max_tokens`** (with
+  `tool_choice` `required` or a function, or a JSON `response_format`)
+  could end cut off, and the guide, counting bytes as tokens, forced the
+  shortest completion far too early. The server now answers 400 when
+  `max_tokens` (`max_tokens N is too small: the reply must be a tool call
+  or JSON value of at least M tokens`) or the room left in the context
+  cannot hold the shortest completion and the end-of-turn token; the guide
+  counts tokens, and a call cut off before its name is complete is dropped.
+  Required keys with multi-byte characters or escapes no longer give empty
+  replies with 256 tokens or fewer left.
+- **Streamed text after an invalid byte** keeps the characters that follow
+  it (`[FF E2 82] + [AC]` gave three U+FFFD instead of U+FFFD and `€`).
+- **Huge `-n` values** no longer wrap the context to a few tokens, and
+  temperatures below `1e-6` sample greedily (`1e-38` overflowed the logits
+  to NaN), in speculative drafting too.
+- **`trit chat`** keeps running when a message cannot be sent (longer than
+  the context: `message of N tokens does not fit the context of M tokens;
+  not sent`, or not UTF-8) instead of ending with the conversation cleared;
+  a context too small for one turn is refused at startup; images attached
+  with `/image` stay attached until a message is sent. With the plain
+  template the context holds exactly the rendered turns (the stop string
+  `\nUser:` stayed in the KV cache, and replies cut by the length limit were
+  glued to the next turn).
+- **`trit perplexity`** refuses data it cannot score: out-of-vocabulary ids
+  (a panic) and data shorter than one window of `--seq-len` + 1 tokens
+  (`perplexity: NaN` with exit 0) are errors, e.g. `the data has N tokens,
+  but scoring a window of S needs S+1; lower --seq-len to N-1 or less`.
+- **Closed pipes** (`trit generate ... | head`) end every command but
+  `serve` at once and silently on Unix instead of a "Broken pipe" panic.
+- **`trit tokenizer`** no longer panics when its 100 000-byte bytes/token
+  sample ends inside a multi-byte character.
+- **`tokenize` and `tokenizer`** read every file named on the command line
+  whatever its extension (`-i notes.log` tokenized nothing); in directories
+  they read only `.txt`, `.md`, `.text`, `.csv`, `.json` and `.jsonl` files,
+  skip hidden entries and count the skipped files on stderr.
+- **`trit info --tensors`** lists the tensors of GGUF and safetensors files
+  and HuggingFace directories as stored, and `info` shows every source's
+  tokenizer or why it is unusable.
+- **`trit convert`** refuses before the slow load what it cannot write: a
+  wrong `--dense-dtype`, `--head-dtype`, `--vision-dtype` or
+  `--ternary-dtype` (`q8` as a dense type panicked during export), an output
+  other than `.trit` or `.safetensors` (`out.gguf` was written as
+  safetensors), a missing output directory, and a checkpoint output from a
+  `.trit` input or with `--mtp`.
+- **`trit serve` startup** checks the address and reads `--cache-warm`
+  before the model loads, names what failed, and binds the port and prints
+  the URL only once startup has succeeded, so connections are refused
+  during the load instead of left hanging. `chat` and `serve` refuse a
+  `--ctx` too small for an empty chat turn and one reply token.
+- **One idle client no longer stalls the server.** Connections were read one
+  after another with a 60 s timeout, so an idle socket held every request,
+  `/health` included. Each connection is now read on its own thread (at
+  most 64; more get 503 `too many open connections; retry later`), which
+  also answers `/health`, `/v1/models`, CORS preflights and authentication
+  and routing errors; generations still run one at a time, and a request
+  that does not arrive in time gets 408. The API key is checked right after
+  the headers, and bodies (at most 32 MiB each, as before) are read in
+  64 KiB blocks from a 64 MiB budget shared by all connections (503 when
+  full). Chunked body framing no longer counts against the 64 KiB header
+  limit (a body in 1-byte chunks was cut with 431).
+- **Clients that half-close their socket** (`nc -N`, socat, some proxies)
+  got a reply cut after 16 pieces: the FIN was taken for a disconnect. Now
+  their response starts at once in chunked encoding, generation stops only
+  once a write finds the socket closed, and errors after the response
+  started close the connection.
+- **Legacy `functions` requests** get `message.function_call`
+  (`delta.function_call` when streaming) with `finish_reason`
+  "function_call", at most one call, instead of `tool_calls`.
+- **GPU products from several threads on one device** counted their mapping
+  callbacks before another thread's poll had run them and failed with "an
+  output buffer could not be mapped" (about half of the GPU test runs on
+  lavapipe); every callback is now waited for.
+- `Tokenizer::token_id` finds `<|endoftext|>` in trit's own BPE and
+  character tokenizers (and `<unk>` in the character one).
+- **Library bounds checks**: `kernels::tiled::gemm` (with a huge
+  `lda`/`ldc`) and `kernels::planar2::scaled_tile` (with a wrapping
+  `acc_stride`) wrote out of bounds in release builds, tiled products over
+  an empty shared dimension left the output stale, `Tensor::try_from_vec`
+  accepted a [2³², 2³²] shape for zero values, `HalfMatrix`, `Q8Matrix` and
+  `PackedTernary` sized buffers with wrapping products, and `permute` took a
+  repeated axis; all are fixed.
 - Memory pre-flight checks see the real RAM on Windows (`GlobalMemoryStatusEx`)
   and macOS (`sysctl` and the Mach VM statistics) instead of assuming 8 GiB.
 - `--allow-image-files` accepts Windows paths (`C:\img\a.png`,
@@ -150,6 +384,53 @@ than the kernels. Numbers to quote will come from a quiet machine
   `str::floor_char_boundary`).
 - Every source file is at most 500 lines: large modules became directory
   modules with unchanged public paths.
+- **CLI flags are checked before the model loads.** Zero for `--seq-len`,
+  `--batch-size`, `--grad-accum`, `--eval-batches`, `train --ctx` and
+  `perplexity --max-batches` (which panicked deep in training) and
+  `--ctx 0` for `generate`, `chat` and `serve` are refused with the flag
+  named (`invalid value '0' for '--seq-len <SEQ_LEN>': must be at least
+  1`); `--val-fraction` must be in [0, 1); `--threads` is limited to 4 per
+  available core. `generate`, `chat`, `serve` and `eval-tasks` require a
+  finite temperature of at least 0 (0 is greedy), `--top-p` and `--min-p`
+  within [0, 1] and a finite positive `--repeat-penalty` (`--temp nan` and
+  `--repeat-penalty 0` produced garbage with exit 0). `generate` reads `-f`,
+  and `generate`, `chat` and `serve` check the `--draft` and `--tokenizer`
+  paths, before the load.
+- **`generate`'s chat template flags** (`--template`, `--no-think`,
+  `--user-prefix`, `--assistant-prefix`) need `--image`; without it they
+  did nothing and are now a usage error. With a prompt that places its
+  images itself (`<|vision_start|><|image_pad|><|vision_end|>`), which is
+  used as written, they are refused. `chat` and `serve` take them as
+  before, `finetune` with `--sft` only.
+- **Server requests with wrongly typed or out-of-range fields get 400**
+  instead of being dropped silently (`temperature` "0", `top_k` 2.5) or
+  passed to the sampler: the temperature must be finite and at least 0,
+  `top_p` and `min_p` within [0, 1], the repetition penalty positive. Every
+  spelling sent is checked (`repeat_penalty`/`repetition_penalty`,
+  `repeat_last_n`/`repetition_window`, the `max_tokens` aliases), and the
+  message names the key and the value. Integral floats count as integers;
+  -1 means unset only for `seed`, `top_k` and `repeat_last_n`. `max_tokens`
+  and its aliases must be non-negative integers (-1 only for `n_predict`):
+  `"5"` and `-5` counted as absent and ran the reply to the end of the
+  context. `n` must be 1, `stream` and `stream_options.include_usage`
+  booleans, and only an assistant message may come without content.
+- **The repetition penalty applies once per distinct token** of the last
+  `repeat_last_n` tokens, as in llama.cpp and HF `transformers`; a token
+  seen k times had its logit scaled by penalty^k, which punished spaces and
+  newlines exponentially. Output with a penalty other than the default 1.0
+  changes.
+- **Errors name the file at fault** (I/O, JSON and format errors of model,
+  tokenizer, config and prompt-cache files), and a file that is no model is
+  refused as `<path>: not a model (expected a .trit, GGUF or safetensors
+  file)` instead of failing as a checkpoint.
+- **Library API**: `Trainer::fit` returns `Result<()>` and, like
+  `Trainer::evaluate` and `train::evaluate`, takes any dataset whose items
+  `Batch` collates; `TrainEvent::Save` carries the data position;
+  `StepStats::tokens` counts the input positions processed and the logged
+  loss is weighted by learnt targets; `Optimizer::set_steps`; `LoraConfig`
+  gains `layers`; `Shape::numel` panics on overflow (`checked_numel`
+  returns `None`); `Checkpoint::save_training` stores the data position and writes
+  adapter-only checkpoints for LoRA fine-tunes of packed models.
 
 ## [0.2.0]
 
