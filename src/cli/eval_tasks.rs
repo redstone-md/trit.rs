@@ -23,7 +23,9 @@ pub struct EvalTasksArgs {
     pub layout: LayoutArgs,
     /// Task families and levels: `arith` (every level), `arith:4x3`,
     /// `arith:2x2-4x3` or `arith:2x2+4x3`, levels by name or number;
-    /// several separated by commas.
+    /// several separated by commas. Families: `arith` (products, levels
+    /// `2x1` to `5x5` digits per factor) and `repeat` (writing back 1 to
+    /// 12 digits, levels by their number).
     #[arg(long, value_delimiter = ',', required = true)]
     pub family: Vec<String>,
     /// Tasks per level.

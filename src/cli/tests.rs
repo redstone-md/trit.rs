@@ -220,6 +220,19 @@ fn help_lists_gguf_inputs() {
 }
 
 #[test]
+fn help_names_every_task_family() {
+    use clap::CommandFactory;
+    let mut cli = Cli::command();
+    for path in [&["eval-tasks"][..], &["improve", "init"]] {
+        let command = path.iter().fold(&mut cli, |c, sub| c.find_subcommand_mut(sub).unwrap());
+        let help = command.render_help().to_string();
+        for family in trit::improve::families::names() {
+            assert!(help.contains(&format!("`{family}`")), "{path:?}: {family}: {help}");
+        }
+    }
+}
+
+#[test]
 fn meaningless_numbers_are_refused() {
     let train = ["train", "-d", "data.bin"];
     for (args, flag) in [
