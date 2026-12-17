@@ -8,6 +8,7 @@ use clap::Args;
 
 use super::common::{describe, describe_speculation, print_draft_stats, CacheArgs, SpeculationArgs};
 use trit::dtype::F32_BYTES;
+use trit::improve::RolloutConfig;
 use trit::inference::{GenerationConfig, GenerationStats, SamplingConfig};
 use trit::io::{export_trit, load_model, ExportOptions, LoadOptions};
 use trit::kernels::{gemm, ternary};
@@ -38,6 +39,11 @@ pub struct BenchArgs {
     /// does for `n` choices) and report their combined speed.
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
     pub samples: u32,
+    /// Draw the tokens as `trit improve` samples replies (temperature 0.7,
+    /// top-p 0.95 and min-p 0.05 over the whole vocabulary, seeded) rather
+    /// than greedily, so that the sampler's time is measured too.
+    #[arg(long)]
+    pub sampled: bool,
     /// Skip kernel benchmarks.
     #[arg(long)]
     pub no_kernels: bool,
@@ -155,6 +161,21 @@ fn random_packed_model(preset: &str) -> Result<Transformer> {
     Ok(model)
 }
 
+/// How `s` draws tokens: `greedy`, or the settings that shape the
+/// distribution, e.g. `temperature 0.7, top-p 0.95, min-p 0.05, seed 0`.
+fn describe_sampling(s: &SamplingConfig) -> String {
+    if s.is_greedy() {
+        return "greedy".into();
+    }
+    let mut parts = vec![format!("temperature {}", s.temperature)];
+    parts.extend((s.top_k > 0).then(|| format!("top-k {}", s.top_k)));
+    parts.extend((s.top_p < 1.0).then(|| format!("top-p {}", s.top_p)));
+    parts.extend((s.min_p > 0.0).then(|| format!("min-p {}", s.min_p)));
+    parts.extend((s.repetition_penalty != 1.0).then(|| format!("repetition penalty {}", s.repetition_penalty)));
+    parts.extend(s.seed.map(|seed| format!("seed {seed}")));
+    parts.join(", ")
+}
+
 pub fn bench(a: BenchArgs) -> Result<()> {
     if !a.no_kernels {
         kernels(a.dim);
@@ -174,7 +195,9 @@ pub fn bench(a: BenchArgs) -> Result<()> {
     let vocab = model.config().vocab_size as u32;
     let prompt: Vec<u32> = (0..a.prompt_tokens as u32).map(|i| (i * 7919) % vocab).collect();
     let prompt = &prompt[..prompt.len().min(model.config().max_seq_len.saturating_sub(a.gen_tokens).max(1))];
-    let cfg = GenerationConfig { max_new_tokens: a.gen_tokens, sampling: SamplingConfig::greedy(), ..Default::default() };
+    let sampling = if a.sampled { SamplingConfig { seed: Some(0), ..RolloutConfig::SAMPLING } } else { SamplingConfig::greedy() };
+    let cfg = GenerationConfig { max_new_tokens: a.gen_tokens, sampling, ..Default::default() };
+    println!("  sampling: {}", describe_sampling(&cfg.sampling));
     let mut gen = a.cache.generator(&model, cfg.context_for(prompt.len(), model.config().max_seq_len)?)?;
     a.speculation.attach(&mut gen, draft.as_ref(), a.cache.cache_type)?;
     if let Some(line) = describe_speculation(&gen) {

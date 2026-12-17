@@ -101,7 +101,12 @@ fn finetune_writes_the_adapter_alone_and_the_commands_apply_it() {
     };
     assert_eq!(perplexity(&base, &["--adapter", &adapter_arg]), perplexity(&tuned, &[]));
     let bench = ["bench", "-m", &base_arg, "--adapter", &adapter_arg, "--no-kernels", "--prompt-tokens", "4", "--gen-tokens", "2"];
-    assert!(trit_ok(1, &bench).contains("LoRA rank 4, alpha 16 on all projections"));
+    let greedy = trit_ok(1, &bench);
+    assert!(greedy.contains("LoRA rank 4, alpha 16 on all projections") && greedy.lines().any(|l| l == "  sampling: greedy"), "{greedy}");
+    // --sampled times the sampler of `trit improve` too, here with samples decoded together.
+    let sampled = trit_ok(1, &[&bench[..], &["--samples", "2", "--sampled"]].concat());
+    assert!(sampled.lines().any(|l| l == "  sampling: temperature 0.7, top-p 0.95, min-p 0.05, seed 0"), "{sampled}");
+    assert!(sampled.lines().any(|l| l.contains("decode:") && l.ends_with("in 2 samples")), "{sampled}");
     // (chat and serve: see `chat_and_serve_apply_adapters`)
 
     // Applied to another base, the adapter is refused.
