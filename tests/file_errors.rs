@@ -3,13 +3,15 @@
 
 mod common;
 
+use std::path::Path;
+
 use common::adapters::{arg, hf_base};
 use common::cli::{failure, trit};
 use common::models::tiny_config;
 use serde_json::{json, Value};
 use trit::data::{SftDataset, TokenDataset};
 use trit::dtype::DType;
-use trit::io::{export_trit, hf, load_model, load_tokenizer, Checkpoint, ExportOptions, LoadOptions, ModelFormat};
+use trit::io::{export_trit, hf, load_model, load_tokenizer, load_with_tokenizer, Checkpoint, ExportOptions, LoadOptions, ModelFormat};
 use trit::prelude::*;
 use trit::storage::read_json;
 use trit::testing::TempDir;
@@ -87,6 +89,17 @@ fn tokenizers_load_from_tokenizer_files_and_models() {
     let bare = dir.file("bare.trit");
     export_trit(&bare, &model, None, &ExportOptions::default()).unwrap();
     assert!(names(load_tokenizer(&bare), &bare).contains("embeds no tokenizer"));
+    // A model with the tokenizer stored with it, or one given in its place,
+    // which must fit the vocabulary.
+    let opts = LoadOptions::default();
+    let with = |model: &Path, tokenizer: Option<&Path>| load_with_tokenizer(model, tokenizer, &opts).map(|(_, t)| t);
+    assert_eq!(with(&packed, None).unwrap().unwrap().encode("hag"), tok.encode("hag"));
+    assert_eq!(with(&bare, Some(&json)).unwrap().unwrap().encode("hag"), tok.encode("hag"));
+    assert!(with(&bare, None).unwrap().is_none());
+    let large = dir.file("large.json");
+    AnyTokenizer::from(CharTokenizer::from_text("abcdefghijklmnopqrstuvwxyz")).save(&large).unwrap();
+    let err = with(&packed, Some(&large)).err().unwrap().to_string();
+    assert!(err.contains("tokenizer has 28 tokens but the model vocabulary is 20"), "{err}");
 }
 
 #[test]

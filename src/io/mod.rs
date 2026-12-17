@@ -30,7 +30,7 @@ use crate::nn::names::WEIGHT;
 use crate::nn::{join_path, Init, LoraConfig, Matrix, ParamBuilder, Projection, ProjectionKind, ProjectionSpec};
 use crate::quant::{HalfMatrix, PackedTernary, Q8Matrix, TernaryLayout};
 use crate::tensor::Tensor;
-use crate::tokenizer::AnyTokenizer;
+use crate::tokenizer::{AnyTokenizer, Tokenizer};
 use crate::{bail, Result, TritError};
 
 /// Named tensors stored in some file.
@@ -466,4 +466,19 @@ pub fn load_model(path: impl AsRef<Path>, opts: &LoadOptions) -> Result<LoadedMo
             Ok(LoadedModel { model, tokenizer, format, step: 0 })
         }
     }
+}
+
+/// [`load_model`] with the tokenizer at `tokenizer` (a tokenizer file or a
+/// model) in place of the one stored with it, if given; fails when the
+/// tokenizer has more tokens than the model's vocabulary.
+pub fn load_with_tokenizer(model: &Path, tokenizer: Option<&Path>, opts: &LoadOptions) -> Result<(LoadedModel, Option<AnyTokenizer>)> {
+    // The override first: a wrong path fails before the slow model load.
+    let tokenizer = tokenizer.map(load_tokenizer).transpose()?;
+    let loaded = load_model(model, opts)?;
+    let tokenizer = tokenizer.or_else(|| loaded.tokenizer.clone());
+    let vocab = loaded.model.config().vocab_size;
+    if let Some(t) = tokenizer.as_ref().filter(|t| t.vocab_size() > vocab) {
+        bail!(Config, "tokenizer has {} tokens but the model vocabulary is {vocab}", t.vocab_size());
+    }
+    Ok((loaded, tokenizer))
 }

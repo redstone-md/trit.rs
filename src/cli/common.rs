@@ -9,7 +9,7 @@ use trit::dtype::{DType, F32_BYTES};
 use trit::inference::{
     check_same_vocabulary, ChatTemplate, Drafter, GenerationStats, Generator, MtpDrafter, SamplingConfig, SpeculationConfig, Speculator,
 };
-use trit::io::{load_model, load_tokenizer, ExportOptions, LoadOptions, LoadedModel, ModelFormat};
+use trit::io::{load_model, load_with_tokenizer, ExportOptions, LoadOptions, LoadedModel, ModelFormat};
 use trit::memory::format_bytes;
 use trit::models::{KvCache, Transformer};
 use trit::nn::Module;
@@ -37,19 +37,6 @@ pub struct ModelArgs {
     /// on instead: `trit convert <that model> out.trit --adapter <file>`.
     #[arg(long, value_name = "FILE")]
     pub adapter: Option<PathBuf>,
-}
-
-/// Load a model with an optional tokenizer override (else the embedded one),
-/// checking that the tokenizer fits the vocabulary.
-pub fn load_with_tokenizer(model: &Path, tokenizer: Option<&Path>, opts: &LoadOptions) -> Result<(LoadedModel, Option<AnyTokenizer>)> {
-    // The override first: a wrong path fails before the slow model load.
-    let tokenizer = tokenizer.map(load_tokenizer).transpose()?;
-    let loaded = load_model(model, opts)?;
-    let tokenizer = tokenizer.or_else(|| loaded.tokenizer.clone());
-    if let Some(t) = &tokenizer {
-        check_vocab(&loaded.model, t)?;
-    }
-    Ok((loaded, tokenizer))
 }
 
 impl ModelArgs {
@@ -255,13 +242,6 @@ impl SamplingArgs {
         config.validate()?;
         Ok(config)
     }
-}
-
-fn check_vocab(model: &Transformer, tok: &AnyTokenizer) -> Result<()> {
-    if tok.vocab_size() > model.config().vocab_size {
-        bail!(Config, "tokenizer has {} tokens but the model vocabulary is {}", tok.vocab_size(), model.config().vocab_size);
-    }
-    Ok(())
 }
 
 /// Print llama.cpp-style timing statistics to stderr.

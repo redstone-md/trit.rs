@@ -10,7 +10,7 @@ use super::seed::{derive_seed, name_hash};
 use super::task::{Task, TaskFamily, TaskSpec};
 use crate::data::{DataLoader, TokenDataset};
 use crate::inference::ChatTemplate;
-use crate::io::{load_model, load_tokenizer, LoadOptions};
+use crate::io::{load_model, load_with_tokenizer, LoadOptions};
 use crate::models::Transformer;
 use crate::nn::LoraConfig;
 use crate::storage::read_text;
@@ -33,18 +33,9 @@ pub struct Policies {
 impl Policies {
     /// The policies of the run configured by `cfg`, whose tasks `specs` verify.
     pub fn new(cfg: &ImproveConfig, specs: Vec<TaskSpec>) -> Result<Self> {
-        // The override first: a wrong path fails before the slow model load.
-        let tokenizer = cfg.tokenizer.as_ref().map(load_tokenizer).transpose()?;
-        let loaded = load_model(&cfg.model, &LoadOptions { no_vision: true, ..LoadOptions::default() })?;
-        let tokenizer = tokenizer.or(loaded.tokenizer).ok_or_else(|| TritError::config("no tokenizer embedded in the model; set one"))?;
-        if tokenizer.vocab_size() > loaded.model.config().vocab_size {
-            bail!(
-                Config,
-                "tokenizer has {} tokens but the model vocabulary is {}",
-                tokenizer.vocab_size(),
-                loaded.model.config().vocab_size
-            );
-        }
+        let opts = LoadOptions { no_vision: true, ..LoadOptions::default() };
+        let (loaded, tokenizer) = load_with_tokenizer(&cfg.model, cfg.tokenizer.as_deref(), &opts)?;
+        let tokenizer = tokenizer.ok_or_else(|| TritError::config("no tokenizer embedded in the model; set one"))?;
         let template = cfg.layout.resolve(&tokenizer);
         let guard = match &cfg.guard.path {
             Some(path) => {

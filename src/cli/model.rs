@@ -4,11 +4,12 @@ use std::path::{Path, PathBuf};
 
 use clap::Args;
 
-use super::common::{describe, load_with_tokenizer};
+use super::common::describe;
 use super::parse::dtype_with;
 use trit::dtype::DType;
 use trit::io::{
-    export_trit, load_model, Checkpoint, ExportOptions, GgufModel, HfModel, LoadOptions, ModelFormat, MtpSidecar, SourceBuilder, TritFile,
+    export_trit, load_model, load_with_tokenizer, Checkpoint, ExportOptions, GgufModel, HfModel, LoadOptions, ModelFormat, MtpSidecar,
+    SourceBuilder, TritFile,
 };
 use trit::memory::format_bytes;
 use trit::nn::Module;
