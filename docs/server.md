@@ -275,7 +275,9 @@ its own copy of the tool-call or `response_format` constraint and ends on its ow
 counts the tokens of all choices. On Bonsai-1.7B with one thread, one chat request with
 `n: 8` (`max_tokens` 200, temperature 0.7, 1250 tokens in all) took 42.0–42.7 s of server
 CPU, eight single requests with the same seeds 80–81 s (load average 5–8);
-`trit bench --samples K` measures the decoding speed of `K` samples together.
+`trit bench --samples K` measures the decoding speed of `K` samples together, and with
+`--sampled` it draws their tokens as `trit improve` samples replies, timing the sampler as
+well.
 
 Log-probabilities: chat completions take `"logprobs": true` and `top_logprobs` (0–20
 alternatives per token; a nonzero `top_logprobs` needs `logprobs`), text completions
