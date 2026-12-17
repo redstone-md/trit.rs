@@ -43,11 +43,8 @@ fn init(a: InitArgs) -> Result<()> {
 
 fn run(a: RunArgs) -> Result<()> {
     let mut trainer = SelfTrainer::open(&a.dir)?.with_log(progress_log());
-    let assignments = a.assignments();
-    if !assignments.is_empty() {
-        let keys = trainer.configure(&assignments)?;
-        eprintln!("settings changed in config.json: {}", keys.join(", "));
-    }
+    // Saved in config.json once the run starts.
+    trainer.configure(&a.assignments())?;
     let summary = trainer.run(a.resume)?;
     let base = trainer.base_eval()?;
     let specs = trainer.config().specs()?;

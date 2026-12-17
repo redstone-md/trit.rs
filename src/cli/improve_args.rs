@@ -90,11 +90,13 @@ impl InitArgs {
 pub struct RunArgs {
     /// Run directory (written by `trit improve init`).
     pub dir: PathBuf,
-    /// Rounds in all, counting finished ones (saved in config.json).
+    /// Rounds in all, counting finished ones (saved in config.json once
+    /// the run starts).
     #[arg(long, value_parser = positive)]
     pub rounds: Option<usize>,
     /// Change settings, `key=value` (e.g. `samples=8,lr=2e-4`); saved in
-    /// config.json. Those fixing the task sets cannot change.
+    /// config.json once the run starts. Those fixing the task sets cannot
+    /// change.
     #[arg(long = "set", value_name = "KEY=VALUE")]
     pub settings: Vec<String>,
     /// Continue a round an earlier run left unfinished.

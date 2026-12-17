@@ -87,6 +87,8 @@ type Log = dyn FnMut(&str) + Send + Sync;
 pub struct SelfTrainer {
     dir: RunDir,
     cfg: ImproveConfig,
+    /// Settings changed by [`SelfTrainer::configure`] and not saved yet.
+    unsaved: Vec<String>,
     policies: Policies,
     log: Box<Log>,
 }
@@ -146,7 +148,7 @@ impl SelfTrainer {
 
     fn build(dir: RunDir, cfg: ImproveConfig, specs: Vec<TaskSpec>) -> Result<Self> {
         let policies = Policies::new(&cfg, specs)?;
-        Ok(Self { dir, cfg, policies, log: Box::new(|_| {}) })
+        Ok(Self { dir, cfg, unsaved: Vec::new(), policies, log: Box::new(|_| {}) })
     }
 
     /// Report progress through `log`, a line at a time.
@@ -181,19 +183,23 @@ impl SelfTrainer {
     }
 
     /// Change settings (`key=value`, see [`ImproveConfig::apply`]) for this
-    /// and later runs, and save them.
+    /// and later runs. [`SelfTrainer::run`] saves them once the run starts,
+    /// so that a run that refuses to leaves them as they were.
     pub fn configure(&mut self, assignments: &[String]) -> Result<Vec<String>> {
-        let mut cfg = self.cfg.clone();
-        let keys = cfg.apply(assignments, false)?;
-        cfg.save(self.dir.file(files::CONFIG))?;
-        self.cfg = cfg;
+        let keys = self.cfg.apply(assignments, false)?;
+        for key in &keys {
+            if !self.unsaved.contains(key) {
+                self.unsaved.push(key.clone());
+            }
+        }
         Ok(keys)
     }
 
     /// Run rounds until [`Schedule::rounds`](super::config::Schedule) are
     /// done or [`Schedule::patience`](super::config::Schedule) rounds in a
     /// row were rejected. A round interrupted earlier is continued only
-    /// with `resume`.
+    /// with `resume`. Settings [`SelfTrainer::configure`] changed are saved
+    /// once the run starts.
     pub fn run(&mut self, resume: bool) -> Result<Summary> {
         let mut ledger = self.ledger()?;
         ledger.sync_best()?;
@@ -201,30 +207,50 @@ impl SelfTrainer {
         if !self.policies.specs().iter().any(|s| base.allows(s.family.name(), &self.cfg.go)) {
             bail!(Config, "no family qualifies for improvement on the base model (see base_eval.json, or set go.enforce=false)");
         }
+        let mut next = self.next_round(&ledger, resume)?;
+        self.save_settings()?;
         let mut rounds = Vec::new();
         let stopped = loop {
-            let r = ledger.next_round();
-            if r > self.cfg.schedule.rounds {
-                break format!("{} done", rounds_text(self.cfg.schedule.rounds));
-            }
-            if ledger.rejections_in_a_row() >= self.cfg.schedule.patience {
-                break format!("{} in a row rejected", rounds_text(ledger.rejections_in_a_row()));
-            }
-            let rd = self.dir.round(r);
-            if rd.path().exists() && !resume {
-                bail!(
-                    Config,
-                    "round {r} was interrupted: pass --resume to continue it, or remove {} to start it over",
-                    rd.path().display()
-                );
-            }
+            let r = match next {
+                Ok(r) => r,
+                Err(stopped) => break stopped,
+            };
             let record = self.round(r, &ledger, &base)?;
             let verdict = if record.accepted { "accepted".to_string() } else { format!("rejected: {}", record.reasons.join("; ")) };
             self.say(&format!("round {r} {verdict}"));
             ledger.append(record.clone())?;
             rounds.push(record);
+            next = self.next_round(&ledger, resume)?;
         };
         Ok(Summary { rounds, best: ledger.best(), stopped })
+    }
+
+    /// The round to run next, or why the run stops; fails for a round left
+    /// unfinished unless `resume`.
+    fn next_round(&self, ledger: &Ledger, resume: bool) -> Result<std::result::Result<usize, String>> {
+        let r = ledger.next_round();
+        if r > self.cfg.schedule.rounds {
+            return Ok(Err(format!("{} done", rounds_text(self.cfg.schedule.rounds))));
+        }
+        if ledger.rejections_in_a_row() >= self.cfg.schedule.patience {
+            return Ok(Err(format!("{} in a row rejected", rounds_text(ledger.rejections_in_a_row()))));
+        }
+        let rd = self.dir.round(r);
+        if rd.path().exists() && !resume {
+            bail!(Config, "round {r} was interrupted: pass --resume to continue it, or remove {} to start it over", rd.path().display());
+        }
+        Ok(Ok(r))
+    }
+
+    /// Save the settings changed since the run was opened, if any.
+    fn save_settings(&mut self) -> Result<()> {
+        if self.unsaved.is_empty() {
+            return Ok(());
+        }
+        self.cfg.save(self.dir.file(files::CONFIG))?;
+        let keys = std::mem::take(&mut self.unsaved);
+        self.say(&format!("settings saved in config.json: {}", keys.join(", ")));
+        Ok(())
     }
 
     /// Run (or continue) round `r`, phase by phase.

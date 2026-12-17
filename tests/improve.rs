@@ -224,6 +224,28 @@ fn an_honest_run_improves_and_an_interrupted_round_resumes_exactly() {
 }
 
 #[test]
+fn settings_change_only_once_a_run_starts() {
+    let dir = workspace("improve-settings");
+    // No level can qualify: the run refuses to start.
+    let cfg = config(&dir, &["go.min_gap=2"]);
+    one_thread(|| {
+        let mut trainer = SelfTrainer::init(dir.file("run"), cfg.clone(), |_| {}).unwrap();
+        let saved = |trainer: &SelfTrainer| ImproveConfig::load(trainer.dir().file(files::CONFIG)).unwrap();
+        trainer.configure(&["train.lr=1e-3".into()]).unwrap();
+        let err = trainer.run(false).unwrap_err().to_string();
+        assert!(err.contains("no family qualifies"), "{err}");
+        assert_eq!(saved(&trainer), cfg);
+        // A run that starts saves them, even with no round left to run.
+        trainer.configure(&["go.enforce=false".into(), "schedule.rounds=0".into()]).unwrap();
+        let summary = trainer.run(false).unwrap();
+        assert!(summary.rounds.is_empty() && summary.stopped == "0 rounds done", "{summary:?}");
+        let c = saved(&trainer);
+        assert_eq!((c.train.lr, c.go.enforce, c.schedule.rounds), (1e-3, false, 0));
+        assert_eq!(&c, trainer.config());
+    });
+}
+
+#[test]
 fn training_on_wrong_answers_is_rejected() {
     let dir = workspace("improve-inverted");
     let (trainer, summary) = run(&dir, &["select.reward=inverted", "schedule.rounds=1"]);
@@ -277,8 +299,11 @@ fn a_killed_run_resumes_from_the_command_line() {
     child.wait().unwrap();
     assert!(Ledger::open(RunDir::new(run)).unwrap().rounds().is_empty(), "round 1 finished before the kill");
 
-    let (failed, err) = failure(trit(1, &["improve", "run", run]));
+    // Refused without --resume, it leaves the settings as they were.
+    let config = read(Path::new(run).join(files::CONFIG));
+    let (failed, err) = failure(trit(1, &["improve", "run", run, "--set", "samples=2"]));
     assert!(failed && err.contains("--resume"), "{err}");
+    assert!(read(Path::new(run).join(files::CONFIG)) == config, "a refused run changed the settings");
     let out = trit_ok(1, &["improve", "run", run, "--resume"]);
     assert!(out.contains("Stopped: 1 round done"), "{out}");
     assert_eq!(Ledger::open(RunDir::new(run)).unwrap().rounds().len(), 1);
