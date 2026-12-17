@@ -67,6 +67,13 @@ pub trait TaskFamily: Send + Sync {
     /// Check a reply (the visible answer, without reasoning) to `task`.
     fn verify(&self, task: &Task, reply: &str) -> Verdict;
 
+    /// A reply to `task` that passes, if the family can write one: for
+    /// tests and examples. The self-improvement loop never uses it.
+    fn reference_reply(&self, task: &Task) -> Option<String> {
+        let _ = task;
+        None
+    }
+
     /// Name of `level` in specs and reports (default: its number).
     fn level_name(&self, level: u32) -> String {
         level.to_string()

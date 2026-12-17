@@ -1,6 +1,8 @@
 //! The built-in task families.
 
 mod arith;
+#[cfg(test)]
+mod conformance;
 mod repeat;
 
 pub use arith::Arith;

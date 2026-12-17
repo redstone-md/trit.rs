@@ -52,6 +52,10 @@ impl TaskFamily for Repeat {
             answer: well_formed.then(|| reply.to_string()),
         }
     }
+
+    fn reference_reply(&self, task: &Task) -> Option<String> {
+        task.gold.as_str().map(str::to_string)
+    }
 }
 
 #[cfg(test)]

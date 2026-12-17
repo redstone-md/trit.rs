@@ -60,6 +60,10 @@ impl TaskFamily for Arith {
     fn verify(&self, task: &Task, reply: &str) -> Verdict {
         verify_integer(reply, &task.gold)
     }
+
+    fn reference_reply(&self, task: &Task) -> Option<String> {
+        Some(format!("Answer: {}", task.gold))
+    }
 }
 
 #[cfg(test)]
