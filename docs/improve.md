@@ -170,7 +170,8 @@ greedy pass@1 of at most 85% and pass@4 at least 10 points higher (`go.max_greed
 | `--guard-text FILE` | none | general text for the perplexity guard (its first `guard.tokens`, 16384, in windows of `guard.seq_len`, 512) |
 | `--seed` | 0 | every task set, sample and adapter derives from it |
 | `--tokenizer` | the model's | a tokenizer JSON, or a model whose tokenizer to use |
-| `--template`, `--user-prefix`, `--assistant-prefix` | `auto` | the prompt layout, as in `trit eval-tasks` |
+| `--template` | `auto` | the prompt layout, as in `trit eval-tasks` |
+| `--user-prefix`, `--assistant-prefix` | `"User: "`, `"Assistant:"` | the prefixes of the `plain` template |
 | `--think` | off | let models that reason (`<think>`) do so before answering; by default an empty reasoning block is pre-filled |
 | `--set KEY=VALUE` | | any other setting (see [Settings](#settings)) |
 
