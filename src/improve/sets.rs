@@ -121,10 +121,12 @@ impl<'a> TaskSets<'a> {
                 }
             }
         }
+        // The fixed sets first: a level short of them lacks more than rounds.
+        self.split(Split::Fresh)?;
         if rounds > 0 {
             self.split(Split::Confirm(rounds))?;
         }
-        self.split(Split::Fresh).map(|_| ())
+        Ok(())
     }
 
     /// The training tasks of `round`: `quotas` tasks per level, distinct
@@ -309,15 +311,16 @@ mod tests {
 
     #[test]
     fn levels_too_small_for_the_sets_are_refused() {
-        // Every repeat level with the default sizes: one digit has ten prompts.
+        // Every repeat level with the default sizes: one digit has ten
+        // prompts, too few for its gate share, which no number of rounds helps.
         let all = specs("repeat");
         let err = TaskSets::new(&all, 0, &SetSizes::default()).check(3).unwrap_err().to_string();
-        assert!(
-            err.contains("repeat:1 has")
-                && err.contains("(25 gate, 42 test, 17 fresh, and 17 for the confirm set of each of 3 rounds)")
-                && err.contains("ask for fewer rounds"),
-            "{err}"
-        );
+        assert!(err.contains("repeat:1 has") && err.contains("(25 gate, 42 test, 17 fresh): lower the set sizes"), "{err}");
+        assert!(!err.contains("rounds"), "{err}");
+        // A level short of confirm sets alone is told to ask for fewer rounds.
+        let two = specs("repeat:2");
+        let err = TaskSets::new(&two, 0, &sizes(10, 10, 10)).check(10).unwrap_err().to_string();
+        assert!(err.contains("repeat:2 has") && err.contains("each of 10 rounds): ask for fewer rounds"), "{err}");
         let arith = specs("arith:2x1");
         let err = TaskSets::new(&arith, 0, &SetSizes::default()).split(Split::Test).unwrap_err().to_string();
         assert!(err.contains("arith:2x1 has") && err.contains("(300 gate, 500 test, 200 fresh): lower"), "{err}");
