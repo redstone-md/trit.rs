@@ -23,14 +23,16 @@ trit serve -m bonsai-8b.trit --host 0.0.0.0 --port 8080 --ctx 8192 --no-think
 The `/v1` prefix is optional. Unknown fields (`presence_penalty`, `store`, …) are ignored,
 but a known one of the wrong type or out of range is not; errors come in the OpenAI format
 `{"error": {"message", "type"}}` (400, e.g., for a `tool_choice` naming an unknown function,
-an invalid JSON schema, `n` other than 1, a message without `content`, a negative
-`temperature`, `top_p` or `min_p` outside 0–1, a `repetition_penalty` that is not above 0).
-Counts (`max_tokens`, `top_k`, `seed`, …) are non-negative integers (`5.0` too); `-1` means
-the default for `seed`, `top_k` and `repeat_last_n`. Generation requests are served one at
-a time (see Network below); a non-streaming generation stops when the client disconnects,
-but a client that only shut down its sending side (as `nc -N` does) still gets the whole
-reply, sent in chunked encoding. A chat request without `max_tokens` generates to the end
-of the reply (bounded by the context). The sampling flags of `trit serve` (`--temp`,
+an invalid JSON schema, `n` other than 1, a non-`assistant` message without `content`, a
+negative `temperature`, `top_p` or `min_p` outside 0–1, a `repetition_penalty` that is not
+above 0). Counts (`max_tokens`, `top_k`, `seed`, …) are non-negative integers (`5.0`
+too); `-1` means the default for `seed`, `top_k` and `repeat_last_n`. Generation requests
+are served one at a time (see Network below); a non-streaming generation stops when the
+client disconnects, but a client that only shut down its sending side (as `nc -N` does)
+still gets the whole reply: the connection is checked every 16 generated pieces, and once
+the half-close is noticed the reply is sent in chunked encoding (a shorter one comes as an
+ordinary response). A chat request without `max_tokens` generates to the end of the reply
+(bounded by the context). The sampling flags of `trit serve` (`--temp`,
 `--repeat-penalty`, …) are the defaults, which a request can override field by field. The
 repetition penalty (applied once to each distinct token among the last `repeat_last_n`,
 64) defaults to 1.0 (off, as in llama.cpp): it spoils indentation in code and lowers the
@@ -223,8 +225,10 @@ the JSON is complete; if few tokens remain before `max_tokens` or the end of the
 the server appends the shortest valid completion itself, so a call always parses. When the
 reply must be a call (`tool_choice` `"required"` or a function) or JSON (`response_format`)
 and even the shortest one cannot fit `max_tokens` or the context, the request fails at once
-with 400 (`max_tokens N is too small: the reply must be a tool call or JSON value of at
-least M tokens`).
+with 400: `max_tokens N is too small: the reply must be a tool call or JSON value of at
+least M tokens`, or, when the context is the limit, `the prompt leaves room for R tokens,
+but the reply must be a tool call or JSON value of at least M tokens; shorten it or restart
+the server with a larger --ctx`.
 
 | `tool_choice` | Behaviour |
 |---|---|
