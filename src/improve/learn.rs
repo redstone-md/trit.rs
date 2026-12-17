@@ -12,7 +12,7 @@ use crate::memory::{MemoryBudget, TrainingFootprint, TrainingShape};
 use crate::models::{Transformer, TransformerConfig};
 use crate::nn::{LayerRange, LoraConfig, Module};
 use crate::optim::{AdamW, AdamWConfig, CosineWithWarmup, UpdateRule};
-use crate::train::{TrainEvent, Trainer, TrainerConfig, MAX_NONFINITE_STEPS};
+use crate::train::{evaluate, TrainEvent, Trainer, TrainerConfig, MAX_NONFINITE_STEPS};
 use crate::{bail, Result};
 
 /// How a round's adapter is trained.
@@ -168,11 +168,16 @@ fn footprint(model: &Transformer, trainable: usize, longest: usize) -> u64 {
     TrainingFootprint::estimate(model.config(), shape, trainable, latent, AdamWConfig::SLOTS.len()).total()
 }
 
+/// Examples the trained adapter's loss is measured on, to check the update
+/// of the last step, which no loss of the training measures.
+const CHECKED_EXAMPLES: usize = 4;
+
 /// Train the LoRA adapters of `model` (built with [`AdapterTraining::lora`],
 /// everything else frozen here) on `examples`, shuffled with `seed`;
 /// `log` sees a line per step. Training that gives up on non-finite
-/// gradients, or ends with a non-finite loss or adapter weight, diverged:
-/// the report says why.
+/// gradients, or ends with a non-finite loss or adapter weight, or whose
+/// adapter has a non-finite loss on the first [`CHECKED_EXAMPLES`] examples
+/// it was trained on, diverged: the report says why.
 pub fn train_adapter(
     model: &Transformer,
     examples: Vec<Example>,
@@ -236,7 +241,11 @@ pub fn train_adapter(
         Ok(()) if !model.trainable_parameters().iter().all(|(_, p)| p.to_vec().iter().all(|x| x.is_finite())) => {
             Some("an adapter weight is not finite".into())
         }
-        Ok(()) => None,
+        Ok(()) => {
+            // Finite but huge weights give a non-finite loss only from here on.
+            let after = evaluate(model, &mut loader, CHECKED_EXAMPLES, steps).loss;
+            (!after.is_finite()).then(|| format!("the loss after the last step is {after}"))
+        }
     };
     let finite = |l: Option<&f32>| l.copied().filter(|l| l.is_finite());
     let (first_loss, last_loss) = (finite(losses.first()), finite(losses.last()));
@@ -276,6 +285,11 @@ mod tests {
             let model = Transformer::new(c).unwrap();
             train_adapter(&model, vec![Example::new(&[1, 2, 3], &[4, 5])], &cfg, 1, |_| {}).unwrap()
         };
+        // The update of a single step makes the adapter blow up, though
+        // the loss of that step and every weight are finite.
+        let one = train(1);
+        assert_eq!((one.steps, one.first_loss.is_some()), (1, true), "{one:?}");
+        assert!(one.diverged.as_deref().is_some_and(|d| d.starts_with("the loss after the last step is")), "{one:?}");
         let short = train(5);
         assert_eq!((short.steps, short.last_loss), (5, None));
         assert!(short.diverged.as_deref().is_some_and(|d| d.starts_with("the loss of the last step is")), "{short:?}");

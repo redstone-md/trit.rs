@@ -64,7 +64,8 @@ split evenly over the families, then over their levels. Only families that quali
 
 The run stops after `schedule.rounds` rounds (3; `--rounds`), or after `schedule.patience`
 (2) rejected rounds in a row. A round whose samples hold no right reply, or whose training
-diverged, is rejected without a gate.
+diverged (a loss or adapter weight that is not finite, during training or on a few of its
+examples after the last step), is rejected without a gate.
 
 ## Task families and levels
 
