@@ -51,6 +51,7 @@ mod seed;
 mod select;
 mod sets;
 mod task;
+mod throughput;
 mod trainer;
 mod verify;
 
@@ -68,12 +69,13 @@ pub use paired::{binomial_tail_half, bootstrap_delta, Paired};
 pub use phases::{ConfirmReport, GateReport, RoundPlan, RoundSettings};
 pub use policy::Policies;
 pub use replay::{ReplayBuffer, ReplayConfig};
-pub use rollout::{Rollout, RolloutConfig, RolloutSampler, TaskRollouts, Throughput};
+pub use rollout::{Rollout, RolloutConfig, RolloutSampler, TaskRollouts};
 pub use scorecard::{Outcome, Scorecard};
 pub use seed::{derive_seed, name_hash};
 pub use select::{Reward, SelectConfig, Selection, Selector, TrainRecord};
 pub use sets::{prompt_hash, task_key, Purpose, Split, TaskSets, TRAIN_SHARE};
 pub use task::{level_label, Problem, Task, TaskFamily, TaskSpec};
+pub use throughput::Throughput;
 pub use trainer::{SelfTrainer, Summary};
 pub use verify::{answer_line, last_integer, parse_integer, verify_integer, Verdict, ANSWER_MARKER};
 

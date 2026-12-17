@@ -5,8 +5,9 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 
 use super::metrics::Metrics;
-use super::rollout::{RolloutConfig, RolloutSampler, TaskRollouts, Throughput};
+use super::rollout::{RolloutConfig, RolloutSampler, TaskRollouts};
 use super::task::TaskSpec;
+use super::throughput::Throughput;
 use crate::{bail, Result};
 
 /// A task set: `tasks_per_level` tasks of every level of every spec, drawn
