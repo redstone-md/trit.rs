@@ -15,7 +15,9 @@ trit imports HuggingFace checkpoints of Qwen3 ternarised in groups of 128 weight
 (`prism-ml/Ternary-Bonsai-{1.7B,4B,8B}-unpacked`) directly: the ternary values and the f16
 group scales carry over losslessly, and the embeddings and `lm_head` are packed to 2 bits
 as well. `tokenizer.json`, `<|im_end|>` and the ChatML template are picked up
-automatically.
+automatically. The model's own chat template is kept in the `.trit` file too; as it always
+pre-fills an empty `<think>` block, replies skip reasoning by default, and `--no-think` (kept
+in the examples below) is needed only for `.trit` files converted by earlier versions.
 
 ```bash
 trit convert path/to/Ternary-Bonsai-8B-unpacked bonsai-8b.trit
