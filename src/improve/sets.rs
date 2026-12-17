@@ -157,16 +157,16 @@ impl<'a> TaskSets<'a> {
 
     /// Where `split` starts in the stream of evaluation prompts of level
     /// `l` of `count`: after the gate, test and fresh sets, then the confirm
-    /// sets in order.
+    /// sets in order, each taking the level's share of a confirm set.
     fn offset(&self, split: Split, count: usize, l: usize) -> usize {
         let SetSizes { gate, test, confirm } = self.sizes;
-        let blocks = match split {
-            Split::Gate => [0, 0, 0],
-            Split::Test => [gate, 0, 0],
-            Split::Fresh => [gate, test, 0],
-            Split::Confirm(r) => [gate, test, confirm * r],
-        };
-        blocks.iter().map(|&n| share(n, count, l)).sum()
+        let share = |n| share(n, count, l);
+        match split {
+            Split::Gate => 0,
+            Split::Test => share(gate),
+            Split::Fresh => share(gate) + share(test),
+            Split::Confirm(r) => share(gate) + share(test) + r * share(confirm),
+        }
     }
 
     /// Why level `l` with `found` evaluation prompts cannot hold `split`.
@@ -260,20 +260,31 @@ mod tests {
         assert_eq!(seeds.len(), 5);
     }
 
-    /// On a level of 100 prompts, the evaluation sets of rounds 1 to 3 and
-    /// the training tasks of every round never share a prompt.
-    #[test]
-    fn no_two_sets_share_a_prompt_and_training_keeps_apart() {
-        let specs = specs("repeat:2");
-        let sets = TaskSets::new(&specs, 5, &sizes(12, 10, 6));
-        sets.check(3).unwrap();
+    /// The prompts of the evaluation sets of `rounds` rounds, which share none.
+    fn evaluated(sets: &TaskSets, rounds: usize) -> HashSet<u64> {
+        sets.check(rounds).unwrap();
         let mut evaluated = HashSet::new();
-        for split in [Split::Gate, Split::Test, Split::Fresh, Split::Confirm(1), Split::Confirm(2), Split::Confirm(3)] {
+        for split in [Split::Gate, Split::Test, Split::Fresh].into_iter().chain((1..=rounds).map(Split::Confirm)) {
             let tasks = sets.split(split).unwrap();
             for p in prompts(&tasks) {
                 assert!(evaluated.insert(p), "{split:?} repeats a prompt of an earlier set");
             }
         }
+        evaluated
+    }
+
+    /// On a level of 100 prompts, the evaluation sets of rounds 1 to 3 and
+    /// the training tasks of every round never share a prompt; nor do the
+    /// sets of several levels, the confirm sets split unevenly over them.
+    #[test]
+    fn no_two_sets_share_a_prompt_and_training_keeps_apart() {
+        let levels = specs("repeat:4-6");
+        for confirm in [2, 4, 5] {
+            evaluated(&TaskSets::new(&levels, 5, &sizes(30, 30, confirm)), 4);
+        }
+        let specs = specs("repeat:2");
+        let sets = TaskSets::new(&specs, 5, &sizes(12, 10, 6));
+        let evaluated = evaluated(&sets, 3);
         // A round asking for every prompt gets those kept for training, the
         // same in every round.
         let mut all: Vec<Task> = (0..10_000).map(|i| specs[0].family.task(2, 0, i)).collect();
