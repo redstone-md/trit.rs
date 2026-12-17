@@ -13,7 +13,7 @@ use super::metrics::Metrics;
 use super::policy::Policies;
 use super::scorecard::Scorecard;
 use super::sets::{Purpose, Split, TaskSets};
-use crate::Result;
+use crate::{bail, Result};
 
 /// Whether a family is worth improving.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -63,11 +63,15 @@ impl BaseEval {
                 levels.push(LevelReport { label: spec.label(level), family: spec.family.name().to_string(), level, metrics });
             }
         }
+        let perplexity = policies.perplexity(&model);
+        if let Some(p) = perplexity.filter(|p| !p.is_finite()) {
+            bail!(Config, "the base model's perplexity of the guard text is {p}: the guard needs a finite one");
+        }
         Ok(Self {
             gate: Scorecard::greedy(&rollouts),
             level_stats: LevelStats::of(&rollouts),
             levels,
-            perplexity: policies.perplexity(&model),
+            perplexity,
             secs: t0.elapsed().as_secs_f64(),
         })
     }

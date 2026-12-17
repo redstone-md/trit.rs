@@ -87,7 +87,8 @@ impl RoundPlan {
 pub struct GateReport {
     /// Greedy results task by task (the incumbent's if accepted).
     pub candidate: Scorecard,
-    /// Perplexity of the guard text, if one is set.
+    /// Perplexity of the guard text, if one is set and it is finite (the
+    /// decision's perplexity check fails when it is not).
     pub perplexity: Option<f64>,
     /// The verdict.
     pub decision: Decision,
@@ -226,8 +227,25 @@ impl SelfTrainer {
         let report = train_adapter(&model, examples, settings, seed, |line| {
             log.push(&line).ok();
         })?;
-        self.say(&format!("  {} steps, loss {:.4} -> {:.4} in {:.0} s", report.steps, report.first_loss, report.last_loss, report.secs));
-        save_adapter(rd.file(files::ADAPTER), &model, ExportOptions::DEFAULT_DENSE_DTYPE)?;
+        let loss = |l: Option<f32>| l.map_or("not finite".into(), |l| format!("{l:.4}"));
+        self.say(&format!(
+            "  {} steps, loss {} -> {} in {:.0} s",
+            report.steps,
+            loss(report.first_loss),
+            loss(report.last_loss),
+            report.secs
+        ));
+        let adapter = rd.file(files::ADAPTER);
+        match report.diverged {
+            None => {
+                save_adapter(&adapter, &model, ExportOptions::DEFAULT_DENSE_DTYPE)?;
+            }
+            // A diverged round has no adapter, not even one of an earlier attempt.
+            Some(_) => match std::fs::remove_file(&adapter) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(TritError::io_at(&adapter, e)),
+                _ => {}
+            },
+        }
         rd.write(files::TRAIN_REPORT, &report)?;
         Ok(report)
     }
@@ -244,6 +262,8 @@ impl SelfTrainer {
         let candidate = self.policies.scorecard(&model, &tasks, plan.settings.sampling.max_new_tokens)?;
         let perplexity = self.policies.perplexity(&model);
         let pair = base.perplexity.zip(perplexity).map(|(base, candidate)| Perplexities { base, candidate });
+        // A non-finite one fails the perplexity check, which says so; files hold finite numbers only.
+        let perplexity = perplexity.filter(|p| p.is_finite());
         let guards = GuardStats { base_mean_tokens: base.gate.mean_tokens(), perplexity: pair };
         let decision = Gate::new(plan.settings.gate.clone()).decide(&best, &candidate, &guards)?;
         let report = GateReport { candidate, perplexity, decision, secs: t0.elapsed().as_secs_f64() };

@@ -13,6 +13,7 @@ use std::time::Instant;
 use super::baseline::BaseEval;
 use super::config::ImproveConfig;
 use super::curriculum::LevelStats;
+use super::learn::TrainReport;
 use super::ledger::{files, read_lines, write_lines, Ledger, RoundRecord, RunDir};
 use super::metrics::ReplyStats;
 use super::phases::{ConfirmReport, GateReport};
@@ -157,6 +158,9 @@ impl SelfTrainer {
         let mut ledger = self.ledger()?;
         ledger.sync_best()?;
         let base = self.base_eval()?;
+        if self.cfg.guard.path.is_some() && base.perplexity.is_none() {
+            bail!(Format, "{}: no perplexity of the guard text", self.dir.file(files::BASE_EVAL).display());
+        }
         TaskSets::new(self.policies.specs(), self.cfg.seed, &self.cfg.sets).check(self.cfg.schedule.rounds)?;
         if !self.policies.specs().iter().any(|s| base.allows(s.family.name(), &self.cfg.go)) {
             bail!(Config, "no family qualifies for improvement on the base model (see base_eval.json, or set go.enforce=false)");
@@ -253,10 +257,22 @@ impl SelfTrainer {
             return Ok(record);
         }
         self.say(&format!("round {r}: training on {} examples ({replayed} replayed)", train.len()));
-        record.train = Some(match rd.has(files::TRAIN_REPORT) && rd.has(files::ADAPTER) {
-            true => rd.read(files::TRAIN_REPORT)?,
-            false => self.train(&plan, &rd, &train)?,
-        });
+        // Training is done once its report is written, with an adapter unless it diverged.
+        let trained = match rd.has(files::TRAIN_REPORT) {
+            true => Some(rd.read::<TrainReport>(files::TRAIN_REPORT)?).filter(|t| t.diverged.is_some() || rd.has(files::ADAPTER)),
+            false => None,
+        };
+        let trained = match trained {
+            Some(t) => t,
+            None => self.train(&plan, &rd, &train)?,
+        };
+        let diverged = trained.diverged.clone();
+        record.train = Some(trained);
+        if let Some(why) = diverged {
+            record.reasons.push(format!("training diverged: {why} (lower train.lr)"));
+            record.secs = t0.elapsed().as_secs_f64();
+            return Ok(record);
+        }
         self.say(&format!("round {r}: gate"));
         let gate: GateReport = match rd.has(files::GATE) {
             true => rd.read(files::GATE)?,

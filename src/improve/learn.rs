@@ -12,7 +12,7 @@ use crate::memory::{MemoryBudget, TrainingFootprint, TrainingShape};
 use crate::models::{Transformer, TransformerConfig};
 use crate::nn::{LayerRange, LoraConfig, Module};
 use crate::optim::{AdamW, AdamWConfig, CosineWithWarmup, UpdateRule};
-use crate::train::{TrainEvent, Trainer, TrainerConfig};
+use crate::train::{TrainEvent, Trainer, TrainerConfig, MAX_NONFINITE_STEPS};
 use crate::{bail, Result};
 
 /// How a round's adapter is trained.
@@ -132,10 +132,13 @@ pub struct TrainReport {
     pub steps: u64,
     /// Reply tokens learnt per pass.
     pub tokens: usize,
-    /// Mean loss of the first step.
-    pub first_loss: f32,
-    /// Mean loss of the last step.
-    pub last_loss: f32,
+    /// Mean loss of the first step (none if it was not finite).
+    pub first_loss: Option<f32>,
+    /// Mean loss of the last step (none if it was not finite).
+    pub last_loss: Option<f32>,
+    /// Why the training diverged, if it did: its adapter is of no use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diverged: Option<String>,
     /// Wall-clock time.
     pub secs: f64,
 }
@@ -167,7 +170,9 @@ fn footprint(model: &Transformer, trainable: usize, longest: usize) -> u64 {
 
 /// Train the LoRA adapters of `model` (built with [`AdapterTraining::lora`],
 /// everything else frozen here) on `examples`, shuffled with `seed`;
-/// `log` sees a line per step.
+/// `log` sees a line per step. Training that gives up on non-finite
+/// gradients, or ends with a non-finite loss or adapter weight, diverged:
+/// the report says why.
 pub fn train_adapter(
     model: &Transformer,
     examples: Vec<Example>,
@@ -207,10 +212,11 @@ pub fn train_adapter(
     };
     let mut loader = DataLoader::new(data, 1).shuffle(seed).drop_last(false);
     let mut trainer = Trainer::new(model, Box::new(optimizer), Box::new(scheduler), tc);
-    let mut losses = Vec::new();
-    trainer.fit(&mut loader, None, |event| {
+    let (mut losses, mut finite_grad) = (Vec::new(), true);
+    let fitted = trainer.fit(&mut loader, None, |event| {
         if let TrainEvent::Log(s) = event {
             losses.push(s.loss);
+            finite_grad = s.grad_norm.is_finite();
             log(&format!(
                 "step {:>5}/{steps} | loss {:.4} | lr {:.2e} | grad {:.3} | {:.0} tok/s",
                 s.step,
@@ -220,10 +226,21 @@ pub fn train_adapter(
                 s.tokens_per_sec()
             ));
         }
-    })?;
+    });
     model.eval();
-    let (first_loss, last_loss) = (losses.first().copied().unwrap_or(f32::NAN), losses.last().copied().unwrap_or(f32::NAN));
-    Ok(TrainReport { examples, skipped, steps, tokens, first_loss, last_loss, secs: t0.elapsed().as_secs_f64() })
+    let last = losses.last().copied().unwrap_or(f32::NAN);
+    let diverged = match fitted {
+        Err(_) if !finite_grad => Some(format!("no finite gradient in {MAX_NONFINITE_STEPS} steps in a row")),
+        Err(e) => return Err(e),
+        Ok(()) if !last.is_finite() => Some(format!("the loss of the last step is {last}")),
+        Ok(()) if !model.trainable_parameters().iter().all(|(_, p)| p.to_vec().iter().all(|x| x.is_finite())) => {
+            Some("an adapter weight is not finite".into())
+        }
+        Ok(()) => None,
+    };
+    let finite = |l: Option<&f32>| l.copied().filter(|l| l.is_finite());
+    let (first_loss, last_loss) = (finite(losses.first()), finite(losses.last()));
+    Ok(TrainReport { examples, skipped, steps, tokens, first_loss, last_loss, diverged, secs: t0.elapsed().as_secs_f64() })
 }
 
 #[cfg(test)]
@@ -245,6 +262,27 @@ mod tests {
         assert!(err(AdapterTraining { grad_accum: 1 << 40, ..cfg.clone() }).contains("train.grad_accum must be from 1 to 4096"));
         assert!(err(AdapterTraining { max_len: usize::MAX, ..cfg.clone() }).contains("train.max_len"));
         assert!(err(AdapterTraining { weight_decay: f32::NAN, ..cfg }).contains("train.weight_decay"));
+    }
+
+    /// Training that blows up is reported as diverged, with no loss that
+    /// is not finite: whether it ends early on non-finite gradients or not.
+    #[test]
+    fn diverged_training_is_reported_with_finite_numbers_only() {
+        let train = |steps: usize| {
+            let mut c = TransformerConfig::new(17, 16, 2, 4, 2, 32);
+            c.intermediate_size = 24;
+            let cfg = AdapterTraining { lr: 1e30, grad_clip: 0.0, grad_accum: 1, small_epochs: steps, ..AdapterTraining::default() };
+            c.lora = Some(cfg.lora());
+            let model = Transformer::new(c).unwrap();
+            train_adapter(&model, vec![Example::new(&[1, 2, 3], &[4, 5])], &cfg, 1, |_| {}).unwrap()
+        };
+        let short = train(5);
+        assert_eq!((short.steps, short.last_loss), (5, None));
+        assert!(short.diverged.as_deref().is_some_and(|d| d.starts_with("the loss of the last step is")), "{short:?}");
+        let long = train(40);
+        assert_eq!(long.diverged.as_deref(), Some("no finite gradient in 20 steps in a row"));
+        let back: TrainReport = serde_json::from_str(&serde_json::to_string(&long).unwrap()).unwrap();
+        assert_eq!(back, long);
     }
 
     /// Adapters grow with their rank, so the memory of training them is

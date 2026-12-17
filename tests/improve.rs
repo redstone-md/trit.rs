@@ -311,6 +311,20 @@ fn shuffled_rewards_are_rejected() {
 }
 
 #[test]
+fn a_diverged_round_is_rejected_and_its_run_stays_readable() {
+    let dir = workspace("improve-diverged");
+    let (trainer, summary) = run(&dir, &["train.lr=1e30", "train.grad_clip=0", "sampling.tasks=16", "schedule.rounds=1"]);
+    let round = &summary.rounds[0];
+    assert!(!round.accepted && round.gate.is_none(), "{round:?}");
+    assert!(round.reasons[0].starts_with("training diverged"), "{:?}", round.reasons);
+    let run = trainer.dir();
+    assert!(!run.round(1).file(files::ADAPTER).exists());
+    assert_eq!(Ledger::open(run.clone()).unwrap().rounds(), summary.rounds.as_slice());
+    let status = trit_ok(1, &["improve", "status", run.root().to_str().unwrap()]);
+    assert!(status.contains("training diverged"), "{status}");
+}
+
+#[test]
 fn a_killed_run_resumes_from_the_command_line() {
     let dir = workspace("improve-cli");
     let run = dir.file("run");

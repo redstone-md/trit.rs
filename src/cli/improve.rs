@@ -157,7 +157,8 @@ fn print_rounds(rounds: &[RoundRecord], base: &BaseEval, specs: &[TaskSpec]) {
     );
     for r in rounds {
         let levels: Vec<String> = r.levels.iter().map(|l| level_label(specs, &l.family, l.level)).collect();
-        let loss = r.train.as_ref().map_or("-".into(), |t| format!("{:.3}→{:.3}", t.first_loss, t.last_loss));
+        let finite = |l: Option<f32>| l.map_or("NaN".into(), |l| format!("{l:.3}"));
+        let loss = r.train.as_ref().map_or("-".into(), |t| format!("{}→{}", finite(t.first_loss), finite(t.last_loss)));
         let gate = r.gate.as_ref().map(|d| &d.paired);
         let ppl = r.perplexity.zip(base.perplexity).map(|(c, b)| c / b - 1.0);
         println!(
