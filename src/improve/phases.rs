@@ -146,7 +146,13 @@ impl SelfTrainer {
         let plan: RoundPlan = rd.read(files::PLAN)?;
         plan.check(r, &self.cfg).map_err(|e| e.at(&rd.file(files::PLAN)))?;
         if plan.settings != RoundSettings::of(&self.cfg) {
-            self.say(&format!("round {r}: continued with the settings it started with; the new ones apply from round {}", r + 1));
+            self.say(&format!(
+                "round {r}: continued with the settings it started with ({}); the new ones apply from round {}, or to this one \
+                 once {} is removed",
+                rd.file(files::PLAN).display(),
+                r + 1,
+                rd.path().display()
+            ));
         }
         Ok(plan)
     }

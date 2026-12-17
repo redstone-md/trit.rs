@@ -16,7 +16,7 @@ mod common;
 
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use common::cli::{failure, trit, trit_ok};
@@ -371,6 +371,29 @@ fn shuffled_rewards_are_rejected() {
     let round = &summary.rounds[0];
     assert!(!round.accepted && summary.best.is_none(), "{round:?}");
     assert!(round.reasons.iter().any(|r| r.starts_with("gain")), "{:?}", round.reasons);
+}
+
+/// A round continues with the settings it started with: one they fail
+/// fails again whatever the run's are by then, and the log tells how to
+/// start it over with those.
+#[test]
+fn a_round_continued_with_its_own_settings_names_the_way_out() {
+    let dir = workspace("improve-continued");
+    // Wrong replies end within the budget, and none fits in 3 tokens.
+    let mut cfg = config(&dir, &["select.reward=inverted", "train.max_len=3", "sampling.tasks=16", "go.enforce=false"]);
+    cfg.sets.gate = 20;
+    let run = dir.file("run");
+    let err = one_thread(|| SelfTrainer::init(&run, cfg, |_| {}).unwrap().run(false)).unwrap_err().to_string();
+    assert!(err.contains("no example to train on"), "{err}");
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let log = lines.clone();
+    let mut resumed = SelfTrainer::open(&run).unwrap().with_log(move |l| log.lock().unwrap().push(l.to_string()));
+    resumed.configure(&["train.max_len=512".into()]).unwrap();
+    let err = one_thread(|| resumed.run(true)).unwrap_err().to_string();
+    assert!(err.contains("no example to train on"), "{err}");
+    let removed = format!("once {} is removed", RunDir::new(&run).round(1).path().display());
+    let lines = lines.lock().unwrap();
+    assert!(lines.iter().any(|l| l.contains("continued with the settings it started with") && l.contains(&removed)), "{lines:?}");
 }
 
 #[test]
