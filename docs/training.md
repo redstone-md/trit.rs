@@ -1,5 +1,7 @@
 # Fine-tuning and evaluation
 
+*[Русская версия](ru/training.md) · [README](../README.md)*
+
 `trit finetune` trains LoRA adapters on frozen weights (mixture-of-experts models are
 inference only). `-d data.bin` learns every token of a token stream; `--sft data.jsonl`
 learns only the completions of supervised examples, one JSON object per line:
