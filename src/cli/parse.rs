@@ -27,6 +27,11 @@ pub fn fraction(text: &str) -> std::result::Result<f32, String> {
     number(text, |v| (0.0..1.0).contains(v), "must be at least 0 and below 1")
 }
 
+/// Parse a finite number flag.
+pub fn finite(text: &str) -> std::result::Result<f32, String> {
+    number(text, |v: &f32| v.is_finite(), "must be a finite number")
+}
+
 /// Parse a finite, non-negative number flag.
 pub fn non_negative(text: &str) -> std::result::Result<f32, String> {
     number(text, |v: &f32| v.is_finite() && *v >= 0.0, "must be a finite number of at least 0")

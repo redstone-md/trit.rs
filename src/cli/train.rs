@@ -7,7 +7,7 @@ use clap::Args;
 
 use super::common::{describe, ModelArgs};
 use super::loaders::Loaders;
-use super::parse::{fraction, non_negative, positive};
+use super::parse::{finite, fraction, non_negative, positive};
 use super::resume::{checkpoint_model, load_adapters, Resume};
 use super::template::TemplateArgs;
 use trit::data::{Batch, Collate, DataPosition, Dataset, SftEncoder, TokenDataset};
@@ -146,7 +146,7 @@ pub struct FinetuneArgs {
     /// settings).
     #[arg(long, default_value_t = LoraConfig::default().rank, conflicts_with_all = ["resume", "adapter"])]
     pub rank: usize,
-    #[arg(long, default_value_t = LoraConfig::default().alpha, conflicts_with_all = ["resume", "adapter"])]
+    #[arg(long, default_value_t = LoraConfig::default().alpha, value_parser = finite, conflicts_with_all = ["resume", "adapter"])]
     pub alpha: f32,
     /// Projections to adapt, e.g. `q_proj,v_proj`, or `all` for every
     /// projection (default: the attention projections q/k/v/o_proj).
@@ -430,6 +430,15 @@ mod tests {
         assert_eq!(non_negative("0"), Ok(0.0));
         for bad in ["nan", "inf", "-1e-3", "1e39", "fast"] {
             assert!(non_negative(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn lora_alpha_must_be_finite() {
+        let parse = |alpha: &str| Finetune::try_parse_from(["finetune", "-m", "base.trit", "-d", "data.bin", &format!("--alpha={alpha}")]);
+        assert_eq!(parse("-8").unwrap().args.alpha, -8.0);
+        for bad in ["nan", "inf", "-inf", "1e39"] {
+            assert_eq!(parse(bad).err().expect(bad).kind(), clap::error::ErrorKind::ValueValidation, "{bad}");
         }
     }
 
