@@ -405,7 +405,11 @@ pub fn load_model(path: impl AsRef<Path>, opts: &LoadOptions) -> Result<LoadedMo
                 .init_missing_adapters(opts.lora.is_some());
             let model = Transformer::build(cfg, &mut b)?;
             if let Some(lora) = model.config().lora.as_ref().filter(|_| opts.lora.is_some() || resumed.is_some()) {
-                lora.check_targets(&b.projections)?;
+                // Resumed settings are the checkpoint's.
+                lora.check_targets(&b.projections).map_err(|e| match &opts.resume {
+                    Some(path) => e.at(path),
+                    None => e,
+                })?;
             }
             Ok(model)
         };

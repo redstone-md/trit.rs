@@ -222,6 +222,23 @@ fn adapters_of_layers_beyond_the_model_are_refused() {
     refused(err.to_string(), "checkpoint", &ckpt, "3..");
 }
 
+/// A fine-tune checkpoint whose targets name no projection of the base it
+/// resumes on is named in the refusal.
+#[test]
+fn resumed_targets_of_no_projection_name_the_checkpoint() {
+    let dir = TempDir::new("adapter-resume-targets");
+    let base = base(&dir);
+    let mut lora = q_and_down();
+    lora.targets.push("nope".into());
+    let model = Transformer::new(TransformerConfig { lora: Some(lora), ..base.config().clone() }).unwrap();
+    let ckpt = dir.file("ft.safetensors");
+    Checkpoint::save(&ckpt, &model, None, 0, None).unwrap();
+    let opts = LoadOptions { resume: Some(ckpt.clone()), ..Default::default() };
+    let err = crate::io::load_model(dir.file("base.safetensors"), &opts).err().unwrap().to_string();
+    let named = format!("{}: LoRA target(s) [\"nope\"] match no projection", ckpt.display());
+    assert!(err.contains(&named) && err.matches(&*ckpt.display().to_string()).count() == 1, "{err}");
+}
+
 /// A builder that keeps adapters as tensors to train initialises none, so
 /// that only the configuration bounds: one of a huge rank fails for want of
 /// its tensors, without allocating them.
