@@ -4,7 +4,7 @@ use super::meta::MetaValue;
 use super::{GgufModel, MAX_IMPORTED_CONTEXT};
 use crate::models::{LayerAttention, LinearAttentionConfig, LinearKind, TransformerConfig};
 use crate::nn::RopeScaling;
-use crate::{bail, Result};
+use crate::{Result, TritError};
 
 impl GgufModel {
     pub(super) fn meta(&self, suffix: &str) -> Option<&MetaValue> {
@@ -16,6 +16,12 @@ impl GgufModel {
             .and_then(MetaValue::as_u64)
             .map(|x| x as usize)
             .ok_or_else(|| self.file.error(format!("missing metadata {}.{suffix}", self.arch)))
+    }
+
+    /// A configuration error about the metadata, naming the file (as
+    /// `self.file.error` does format errors).
+    fn config_error(&self, msg: String) -> TritError {
+        TritError::config(msg).at(&self.path)
     }
 
     pub(super) fn opt_u64(&self, suffix: &str) -> Option<usize> {
@@ -62,7 +68,7 @@ impl GgufModel {
             self.arch.as_str(),
             "llama" | "mistral" | "qwen2" | "qwen3" | "bitnet" | "glm4" | "glm4moe" | "deepseek2" | "deepseek32" | "kimi-linear"
         ) {
-            bail!(Config, "GGUF architecture '{}' is not supported yet (supported: llama, mistral, qwen2, qwen3, bitnet, glm4, glm4moe, deepseek2, deepseek32, kimi-linear)", self.arch);
+            return Err(self.config_error(format!("GGUF architecture '{}' is not supported yet (supported: llama, mistral, qwen2, qwen3, bitnet, glm4, glm4moe, deepseek2, deepseek32, kimi-linear)", self.arch)));
         }
         let moe_arch = self.opt_u64("expert_count").is_some_and(|n| n > 0);
         let mla_arch = MLA_ARCHS.contains(&self.arch.as_str());
@@ -113,7 +119,7 @@ impl GgufModel {
                     truncate: true,
                 })
             }
-            Some(other) => bail!(Config, "GGUF RoPE scaling '{other}' is not supported"),
+            Some(other) => return Err(self.config_error(format!("GGUF RoPE scaling '{other}' is not supported"))),
         };
         let rope_dim = self.opt_u64("rope.dimension_count").unwrap_or(head_dim);
         let cfg = TransformerConfig {

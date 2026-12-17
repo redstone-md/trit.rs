@@ -399,3 +399,19 @@ fn inconsistent_mla_widths_are_rejected() {
         assert!(err.contains(msg), "{err}");
     }
 }
+
+/// Metadata that trit does not support, as an architecture or a RoPE
+/// scaling, is refused naming the file once, as invalid settings are.
+#[test]
+fn unsupported_and_invalid_settings_name_the_file_once() {
+    let rope = |b: &mut Vec<u8>| kv_str(b, "llama.rope.scaling.type", "linear");
+    let kv_heads = |b: &mut Vec<u8>| kv_u32(b, "llama.attention.head_count_kv", 3);
+    for (tag, gguf, expected) in [
+        ("unsupported-arch", Crafted::arch("gemma3", &[]), "GGUF architecture 'gemma3' is not supported yet"),
+        ("unsupported-rope", Crafted::llama().kv(rope), "GGUF RoPE scaling 'linear' is not supported"),
+        ("invalid-heads", Crafted::llama().kv(kv_heads), "num_heads (4) must be a positive multiple of num_kv_heads (3)"),
+    ] {
+        let err = gguf.open_error(tag, 0);
+        assert!(err.contains(&format!("crafted.gguf: {expected}")) && err.matches("crafted.gguf").count() == 1, "{err}");
+    }
+}
