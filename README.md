@@ -36,7 +36,7 @@ an HTTP server — on an ordinary CPU, with no external BLAS and no GPU required
 * **io** — safetensors, training checkpoints, packed `.trit` (mmap, zero-copy for `ternary2`
   and f16/bf16 tensors, CRC-32 integrity), streaming GGUF import, streaming HuggingFace
   conversion (sharded, bf16 and FP8 checkpoints) that never materializes the whole model
-  in RAM.
+  in RAM, LoRA adapter files stored apart from their base model.
 * **inference** — greedy/sampling with temperature, top-k/top-p/min-p, repetition penalty,
   speculative decoding (draft model, MTP head, prompt lookup), prompt caching across
   server restarts.
@@ -51,13 +51,13 @@ an HTTP server — on an ordinary CPU, with no external BLAS and no GPU required
 
 | Page | Contents |
 |---|---|
-| [Ternary models](docs/models.md) | Bonsai (Qwen3, Qwen3.5/3.6 hybrids, 27B), Maple-Preview MoE: conversion, memory, speeds |
+| [Ternary models](docs/models.md) | Bonsai (Qwen3, Qwen3.5/3.6 hybrids, 27B), Maple-Preview MoE: conversion, memory, speeds; LoRA adapters on converted models |
 | [Speculative decoding](docs/speculative.md) | prompt lookup, draft models, the MTP head, measurements |
 | [Server](docs/server.md) | OpenAI-compatible API, prompt caching, tool calling, client recipes |
 | [Images](docs/vision.md) | the Qwen3.5 vision tower: CLI, server, accuracy and speed |
 | [Raspberry Pi](docs/raspberry-pi.md) | a local coding assistant on a Pi 4/5, the Cortex-A72 kernel |
 | [GPU](docs/gpu.md) | the optional wgpu backend |
-| [Fine-tuning and evaluation](docs/training.md) | LoRA fine-tuning on token streams and supervised examples, `eval-tasks` |
+| [Fine-tuning and evaluation](docs/training.md) | LoRA fine-tuning on token streams and supervised examples, adapter files, `eval-tasks` |
 | [Benchmarks](BENCHMARKS.md) | trit vs llama.cpp: methodology and results |
 | [Architecture](ARCHITECTURE.md) | how the engine is built, the `.trit` format |
 | [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md) | repository rules, release notes |
@@ -133,6 +133,12 @@ trit train -d data.bin --tokenizer tok.json --preset tiny --seq-len 256 -b 16 --
 trit train -d data.bin --resume runs/tiny/checkpoint.safetensors --steps 4000 -o runs/tiny
 ```
 
+`--config cfg.json` takes the model configuration from a file instead of `--preset` (such as
+the `config` that `trit info` prints). `--ctx` (1 to 1048576 positions) and `--dropout` (at
+least 0, below 1) are checked as they are parsed, and an invalid configuration, in a
+`--config` file or stored in a model, checkpoint, GGUF file or HuggingFace `config.json`, is
+reported with the name of the file.
+
 Generate, chat, measure perplexity:
 
 ```bash
@@ -154,11 +160,14 @@ trit serve -m runs/tiny/model.trit --port 8080
 
 LoRA on top of frozen ternary weights (the base can be a `.trit` file, a GGUF file, a
 checkpoint or a HuggingFace directory; supervised examples, layer ranges, resuming and
-evaluation: [Fine-tuning and evaluation](#fine-tuning-and-evaluation)):
+evaluation: [Fine-tuning and evaluation](#fine-tuning-and-evaluation)); `--adapter-out`
+saves the adapter alone, which `--adapter` applies to the model it was trained on:
 
 ```bash
 trit finetune -m model.trit -d data.bin --rank 8 --alpha 16 --targets q_proj,v_proj --steps 500 -o runs/lora
 trit eval-tasks -m runs/lora/model.trit --family arith:2x2-4x3 --n 50
+trit finetune -m model.trit -d data.bin --targets all --steps 500 --adapter-out lora.safetensors
+trit generate -m model.trit --adapter lora.safetensors -p "Once upon a time"
 ```
 
 Find the largest model that can be trained in a memory budget (the peak-memory formula of a
@@ -181,6 +190,13 @@ trit bench --preset small
 `trit finetune` trains LoRA adapters on frozen weights, on a token stream (`-d`) or on supervised
 JSON Lines examples whose prompts are left out of the loss (`--sft`); `trit eval-tasks` measures
 accuracy on generated, machine-checked tasks. See [Fine-tuning and evaluation](docs/training.md).
+
+An adapter can be saved apart from its base model (megabytes: 33 MiB at rank 16 on every
+projection of Ternary-Bonsai-1.7B), applied with `--adapter` in `generate`, `chat`, `serve`,
+`perplexity`, `eval-tasks` and `bench`, trained further, and baked by `trit convert --adapter`
+into the model it was trained on, with any `.trit` conversion options: see [Adapter
+files](docs/training.md#adapter-files) and [LoRA adapters on converted
+models](docs/models.md#lora-adapters-on-converted-models).
 
 ## Benchmarks
 
@@ -239,7 +255,9 @@ trit convert path/to/hf-model latent.safetensors   # checkpoint with latent weig
 
 A `.trit` file converts to another `.trit` but not to a latent checkpoint: its packed
 weights cannot be turned back into latent ones. The same holds for GGUF files and ternary
-MLX packs, whose projections always load packed.
+MLX packs, whose projections always load packed. `--adapter FILE` stores a LoRA adapter
+trained on the source in the output (see [LoRA adapters on converted
+models](docs/models.md#lora-adapters-on-converted-models)).
 
 Conversion streams tensors one row at a time — a 15.7B model converts in minutes without
 ever holding it wholly in RAM. Projections become packed 2-bit ternary with per-128-group
@@ -450,6 +468,9 @@ projections only); a practical range for from-scratch training over days to week
   latent weights; the step still counts toward `--steps`. After 20 such steps in a row the
   run fails with `training diverged: no finite gradient norm in 20 consecutive steps (up
   to step N); lower the learning rate`, without the final save.
+* **Closed pipes.** Every command but `trit serve` ends at once and silently when the reader
+  of its standard output goes away (`trit generate ... | head`), as other command-line tools
+  do, on Linux and macOS alike.
 
 ## Contributing and license
 
