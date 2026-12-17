@@ -1,478 +1,239 @@
-# trit
+<div align="center">
 
-**trit** is a ternary PyTorch analogue and an llama.cpp-style LLM engine, written in Rust.
-Models with `{-1, 0, +1}` weights (BitNet b1.58) can be trained from scratch, fine-tuned
-with LoRA, converted from HuggingFace or GGUF, and run in the terminal, in chat, or through
-an HTTP server — on an ordinary CPU, with no external BLAS and no GPU required.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/banner-light.svg">
+  <img alt="trit, with the three weight values −1, 0 and +1" src="docs/assets/banner-light.svg">
+</picture>
 
-*[Русская версия](README.ru.md)*
+**A ternary deep learning framework and a llama.cpp-style LLM engine, written in Rust.**<br>
+Models with `{-1, 0, +1}` weights (BitNet b1.58): train them from scratch, fine-tune them with LoRA,
+convert them from HuggingFace or GGUF and run them on an ordinary CPU: no BLAS, no GPU required.
 
-* **Tensor + autograd** — N-dimensional tensors with backpropagation, broadcasting,
-  `matmul`, `softmax`, `permute`, `narrow`, `cat`, `+ - * /` operators, `no_grad`,
-  `gradcheck`.
-* **nn** — `Module`/`Forward`, `Linear`, `BitLinear` (STE weight quantization and int8
-  activations), `PackedBitLinear`, `Embedding`, `RMSNorm`, `Dropout`, `Sequential`,
-  `ModuleList`, `LoRA`, `RotaryEmbedding`; `state_dict` / `load_state_dict`, `train()` /
-  `eval()`, freezing.
-* **functional** — fused operations with custom backward: linear, attention (GQA, causal),
-  RoPE, RMSNorm, embedding, cross-entropy, dropout, BCE/MSE.
-* **optim** — AdamW (decoupled weight decay), SGD (momentum/Nesterov), parameter groups,
-  cosine/linear warmup, `clip_grad_norm`, state serialization.
-* **data / tokenizer** — mmap token datasets, supervised fine-tuning examples (JSON Lines,
-  prompts left out of the loss), `DataLoader` with shuffling, epochs and a resumable
-  position, trainable byte-level BPE, character tokenizer and HuggingFace `tokenizer.json` support
-  (byte-level BPE: GPT-2, Qwen2/Qwen3, Llama 3, DeepSeek) with ids matching the
-  `tokenizers` library (post-processors are not applied: put the BOS token that Llama 3
-  adds into the prompt yourself).
-* **models** — transformer inference with ternary projections and KV cache; parameter
-  names match HuggingFace checkpoints; vision tower of Qwen3.5 (Ternary-Bonsai 2/2.5)
-  with M-RoPE for images in the prompt.
-* **kernels** — f32 GEMM, fused 2-bit ternary kernels (AVX2 `maddubs` / AVX-VNNI `vpdpbusd`,
-  NEON `sdot` against int8 activations and FMA against f32; tiles of up to 4 tokens —
-  speculative verification, prefill — share every unpacked weight block), a cache-blocked
-  tiled f32 GEMM (vision encoders, LoRA input gradients decoded straight from the 2-bit
-  codes), f16/bf16 kernels (F16C on x86-64, NEON on AArch64), attention with an f16/bf16/f32
-  KV cache; short decode loops run on a custom spin thread pool, the rest on rayon.
-* **io** — safetensors, training checkpoints, packed `.trit` (mmap, zero-copy for `ternary2`
-  and f16/bf16 tensors, CRC-32 integrity), streaming GGUF import, streaming HuggingFace
-  conversion (sharded, bf16 and FP8 checkpoints) that never materializes the whole model
-  in RAM, LoRA adapter files stored apart from their base model.
-* **inference** — greedy/sampling with temperature, top-k/top-p/min-p, repetition penalty,
-  speculative decoding (draft model, MTP head, prompt lookup), prompt caching across
-  server restarts.
-* **improve** — machine-checked task families, seeded rollouts and pass@1/pass@k/maj@k
-  metrics (`trit eval-tasks`).
-* **gpu** (optional, `--features gpu`) — portable wgpu backend (Vulkan/Metal/DX12) for the
-  W2A8 projections of one token or a batch (prefill, speculative verification, MoE experts):
-  the same packed 2-bit weights, uploaded once, decoded in shader registers and reused across
-  a tile of tokens. Transparent CPU fallback.
+[![CI](https://github.com/redstone-md/trit.rs/actions/workflows/ci.yml/badge.svg)](https://github.com/redstone-md/trit.rs/actions/workflows/ci.yml)
+[![License: MIT or Apache-2.0](https://img.shields.io/badge/license-MIT%20or%20Apache--2.0-59636e)](#license)
+[![Rust 1.91+](https://img.shields.io/badge/rust-1.91%2B-c2410c?logo=rust)](docs/building.md)
+[![Linux, macOS, Windows](https://img.shields.io/badge/os-Linux%20%7C%20macOS%20%7C%20Windows-0f766e)](.github/workflows/ci.yml)
+
+[Quick start](#quick-start) · [What it does](#what-it-does) · [Models](#models) ·
+[Library](#use-it-as-a-library) · [Documentation](#documentation)
+
+**English** · [Русский](README.ru.md)
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/demo-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/demo-light.svg">
+  <img alt="A terminal running trit generate -m bonsai.trit -p &quot;The capital of France is&quot; -n 32. It prints: The capital of France is Paris, which is known for its rich history and cultural significance. Paris has been a major city for centuries, and it is home to many famous landmarks, including. Then its timings: 5 prompt tokens at 74.64 tokens per second, 32 generated tokens at 44.85." src="docs/assets/demo-light.svg">
+</picture>
+
+<sub>Measured on 4 threads of a 4-vCPU Xeon VM at 2.3 GHz, shared with other jobs.</sub>
+
+</div>
+
+## Why trit
+
+- **It trains ternary models, not only runs them.** Pretraining from scratch, LoRA
+  fine-tuning into adapter files of megabytes, and evaluation share one binary with chat and
+  an OpenAI-compatible server.
+- **2-bit weights, integer arithmetic.** Every projection weight is −1, 0 or +1 with a scale,
+  so a 1.7B model is a 439 MiB file and a matrix product becomes integer dot products on int8
+  activations ([how it works](#how-it-works)).
+- **An ordinary CPU is enough.** Ternary kernels for AVX2, AVX-VNNI and NEON are picked at
+  runtime; the default build has no BLAS, no C code and needs no GPU.
+- **One file, used in place.** A `.trit` file stores the weights in the layout the kernels
+  read and is memory-mapped, so they are never copied.
+- **Honest about quality.** Ternarizing a regular bf16 model degrades it; trit is at its best
+  on models trained ternary, and its training and LoRA pipeline exists to make more of them
+  ([why](docs/conversion.md#quality-an-honest-warning)).
+
+## At a glance
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/size-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/size-light.svg">
+  <img alt="Ternary-Bonsai-1.7B on disk: 3,281 MiB in f16 (computed from 1.72 B parameters), 596 MiB as the published TQ2_0 GGUF, 439 MiB as a .trit file, 7.5 times smaller than f16, and 33 MiB for a rank-16 LoRA adapter on every projection." src="docs/assets/size-light.svg">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/speed-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/speed-light.svg">
+  <img alt="Provisional: trit against llama.cpp on one thread, same Ternary-Bonsai-1.7B TQ2_0 GGUF, median of 5 runs: decode 9.00 against 5.83 tokens per second (1.54 times, fastest runs 1.63), prefill 25.36 against 19.61 (1.29 times), a difference within the run's noise; perplexity 29.845 against 29.865 on 2,550 WikiText-2 tokens." src="docs/assets/speed-light.svg">
+</picture>
+
+<sub>**Provisional:** measured on a shared, heavily loaded 4-vCPU VM, where only the one-thread
+rows compare the engines, and even they vary by 30–60% between runs: the prefill difference is
+within that noise. Part of the decode lead comes from trit packing the output head to 2 bits
+too. Method, every row and how to reproduce it: [BENCHMARKS.md](BENCHMARKS.md).</sub>
+
+## Quick start
+
+Build the `trit` binary and fetch a ternary model (sha256-checked, into `models/`):
+
+```bash
+git clone https://github.com/redstone-md/trit.rs && cd trit.rs
+cargo install --path .   # Rust 1.91 or newer
+scripts/bench/fetch.sh   # Ternary-Bonsai-1.7B, 596 MiB
+```
+
+No bash? Download
+[Ternary-Bonsai-1.7B-TQ2_0.gguf](https://huggingface.co/ewchampion/Ternary-Bonsai-1.7B-TQ2_0-GGUF)
+into `models/`. Convert it once (2-bit weights, 439 MiB), then talk to it or serve it:
+
+```bash
+trit convert models/Ternary-Bonsai-1.7B-TQ2_0.gguf bonsai.trit
+trit generate -m bonsai.trit -p "The capital of France is" -n 32
+trit chat -m bonsai.trit
+trit serve -m bonsai.trit --port 8080   # OpenAI-compatible API
+```
+
+```bash
+curl localhost:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"messages": [{"role": "user",
+       "content": "Say hello in one word."}]}'
+```
+
+A GGUF file also runs as it is (`trit chat -m model.gguf` converts it at load). Every command:
+[Command line](docs/cli.md); bigger ternary models, up to 27B: [Ternary models](docs/models.md).
+
+<details>
+<summary><b>Train a model from scratch instead</b></summary>
+
+```bash
+trit tokenizer -i corpus/ -o tok.json --vocab-size 4096
+trit tokenize -i corpus/ -o data.bin --tokenizer tok.json
+trit train -d data.bin --tokenizer tok.json --preset tiny \
+  --seq-len 256 -b 16 --steps 2000 -o runs/tiny
+trit generate -m runs/tiny/model.trit -p "Once upon a time"
+```
+
+`trit plan --memory 11GiB -b 1 --seq-len 1024` finds the largest model a memory budget can
+train. More: [Training from scratch](docs/cli.md#training-from-scratch).
+
+</details>
+
+## What it does
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/pipeline-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/pipeline-light.svg">
+  <img alt="Pipeline: HuggingFace (safetensors or MLX) and GGUF models go through trit convert, a text corpus through trit tokenize and trit train, into one memory-mapped model.trit with 2-bit weights. It runs with generate, chat, serve, bench, perplexity and eval-tasks; trit finetune turns it into a LoRA adapter of megabytes, which --adapter applies." src="docs/assets/pipeline-light.svg">
+</picture>
+
+| | What you get |
+|---|---|
+| **Run** | `generate` and `chat`; speculative decoding with a draft model, an MTP head or prompt lookup; images for Qwen3.5 vision models → [CLI](docs/cli.md#generation-chat-and-perplexity) · [Speculative](docs/speculative.md) · [Images](docs/vision.md) |
+| **Serve** | OpenAI-compatible API: streaming, tool calling, JSON output, prompt caching; works with opencode, Continue, Cline, aider → [Server](docs/server.md) |
+| **Train** | ternary transformers from scratch on a CPU; `trit plan` fits a model to a memory budget → [CLI](docs/cli.md#training-from-scratch) · [Budgets](docs/how-it-works.md#how-much-can-be-trained) |
+| **Fine-tune** | LoRA on frozen ternary weights, on token streams or supervised examples; adapter files of megabytes; pass@k with `eval-tasks` → [Fine-tuning](docs/training.md) |
+| **Convert** | HuggingFace (bf16, FP8, MLX) and GGUF to `.trit`, streaming, never holding the whole model in RAM → [Conversion](docs/conversion.md) |
+| **GPU** | optional wgpu backend (Vulkan, Metal, DX12) for the ternary projections, with a CPU fallback → [GPU](docs/gpu.md) |
+| **Raspberry&nbsp;Pi** | NEON kernels; a local coding assistant on a Pi 4 or 5 → [Raspberry Pi](docs/raspberry-pi.md) |
+| **Library** | a PyTorch-style crate: tensors with autograd, `nn`, `optim`, data loaders, tokenizers → [Library](docs/library.md) |
+
+## Models
+
+trit is at its best on models trained ternary; their weights carry over losslessly:
+
+- **Ternary-Bonsai 1.7B, 4B and 8B** (Qwen3): `.trit` files of 439 MiB to 2.03 GiB that use
+  ~0.5 GB (1.7B) to ~2.3 GB (8B) of memory.
+- **Ternary-Bonsai 27B and 2.5-27B** (Qwen3.5/3.6 hybrids): 6.66 and 6.71 GiB, the strongest
+  ternary models for code.
+- **Maple-Preview 20B-A1.5B**, a mixture of experts: ~6.5 GB, with ~1.5B of its 20B parameters
+  active per token.
+
+Regular checkpoints convert too, from HuggingFace (bf16, FP8, MLX) or GGUF: Llama-style dense
+models, the families below and the GGUF architectures in
+[Converting models](docs/conversion.md#gguf--trit). Ternarizing them costs quality
+([why](docs/conversion.md#quality-an-honest-warning)).
+
+| Families | Status |
+|---|---|
+| Gemma 4 · GLM-4.x MoE · MLA: GLM-4.7-Flash, GLM-5.x, DeepSeek-V2/V3, Kimi K2/K3 · DSA: DeepSeek-V3.2 · Kimi Linear | parity-tested: logits match reference implementations |
+| Qwen3, Qwen3-MoE, Maple · Qwen3.5/3.6 hybrids (Gated DeltaNet) | base support: self-consistency tests |
+
+Commands, memory and speeds: [Ternary models](docs/models.md); mechanics, FP8 and limitations:
+[Supported architectures](docs/architectures.md).
+
+## How it works
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/ternary-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/ternary-light.svg">
+  <img alt="Four steps. 1: a checkpoint stores each weight in 16 bits. 2: each weight is divided by the mean absolute weight and rounded to −1, 0 or +1. 3: each ternary weight is stored in 2 bits, four to a byte, eight times fewer bits than f16. 4: on int8 activations, +1 adds, 0 skips and −1 subtracts, with the integer dot products of AVX2, AVX-VNNI and NEON." src="docs/assets/ternary-light.svg">
+</picture>
+
+Quantization, 2-bit packing, the kernels and the `.trit` format in detail:
+[How it works](docs/how-it-works.md) · [Architecture](ARCHITECTURE.md).
+
+## Use it as a library
+
+```bash
+cargo add tritlm --git https://github.com/redstone-md/trit.rs
+```
+
+The package is `tritlm`; the crate is imported as `trit`. A ternary hidden layer learns XOR,
+PyTorch-style:
+
+```rust
+use trit::prelude::*;
+
+fn main() {
+    let net = Sequential::new()
+        .push(BitLinear::new(2, 16, false)) // ternary weights
+        .push(Activation::Gelu)
+        .push(Linear::new(16, 1, true))
+        .push(Activation::Sigmoid);
+    let mut opt = AdamW::from_params(
+        net.named_parameters(),
+        AdamWConfig { lr: 0.05, ..Default::default() },
+    );
+
+    let x = Tensor::from_vec(
+        vec![0., 0., 0., 1., 1., 0., 1., 1.], [4, 2]);
+    let y = Tensor::from_vec(vec![0., 1., 1., 0.], [4, 1]);
+    for _ in 0..500 {
+        opt.zero_grad();
+        let pred = net.forward(&x);
+        let loss = F::binary_cross_entropy(&pred, &y);
+        loss.backward();
+        opt.step();
+    }
+    // close to [0, 1, 1, 0]
+    println!("{:?}", no_grad(|| net.forward(&x)).to_vec());
+}
+```
+
+A whole language model, trained, exported to `.trit` and sampled, is
+[`examples/tiny_lm.rs`](examples/tiny_lm.rs); every module: [Library](docs/library.md).
 
 ## Documentation
 
 | Page | Contents |
 |---|---|
-| [Ternary models](docs/models.md) | Bonsai (Qwen3, Qwen3.5/3.6 hybrids, 27B), Maple-Preview MoE: conversion, memory, speeds; LoRA adapters on converted models |
-| [Speculative decoding](docs/speculative.md) | prompt lookup, draft models, the MTP head, measurements |
+| [Command line](docs/cli.md) | every command, from data to a served model |
+| [Building](docs/building.md) | release build, SIMD kernels and `TRIT_ISA`, GPU feature, Raspberry Pi cross-build, NEON under QEMU |
+| [Converting models](docs/conversion.md) | HuggingFace and GGUF to `.trit`, storage options, tokenizers |
+| [Supported architectures](docs/architectures.md) | Gemma 4, GLM, DeepSeek MLA/DSA, Qwen3/3.5, Kimi Linear; MoE, FP8, limitations |
+| [Ternary models](docs/models.md) | Bonsai (Qwen3, Qwen3.5/3.6 hybrids, 27B), Maple-Preview MoE: conversion, memory, speeds |
+| [Fine-tuning and evaluation](docs/training.md) | LoRA on token streams and supervised examples, adapter files, `eval-tasks` |
 | [Server](docs/server.md) | OpenAI-compatible API, prompt caching, tool calling, client recipes |
+| [Speculative decoding](docs/speculative.md) | prompt lookup, draft models, the MTP head, measurements |
 | [Images](docs/vision.md) | the Qwen3.5 vision tower: CLI, server, accuracy and speed |
-| [Raspberry Pi](docs/raspberry-pi.md) | a local coding assistant on a Pi 4/5, the Cortex-A72 kernel |
 | [GPU](docs/gpu.md) | the optional wgpu backend |
-| [Fine-tuning and evaluation](docs/training.md) | LoRA fine-tuning on token streams and supervised examples, adapter files, `eval-tasks` |
-| [Benchmarks](BENCHMARKS.md) | trit vs llama.cpp: methodology and results |
-| [Architecture](ARCHITECTURE.md) | how the engine is built, the `.trit` format |
-| [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md) | repository rules, release notes |
+| [Raspberry Pi](docs/raspberry-pi.md) | a local coding assistant on a Pi 4/5, the Cortex-A72 kernel |
+| [Library](docs/library.md) | the crate's modules and its PyTorch-style API |
+| [How it works](docs/how-it-works.md) | quantization, 2-bit packing, kernels, formats, how much can be trained |
+| [Operational notes](docs/operations.md) | mmap files, server exposure, gradient skips, closed pipes |
+| [Architecture](ARCHITECTURE.md) | how the engine is built, the `.trit` file format |
+| [Benchmarks](BENCHMARKS.md) | trit against llama.cpp: methodology and results |
+| [Changelog](CHANGELOG.md) | release notes |
 
-## Building
+## Contributing
 
-```bash
-cargo build --release
-```
+Repository rules (commits, branches, file sizes, documentation) are in
+[CONTRIBUTING.md](CONTRIBUTING.md); `cargo test` runs the tests.
 
-Binary: `target/release/trit` (the package is named `tritlm`; the binary and the library
-are called `trit`). Tests: `cargo test`. Requires Rust 1.91 or newer.
+## License
 
-SIMD kernels are picked at runtime: AVX2+FMA(+F16C) on x86-64 (the ternary int8 kernel uses
-AVX-VNNI `vpdpbusd` when available: Alder Lake, Sapphire Rapids, Zen 5; the tiled f32 GEMM
-uses AVX-512F when available), NEON on AArch64
-(Raspberry Pi 4/5, Apple silicon, Graviton), using ARMv8.2 `sdot` where present (the
-Cortex-A76 of the Pi 5). `trit bench` prints the selected ISA; `TRIT_ISA` (`scalar`,
-`avx2`, `avxvnni`, `neon`, `neondot`) forces a simpler available one for the ternary and q8
-weight kernels — e.g. to compare them. It covers the integer kernels of both and the
-ternary kernel over f32 activations (with an ISA other than `avx2`/`avxvnni` that one
-decodes each row to f32 first). The input gradient through ternary weights in LoRA
-training follows it only for `scalar` (portable micro-kernel and panel decoding). All other
-kernels (f16/bf16, dense and tiled f32, attention, the q8 dot over f32 activations) ignore it.
-
-Optional GPU support (Vulkan/Metal/DX12 through wgpu), see [GPU](docs/gpu.md):
-
-```bash
-cargo build --release --features gpu
-```
-
-Cross-building for Raspberry Pi (64-bit OS) from an x86 machine:
-
-```bash
-rustup target add aarch64-unknown-linux-gnu
-CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc cargo build --release --target aarch64-unknown-linux-gnu
-```
-
-Binary: `target/aarch64-unknown-linux-gnu/release/trit`. On the Pi itself
-`cargo build --release` is enough; for a Pi 4 build with `RUSTFLAGS="-C target-cpu=native"`
-(or `cortex-a72` when cross-building), so that the prompt kernel does not spill its
-accumulators to the stack, see [the kernel on Cortex-A72](docs/raspberry-pi.md#the-kernel-on-cortex-a72).
-
-The NEON kernels can be tested on an x86 machine under QEMU user-mode emulation (`apt install
-gcc-aarch64-linux-gnu qemu-user`), as CI does: `QEMU_CPU=max` has `sdot`, `QEMU_CPU=cortex-a72`
-(Pi 4) only baseline NEON.
-
-```bash
-export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
-export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER=qemu-aarch64
-export QEMU_LD_PREFIX=/usr/aarch64-linux-gnu  # also for processes the tests start
-QEMU_CPU=max cargo test --target aarch64-unknown-linux-gnu --lib --tests
-```
-
-## Quick start (CLI)
-
-Train a tokenizer and prepare data:
-
-```bash
-trit tokenizer -i corpus/ -o tok.json --vocab-size 4096
-trit tokenize -i corpus/ -o data.bin --tokenizer tok.json
-```
-
-Files named with `-i` are always read; directories are searched for `.txt`, `.md`, `.text`,
-`.csv`, `.json` and `.jsonl` files (hidden entries are skipped). `--tokenizer` also takes a
-model (`.trit`, GGUF, checkpoint, HuggingFace directory) whose tokenizer to use.
-
-Train a ternary model from scratch (the checkpoint and `model.trit` appear in `runs/tiny`),
-then continue training from the saved step and the next unseen batch:
-
-```bash
-trit train -d data.bin --tokenizer tok.json --preset tiny --seq-len 256 -b 16 --steps 2000 -o runs/tiny
-trit train -d data.bin --resume runs/tiny/checkpoint.safetensors --steps 4000 -o runs/tiny
-```
-
-`--config cfg.json` takes the model configuration from a file instead of `--preset` (such as
-the `config` that `trit info` prints). `--ctx` (1 to 1048576 positions) and `--dropout` (at
-least 0, below 1) are checked as they are parsed, and an invalid configuration, in a
-`--config` file or stored in a model, checkpoint, GGUF file or HuggingFace `config.json`, is
-reported with the name of the file.
-
-Generate, chat, measure perplexity:
-
-```bash
-trit generate -m runs/tiny/model.trit -p "Once upon a time" -n 200 --temp 0.8 --top-k 40 --top-p 0.95
-trit chat -m runs/tiny/model.trit --system "You are a helpful assistant."
-trit perplexity -m runs/tiny/model.trit -d data.bin
-trit perplexity -m runs/tiny/model.trit --text valid.txt
-```
-
-The KV cache is stored in f16 by default (where the 16-bit kernels are vectorised: x86-64
-with AVX2, FMA and F16C, or AArch64); `--cache-type f32|bf16|f16` changes it for
-`generate`, `chat`, `serve`, `bench` and `eval-tasks`.
-
-Serve over HTTP (OpenAI-compatible subset, see [Server](docs/server.md)):
-
-```bash
-trit serve -m runs/tiny/model.trit --port 8080
-```
-
-LoRA on top of frozen ternary weights (the base can be a `.trit` file, a GGUF file, a
-checkpoint or a HuggingFace directory; supervised examples, layer ranges, resuming and
-evaluation: [Fine-tuning and evaluation](#fine-tuning-and-evaluation)); `--adapter-out`
-saves the adapter alone, which `--adapter` applies to the model it was trained on:
-
-```bash
-trit finetune -m model.trit -d data.bin --rank 8 --alpha 16 --targets q_proj,v_proj --steps 500 -o runs/lora
-trit eval-tasks -m runs/lora/model.trit --family arith:2x2-4x3 --n 50
-trit finetune -m model.trit -d data.bin --targets all --steps 500 --adapter-out lora.safetensors
-trit generate -m model.trit --adapter lora.safetensors -p "Once upon a time"
-```
-
-Find the largest model that can be trained in a memory budget (the peak-memory formula of a
-training step is checked against allocator measurements to within 1–2%):
-
-```bash
-trit plan --memory 11GiB -b 1 --seq-len 1024
-```
-
-Model information and a kernel/generation benchmark; the global `-t N` flag sets the
-number of threads:
-
-```bash
-trit info model.trit --tensors
-trit bench --preset small
-```
-
-## Fine-tuning and evaluation
-
-`trit finetune` trains LoRA adapters on frozen weights, on a token stream (`-d`) or on supervised
-JSON Lines examples whose prompts are left out of the loss (`--sft`); `trit eval-tasks` measures
-accuracy on generated, machine-checked tasks. See [Fine-tuning and evaluation](docs/training.md).
-
-An adapter can be saved apart from its base model (megabytes: 33 MiB at rank 16 on every
-projection of Ternary-Bonsai-1.7B), applied with `--adapter` in `generate`, `chat`, `serve`,
-`perplexity`, `eval-tasks` and `bench`, trained further, and baked by `trit convert --adapter`
-into the model it was trained on, with any `.trit` conversion options: see [Adapter
-files](docs/training.md#adapter-files) and [LoRA adapters on converted
-models](docs/models.md#lora-adapters-on-converted-models).
-
-## Benchmarks
-
-Speed against llama.cpp is measured with a script, not quoted:
-[`scripts/bench/compare.sh`](scripts/bench/compare.sh) runs `trit bench` and
-`llama-bench` alternately on the same GGUF at several thread counts and reports the best
-and median prefill and decode tok/s of each engine, their ratio, the machine and the
-versions; `--ppl` adds a perplexity check with matched scoring. Methodology, hardware
-advice and current results: [BENCHMARKS.md](BENCHMARKS.md).
-
-```bash
-scripts/bench/fetch.sh --wikitext --llama ../llama.cpp --build
-cargo build --release
-scripts/bench/compare.sh --llama ../llama.cpp --model models/Ternary-Bonsai-1.7B-TQ2_0.gguf --ppl models/wiki.test.raw --ppl-chunks 20
-```
-
-## Supported architectures
-
-Beyond Llama-like dense models, trit runs modern architectures directly from
-HuggingFace checkpoints (safetensors) and GGUF. Families marked *parity-tested* are
-verified by comparing logits against independent reference implementations
-(`tests/*_parity.rs`); the *base support* families are covered by self-consistency tests
-(packed against dense, cached against uncached decoding) and were compared with their
-reference implementations during development ([Ternary models](docs/models.md)):
-
-| Family | Key mechanics | Status |
-|---|---|---|
-| **Gemma 4** (E2B/E4B/31B) | heterogeneous hybrid attention (sliding + full layers with different head widths), K=V on full layers, partial/proportional RoPE, qk/v-norms, sandwich norms, trained `layer_scalar`, GeGLU, logit softcap; E2B/E4B: KV sharing (the last 20 of 35 / 18 of 42 layers attend over the keys and values of the last earlier layer of their type and cache nothing, so the KV cache is 57% / 43% smaller), per-layer token embeddings, double-wide MLP of the shared layers | parity-tested vs NumPy reference (cross-checked against HF `transformers` 5.27), incl. cached decode |
-| **GLM-4.x / DeepSeek-style MoE** | sigmoid routing with selection-only correction bias, `routed_scaling_factor`, shared experts, dense-first layers, q/k/v biases | parity-tested vs NumPy reference |
-| **MLA: GLM-4.7-Flash, GLM-5.x, DeepSeek-V2/V3, Kimi K2/K3** | multi-head latent attention: compressed latent KV cache (576 values/token at GLM-5 geometry vs 16384 expanded), absorbed-form attention (exact by associativity), interleaved RoPE, YaRN mscale, optional q-lora path, group-limited routing (DeepSeek-V3/GLM-5 `n_group`/`topk_group`) | parity-tested vs expanded-form reference; DeepSeek-V2-Lite 15.7B real-checkpoint smoke test (converts to 4.77 GiB `.trit`, generates at 10.8 tok/s on a 6-core CPU) |
-| **DSA: GLM-5.x, DeepSeek-V3.2** | sparse attention indexer over MLA: lightning-indexer scoring (per-query causal ReLU dot products), per-query top-k selection, indexed attention; shared-indexer threading of GLM-5.2/5.3 (layers without indexer weights reuse the preceding full layer's selection) | parity-tested vs NumPy reference incl. cached decode, fixture reproduces the exact GLM-5.2 shared layout |
-| **Qwen3 / Qwen3-MoE / Maple** | GQA, qk-norm, softmax routing, sliding-window and NoPE layers | base support |
-| **Qwen3.5/3.6 (Gated DeltaNet)** | linear attention + hybrid layers, MLX packs, Hadamard-rotated weights | base support |
-| **Kimi Linear** (48B-A3B) | Kimi Delta Attention: delta-rule linear attention with one decay rate per key channel, low-rank decay and output gates, short convolutions, a fixed-size recurrent state; interleaved with MLA layers without positional encoding; DeepSeek-style MoE | parity-tested vs NumPy port of `modeling_kimi.py` and the FLA KDA kernels (incl. cached decode, rewound speculation and a restored prompt cache), HF and GGUF (`kimi-linear`) import |
-
-FP8 checkpoints (`F8_E4M3` weights with blockwise inverse scales — the GLM-5.x-FP8
-and GLM-5.3 layout) import transparently: codes are dequantised to f32 at load and
-feed the same quantisation pipeline, verified byte-for-byte against real GLM-5.3
-checkpoint shards. Other FP8 formats and MXFP4 are not supported.
-
-Current limitations: Gemma 4 26B-A4B (a dense MLP plus routed experts in every layer)
-and Gemma 4 GGUF files are not supported; loading them fails with a clear error. Gemma 4
-runs text-only. Kimi Linear is verified on a tiny fixture, not yet on the real 48B
-checkpoint; its KDA layers run the exact token-by-token recurrence (no chunked prefill
-kernel). Its router adds the correction bias for expert selection only, as DeepSeek-V3,
-vLLM and llama.cpp do (the HF remote code also adds it to the routing weights).
-
-## Converting models
-
-### HuggingFace → trit
-
-```bash
-trit convert path/to/hf-model model.trit
-trit convert path/to/hf-model latent.safetensors   # checkpoint with latent weights, for training
-```
-
-A `.trit` file converts to another `.trit` but not to a latent checkpoint: its packed
-weights cannot be turned back into latent ones. The same holds for GGUF files and ternary
-MLX packs, whose projections always load packed. `--adapter FILE` stores a LoRA adapter
-trained on the source in the output (see [LoRA adapters on converted
-models](docs/models.md#lora-adapters-on-converted-models)).
-
-Conversion streams tensors one row at a time — a 15.7B model converts in minutes without
-ever holding it wholly in RAM. Projections become packed 2-bit ternary with per-128-group
-scales; embeddings, norms and the output head stay dense (f16 by default, `--dense-dtype`,
-or 8-bit `--head-dtype q8` for bandwidth-starved machines). Weights that are already
-ternary in groups (Bonsai, ternary MLX packs) carry over losslessly; embedding and output
-head tables that are ternary in groups are packed to 2 bits too. `--ternary-dtype ternary3`
-stores the archival 3-bit layout instead (repacked to 2 bits on load).
-
-The model's `tokenizer.json` is embedded in the `.trit` file in a compact form, with its
-chat template; wherever `--tokenizer` is accepted, a HuggingFace `tokenizer.json` or a model
-works too. Only byte-level BPE
-tokenizers are supported (GPT-2, Qwen2/Qwen3, Llama 3, DeepSeek): with other kinds
-(SentencePiece-style with `byte_fallback`, as in Llama 2 and Mistral) the weights load and
-the tokenizer is skipped with a warning.
-
-**Honest warning:** naive PTQ ternarization of a regular bf16/fp16 model degrades its
-quality — sometimes severely. Ternary inference shines for checkpoints that were *trained*
-ternary (BitNet-b1.58-style) or fine-tuned into it; trit's training and LoRA pipeline
-exists exactly for that. Architecture support and numerical correctness are verified
-independently of this quality question.
-
-### GGUF → trit
-
-```bash
-trit convert model.gguf model.trit
-trit info model.gguf
-```
-
-Streaming import of GGUF v2/v3: llama, mistral, qwen2/qwen3, bitnet, glm4, plus the MLA/MoE
-families (deepseek2/deepseek32/glm4moe — fused expert tensors are sliced per expert at
-row granularity, split `attn_k_b`/`attn_v_b` are joined back) and Kimi Linear
-(kimi-linear). Dequantizes `f32/f16/bf16`, `q8_0/q8_1`, `q4_0/q4_1`, `q5_0/q5_1`,
-`q2_K`–`q6_K`, `tq1_0/tq2_0` and the importance-matrix `iq4_nl` row-by-row without
-materializing the model in memory. Ternary tensors (`tq1_0/tq2_0`) keep their exact block
-scales, and a token table whose every 128-group is ternary is packed to 2 bits as well. The
-embedded tokenizer (`tokenizer.ggml.*`) is extracted automatically — verified
-token-for-token identical to the reference `tokenizer.json` — so conversion needs no extra
-flags, and YaRN rope-scaling metadata maps exactly (attention factor bit-matched against
-the safetensors conversion). A GGUF file also runs directly (`trit generate -m model.gguf`),
-converted at load. Measured: a 15.7B-param MoE GGUF converts in 25 seconds on a 6-core CPU.
-
-## Ternary models worth running
-
-The conversion path is most meaningful for natively ternary checkpoints.
-[Ternary models](docs/models.md) covers the PrismML Bonsai family (Qwen3 and the
-Qwen3.5/3.6 hybrids up to 27B) and Maple-Preview (20B-A1.5B MoE) in detail: conversion,
-memory, measured x86 speeds and estimated Raspberry Pi 5 speeds.
-
-Mixture-of-experts layers (router + top-k SwiGLU experts) compute all selected experts of a
-layer in two parallel passes (gate/up and down), so a token reads only its active experts.
-Softmax routing, sigmoid routing with the aux-loss-free correction bias (DeepSeek/GLM),
-routed scaling, shared experts, dense-first layers and group-limited routing are
-supported. MoE training is not supported (inference only).
-
-## Speculative decoding
-
-Three sources of guesses: a draft model (`--draft`) or the model's multi-token prediction
-head (`--mtp`) — one or the other — and prompt lookup for code edits and quotes
-(`--lookup`, `--lookup-ngram`), which combines with either. Greedy output, and with prompt
-lookup alone also sampled output, is token-for-token identical to plain decoding; when
-sampling with `--draft` or `--mtp` the output keeps the model's distribution, but a seeded
-run may produce different text. The KV cache rolls back rejected guesses natively, and the
-recurrent state of Gated DeltaNet layers returns exactly. Details and measurements:
-[Speculative decoding](docs/speculative.md).
-
-## Server for coding tools and agents
-
-`trit serve` exposes an OpenAI-compatible subset (`/v1/chat/completions`,
-`/v1/completions`, llama.cpp's `/completion`, SSE streaming, function calling,
-`response_format` with grammar-constrained JSON, several choices per request (`n`) sampled
-from one prefill, and token log-probabilities) plus prompt caching: several conversations
-kept in memory, message-boundary checkpoints for hybrid models, and context files on disk
-that survive restarts. opencode, Continue, Cline, aider, the OpenAI Agents SDK
-and LangChain work with it; recipes: [Server](docs/server.md).
-
-## Images (vision-language models)
-
-The Qwen3.5 vision tower (Qwen3.5, Ternary-Bonsai 2/2.5) is supported: `--image` on
-`generate`/`chat`, or base64 data URLs through the server API. See [Images](docs/vision.md).
-
-## Raspberry Pi
-
-Ternary inference is bound by memory bandwidth, which makes small ARM boards unusually
-effective per watt. [Raspberry Pi](docs/raspberry-pi.md) is a guide to running a local
-coding assistant on a Pi 4/5 (which Bonsai 2 model to pick, memory, estimated speeds,
-build flags, server and client setup) and documents the NEON kernel on the Cortex-A72. A
-ternary 20B-A1.5B MoE is estimated at ~13–20 tok/s on a Pi 5 — a class of model that does
-not fit a Pi in bf16.
-
-## Library: PyTorch-style API
-
-```rust
-use trit::prelude::*;
-
-let net = Sequential::new()
-    .push(BitLinear::new(2, 16, false))   // ternary weights, STE
-    .push(Activation::Gelu)
-    .push(Linear::new(16, 1, true))
-    .push(Activation::Sigmoid);
-let mut opt = AdamW::from_params(net.named_parameters(), AdamWConfig { lr: 0.05, ..Default::default() });
-
-let x = Tensor::from_vec(vec![0., 0., 0., 1., 1., 0., 1., 1.], [4, 2]);
-let y = Tensor::from_vec(vec![0., 1., 1., 0.], [4, 1]);
-for _ in 0..500 {
-    opt.zero_grad();
-    let loss = F::binary_cross_entropy(&net.forward(&x), &y);
-    loss.backward();
-    opt.step();
-}
-```
-
-A whole language model (see `examples/tiny_lm.rs`):
-
-```rust
-let model = Transformer::new(TransformerConfig::preset("tiny", tokenizer.vocab_size())?)?;
-let mut trainer = Trainer::new(&model, Box::new(optimizer), Box::new(schedule), TrainerConfig::default());
-trainer.fit(&mut train_loader, Some(&mut val_loader), |event| { /* logging, saving */ })?;
-
-export_trit("model.trit", &model, Some(&tokenizer), &ExportOptions::default())?;
-let packed = load_model("model.trit", &LoadOptions::default())?.model;
-let mut generator = Generator::new(&packed, 512)?;
-let out = generator.generate(&tokenizer.encode("The "), &GenerationConfig::default(), |_| true)?;
-```
-
-Tensors record operations into a local tape; `backward()` walks it in reverse. Module
-parameters are shared and mutable, so optimizers update them in place. Examples:
-`cargo run --release --example xor`, `cargo run --release --example tiny_lm -- text.txt`;
-the rustdoc (`cargo doc --open`) covers the full surface.
-
-## How it works
-
-* **Quantization.** Weights are ternarized by absmean (`RoundClip(W / mean|W|, -1, 1)`),
-  activations by absmax to int8 per token (or per 128-value block). Training fake-quantizes
-  latent f32 weights with a straight-through estimator (the BitNet b1.58 recipe); inference
-  uses packed weights and integer kernels. Both use the same quantization functions, so the
-  packed model reproduces the trained one numerically.
-* **Packing.** Two layouts, chosen by `--ternary-dtype`:
-  * `ternary2` (default, compute layout) — 2 bits per weight (`w+1 ∈ {0,1,2}`), blocks of 128
-    weights in 32 bytes, byte `j` of a block holding weights `j, j+32, j+64, j+96`. The
-    kernels unpack them with shifts and masks in registers and use the identity
-    `Σwx = Σ(w+1)x − Σx` to run integer dot products (`vpdpbusd`/`maddubs`/`sdot`) without a
-    decode buffer. At one token on an 8192² matrix (`trit bench --dim 8192`) this streams 16×
-    less memory than the f32 GEMV and ran 14–18× faster in the original measurement (36× on a
-    shared 4-vCPU Xeon VM at a load average of 9; the ratio depends on the machine).
-  * `ternary3` (archival) — 2 weights per byte as one-hot 3-bit codes (`001=-1`, `010=0`,
-    `100=+1`); any single bit flip is caught by a popcount check. It is repacked to
-    `ternary2` on load.
-* **Integrity.** Every `.trit` tensor carries a CRC-32 (IEEE, slicing-by-8), checked at open
-  in parallel with the validation of the packed codes.
-* **16-bit dense weights.** Frozen dense matrices (embeddings, a tied `lm_head`, dense
-  projections of imported checkpoints) stay in f16/bf16 straight from the mmap and are
-  multiplied by 16-bit kernels — half the traffic of f32.
-* **A thread pool for decoding.** Generating one token is ~100 short parallel loops
-  (projection groups, attention). Rayon parks its threads between them, and waking them
-  costs as much as the work. trit's own pool (as in llama.cpp) keeps the threads spinning
-  between loops: tasks are claimed from an atomic counter and the calling thread works
-  too. Projections that share an input (q/k/v, gate/up) quantize it once and run in one
-  pass.
-* **f16 KV cache.** On a long context the cache is read in full for every token and
-  outweighs the ternary weights; 16-bit storage halves both its memory and its traffic.
-* **One model graph.** The architecture is described once and assembled through
-  `ParamBuilder`: random initialization, a checkpoint, a `.trit` file, GGUF or HuggingFace
-  are only different sources of tensors. LoRA is set in the config and wraps the chosen
-  projections transparently.
-* **Formats.** `.trit` (v5) is `TRIT` + version + a JSON header (config, tokenizer, tensor
-  table) + 64-byte-aligned payloads, memory-mapped so that `ternary2` and 16-bit weights are
-  never copied. GGUF and safetensors import streaming; every source converts to `.trit`,
-  and HuggingFace directories and checkpoints also to a latent training checkpoint
-  (`.trit` files, GGUF files and ternary MLX packs load their projections packed, which
-  cannot be turned back into latent weights). The format is specified in
-  [ARCHITECTURE.md](ARCHITECTURE.md#the-trit-file-format).
-
-## How much can be trained
-
-The peak memory of a training step in trit (CPU, f32) is ≈ 20 bytes per parameter (weights,
-gradients, the two AdamW moments and the fake-quantized copy of the ternary weights), plus
-activations `L·B·T·(11h + 4q + 3kv + 5f + Hq·T)` and logits `B·T·V` (in floats).
-`trit plan` computes this exactly (default vocabulary 32000):
-
-| Budget | micro-batch | Largest model (trit, CPU) |
-|---|---|---|
-| 11 GiB RAM | 1×1024 | ~387M (13 layers, hidden 1536) |
-| 11 GiB RAM | 4×1024 | ~149M (10 layers, hidden 1024) |
-| 6 GiB RAM | 1×512 | ~242M |
-
-As a rule of thumb, on a 32 GB machine from-scratch training is comfortable up to ~1B
-parameters; LoRA fine-tuning of frozen ternary weights goes far beyond that, since only the
-adapters train. There is no GPU training (the optional GPU backend runs inference
-projections only); a practical range for from-scratch training over days to weeks is
-125–400M parameters.
-
-## Operational notes
-
-* **Memory-mapped weight files** (`.trit`, GGUF, safetensors) are mapped read-only and
-  must not be modified, replaced or truncated while in use: like every mmap-based engine,
-  external mutation can corrupt state or crash the process. Copy models onto local
-  storage before serving; do not serve directly off a network mount or a sync folder.
-* **Server exposure.** `trit serve` binds `127.0.0.1` by default and accepts any API key
-  (or none); `--api-key KEY` makes it require `Authorization: Bearer KEY` (or
-  `x-api-key: KEY`) on every route but `/health`. Every response carries
-  `Access-Control-Allow-Origin: *` (as ollama does), so any web page open in a browser on
-  the same machine can call the server and read its replies. Set `TRIT_CORS_ORIGIN` to a
-  specific origin and use `--api-key` when that matters or when binding beyond localhost
-  (`--host 0.0.0.0`), and put it behind your own auth proxy in multi-user environments.
-* **Trainer gradient skips**: when a non-finite gradient norm is detected, the optimizer
-  step is skipped for that batch (and gradients are zeroed) rather than poisoning the
-  latent weights; the step still counts toward `--steps`. After 20 such steps in a row the
-  run fails with `training diverged: no finite gradient norm in 20 consecutive steps (up
-  to step N); lower the learning rate`, without the final save.
-* **Closed pipes.** Every command but `trit serve` ends at once and silently when the reader
-  of its standard output goes away (`trit generate ... | head`), as other command-line tools
-  do, on Linux and macOS alike.
-
-## Contributing and license
-
-Repository rules (commits, branches, file sizes) are in [CONTRIBUTING.md](CONTRIBUTING.md).
 Licensed under either of [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE) at your option.
