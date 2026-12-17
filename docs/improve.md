@@ -85,9 +85,11 @@ fail, and a reply is well-formed when it has the expected shape, right or not (a
 `Answer:` with an integer, digits alone): the gate watches that share too.
 
 A level holds a finite number of distinct prompts (`repeat:1` has 10, `repeat:2` 100), and
-the sets below need distinct ones: a level with too few is refused at `init`, with the
-numbers it lacks and the advice to lower the set sizes or leave the level out, and at `run`
-when `--rounds` asks for more confirm sets than it holds (ask for fewer rounds).
+the sets below need distinct ones. A level with too few for its share of the gate, test and
+fresh sets is refused at `init`, with the numbers it lacks and the advice to lower the set
+sizes or leave the level out. One that holds them but not the confirm sets of every round is
+refused with the number of rounds that fit: ask for at most that many, at `init` with
+`--set schedule.rounds=N` (3 by default), at `run` with `--rounds`.
 
 ## The task sets
 
