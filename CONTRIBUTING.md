@@ -60,8 +60,9 @@ same model) in the body.
 * `README.md`, `ARCHITECTURE.md` and `docs/<topic>.md` are the source of truth; their Russian
   versions (`README.ru.md`, `ARCHITECTURE.ru.md`, `docs/ru/<topic>.md`) keep the same
   sections and are updated in the same change.
-* A Markdown page stays within 500 lines too (by convention: `check-rules.sh` counts only
-  `.rs` files); a topic that outgrows the README moves to `docs/<topic>.md` and is linked
-  from the documentation table of both READMEs.
+* A Markdown page stays within 500 lines too, like every tracked text file but the
+  generated `Cargo.lock` (`check-rules.sh files` counts them all); a topic that outgrows the
+  README moves to `docs/<topic>.md` and is linked from the documentation table of both
+  READMEs.
 * Facts are checked against the code; speeds name the machine and whether they were
   measured or estimated.

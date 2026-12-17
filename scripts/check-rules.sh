@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Enforces the repository rules described in CONTRIBUTING.md.
 #
-#   scripts/check-rules.sh files              every tracked .rs file is <= MAX_LINES lines
+#   scripts/check-rules.sh files              every tracked text file (but Cargo.lock) is <= MAX_LINES lines
 #   scripts/check-rules.sh branch <name>      branch name follows the naming scheme
 #   scripts/check-rules.sh message <file>     one commit message (used by the commit-msg hook)
 #   scripts/check-rules.sh commits <range>    every commit in a git revision range
@@ -12,18 +12,19 @@ MAX_LINES=${MAX_LINES:-500}
 TYPES='feat|fix|perf|refactor|docs|test|ci|chore|build|style|revert'
 SUBJECT_RE="^($TYPES)(\([a-z0-9][a-z0-9._/,-]*\))?!?: [^ ].{0,99}$"
 BRANCH_RE="^(main|release/v[0-9]+(\.[0-9]+)*|($TYPES)/[a-z0-9][a-z0-9._-]*)$"
-FORBIDDEN_RE='co-authored-by|generated (with|by)|claude|chatgpt|copilot|openai codex|ai[- ]generated|anthropic\.com|noreply@anthropic'
+FORBIDDEN_RE='co-authored-by|generated (with|by)([^a-z]|$)|claude|chatgpt|copilot|openai codex|ai[- ]generated|anthropic\.com|noreply@anthropic'
 AUTHOR_EMAIL=${AUTHOR_EMAIL:-39628283+Rxflex@users.noreply.github.com}
 
 fail=0
 err() { echo "error: $*" >&2; fail=1; }
 
+# Tracked text files: binary files and the generated Cargo.lock are left out.
 check_files() {
     while IFS= read -r f; do
         [ -f "$f" ] || continue
         n=$(wc -l <"$f")
         [ "$n" -le "$MAX_LINES" ] || err "$f has $n lines (max $MAX_LINES)"
-    done < <(git ls-files '*.rs')
+    done < <(git grep -I -l -e '' -- . ':!Cargo.lock')
 }
 
 check_branch() {
