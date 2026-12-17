@@ -11,7 +11,7 @@ use super::config::{ImproveConfig, RoundSampling};
 use super::curriculum::{Curriculum, LevelQuota, LevelStats};
 use super::gate::{Confirmation, Decision, Gate, GateConfig, GuardStats, Perplexities};
 use super::learn::{check_adapter_memory, train_adapter, AdapterTraining, TrainReport};
-use super::ledger::{files, read_lines, Ledger, LineAppender, RoundDir};
+use super::ledger::{files, read_lines, require_lines, Ledger, LineAppender, RoundDir};
 use super::replay::{ReplayBuffer, ReplayConfig};
 use super::rollout::TaskRollouts;
 use super::scorecard::Scorecard;
@@ -197,7 +197,8 @@ impl SelfTrainer {
             .records;
         let mut buffer = ReplayBuffer::new(settings.replay.clone());
         for past in ledger.rounds().iter().filter(|p| p.accepted) {
-            buffer.add(read_lines::<TrainRecord>(&self.dir.round(past.round).file(files::TRAIN))?);
+            // An accepted round's examples are replayed: they must be there.
+            buffer.add(require_lines::<TrainRecord>(&self.dir.round(past.round).file(files::TRAIN))?);
         }
         // Levels the incumbent now does worse on than when an example was sampled come first.
         let now = LevelStats::of(rollouts);

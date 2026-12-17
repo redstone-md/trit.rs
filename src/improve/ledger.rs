@@ -190,9 +190,18 @@ impl RoundDir {
 /// The complete lines of a JSON Lines file (none if it does not exist): a
 /// last line without its newline was cut short and is left out.
 pub fn read_lines<T: DeserializeOwned>(path: &Path) -> Result<Vec<T>> {
+    lines(path, true)
+}
+
+/// [`read_lines`] of a file that must exist.
+pub fn require_lines<T: DeserializeOwned>(path: &Path) -> Result<Vec<T>> {
+    lines(path, false)
+}
+
+fn lines<T: DeserializeOwned>(path: &Path, missing_is_empty: bool) -> Result<Vec<T>> {
     let file = match File::open(path) {
         Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if missing_is_empty && e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(TritError::io_at(path, e)),
     };
     let mut out = Vec::new();
@@ -225,6 +234,7 @@ pub fn write_lines<T: Serialize>(path: &Path, items: &[T]) -> Result<()> {
 /// killed process loses at most the line it was writing.
 pub struct LineAppender {
     file: File,
+    path: PathBuf,
 }
 
 impl LineAppender {
@@ -238,21 +248,20 @@ impl LineAppender {
             }
         }
         let file = OpenOptions::new().create(true).append(true).open(path).map_err(at)?;
-        Ok(Self { file })
+        Ok(Self { file, path: path.to_path_buf() })
     }
 
     /// Start `path` afresh, dropping what it held.
     pub fn create(path: &Path) -> Result<Self> {
         let file = File::create(path).map_err(|e| TritError::io_at(path, e))?;
-        Ok(Self { file })
+        Ok(Self { file, path: path.to_path_buf() })
     }
 
     /// Append `item` as one line.
     pub fn push<T: Serialize>(&mut self, item: &T) -> Result<()> {
         let mut line = serde_json::to_vec(item)?;
         line.push(b'\n');
-        self.file.write_all(&line)?;
-        Ok(self.file.flush()?)
+        self.file.write_all(&line).and_then(|()| self.file.flush()).map_err(|e| TritError::io_at(&self.path, e))
     }
 }
 
@@ -347,6 +356,18 @@ mod tests {
         assert_eq!(read_lines::<u32>(&path).unwrap(), [5, 6]);
         LineAppender::create(&path).unwrap().push(&7u32).unwrap();
         assert_eq!(read_lines::<u32>(&path).unwrap(), [7]);
+        assert_eq!(require_lines::<u32>(&path).unwrap(), [7]);
+        let missing = dir.file("missing.jsonl");
+        let err = require_lines::<u32>(&missing).unwrap_err().to_string();
+        assert!(err.contains("missing.jsonl"), "{err}");
+    }
+
+    /// A full disk while appending names the file.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn append_errors_name_the_file() {
+        let err = LineAppender::create(Path::new("/dev/full")).unwrap().push(&1u32).unwrap_err().to_string();
+        assert!(err.contains("/dev/full"), "{err}");
     }
 
     /// Floats read back from a run's files are the values written, so that
