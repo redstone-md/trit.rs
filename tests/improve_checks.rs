@@ -1,0 +1,57 @@
+//! What `trit improve` checks and refuses, on runs of a random tiny model
+//! (none of them needs a round to gain anything, unlike `improve.rs`):
+//! settings and files changed by hand since the base model was evaluated.
+
+mod common;
+
+use common::models::{export_random, qwen_like_tokenizer};
+use trit::improve::ledger::files;
+use trit::improve::{ImproveConfig, SelfTrainer, SetSizes};
+use trit::prelude::*;
+use trit::testing::TempDir;
+
+/// A random model of one layer for [`qwen_like_tokenizer`] in `dir/base.trit`.
+fn workspace(name: &str) -> TempDir {
+    let dir = TempDir::new(name);
+    let mut cfg = TransformerConfig::new(qwen_like_tokenizer().vocab_size(), 32, 1, 4, 2, 256);
+    cfg.intermediate_size = 48;
+    export_random(&dir.file("base.trit"), cfg, 1);
+    dir
+}
+
+/// Settings of a small run of the model in `dir` on 2-digit strings, with
+/// `extra` ones: it may train however little the base gets right.
+fn config(dir: &TempDir, extra: &[&str]) -> ImproveConfig {
+    let mut cfg = ImproveConfig::new(dir.file("base.trit"), vec!["repeat:2".into()]);
+    cfg.sets = SetSizes { gate: 4, test: 4, confirm: 4 };
+    let base = ["go.enforce=false", "sampling.tasks=4", "samples=2", "max_new_tokens=4"];
+    let settings: Vec<String> = base.iter().chain(extra).map(|s| s.to_string()).collect();
+    cfg.apply(&settings, true).unwrap();
+    cfg
+}
+
+/// Start a run of `cfg` in `dir/run`.
+fn init(dir: &TempDir, cfg: ImproveConfig) -> SelfTrainer {
+    SelfTrainer::init(dir.file("run"), cfg, |_| {}).unwrap()
+}
+
+#[test]
+fn fixed_settings_changed_by_hand_are_refused() {
+    let dir = workspace("improve-hand-edits");
+    let trainer = init(&dir, config(&dir, &[]));
+    let (path, cfg) = (trainer.dir().file(files::CONFIG), trainer.config().clone());
+    let opened = || SelfTrainer::open(trainer.dir().root()).unwrap();
+    let refused = |edited: ImproveConfig, what: &str| {
+        edited.save(&path).unwrap();
+        let err = opened().base_eval().unwrap_err().to_string();
+        assert!(err.contains("config.json") && err.contains(what) && err.contains("base_eval.json"), "{err}");
+    };
+    let mut budget = cfg.clone();
+    budget.sampling.max_new_tokens = 9;
+    refused(budget, "sampling.max_new_tokens is 9, not 4");
+    let sets = ImproveConfig { sets: SetSizes { test: 5, ..cfg.sets.clone() }, ..cfg.clone() };
+    refused(sets, r#"sets is {"confirm":4,"gate":4,"test":5}"#);
+    // Paths written by hand, relative to the run, name the same files.
+    ImproveConfig { model: "../base.trit".into(), ..cfg }.save(&path).unwrap();
+    opened().base_eval().unwrap();
+}

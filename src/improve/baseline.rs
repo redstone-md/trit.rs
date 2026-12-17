@@ -2,14 +2,17 @@
 //! gate set (the incumbent's until a round is accepted) and a calibration
 //! table per level, which tells whether each family is worth improving.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
-use super::config::{GoCriteria, ImproveConfig};
+use super::config::{fixed_change, GoCriteria, ImproveConfig};
 use super::curriculum::LevelStats;
 use super::eval::LevelReport;
+use super::ledger::files;
 use super::metrics::Metrics;
 use super::policy::Policies;
 use super::scorecard::Scorecard;
@@ -43,6 +46,10 @@ pub struct BaseEval {
     pub model_fingerprint: u64,
     /// [`Policies::guard_fingerprint`] of the guard text measured.
     pub guard_fingerprint: Option<u64>,
+    /// The settings fixed by `trit improve init` it was measured with, the
+    /// reply budget among them, but the files
+    /// ([`ImproveConfig::fixed_settings`]).
+    pub settings: BTreeMap<String, Value>,
     /// Wall-clock time.
     pub secs: f64,
 }
@@ -80,12 +87,14 @@ impl BaseEval {
             perplexity,
             model_fingerprint: policies.fingerprint(),
             guard_fingerprint: policies.guard_fingerprint(),
+            settings: cfg.fixed_settings(false)?,
             secs: t0.elapsed().as_secs_f64(),
         })
     }
 
     /// Fails unless `policies` have the model and the guard text this
-    /// evaluation measured (`path` is its file).
+    /// evaluation measured, and `cfg` its fixed settings (`path` is its
+    /// file, beside the run's config.json).
     pub fn check(&self, policies: &Policies, cfg: &ImproveConfig, path: &Path) -> Result<()> {
         let differs =
             |what: String| TritError::config(format!("{what}: not the one {} measured (its fingerprint differs)", path.display()));
@@ -95,6 +104,18 @@ impl BaseEval {
         if self.guard_fingerprint != policies.guard_fingerprint() {
             let guard = cfg.guard.path.as_deref().map_or("none".into(), |p| p.display().to_string());
             return Err(differs(format!("guard text {guard}")));
+        }
+        let settings = cfg.fixed_settings(false)?;
+        if let Some(key) = fixed_change(&self.settings, &settings) {
+            let value = |s: &BTreeMap<String, Value>| s.get(key).map_or("none".into(), Value::to_string);
+            bail!(
+                Config,
+                "{}: {key} is {}, not {} as when {} was measured (it is fixed once a run is initialised)",
+                path.with_file_name(files::CONFIG).display(),
+                value(&settings),
+                value(&self.settings),
+                path.display()
+            );
         }
         Ok(())
     }
@@ -159,6 +180,7 @@ mod tests {
             perplexity: None,
             model_fingerprint: 0,
             guard_fingerprint: None,
+            settings: BTreeMap::new(),
             secs: 0.0,
         };
         assert_eq!(base.families(&c), [go("a", &levels, &c), go("b", &levels, &c)]);

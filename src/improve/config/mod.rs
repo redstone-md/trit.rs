@@ -187,6 +187,11 @@ impl ImproveConfig {
     /// budget included: a longer one is no gain of the adapter).
     pub const FIXED: [&'static str; 8] = ["model", "tokenizer", "families", "seed", "layout", "sets", "guard", "sampling.max_new_tokens"];
 
+    /// The fixed settings that name files: the base evaluation fingerprints
+    /// what they hold, and a config.json written by hand may name them
+    /// relative to the run.
+    pub const FILES: [&'static str; 3] = ["model", "tokenizer", "guard.path"];
+
     /// Default settings for improving `model` on `families`.
     pub fn new(model: impl Into<PathBuf>, families: Vec<String>) -> Self {
         Self {
@@ -254,7 +259,7 @@ impl ImproveConfig {
             keys.push(key);
         }
         if !fixed {
-            if let Some(key) = fixed_change(&self.fixed_settings()?, &next.fixed_settings()?) {
+            if let Some(key) = fixed_change(&self.fixed_settings(true)?, &next.fixed_settings(true)?) {
                 return Err(refuse(key));
             }
         }
@@ -263,9 +268,17 @@ impl ImproveConfig {
         Ok(keys)
     }
 
-    /// The value of every setting of [`ImproveConfig::FIXED`] it has, by key.
-    pub fn fixed_settings(&self) -> Result<BTreeMap<String, Value>> {
-        let tree = serde_json::to_value(self)?;
+    /// The value of every setting of [`ImproveConfig::FIXED`] it has, by
+    /// key; without the [`ImproveConfig::FILES`] unless `files`.
+    pub fn fixed_settings(&self, files: bool) -> Result<BTreeMap<String, Value>> {
+        let mut tree = serde_json::to_value(self)?;
+        for key in Self::FILES.iter().filter(|_| !files) {
+            let (section, name) = key.rsplit_once('.').unwrap_or(("", key));
+            let section = section.split('.').filter(|p| !p.is_empty()).try_fold(&mut tree, |node, p| node.get_mut(p));
+            if let Some(section) = section.and_then(Value::as_object_mut) {
+                section.remove(name);
+            }
+        }
         let at = |key: &str| key.split('.').try_fold(&tree, |node, p| node.get(p)).cloned();
         Ok(Self::FIXED.iter().filter_map(|&key| Some((key.to_string(), at(key)?))).collect())
     }
