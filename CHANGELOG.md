@@ -17,6 +17,7 @@ and older are in [docs/changelog/0.2.md](docs/changelog/0.2.md). The format foll
 - **[Optional GPU backend][a-gpu]** (`--features gpu`, wgpu) for the W2A8 projections.
 - **[`trit eval-tasks`][a-eval]**: accuracy on machine-checked tasks (pass@1, pass@k, maj@k).
 - **[`trit finetune`][a-finetune]**: `--sft`, `--lora-layers`, `--targets all` and `--resume`.
+- **[LoRA adapter files][a-adapters]**: `finetune --adapter-out` writes one, `--adapter` applies it.
 - **[Several choices and log-probabilities in `trit serve`][a-server]**; `TRIT_CORS_ORIGIN`.
 - **[Command line][a-cli]**: a model as `--tokenizer`, `trit bench --train` and `--samples`.
 - **[Library][a-library]**: `inference::ChatSession`, `Generator::sample_n` and more.
@@ -31,6 +32,7 @@ The figures against llama.cpp are provisional ([BENCHMARKS.md](BENCHMARKS.md)).
 - **[Attention over an f16/bf16 KV cache][p-kernels]** widens each row once per query-head group.
 - **[Samples of one prompt][p-kernels]** decode as the rows of one batch.
 - **[Block-scaled ternary products][p-kernels]** run the register-resident kernel once per tile.
+- **[LoRA adapters at inference][p-kernels]** run in a parallel low-rank kernel.
 - **[Streaming `.trit` export][p-conversion]**: conversion no longer holds the whole output file.
 - **[LoRA input gradients][p-finetune]** on the tiled GEMM from the 2-bit codes, AVX-512 included.
 - **[`--lora-layers`][p-finetune]** trains faster in less memory.
@@ -40,28 +42,35 @@ The figures against llama.cpp are provisional ([BENCHMARKS.md](BENCHMARKS.md)).
 - **[Crafted model and tokenizer files][f-untrusted]**: wrapping sizes, absurd configs, bad merges.
 - **[Training][f-training]**: diverged runs stop, failed saves are reported, LoRA targets checked.
 - **[`trit train --resume`][f-training]** continues at its step and data position.
+- **[LoRA alphas must be finite][f-training]**, given with `--alpha` or stored in a file.
+- **[`trit finetune --resume`][f-training]** builds the adapters from the checkpoint's own tensors.
 - **[Ternary-Bonsai answers outside the reasoning][f-reasoning]** by default; tool calls work.
 - **[Tool calls][f-reasoning]** in the reasoning; forced calls or JSON with a small `max_tokens`.
 - **[Generation][f-reasoning]** after an invalid byte, with huge `-n` values or tiny temperatures.
 - **[`chat`, `perplexity`, `tokenizer`, `tokenize`, `info`, `convert`][f-cli]**; closed pipes.
+- **[Checkpoints export to `.trit` as they compute][f-cli]**, with or without a baked adapter.
 - **[Server][f-server]**: startup checks, idle and half-closing clients, legacy `functions`.
 - **[GPU products from several threads][f-gpu]** on one device.
 - **[Library bounds checks][f-library]** and `Tokenizer::token_id`.
-- **[Windows and macOS][f-platforms]**: the real RAM in memory checks, Windows image paths.
+- **[Windows and macOS][f-platforms]**: the real RAM in memory checks, Windows paths, macOS pipes.
 
 ### Changed
 
 - **[The package is named `tritlm`][c-packaging]** (binary and library: `trit`); Rust 1.91 or newer.
 - **[CLI flags are checked before loading][c-cli]**; `generate`'s template flags need `--image`.
+- **[`trit train --ctx` and `--dropout` are checked as they are parsed][c-cli]**.
+- **[Each epoch is shuffled with a seed of its own][c-training]**: epochs after the first change.
 - **[Server requests with wrongly typed or out-of-range fields get 400][c-server]**.
 - **[The repetition penalty applies once per distinct token][c-server]**.
 - **[Errors name the file at fault][c-errors]**.
+- **[Configuration errors name their file][c-errors]**, and `trit info` stops at them.
 - **[Library API][c-library]**: `Trainer::fit` returns `Result<()>`, a new `Optimizer::set_steps`.
 
 [a-formats]: docs/changelog/0.3-added.md#model-formats-and-architectures
 [a-gpu]: docs/changelog/0.3-added.md#gpu-backend
 [a-eval]: docs/changelog/0.3-added.md#evaluation
 [a-finetune]: docs/changelog/0.3-added.md#fine-tuning
+[a-adapters]: docs/changelog/0.3-added.md#lora-adapter-files
 [a-server]: docs/changelog/0.3-added.md#server
 [a-cli]: docs/changelog/0.3-added.md#command-line
 [a-library]: docs/changelog/0.3-added.md#library
@@ -80,6 +89,7 @@ The figures against llama.cpp are provisional ([BENCHMARKS.md](BENCHMARKS.md)).
 [f-platforms]: docs/changelog/0.3-fixed.md#windows-and-macos
 [c-packaging]: docs/changelog/0.3-changed.md#packaging-and-source
 [c-cli]: docs/changelog/0.3-changed.md#command-line
+[c-training]: docs/changelog/0.3-changed.md#training
 [c-server]: docs/changelog/0.3-changed.md#server-and-sampling
 [c-errors]: docs/changelog/0.3-changed.md#errors
 [c-library]: docs/changelog/0.3-changed.md#library-api
