@@ -209,7 +209,7 @@ impl SelfTrainer {
         let t0 = Instant::now();
         let rd = self.dir.round(r);
         let plan = match rd.has(files::PLAN) {
-            true => rd.read(files::PLAN)?,
+            true => self.planned(r, &rd)?,
             false => {
                 let plan = self.plan(r, ledger, base)?;
                 rd.write(files::PLAN, &plan)?;
@@ -223,7 +223,7 @@ impl SelfTrainer {
         let train = match rd.has(files::TRAIN) {
             true => read_lines(&rd.file(files::TRAIN))?,
             false => {
-                let train = self.select(r, &rollouts, ledger)?;
+                let train = self.select(&plan, &rollouts, ledger)?;
                 write_lines(&rd.file(files::TRAIN), &train)?;
                 train
             }
@@ -252,7 +252,7 @@ impl SelfTrainer {
         self.say(&format!("round {r}: training on {} examples ({replayed} replayed)", train.len()));
         record.train = Some(match rd.has(files::TRAIN_REPORT) && rd.has(files::ADAPTER) {
             true => rd.read(files::TRAIN_REPORT)?,
-            false => self.train(r, &rd, &train)?,
+            false => self.train(&plan, &rd, &train)?,
         });
         self.say(&format!("round {r}: gate"));
         let gate: GateReport = match rd.has(files::GATE) {
@@ -263,7 +263,7 @@ impl SelfTrainer {
         record.perplexity = gate.perplexity;
         let passed = gate.decision.accept;
         record.gate = Some(gate.decision);
-        if passed && self.cfg.gate.confirm {
+        if passed && plan.settings.gate.confirm {
             self.say(&format!("round {r}: confirm"));
             let confirm: ConfirmReport = match rd.has(files::CONFIRM) {
                 true => rd.read(files::CONFIRM)?,

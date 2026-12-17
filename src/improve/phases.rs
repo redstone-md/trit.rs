@@ -8,22 +8,25 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 
 use super::baseline::BaseEval;
+use super::config::{ImproveConfig, RoundSampling};
 use super::curriculum::{Curriculum, LevelQuota, LevelStats};
-use super::gate::{Confirmation, Decision, Gate, GuardStats, Perplexities};
-use super::learn::{train_adapter, TrainReport};
+use super::gate::{Confirmation, Decision, Gate, GateConfig, GuardStats, Perplexities};
+use super::learn::{train_adapter, AdapterTraining, TrainReport};
 use super::ledger::{files, read_lines, Ledger, LineAppender, RoundDir};
-use super::replay::ReplayBuffer;
+use super::replay::{ReplayBuffer, ReplayConfig};
 use super::rollout::TaskRollouts;
 use super::scorecard::Scorecard;
 use super::seed::derive_seed;
-use super::select::{Selector, TrainRecord};
+use super::select::{SelectConfig, Selector, TrainRecord};
 use super::sets::{task_key, Purpose, TaskSets};
 use super::task::{Task, TaskSpec};
 use super::trainer::SelfTrainer;
 use crate::io::{save_adapter, ExportOptions};
 use crate::{bail, Result, TritError};
 
-/// A round's tasks, fixed when it starts.
+/// A round's tasks and settings, fixed when it starts: a round continued
+/// after an interruption runs with them, whatever the run's settings are
+/// by then.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RoundPlan {
     /// Number of the round.
@@ -34,6 +37,48 @@ pub struct RoundPlan {
     pub quotas: Vec<LevelQuota>,
     /// The tasks.
     pub tasks: Vec<Task>,
+    /// The settings of its phases.
+    pub settings: RoundSettings,
+}
+
+/// The settings a round's phases read (sections of [`ImproveConfig`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoundSettings {
+    /// How the incumbent samples.
+    pub sampling: RoundSampling,
+    /// Which replies it trains on.
+    pub select: SelectConfig,
+    /// How many earlier ones it replays.
+    pub replay: ReplayConfig,
+    /// How it trains its adapter.
+    pub train: AdapterTraining,
+    /// How the adapter is judged.
+    pub gate: GateConfig,
+}
+
+impl RoundSettings {
+    /// The settings of `cfg`.
+    pub fn of(cfg: &ImproveConfig) -> Self {
+        let cfg = cfg.clone();
+        Self { sampling: cfg.sampling, select: cfg.select, replay: cfg.replay, train: cfg.train, gate: cfg.gate }
+    }
+}
+
+impl RoundPlan {
+    /// Fails unless it is a plan of round `r` that the run of `cfg` can
+    /// continue (it was read from a file).
+    fn check(&self, r: usize, cfg: &ImproveConfig) -> Result<()> {
+        let s = &self.settings;
+        if self.round != r {
+            bail!(Format, "it plans round {}, not round {r}", self.round);
+        }
+        if s.sampling.max_new_tokens != cfg.sampling.max_new_tokens {
+            bail!(Format, "its reply budget ({}) is not the run's ({})", s.sampling.max_new_tokens, cfg.sampling.max_new_tokens);
+        }
+        let s = s.clone();
+        ImproveConfig { sampling: s.sampling, select: s.select, replay: s.replay, train: s.train, gate: s.gate, ..cfg.clone() }.validate()
+    }
 }
 
 /// The candidate on the gate set: a round's `gate.json`.
@@ -82,7 +127,17 @@ impl SelfTrainer {
         ];
         let exclude: HashSet<String> = evaluation.iter().flatten().map(task_key).collect();
         let tasks = sets.train(r, &quotas, &exclude)?;
-        Ok(RoundPlan { round: r, incumbent: ledger.best(), quotas, tasks })
+        Ok(RoundPlan { round: r, incumbent: ledger.best(), quotas, tasks, settings: RoundSettings::of(cfg) })
+    }
+
+    /// The plan round `r` was started with.
+    pub(super) fn planned(&mut self, r: usize, rd: &RoundDir) -> Result<RoundPlan> {
+        let plan: RoundPlan = rd.read(files::PLAN)?;
+        plan.check(r, &self.cfg).map_err(|e| e.at(&rd.file(files::PLAN)))?;
+        if plan.settings != RoundSettings::of(&self.cfg) {
+            self.say(&format!("round {r}: continued with the settings it started with; the new ones apply from round {}", r + 1));
+        }
+        Ok(plan)
     }
 
     /// The incumbent's samples of the plan's tasks, continuing `rollouts.jsonl`.
@@ -100,7 +155,7 @@ impl SelfTrainer {
             self.say(&format!("  resuming after {} of {} tasks", done.len(), plan.tasks.len()));
         }
         let model = self.policies.load(self.adapter(plan.incumbent).as_deref())?;
-        let s = &self.cfg.sampling;
+        let s = &plan.settings.sampling;
         let cfg = s.rollout(false, s.samples, Purpose::Samples(plan.round).seed(self.cfg.seed));
         let mut out = LineAppender::open(&path)?;
         let (total, log) = (plan.tasks.len(), &mut self.log);
@@ -118,9 +173,10 @@ impl SelfTrainer {
     }
 
     /// The round's rewarded replies, then replayed ones of accepted rounds.
-    pub(super) fn select(&self, r: usize, rollouts: &[TaskRollouts], ledger: &Ledger) -> Result<Vec<TrainRecord>> {
+    pub(super) fn select(&self, plan: &RoundPlan, rollouts: &[TaskRollouts], ledger: &Ledger) -> Result<Vec<TrainRecord>> {
+        let (r, settings) = (plan.round, &plan.settings);
         let seed = Purpose::Choices(r).seed(self.cfg.seed);
-        let selected = Selector::new(&self.cfg.select, seed).select(r, rollouts, |t| self.policies.prompt(t));
+        let selected = Selector::new(&settings.select, seed).select(r, rollouts, |t| self.policies.prompt(t));
         // A prompt of another length than its samples': the samples are not this run's.
         let mut records = selected
             .map_err(|e| match e {
@@ -128,7 +184,7 @@ impl SelfTrainer {
                 e => e,
             })?
             .records;
-        let mut buffer = ReplayBuffer::new(self.cfg.replay.clone());
+        let mut buffer = ReplayBuffer::new(settings.replay.clone());
         for past in ledger.rounds().iter().filter(|p| p.accepted) {
             buffer.add(read_lines::<TrainRecord>(&self.dir.round(past.round).file(files::TRAIN))?);
         }
@@ -144,15 +200,16 @@ impl SelfTrainer {
         Ok(records)
     }
 
-    /// Train round `r`'s adapter from the base model on `train`.
-    pub(super) fn train(&mut self, r: usize, rd: &RoundDir, train: &[TrainRecord]) -> Result<TrainReport> {
-        let seed = derive_seed(Purpose::Choices(r).seed(self.cfg.seed), &[2]);
+    /// Train the round's adapter from the base model on `train`.
+    pub(super) fn train(&mut self, plan: &RoundPlan, rd: &RoundDir, train: &[TrainRecord]) -> Result<TrainReport> {
+        let settings = &plan.settings.train;
+        let seed = derive_seed(Purpose::Choices(plan.round).seed(self.cfg.seed), &[2]);
         crate::manual_seed(seed);
-        let model = self.policies.load_trainable(self.cfg.train.lora())?;
+        let model = self.policies.load_trainable(settings.lora())?;
         // Training starts over after an interruption, and so does its log.
         let mut log = LineAppender::create(&rd.file(files::TRAIN_LOG))?;
         let examples = train.iter().map(TrainRecord::example).collect();
-        let report = train_adapter(&model, examples, &self.cfg.train, seed, |line| {
+        let report = train_adapter(&model, examples, settings, seed, |line| {
             log.push(&line).ok();
         })?;
         self.say(&format!("  {} steps, loss {:.4} -> {:.4} in {:.0} s", report.steps, report.first_loss, report.last_loss, report.secs));
@@ -170,11 +227,11 @@ impl SelfTrainer {
             None => base.gate.clone(),
         };
         let model = self.policies.load(Some(&rd.file(files::ADAPTER)))?;
-        let candidate = self.policies.scorecard(&model, &tasks, self.cfg.sampling.max_new_tokens)?;
+        let candidate = self.policies.scorecard(&model, &tasks, plan.settings.sampling.max_new_tokens)?;
         let perplexity = self.policies.perplexity(&model);
         let pair = base.perplexity.zip(perplexity).map(|(base, candidate)| Perplexities { base, candidate });
         let guards = GuardStats { base_mean_tokens: base.gate.mean_tokens(), perplexity: pair };
-        let decision = Gate::new(self.cfg.gate.clone()).decide(&best, &candidate, &guards)?;
+        let decision = Gate::new(plan.settings.gate.clone()).decide(&best, &candidate, &guards)?;
         let report = GateReport { candidate, perplexity, decision, secs: t0.elapsed().as_secs_f64() };
         rd.write(files::GATE, &report)?;
         Ok(report)
@@ -184,10 +241,10 @@ impl SelfTrainer {
     pub(super) fn confirm(&self, r: usize, rd: &RoundDir, plan: &RoundPlan) -> Result<ConfirmReport> {
         let t0 = Instant::now();
         let tasks = TaskSets::new(self.policies.specs(), self.cfg.seed).spread(Purpose::Confirm(r), self.cfg.sets.confirm);
-        let max_new = self.cfg.sampling.max_new_tokens;
+        let max_new = plan.settings.sampling.max_new_tokens;
         let incumbent = self.policies.scorecard(&self.policies.load(self.adapter(plan.incumbent).as_deref())?, &tasks, max_new)?;
         let candidate = self.policies.scorecard(&self.policies.load(Some(&rd.file(files::ADAPTER)))?, &tasks, max_new)?;
-        let confirmation = Gate::new(self.cfg.gate.clone()).confirm(&incumbent, &candidate)?;
+        let confirmation = Gate::new(plan.settings.gate.clone()).confirm(&incumbent, &candidate)?;
         let report = ConfirmReport { incumbent, candidate, confirmation, secs: t0.elapsed().as_secs_f64() };
         rd.write(files::CONFIRM, &report)?;
         Ok(report)

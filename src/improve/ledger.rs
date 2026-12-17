@@ -34,7 +34,7 @@ pub mod files {
     pub const BEST: &str = "best";
     /// The final evaluation on the sealed test set.
     pub const FINAL: &str = "final.json";
-    /// A round's tasks and settings.
+    /// A round's tasks and the settings it runs with, from when it started.
     pub const PLAN: &str = "round.json";
     /// A round's samples, one task per line.
     pub const ROLLOUTS: &str = "rollouts.jsonl";

@@ -4,7 +4,7 @@
 //! but about half within 4 samples: an honest run is accepted within two
 //! rounds, training on wrong answers or on shuffled rewards is rejected,
 //! and a round interrupted at any point (even by killing the process)
-//! resumes to the same result.
+//! resumes to the same result, with the settings it started with.
 //!
 //! The data, not the rounding of the platform, sets what the base gets
 //! right: its weights are dense, it learns until it copies, and its guard
@@ -245,7 +245,9 @@ fn an_honest_run_improves_and_an_interrupted_round_resumes_exactly() {
     let torn = &lines[lines.len() / 2][..20];
     std::fs::write(round.file(files::ROLLOUTS), lines[..lines.len() / 2].join("\n") + "\n" + torn).unwrap();
 
+    // Settings changed on resuming apply from the next round only.
     let mut resumed = SelfTrainer::open(copy.root()).unwrap();
+    resumed.configure(&["samples=2".into(), "train.lr=5e-3".into(), "gate.min_delta=0.5".into()]).unwrap();
     let err = one_thread(|| resumed.run(false)).unwrap_err().to_string();
     assert!(err.contains("round 2 was interrupted") && err.contains("--resume"), "{err}");
     let again = one_thread(|| resumed.run(true)).unwrap();

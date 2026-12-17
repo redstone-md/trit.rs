@@ -63,7 +63,7 @@ pub use learn::{train_adapter, AdapterTraining, TrainReport};
 pub use ledger::{Ledger, RoundRecord, RunDir};
 pub use metrics::{majority, pass_at_k, report_ks, Metrics, ReplyStats};
 pub use paired::{binomial_tail_half, bootstrap_delta, Paired};
-pub use phases::{ConfirmReport, GateReport, RoundPlan};
+pub use phases::{ConfirmReport, GateReport, RoundPlan, RoundSettings};
 pub use policy::Policies;
 pub use replay::{ReplayBuffer, ReplayConfig};
 pub use rollout::{Rollout, RolloutConfig, RolloutSampler, TaskRollouts, Throughput};
