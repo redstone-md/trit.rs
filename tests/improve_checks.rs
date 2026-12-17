@@ -91,6 +91,20 @@ fn a_base_that_stores_adapters_is_refused() {
     assert!(err.contains("tuned.trit") && err.contains("stores LoRA adapters"), "{err}");
 }
 
+/// The table `init` prints shows the pass@k of the verdict under it: pass@4
+/// with more samples per task.
+#[test]
+fn init_shows_the_pass_at_k_go_reads() {
+    let dir = workspace("improve-init-table");
+    let (model, run) = (dir.file("base.trit"), dir.file("run"));
+    let init = ["improve", "init", "-m", model.to_str().unwrap(), "--family", "repeat:2", "-o", run.to_str().unwrap()];
+    let sets = ["--gate-n", "4", "--test-n", "4", "--confirm-n", "4", "--set", "samples=6,max_new_tokens=4"];
+    let out = trit_ok(1, &[&init[..], &sets].concat());
+    let header = out.lines().find(|l| l.starts_with("level")).unwrap_or_default();
+    assert!(header.contains("pass@4") && !header.contains("pass@6"), "{out}");
+    assert!(out.contains("6 samples per task") && out.contains("repeat: "), "{out}");
+}
+
 /// While a run is initialised (its config.json comes last) or evaluated,
 /// status says so, not that a round is in progress.
 #[test]

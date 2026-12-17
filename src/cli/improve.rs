@@ -6,8 +6,8 @@ use super::eval_tasks::{pct, W};
 use super::improve_args::{EvalArgs, ImproveArgs, ImproveCommand, InitArgs, RunArgs, StatusArgs};
 use trit::improve::ledger::files;
 use trit::improve::{
-    level_label, parse_round, trained_samples, BaseEval, EvalSet, ImproveConfig, Ledger, Metrics, Paired, RoundRecord, RunActivity, RunDir,
-    SelfTrainer, SetEvaluation, TaskSpec,
+    level_label, parse_round, trained_samples, BaseEval, EvalSet, GoCriteria, ImproveConfig, Ledger, Metrics, Paired, RoundRecord,
+    RunActivity, RunDir, SelfTrainer, SetEvaluation, TaskSpec,
 };
 use trit::storage::{check_writable, write_json};
 use trit::Result;
@@ -120,10 +120,11 @@ fn eval(a: EvalArgs) -> Result<()> {
     Ok(())
 }
 
-/// The base model per level of the gate set, the families' go or no-go and
-/// the guard text's perplexity.
+/// The base model per level of the gate set, with the pass@k go reads
+/// ([`GoCriteria::pass_k`]), the families' go or no-go and the guard text's
+/// perplexity.
 fn print_calibration(base: &BaseEval, cfg: &ImproveConfig, specs: &[TaskSpec]) {
-    let k = cfg.sampling.samples;
+    let k = GoCriteria::pass_k(cfg.sampling.samples);
     println!(
         "{:<12} {:>5} {:>W$} {:>W$} {:>W$} {:>W$} {:>W$} {:>W$}",
         "level",
@@ -145,12 +146,12 @@ fn print_calibration(base: &BaseEval, cfg: &ImproveConfig, specs: &[TaskSpec]) {
             m.tasks,
             pct(m.pass1()),
             pct(m.sampled.as_ref().map(|s| s.passed)),
-            pct(m.pass_at.get(&m.samples).copied()),
+            pct(m.pass_at.get(&GoCriteria::pass_k(m.samples)).copied()),
             pct(greedy.map(|g| g.well_formed)),
             pct(greedy.map(|g| g.truncated))
         );
     }
-    println!("Shares in %, greedy tokens per reply; {k} samples per task.");
+    println!("Shares in %, greedy tokens per reply; {} samples per task.", cfg.sampling.samples);
     for f in base.families(&cfg.go) {
         let levels: Vec<String> = f.levels.iter().map(|&l| level_label(specs, &f.family, l)).collect();
         let verdict = if f.go { format!("go ({})", levels.join(", ")) } else { "no-go: no level has the headroom".into() };

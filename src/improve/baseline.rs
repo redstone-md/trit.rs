@@ -160,14 +160,15 @@ impl BaseEval {
 }
 
 /// The verdict on `family` from its `levels`: a level qualifies when its
-/// greedy pass@1 is at most [`GoCriteria::max_greedy`] and its pass@K
-/// exceeds it by [`GoCriteria::min_gap`] or more. Shares of whole tasks
-/// meet a bound they equal however they round (as in [`Paired::reaches`]).
+/// greedy pass@1 is at most [`GoCriteria::max_greedy`] and its pass@4
+/// ([`GoCriteria::PASS_K`], whatever the number of samples) exceeds it by
+/// [`GoCriteria::min_gap`] or more. Shares of whole tasks meet a bound they
+/// equal however they round (as in [`Paired::reaches`]).
 ///
 /// [`Paired::reaches`]: super::Paired::reaches
 fn go(family: &str, levels: &[LevelReport], criteria: &GoCriteria) -> FamilyGo {
     let qualifies = |m: &Metrics| {
-        let (Some(greedy), Some(pass_k)) = (m.pass1(), m.pass_at.get(&m.samples)) else { return false };
+        let (Some(greedy), Some(pass_k)) = (m.pass1(), m.pass_at.get(&GoCriteria::pass_k(m.samples))) else { return false };
         greedy <= criteria.max_greedy + 1e-9 && pass_k - greedy >= criteria.min_gap - 1e-9
     };
     let levels: Vec<u32> = levels.iter().filter(|l| l.family == family && qualifies(&l.metrics)).map(|l| l.level).collect();
@@ -226,5 +227,22 @@ mod tests {
         assert!(go("a", &[l.clone()], &GoCriteria::default()).go);
         l.metrics.pass_at.insert(4, fraction(18, 20));
         assert!(!go("a", &[l], &GoCriteria::default()).go);
+    }
+
+    /// With 8 samples a level whose pass@8 would qualify does not on
+    /// pass@4; with 2 samples go reads pass@2.
+    #[test]
+    fn go_reads_pass_at_4_whatever_the_samples() {
+        let c = GoCriteria::default();
+        let mut l = level("a", 1, 0.25, 0.30);
+        l.metrics.samples = 8;
+        l.metrics.pass_at = [(1, 0.2), (2, 0.26), (4, 0.30), (8, 0.45)].into();
+        assert!(!go("a", &[l.clone()], &c).go);
+        l.metrics.pass_at.insert(4, 0.35);
+        assert!(go("a", &[l], &c).go);
+        let mut l = level("a", 1, 0.25, 0.30);
+        l.metrics.samples = 2;
+        l.metrics.pass_at = [(1, 0.2), (2, 0.35)].into();
+        assert!(go("a", &[l], &c).go);
     }
 }

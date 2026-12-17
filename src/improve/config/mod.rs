@@ -108,8 +108,21 @@ pub struct GoCriteria {
     pub enforce: bool,
     /// A level qualifies with greedy pass@1 at most this…
     pub max_greedy: f64,
-    /// …and pass@K at least this much higher.
+    /// …and pass@4 ([`GoCriteria::PASS_K`]) at least this much higher.
     pub min_gap: f64,
+}
+
+impl GoCriteria {
+    /// The k of the pass@k the criteria read: 4, the plan's pass@4
+    /// (estimated from all `K` samples when there are more), or every
+    /// sample when there are fewer.
+    pub const PASS_K: usize = 4;
+
+    /// The k of the pass@k read with `samples` per task: [`Self::PASS_K`],
+    /// or `samples` when fewer.
+    pub fn pass_k(samples: usize) -> usize {
+        Self::PASS_K.min(samples)
+    }
 }
 
 impl Default for GoCriteria {
