@@ -78,6 +78,9 @@ fn settings_are_bounded() {
         ("family_alpha=10", "gate.family_alpha must be in (0, 1]"),
         ("length_ratio=0", "gate.length_ratio must be a positive number"),
         ("curriculum.high=80", "curriculum.high must be in [0, 1]"),
+        // Beyond the range of an f32, named even when another assignment follows.
+        ("train.alpha=1e39,rounds=1", "train.alpha: 1e39 is out of range"),
+        ("temperature=-1e39,samples=4", "sampling.temperature: -1e39 is out of range"),
         (r#"families=["arith:2x2","arith:3x3"]"#, "families: arith is named twice"),
     ] {
         assert!(err(&mut c, assignment).contains(message), "{assignment}: {}", err(&mut c, assignment));

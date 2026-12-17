@@ -298,6 +298,11 @@ impl ImproveConfig {
         let updated = attempt(parsed)
             .or_else(|_| attempt(Value::String(value.trim().to_string())))
             .map_err(|e| TritError::config(format!("{key}: {e}")))?;
+        // A number beyond the range of an `f32` (1e39) is taken as infinite, which
+        // would be stored as null and read back by no later assignment.
+        if serde_json::to_value(&updated).and_then(serde_json::from_value::<Self>).is_err() {
+            bail!(Config, "{}: {} is out of range", path.join("."), value.trim());
+        }
         *self = updated;
         Ok(path.join("."))
     }
