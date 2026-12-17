@@ -1,6 +1,7 @@
 //! Crafted `.trit`, checkpoint and adapter headers: values that no tensor
-//! data bounds (the context length, an embedded tokenizer, a LoRA rank) are
-//! reported as errors, never an allocation abort or a panic.
+//! data bounds (the context length, an embedded tokenizer, a LoRA rank or
+//! alpha) are reported as errors, never an allocation abort, a panic or a
+//! run on NaN gradients.
 
 mod common;
 
@@ -37,6 +38,13 @@ fn rewrite_trit_header(path: &Path, edit: impl FnOnce(&mut Value)) {
     rewrite_header(path, 8, 64, edit)
 }
 
+/// Edit the JSON metadata entry `key` in the `header` of a safetensors file.
+fn edit_metadata(header: &mut Value, key: &str, edit: impl FnOnce(&mut Value)) {
+    let mut value: Value = serde_json::from_str(header["__metadata__"][key].as_str().unwrap()).unwrap();
+    edit(&mut value);
+    header["__metadata__"][key] = value.to_string().into();
+}
+
 /// The error `load_model` reports for a crafted file.
 fn load_error(path: &Path) -> String {
     load_model(path, &LoadOptions::default()).err().expect("crafted header accepted").to_string()
@@ -56,11 +64,7 @@ fn huge_context_lengths_and_depths_are_config_errors() {
         rewrite_trit_header(&trit, |h| h["config"][key] = (1u64 << 40).into());
         let ckpt = dir.file("c.safetensors");
         Checkpoint::save(&ckpt, &model, None, 0, None).unwrap();
-        rewrite_header(&ckpt, 0, 1, |h| {
-            let mut config: Value = serde_json::from_str(h["__metadata__"]["config"].as_str().unwrap()).unwrap();
-            config[key] = (1u64 << 40).into();
-            h["__metadata__"]["config"] = config.to_string().into();
-        });
+        rewrite_header(&ckpt, 0, 1, |h| edit_metadata(h, "config", |c| c[key] = (1u64 << 40).into()));
         for path in [&trit, &ckpt] {
             let err = load_error(path);
             assert!(err.contains(&format!("{key} 1099511627776 must be between 1 and")), "{}: {err}", path.display());
@@ -90,9 +94,7 @@ fn bpe_merges_with_unknown_tokens_are_errors() {
 /// holding no values.
 fn claim_huge_rank(path: &Path, key: &str, lora: impl Fn(&mut Value) -> &mut Value, empty: bool) {
     rewrite_header(path, 0, 1, |h| {
-        let mut config: Value = serde_json::from_str(h["__metadata__"][key].as_str().unwrap()).unwrap();
-        lora(&mut config)["rank"] = (1u64 << 40).into();
-        h["__metadata__"][key] = config.to_string().into();
+        edit_metadata(h, key, |c| lora(c)["rank"] = (1u64 << 40).into());
         let tensors = h.as_object_mut().unwrap();
         tensors.retain(|name, _| !name.contains("q_proj"));
         for (name, entry) in tensors.iter_mut().filter(|(name, _)| empty && name.contains("k_proj")) {
@@ -152,5 +154,60 @@ fn huge_ranks_of_resumed_fine_tunes_are_refused() {
         assert!(out.status.code().is_some(), "killed by a signal: {out:?}");
         let (failed, err) = failure(out);
         assert!(failed && err.contains(expected), "{err}");
+    }
+}
+
+/// An alpha of 1e39, which is infinite as an `f32`: training with it made
+/// every gradient NaN, and the files saved stored `"alpha": null`, which none
+/// read back.
+const INFINITE_ALPHA: f64 = 1e39;
+
+/// What refuses LoRA settings with [`INFINITE_ALPHA`].
+const ALPHA_ERROR: &str = "LoRA settings with alpha inf; alpha must be a finite number";
+
+/// Rank-2 adapters of `q_proj`.
+fn q_lora() -> LoraConfig {
+    LoraConfig { rank: 2, alpha: 4.0, targets: vec!["q_proj".into()], layers: None }
+}
+
+/// A `.trit` and a checkpoint whose configs hold LoRA settings with
+/// [`INFINITE_ALPHA`] are config errors that name it.
+#[test]
+fn infinite_lora_alphas_in_configs_are_errors() {
+    let dir = TempDir::new("untrusted-alpha-config");
+    let model = Transformer::new(TransformerConfig { lora: Some(q_lora()), ..tiny_config(16) }).unwrap();
+    let (trit, ckpt) = (dir.file("m.trit"), dir.file("c.safetensors"));
+    export_trit(&trit, &model, None, &ExportOptions::default()).unwrap();
+    rewrite_trit_header(&trit, |h| h["config"]["lora"]["alpha"] = INFINITE_ALPHA.into());
+    Checkpoint::save(&ckpt, &model, None, 0, None).unwrap();
+    rewrite_header(&ckpt, 0, 1, |h| edit_metadata(h, "config", |c| c["lora"]["alpha"] = INFINITE_ALPHA.into()));
+    for path in [&trit, &ckpt] {
+        let err = load_error(path);
+        assert!(err.contains(ALPHA_ERROR), "{}: {err}", path.display());
+    }
+}
+
+/// The same alpha in the settings of an adapter file (`trit finetune
+/// --adapter`) or of a fine-tune checkpoint (`--resume`) is refused before
+/// the first step, instead of training on NaN gradients.
+#[test]
+fn infinite_lora_alphas_of_adapters_and_resumed_fine_tunes_are_refused() {
+    let dir = TempDir::new("untrusted-alpha");
+    let (base, data, run) = (adapters::base(&dir, "base.trit", 5), adapters::data(&dir), dir.file("run"));
+    let [base_arg, data_arg, run_arg] = [&base, &data, &run].map(|p| arg(p));
+    trit_ok(1, &[&finetune_args(&base_arg, &data_arg, "1")[..], &["-o", &run_arg, "--targets", "q_proj", "--rank", "2"]].concat());
+    let ckpt = run.join("checkpoint.safetensors");
+    rewrite_header(&ckpt, 0, 1, |h| edit_metadata(h, "config", |c| c["lora"]["alpha"] = INFINITE_ALPHA.into()));
+    let adapter = dir.file("a.safetensors");
+    let model = load_model(&base, &LoadOptions { lora: Some(q_lora()), ..Default::default() }).unwrap().model;
+    save_adapter(&adapter, &model, DType::F32).unwrap();
+    rewrite_header(&adapter, 0, 1, |h| edit_metadata(h, "lora_config", |c| c["alpha"] = INFINITE_ALPHA.into()));
+    for (flag, file) in [("--adapter", &adapter), ("--resume", &ckpt)] {
+        let args = ["-o", &arg(&dir.file("out")), flag, &arg(file)];
+        let out = trit(1, &[&finetune_args(&base_arg, &data_arg, "2")[..], &args].concat());
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let (failed, err) = failure(out);
+        assert!(failed && err.contains(&format!("{}: {ALPHA_ERROR}", file.display())), "{flag}: {err}");
+        assert!(!stdout.lines().any(|line| line.starts_with("step")), "{flag} trained: {stdout}");
     }
 }

@@ -104,6 +104,18 @@ fn layer_range_round_trips_through_config_json() {
 }
 
 #[test]
+fn settings_need_a_rank_and_a_finite_alpha() {
+    let cfg = |rank, alpha| LoraConfig { rank, alpha, ..LoraConfig::default() };
+    cfg(1, -8.0).validate().unwrap();
+    let err = cfg(0, 16.0).validate().unwrap_err().to_string();
+    assert!(err.contains("LoRA settings of rank 0; an adapter has rank 1 or more"), "{err}");
+    for alpha in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+        let err = cfg(8, alpha).validate().unwrap_err().to_string();
+        assert!(err.contains(&format!("LoRA settings with alpha {alpha}; alpha must be a finite number")), "{err}");
+    }
+}
+
+#[test]
 fn unknown_targets_are_reported() {
     let paths = ["layers.0.self_attn.q_proj", "layers.0.self_attn.k_proj", "layers.1.self_attn.q_proj"].map(String::from);
     let cfg = |targets: &[&str]| LoraConfig { rank: 4, alpha: 8.0, targets: targets.iter().map(|t| t.to_string()).collect(), layers: None };

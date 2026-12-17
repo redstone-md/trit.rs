@@ -112,7 +112,7 @@ impl Adapter {
         if tensors.is_empty() && tensors.raw_names().next().is_none() {
             return Err(err("holds no adapter tensors"));
         }
-        check_tensors(&tensors, &config).map_err(|msg| err(&msg))?;
+        check_tensors(&tensors, &config).map_err(|e| e.at(path))?;
         Ok(Self { path: path.to_path_buf(), config, base_fingerprint, tensors })
     }
 
@@ -221,7 +221,7 @@ impl<'a> Adapters<'a> {
             bail!(Config, "{} has no LoRA adapters; continue it with `trit train --resume`", path.display())
         };
         let factors = ckpt.model_shapes().filter(|(name, _)| LoraConfig::is_adapter_param(name)).collect();
-        check_factors(&factors, config).map_err(|msg| TritError::format_at(path, msg))?;
+        check_factors(&factors, config).map_err(|e| e.at(path))?;
         Ok(Self { tensors: ckpt, config, origin: format!("checkpoint {}", path.display()) })
     }
 
@@ -250,36 +250,35 @@ impl<'a> Adapters<'a> {
 
 /// Fails unless the tensors of an adapter file are floating-point values,
 /// those its settings `config` describe (see `check_factors`).
-fn check_tensors(tensors: &SafeTensors, config: &LoraConfig) -> std::result::Result<(), String> {
+fn check_tensors(tensors: &SafeTensors, config: &LoraConfig) -> Result<()> {
     if let Some((name, (dtype, ..))) = tensors.raw_names().find_map(|name| Some((name, tensors.raw(name)?))) {
-        return Err(format!("tensor '{name}' holds {dtype} values, not floating-point ones (F32, F16 or BF16)"));
+        bail!(Format, "tensor '{name}' holds {dtype} values, not floating-point ones (F32, F16 or BF16)");
     }
     check_factors(&tensors.names().map(|name| (name, tensors.shape(name).unwrap_or_default())).collect(), config)
 }
 
-/// Fails unless the adapter tensors of the shapes `factors` (by name) are
-/// those the settings `config` describe, before any model is built on them
-/// (a rank, say, sizes what the builder would initialise or check): the two
-/// factors of each adapted projection, `lora_a` of shape `[rank, in]` and
-/// `lora_b` of shape `[out, rank]`. Their other sizes are the model's,
-/// checked when the adapters are built on one ([`Adapters::build`]), as is
-/// whether they include every projection that their settings adapt there.
-fn check_factors(factors: &BTreeMap<&str, &[usize]>, config: &LoraConfig) -> std::result::Result<(), String> {
-    if config.rank == 0 {
-        return Err("LoRA settings of rank 0; an adapter has rank 1 or more".into());
-    }
+/// Fails unless the settings `config` are valid ([`LoraConfig::validate`])
+/// and the adapter tensors of the shapes `factors` (by name) are those they
+/// describe, before any model is built on them (a rank, say, sizes what the
+/// builder would initialise or check): the two factors of each adapted
+/// projection, `lora_a` of shape `[rank, in]` and `lora_b` of shape `[out,
+/// rank]`. Their other sizes are the model's, checked when the adapters are
+/// built on one ([`Adapters::build`]), as is whether they include every
+/// projection that their settings adapt there.
+fn check_factors(factors: &BTreeMap<&str, &[usize]>, config: &LoraConfig) -> Result<()> {
+    config.validate()?;
     for (&name, dims) in factors {
         let (projection, factor) = name.rsplit_once('.').unwrap_or(("", name));
         if !config.applies_to(projection) {
-            return Err(format!("tensor '{name}' adapts a projection that its LoRA settings ({config}) do not"));
+            bail!(Format, "tensor '{name}' adapts a projection that its LoRA settings ({config}) do not");
         }
         let (partner, rank_axis, layout) = if factor == LORA_A { (LORA_B, 0, "[rank, in]") } else { (LORA_A, 1, "[out, rank]") };
         let partner = join_path(projection, partner);
         if !factors.contains_key(partner.as_str()) {
-            return Err(format!("holds '{name}' but not '{partner}': an adapted projection has both factors"));
+            bail!(Format, "holds '{name}' but not '{partner}': an adapted projection has both factors");
         }
         if dims.len() != 2 || dims[rank_axis] != config.rank {
-            return Err(format!("tensor '{name}' has shape {dims:?}, not {layout} of the rank {} of its LoRA settings", config.rank));
+            bail!(Format, "tensor '{name}' has shape {dims:?}, not {layout} of the rank {} of its LoRA settings", config.rank);
         }
     }
     Ok(())

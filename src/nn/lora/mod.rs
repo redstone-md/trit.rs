@@ -38,6 +38,20 @@ impl LoraConfig {
         self.alpha / self.rank as f32
     }
 
+    /// Fails unless the settings describe adapters: a rank of 1 or more and a
+    /// finite alpha. An infinite alpha (1e39 in a file reads as one in `f32`)
+    /// makes every gradient NaN, and files saved with it store `"alpha":
+    /// null`, which none reads back.
+    pub fn validate(&self) -> Result<()> {
+        if self.rank == 0 {
+            bail!(Config, "LoRA settings of rank 0; an adapter has rank 1 or more");
+        }
+        if !self.alpha.is_finite() {
+            bail!(Config, "LoRA settings with alpha {}; alpha must be a finite number", self.alpha);
+        }
+        Ok(())
+    }
+
     /// Whether the projection at `path` (e.g. `layers.3.self_attn.q_proj`) is
     /// adapted. With a layer range only projections of the decoder layers
     /// (`layers.N.…`) in it are.

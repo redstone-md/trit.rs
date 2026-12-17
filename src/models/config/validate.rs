@@ -133,9 +133,7 @@ impl TransformerConfig {
             bail!(Config, "dropout {} must be in [0, 1)", self.dropout);
         }
         if let Some(l) = &self.lora {
-            if l.rank == 0 {
-                bail!(Config, "LoRA rank must be positive");
-            }
+            l.validate()?;
             if let Some(range) = l.layers.filter(|r| r.start >= self.num_layers) {
                 bail!(Config, "LoRA layers {range} select none of the {} layers", self.num_layers);
             }
