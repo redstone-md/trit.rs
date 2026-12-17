@@ -79,6 +79,11 @@ indentation in code and lowers the share of accepted `--lookup`/`--draft` guesse
   [Speculative decoding](speculative.md)): greedy answers are the same, including tool calls
   and JSON under constraints; acceptance is reported in `timings.draft_n` /
   `timings.draft_n_accepted`.
+* **LoRA adapter** — `--adapter FILE` applies an adapter written by `trit finetune
+  --adapter-out` (see [Adapter files](training.md#adapter-files)) to the model as it loads;
+  a `--draft` model is loaded without it. The fingerprint that names the contexts saved with
+  `--cache-dir` covers the adapter, so each adapter, and the model without one, keeps
+  contexts of its own.
 * `-n` sets the default reply length for `/v1/completions` and `/completion`; a chat request
   without `max_tokens` generates to the end of the turn (bounded by the context).
 
