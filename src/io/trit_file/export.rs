@@ -108,7 +108,9 @@ struct Job {
 }
 
 /// Write `model` as a packed `.trit` file. Latent ternary weights are
-/// quantised; already packed weights are copied verbatim.
+/// quantised as the forward pass quantises them, with one scale per tensor
+/// ([`PackedTernary::from_latent`]), so that the file computes as the model
+/// does; already packed weights are copied verbatim.
 ///
 /// Streaming: tensor bytes are encoded and written one job at a time and
 /// dropped immediately, so peak memory is the resident model plus the largest
@@ -164,7 +166,7 @@ pub fn export_trit(
             ParamKind::Ternary => {
                 summary.ternary_tensors += 1;
                 summary.ternary_params += t.numel();
-                let packed = PackedTernary::from_weight(&t, opts.ternary_layout)?;
+                let packed = PackedTernary::from_latent(&t, opts.ternary_layout)?;
                 jobs.push(packed_job(p.name, packed));
             }
             ParamKind::Dense => {

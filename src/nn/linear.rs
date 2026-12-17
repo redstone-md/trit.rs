@@ -89,9 +89,9 @@ impl BitLinear {
         &self.weight
     }
 
-    /// Pack the current latent weights.
+    /// Pack the current latent weights as the forward pass quantises them.
     pub fn pack(&self) -> Result<PackedBitLinear> {
-        Ok(PackedBitLinear::new(PackedTernary::from_weight(&self.weight, TernaryLayout::COMPUTE)?, self.act))
+        Ok(PackedBitLinear::new(PackedTernary::from_latent(&self.weight, TernaryLayout::COMPUTE)?, self.act))
     }
 }
 

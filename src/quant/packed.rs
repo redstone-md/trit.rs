@@ -46,10 +46,24 @@ impl PackedTernary {
 
     /// Pack a `[out, in]` weight tensor with [`PackedTernary::from_dense`].
     pub fn from_weight(weight: &Tensor, layout: TernaryLayout) -> Result<Self> {
+        Self::from_matrix(weight, |w, rows, cols| Self::from_dense(w, rows, cols, layout))
+    }
+
+    /// Pack a `[out, in]` latent weight tensor with the values the forward
+    /// pass computes with ([`crate::nn::functional::ternary_ste`]): one
+    /// absmean scale for the whole tensor ([`PackedTernary::quantize`]),
+    /// also where the weights are ternary in groups, whose group scales
+    /// [`PackedTernary::from_weight`] would keep.
+    pub fn from_latent(weight: &Tensor, layout: TernaryLayout) -> Result<Self> {
+        Self::from_matrix(weight, |w, rows, cols| Self::quantize(w, rows, cols, layout))
+    }
+
+    /// `pack(values, rows, cols)` of a 2-D tensor.
+    fn from_matrix(weight: &Tensor, pack: impl FnOnce(&[f32], usize, usize) -> Result<Self>) -> Result<Self> {
         if weight.ndim() != 2 {
             bail!(Shape, "ternary weights must be 2-D, got {}", weight.shape());
         }
-        Self::from_dense(&weight.data(), weight.size(0), weight.size(1), layout)
+        pack(&weight.data(), weight.size(0), weight.size(1))
     }
 
     /// Pack already-ternary values (`-1`, `0`, `1`).

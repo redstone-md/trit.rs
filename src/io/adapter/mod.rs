@@ -169,7 +169,7 @@ impl Adapter {
             let regrouped = requantised_weight(model).map_or(String::new(), |name| {
                 format!(
                     "; the latent weights of this model, such as '{name}', are ternary in groups and computed with \
-                     one scale per tensor, unlike packed"
+                     one scale per tensor, unlike those of the model they were converted from, with a scale per group"
                 )
             });
             return Err(self.error(format!(
@@ -223,8 +223,10 @@ fn check_tensors(tensors: &SafeTensors, config: &LoraConfig) -> std::result::Res
 /// A latent ternary weight of `model` whose values are already ternary in
 /// groups, as those of a model ternarised in groups (Bonsai) loaded as
 /// latent weights for a checkpoint: the forward pass quantises latent
-/// weights again with one absmean scale per tensor, so such a model
-/// computes with other values than packed, as `trit finetune` loads it.
+/// weights again with one absmean scale per tensor (and so does a `.trit`
+/// export of them), so such a model computes with other values than the
+/// one it was converted from, packed with its group scales as `trit
+/// finetune` loads it.
 fn requantised_weight(model: &Transformer) -> Option<String> {
     model.named_params().into_iter().find_map(|p| {
         let t = &p.tensor;

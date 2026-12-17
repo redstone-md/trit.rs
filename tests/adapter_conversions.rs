@@ -5,7 +5,8 @@
 //! to f16 or to 8 bits) refuses it and names the way out, baking the
 //! adapter into the model it was trained on. `trit convert` stores an
 //! adapter trained on a HuggingFace directory in a checkpoint of its latent
-//! weights, unless those compute otherwise (projections ternary in groups).
+//! weights, unless those compute otherwise (projections ternary in groups),
+//! and exports such a checkpoint as it computes.
 
 mod common;
 
@@ -121,4 +122,28 @@ fn convert_refuses_an_adapter_for_latent_weights_that_compute_otherwise() {
     assert!(failed && err.contains("such as 'layers.0.") && err.contains("are ternary in groups and computed with one scale"), "{err}");
     assert!(!Path::new(&ckpt).exists());
     trit_ok(1, &["convert", &hf_arg, &packed, "--adapter", &adapter]);
+}
+
+#[test]
+fn checkpoints_of_weights_ternary_in_groups_export_as_they_compute() {
+    let dir = TempDir::new("adapter-checkpoint-grouped-export");
+    // Latent weights compute with one scale per tensor, even where they are
+    // ternary in groups, and so does their `.trit` export: it is the same
+    // base, with or without an adapter trained on the checkpoint baked in.
+    let (hf, data) = (hf_base(&dir, "hf", 21, DType::F16, true), data(&dir));
+    let [ckpt, adapter, plain, baked] = ["c.safetensors", "a.safetensors", "plain.trit", "baked.trit"].map(|n| dir.file(n));
+    let [hf_arg, data_arg, ckpt_arg, adapter_arg, plain_arg, baked_arg] = [&hf, &data, &ckpt, &adapter, &plain, &baked].map(|p| arg(p));
+    trit_ok(1, &["convert", &hf_arg, &ckpt_arg]);
+    trit_ok(1, &[&finetune_args(&ckpt_arg, &data_arg, "2")[..], &["--rank", "4", "--adapter-out", &adapter_arg]].concat());
+    trit_ok(1, &["convert", &ckpt_arg, &plain_arg]);
+    trit_ok(1, &["convert", &ckpt_arg, &baked_arg, "--adapter", &adapter_arg]);
+
+    let (checkpoint, exported) = (load(&ckpt, None).unwrap(), load(&plain, None).unwrap());
+    let (adapted, baked) = (load(&ckpt, Some(&adapter)).unwrap(), load(&baked, None).unwrap());
+    let base = checkpoint.base_fingerprint();
+    assert_eq!(load_adapter(&adapter).unwrap().base_fingerprint(), base);
+    assert_eq!([exported.base_fingerprint(), baked.base_fingerprint()], [base; 2]);
+    assert_same_logits(&exported, &checkpoint, 1e-3);
+    assert_same_logits(&baked, &adapted, 1e-3);
+    assert_same_logits(&load(&plain, Some(&adapter)).unwrap(), &adapted, 1e-3);
 }
