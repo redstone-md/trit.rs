@@ -5,15 +5,18 @@
 //! adapter file (16-bit low-rank factors) and with an 8-bit output head, and
 //! for the architectures whose caches have more than keys and values: MLA
 //! with the DSA indexer, Gemma 4 KV sharing with per-layer inputs, and
-//! mixtures of experts.
+//! mixtures of experts. And the replies `trit improve` decodes together are
+//! those it decodes one by one.
 
 mod common;
 
 use std::path::PathBuf;
 
 use common::adapters::{adapter_file, load};
+use common::models::qwen_like_tokenizer;
 use trit::dtype::DType;
-use trit::inference::{Generation, StopReason};
+use trit::improve::{families::Arith, RolloutConfig, RolloutSampler, TaskRollouts, TaskSpec};
+use trit::inference::{ChatTemplate, Generation, StopReason, Thinking};
 use trit::io::{HfModel, SourceBuilder};
 use trit::nn::ProjectionKind;
 use trit::prelude::*;
@@ -32,12 +35,13 @@ fn fixture(name: &str) -> Transformer {
     Transformer::build(cfg, &mut SourceBuilder::new(&hf)).expect("fixture builds")
 }
 
-/// A random model packed for inference in `dir`: 2-bit ternary weights and
-/// int8 activations scaled per 128 inputs (as Bonsai), its embeddings and
-/// output head stored as `head` (`None`: as other dense tensors, `f16`).
-fn packed_file(dir: &TempDir, head: Option<DType>) -> PathBuf {
+/// A random model of `vocab` tokens packed for inference in `dir`: 2-bit
+/// ternary weights and int8 activations scaled per 128 inputs (as Bonsai),
+/// its embeddings and output head stored as `head` (`None`: as other dense
+/// tensors, `f16`).
+fn packed_file(dir: &TempDir, vocab: usize, head: Option<DType>) -> PathBuf {
     manual_seed(17);
-    let mut cfg = TransformerConfig::new(61, 256, 2, 4, 2, 128);
+    let mut cfg = TransformerConfig::new(vocab, 256, 2, 4, 2, 512);
     cfg.activation_blocks = true;
     let path = dir.file("model.trit");
     export_trit(&path, &Transformer::new(cfg).unwrap(), None, &ExportOptions { head_dtype: head, ..Default::default() }).unwrap();
@@ -87,7 +91,7 @@ fn ending_some(samples: &[Generation]) -> u32 {
 #[test]
 fn packed_ternary_rows_match_batch_one_decoding() {
     let dir = TempDir::new("parallel-sampling-packed");
-    let model = load(&packed_file(&dir, None), None).unwrap();
+    let model = load(&packed_file(&dir, 61, None), None).unwrap();
     for threads in THREADS {
         for cache in [DType::F32, DType::F16, DType::BF16] {
             check_ragged("packed", &model, threads, cache);
@@ -98,7 +102,7 @@ fn packed_ternary_rows_match_batch_one_decoding() {
 #[test]
 fn rows_of_a_packed_model_with_an_adapter_file_match_batch_one_decoding() {
     let dir = TempDir::new("parallel-sampling-adapter");
-    let base = packed_file(&dir, None);
+    let base = packed_file(&dir, 61, None);
     // Frozen 16-bit factors through the fused low-rank kernel, as a round's incumbent is loaded.
     let adapter = adapter_file(&dir, &base, 0.05, DType::F16);
     let model = load(&base, Some(&adapter)).unwrap();
@@ -115,7 +119,7 @@ fn rows_of_a_packed_model_with_an_adapter_file_match_batch_one_decoding() {
 #[test]
 fn rows_of_a_packed_model_with_a_q8_head_match_batch_one_decoding() {
     let dir = TempDir::new("parallel-sampling-q8-head");
-    let model = load(&packed_file(&dir, Some(DType::Q8)), None).unwrap();
+    let model = load(&packed_file(&dir, 61, Some(DType::Q8)), None).unwrap();
     for threads in THREADS {
         check_ragged("q8 head", &model, threads, DType::F32);
     }
@@ -127,6 +131,36 @@ fn rows_of_other_architectures_match_batch_one_decoding() {
         let model = fixture(name);
         for threads in THREADS {
             check(name, &model, ROWS, threads, DType::F32, Some(model.config().vocab_size as u32 / 2));
+        }
+    }
+}
+
+#[test]
+fn rows_of_an_adapted_bonsai_like_model_are_the_replies_decoded_one_by_one() {
+    let dir = TempDir::new("parallel-sampling-rollouts");
+    let tok = qwen_like_tokenizer();
+    let base = packed_file(&dir, tok.vocab_size(), None);
+    let model = load(&base, Some(&adapter_file(&dir, &base, 0.05, DType::F16))).unwrap();
+    let tasks = TaskSpec::parse("arith:2x1+3x2").unwrap().tasks(3, 1);
+    // Nearly flat on a random model, so that replies differ and end apart.
+    let sampling = SamplingConfig { temperature: 1.5, top_p: 1.0, min_p: 0.0, ..RolloutConfig::SAMPLING };
+    let cfg = RolloutConfig { samples: 8, sampling, max_new_tokens: 48, seed: 3, ..RolloutConfig::default() };
+    let plain = ChatTemplate::Plain { user: String::new(), assistant: "A:".into() };
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+    for template in [ChatTemplate::ChatMl { think: Thinking::Skip }, ChatTemplate::ChatMl { think: Thinking::Open }, plain.clone()] {
+        let answer = |rows| {
+            let mut sampler = RolloutSampler::new(&model, &tok, template.clone(), cfg.clone()).with_rows(rows);
+            let replies: Vec<TaskRollouts> = pool.install(|| tasks.iter().map(|t| sampler.rollouts(&Arith, t).unwrap()).collect());
+            (replies, sampler.throughput().most_rows)
+        };
+        let ((rows, together), (one_by_one, alone)) = (answer(true), answer(false));
+        assert!(rows == one_by_one, "{template:?}");
+        assert_eq!((together, alone), (9, 1), "{template:?}");
+        if template == plain {
+            // Some replies stopped at a line break, others were cut: rows ended apart.
+            let replies: Vec<_> = rows.iter().flat_map(TaskRollouts::replies).collect();
+            assert!(replies.iter().any(|r| r.truncated), "some replies are cut");
+            assert!(replies.iter().any(|r| !r.truncated && r.tokens.len() < cfg.max_new_tokens), "some replies stop early");
         }
     }
 }

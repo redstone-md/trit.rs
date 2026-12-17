@@ -46,6 +46,7 @@ mod phases;
 mod policy;
 mod replay;
 mod rollout;
+mod rows;
 mod scorecard;
 mod seed;
 mod select;

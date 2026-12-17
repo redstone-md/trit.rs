@@ -1,7 +1,8 @@
 //! Task evaluation on a tiny random model of the `tiny` preset, exported to
 //! `.trit` with a Qwen-like tokenizer: rollouts are reproducible, a sample
-//! drawn after a resumed prefill is the one a fresh generator draws and the
-//! one drawn for the bare prompt, every stored verdict can be recomputed, and
+//! drawn after a resumed prefill or as a row is the one a fresh generator
+//! draws and the one drawn for the bare prompt, replies decoded together
+//! are those decoded one by one, every stored verdict can be recomputed, and
 //! `trit eval-tasks` writes the same report twice.
 
 mod common;
@@ -11,11 +12,14 @@ use std::path::Path;
 use serde_json::Value;
 
 use common::models::{export_random, qwen_like_tokenizer};
+use trit::dtype::DType;
 use trit::improve::{
-    families::Arith, EvalReport, Evaluation, Metrics, Reply, Rollout, RolloutConfig, RolloutSampler, TaskFamily, TaskSpec,
+    families::Arith, EvalReport, Evaluation, Metrics, Reply, Rollout, RolloutConfig, RolloutSampler, Task, TaskFamily, TaskRollouts,
+    TaskSpec, Throughput,
 };
 use trit::inference::{ChatTemplate, GenerationConfig, Generator, SamplingConfig, Thinking};
 use trit::io::{load_model, LoadOptions};
+use trit::memory::MemoryBudget;
 use trit::prelude::*;
 use trit::testing::TempDir;
 
@@ -70,14 +74,16 @@ fn rollouts_are_reproducible_and_independent_of_order_and_sample_count() {
 }
 
 #[test]
-fn a_resumed_sample_is_the_one_a_fresh_generator_draws() {
+fn every_sample_is_the_one_a_fresh_generator_draws() {
     let dir = TempDir::new("eval-tasks-fresh");
     let (model, tok) = (load_tiny(&dir), qwen_like_tokenizer());
     let cfg = config(3);
     let task = Arith.task(4, 1, 0);
-    let mut sampler = RolloutSampler::new(&model, &tok, template(), cfg.clone());
-    let rollouts = sampler.rollouts(&Arith, &task).unwrap();
-    let ids = sampler.prompt(&task).unwrap();
+    // Resumed from the prompt one after another, or rows of one batch.
+    let answer = |rows| RolloutSampler::new(&model, &tok, template(), cfg.clone()).with_rows(rows).rollouts(&Arith, &task).unwrap();
+    let rollouts = answer(false);
+    assert_eq!(answer(true), rollouts);
+    let ids = RolloutSampler::new(&model, &tok, template(), cfg.clone()).prompt(&task).unwrap();
     assert_eq!(ids, tok.encode(&template().render(&task.messages)));
     let stops = vec![tok.token_id("<|im_end|>").unwrap(), tok.eos_id().unwrap()];
     for (k, sample) in rollouts.samples.iter().enumerate() {
@@ -102,23 +108,72 @@ fn a_bare_prompt_gets_the_reply_its_task_gets() {
     let (model, tok) = (load_tiny(&dir), qwen_like_tokenizer());
     let cfg = config(3);
     let tasks = TaskSpec::parse("arith:2x1+3x2").unwrap().tasks(2, 9);
-    let mut sampler = RolloutSampler::new(&model, &tok, template(), cfg.clone());
-    let rollouts: Vec<_> = tasks.iter().map(|t| sampler.rollouts(&Arith, t).unwrap()).collect();
-    let reply = |r: &Rollout| Reply { text: r.text.clone(), tokens: r.tokens.clone(), truncated: r.truncated };
-    // The last task's prompt first and the samples before the greedy reply:
-    // every reply starts from a reset cache, whatever it held.
-    let before = sampler.throughput().clone();
-    let mut prompts = 0;
-    for (task, r) in tasks.iter().zip(&rollouts).rev() {
-        let prompt = sampler.prompt(task).unwrap();
-        for (k, sample) in r.samples.iter().enumerate().rev() {
-            assert_eq!(sampler.reply(&prompt, Some(cfg.sample_seed(task, k))).unwrap(), reply(sample), "task {}, sample {k}", task.id);
+    for rows in [false, true] {
+        let mut sampler = RolloutSampler::new(&model, &tok, template(), cfg.clone()).with_rows(rows);
+        let rollouts: Vec<_> = tasks.iter().map(|t| sampler.rollouts(&Arith, t).unwrap()).collect();
+        let reply = |r: &Rollout| Reply { text: r.text.clone(), tokens: r.tokens.clone(), truncated: r.truncated };
+        // The last task's prompt first and the samples before the greedy reply:
+        // every reply starts from a reset cache, whatever it held.
+        let before = sampler.throughput().clone();
+        let mut prompts = 0;
+        for (task, r) in tasks.iter().zip(&rollouts).rev() {
+            let prompt = sampler.prompt(task).unwrap();
+            for (k, sample) in r.samples.iter().enumerate().rev() {
+                let got = sampler.reply(&prompt, Some(cfg.sample_seed(task, k))).unwrap();
+                assert_eq!(got, reply(sample), "rows {rows}, task {}, sample {k}", task.id);
+            }
+            assert_eq!(sampler.reply(&prompt, None).unwrap(), reply(r.greedy.as_ref().unwrap()), "rows {rows}, task {}", task.id);
+            prompts += r.replies().count() * prompt.len();
         }
-        assert_eq!(sampler.reply(&prompt, None).unwrap(), reply(r.greedy.as_ref().unwrap()), "task {}", task.id);
-        prompts += r.replies().count() * prompt.len();
+        let fed = sampler.throughput().since(&before);
+        assert_eq!((fed.prefill_tokens, fed.resumed_tokens, fed.most_rows), (prompts, 0, if rows { 4 } else { 1 }));
     }
-    let fed = sampler.throughput().since(&before);
-    assert_eq!((fed.prefill_tokens, fed.resumed_tokens), (prompts, 0));
+}
+
+/// The replies of `sampler` to `tasks` and what it processed for them.
+fn answers(mut sampler: RolloutSampler, tasks: &[Task]) -> (Vec<TaskRollouts>, Throughput) {
+    let replies = tasks.iter().map(|t| sampler.rollouts(&Arith, t).unwrap()).collect();
+    (replies, sampler.throughput().clone())
+}
+
+#[test]
+fn replies_decoded_together_are_those_decoded_one_by_one() {
+    let dir = TempDir::new("eval-tasks-rows");
+    let (model, tok) = (load_tiny(&dir), qwen_like_tokenizer());
+    let tasks = TaskSpec::parse("arith:2x1+3x2").unwrap().tasks(2, 11);
+    let sampler = || RolloutSampler::new(&model, &tok, template(), config(5)).with_cache(DType::F32).unwrap();
+    // Room for the caches of two rows of the longest prompt, and not for three of any.
+    let longest = tasks.iter().map(|t| sampler().prompt(t).unwrap().len()).max().unwrap();
+    let row = model.config().kv_cache_bytes(1, longest + MAX_NEW, DType::F32, 0);
+    let pairs = MemoryBudget { total: u64::MAX, available: 2 * row };
+    let (one_by_one, alone) = answers(sampler().with_rows(false), &tasks);
+    let (rows, together) = answers(sampler().with_rows(true), &tasks);
+    let (pairs, paired) = answers(sampler().with_rows(true).with_memory(pairs), &tasks);
+    assert!(rows == one_by_one && pairs == one_by_one);
+    // Greedy and 5 samples: 6 rows, or 3 groups of 2 resuming twice per task, or 5 resumes.
+    assert_eq!([together.most_rows, alone.most_rows, paired.most_rows], [6, 1, 2]);
+    assert_eq!([together.resumed_tokens, paired.resumed_tokens, alone.resumed_tokens], [0, 4 * 2, 4 * 5]);
+    let prompts: usize = one_by_one.iter().map(|t| t.prompt_tokens).sum();
+    assert_eq!([together.prefill_tokens, paired.prefill_tokens, alone.prefill_tokens], [prompts; 3]);
+    let generated: usize = one_by_one.iter().flat_map(|t| t.replies()).map(|r| r.tokens.len()).sum();
+    assert_eq!([together.generated_tokens, paired.generated_tokens], [generated; 2]);
+    assert!(together.decode_passes < alone.decode_passes, "{} passes, {} one by one", together.decode_passes, alone.decode_passes);
+    // A pass, the prompt's included, gives each of the rows at most a token.
+    for t in [&together, &paired, &alone] {
+        assert!(t.generated_tokens <= t.decode_passes * t.most_rows, "{t:?}");
+    }
+}
+
+#[test]
+fn replies_beyond_the_most_rows_decode_in_groups() {
+    let dir = TempDir::new("eval-tasks-groups");
+    let (model, tok) = (load_tiny(&dir), qwen_like_tokenizer());
+    let tasks = TaskSpec::parse("arith:2x1").unwrap().tasks(2, 3);
+    let sampler = |rows| RolloutSampler::new(&model, &tok, template(), config(20)).with_rows(rows);
+    let (rows, together) = answers(sampler(true), &tasks);
+    assert_eq!(rows, answers(sampler(false), &tasks).0);
+    // 21 replies: a group of 16, then one of 5 resuming from the prompt.
+    assert_eq!((together.most_rows, together.resumed_tokens), (16, tasks.len()));
 }
 
 #[test]
@@ -147,7 +202,8 @@ fn evaluation_reports_levels_and_recomputable_verdicts() {
     let (model, tok) = (load_tiny(&dir), qwen_like_tokenizer());
     let eval = Evaluation { specs: vec![TaskSpec::parse("arith:2x1-2x2").unwrap()], tasks_per_level: 3, seed: 2 };
     assert_eq!(eval.len(), 6);
-    let mut sampler = RolloutSampler::new(&model, &tok, template(), config(2));
+    // One by one, as the resumes counted below say.
+    let mut sampler = RolloutSampler::new(&model, &tok, template(), config(2)).with_rows(false);
     let mut seen = Vec::new();
     let report = eval.run(&mut sampler, |i, label, r| seen.push((i, r.task.id, label.to_string()))).unwrap();
     assert_eq!(seen.iter().map(|s| s.0).collect::<Vec<_>>(), (0..6).collect::<Vec<_>>());

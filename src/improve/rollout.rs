@@ -1,13 +1,18 @@
-//! Answering tasks: a greedy reply and `K` seeded samples from one prefill.
+//! Answering tasks: a greedy reply and `K` seeded samples from one prefill,
+//! decoded together as the rows of one batch or one after another.
 
 use serde::{Deserialize, Serialize};
 
+use super::rows::Rows;
 use super::seed::derive_seed;
 use super::task::{Task, TaskFamily};
 use super::throughput::Throughput;
 use super::verify::Verdict;
 use crate::dtype::DType;
-use crate::inference::{ChatMessage, ChatTemplate, GenerationConfig, Generator, SamplingConfig, StopReason, TextGeneration};
+use crate::inference::{
+    ChatMessage, ChatTemplate, GenerationConfig, GenerationStats, Generator, SamplingConfig, StopReason, TextGeneration,
+};
+use crate::memory::MemoryBudget;
 use crate::models::{KvCache, Transformer};
 use crate::tokenizer::Tokenizer;
 use crate::Result;
@@ -112,13 +117,16 @@ impl TaskRollouts {
     }
 }
 
-/// Answers tasks with a model: the prompt of a task is processed once, then
-/// before each reply the cache goes back to the prompt
-/// ([`Generator::resume_from`]), so only its last token is fed again.
+/// Answers tasks with a model: the prompt of a task is processed once; its
+/// replies decode together, as the rows of one batch
+/// ([`RolloutSampler::with_rows`]), or one after another, the cache going
+/// back to the prompt before each ([`Generator::resume_from`]), so that only
+/// its last token is fed again.
 ///
 /// Every reply of a task is computed the same way from a cache holding the
-/// rest of the prompt, so a reply depends only on the model, the task and
-/// its seed: not on the other tasks or on how many samples are drawn.
+/// rest of the prompt, alone or as a row, so a reply depends only on the
+/// model, the task and its seed: not on the other tasks, on how many samples
+/// are drawn or on how many decode together.
 pub struct RolloutSampler<'m> {
     model: &'m Transformer,
     tokenizer: &'m dyn Tokenizer,
@@ -132,6 +140,8 @@ pub struct RolloutSampler<'m> {
     /// The template's stop strings, which end a reply too.
     stops: Vec<String>,
     throughput: Throughput,
+    /// Whether a task's replies decode together, and how many.
+    rows: Rows,
 }
 
 impl<'m> RolloutSampler<'m> {
@@ -142,7 +152,8 @@ impl<'m> RolloutSampler<'m> {
         stop_tokens.extend(tokenizer.eos_id().filter(|e| !stop_tokens.contains(e)));
         let stops = template.stop_strings();
         let cache = KvCache::default_dtype();
-        Self { model, tokenizer, template, cfg, cache, generator: None, stop_tokens, stops, throughput: Throughput::default() }
+        let throughput = Throughput::default();
+        Self { model, tokenizer, template, cfg, cache, generator: None, stop_tokens, stops, throughput, rows: Rows::from_env() }
     }
 
     /// Store keys and values as `dtype` (`f32`, `f16` or `bf16`).
@@ -150,6 +161,25 @@ impl<'m> RolloutSampler<'m> {
         KvCache::check_dtype(dtype)?;
         (self.cache, self.generator) = (dtype, None);
         Ok(self)
+    }
+
+    /// Decode the replies to a task together, as the rows of one batch
+    /// ([`Generator::sample_each_text`]), in groups whose caches fit in half
+    /// the memory available when first needed (`true`), or one after another
+    /// (`false`). The replies are the same either way, bit for bit; only the
+    /// time and the memory taken differ. By default, as the `TRIT_ROWS`
+    /// environment variable says (`on` or `off`), else one after another.
+    /// Models whose samples cannot be rows ([`Generator::batches_samples`])
+    /// decode them one after another regardless.
+    pub fn with_rows(mut self, on: bool) -> Self {
+        self.rows.set(on);
+        self
+    }
+
+    /// Size groups of rows to fit `budget` rather than half the memory available.
+    pub fn with_memory(mut self, budget: MemoryBudget) -> Self {
+        self.rows.set_budget(budget);
+        self
     }
 
     /// How tasks are answered.
@@ -178,25 +208,33 @@ impl<'m> RolloutSampler<'m> {
     /// gives it with that seed.
     pub fn reply(&mut self, ids: &[u32], seed: Option<u64>) -> Result<Reply> {
         self.generator_for(ids.len())?.reset();
-        Ok(self.generate(ids, seed)?.into())
+        let out = self.decode(ids, &[seed])?.pop().expect("one reply to one seed");
+        Ok(out.into())
     }
 
     /// Answer `task` greedily (if configured) and with `K` samples, each
     /// verified by `family`.
     pub fn rollouts(&mut self, family: &dyn TaskFamily, task: &Task) -> Result<TaskRollouts> {
         let ids = self.prompt(task)?;
+        let seeds = self.seeds(task);
         self.generator_for(ids.len())?.reset();
-        let greedy = if self.cfg.greedy { Some(self.rollout(family, task, &ids, None)?) } else { None };
-        let samples =
-            (0..self.cfg.samples).map(|k| self.rollout(family, task, &ids, Some(self.cfg.sample_seed(task, k)))).collect::<Result<_>>()?;
-        Ok(TaskRollouts { task: task.clone(), prompt_tokens: ids.len(), greedy, samples })
+        let rows = self.group(ids.len(), seeds.len());
+        let mut replies = Vec::with_capacity(seeds.len());
+        for group in seeds.chunks(rows) {
+            for (out, &seed) in self.decode(&ids, group)?.into_iter().zip(group) {
+                replies.push(self.judged(family, task, seed, out));
+            }
+        }
+        let mut replies = replies.into_iter();
+        let greedy = if self.cfg.greedy { replies.next() } else { None };
+        Ok(TaskRollouts { task: task.clone(), prompt_tokens: ids.len(), greedy, samples: replies.collect() })
     }
 
-    /// One reply to the prompt `ids` of `task` with `family`'s verdict:
-    /// greedy without a `seed`.
-    fn rollout(&mut self, family: &dyn TaskFamily, task: &Task, ids: &[u32], seed: Option<u64>) -> Result<Rollout> {
-        let out = self.generate(ids, seed)?;
-        Ok(self.judged(family, task, seed, out))
+    /// Seeds of the replies to `task` in order: none for the greedy one (if
+    /// configured), then sample `k`'s ([`RolloutConfig::sample_seed`]).
+    fn seeds(&self, task: &Task) -> Vec<Option<u64>> {
+        let samples = (0..self.cfg.samples).map(|k| Some(self.cfg.sample_seed(task, k)));
+        self.cfg.greedy.then_some(None).into_iter().chain(samples).collect()
     }
 
     /// How a reply is drawn: greedily without a `seed`, else with the
@@ -224,18 +262,32 @@ impl<'m> RolloutSampler<'m> {
         }
     }
 
-    /// The reply to the prompt `ids` drawn with `seed` (greedy without one),
-    /// counted in the throughput. The cache goes back to the prompt first:
-    /// all of it is fed after a reset, else only its last token.
-    fn generate(&mut self, ids: &[u32], seed: Option<u64>) -> Result<TextGeneration> {
-        let cfg = GenerationConfig { sampling: self.sampling(seed), ..self.generation() };
-        let (tokenizer, stops) = (self.tokenizer, self.stops.clone());
+    /// How many of `n` replies to a `prompt_len`-token prompt decode
+    /// together ([`Rows::group`]): as many as the rows' budget holds the
+    /// caches of ([`Generator::check_samples`]). With rows off or one reply,
+    /// no memory is read. The generator is allocated for the prompt.
+    fn group(&mut self, prompt_len: usize, n: usize) -> usize {
+        let cfg = self.generation();
+        let generator = self.generator.as_ref().expect("allocated for the prompt");
+        self.rows.group(n, generator.batches_samples(), |rows, budget| generator.check_samples(prompt_len, &cfg, rows, budget).is_ok())
+    }
+
+    /// The replies to the prompt `ids` drawn with `seeds` (greedy without
+    /// one), decoded together (one: alone) once the cache went back to the
+    /// prompt, and counted in the throughput: all of the prompt is fed after
+    /// a reset, else only its last token.
+    fn decode(&mut self, ids: &[u32], seeds: &[Option<u64>]) -> Result<Vec<TextGeneration>> {
+        let samplings: Vec<SamplingConfig> = seeds.iter().map(|&seed| self.sampling(seed)).collect();
+        // The budget `group` sized the group with, which the rows' caches fit.
+        let budget = (seeds.len() > 1).then(|| self.rows.budget());
+        let (cfg, tokenizer, stops) = (self.generation(), self.tokenizer, self.stops.clone());
         let generator = self.generator_for(ids.len())?;
         // 0 after a reset; then everything but the last prompt token is kept.
         let start = generator.resume_from(ids);
-        let out = generator.generate_text(tokenizer, &ids[start..], &cfg, &stops, |_| {})?;
-        self.throughput.add(&out.generation.stats, start > 0);
-        Ok(out)
+        let outs = generator.sample_each_text(tokenizer, &ids[start..], &cfg, &samplings, &stops, None, budget.as_ref(), |_, _, _| true)?;
+        let stats: Vec<&GenerationStats> = outs.iter().map(|out| &out.generation.stats).collect();
+        self.throughput.add(&stats, start > 0);
+        Ok(outs)
     }
 
     /// The reply `out` to `task`, drawn with `seed`, with `family`'s
