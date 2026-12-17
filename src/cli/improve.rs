@@ -33,7 +33,7 @@ fn init(a: InitArgs) -> Result<()> {
     let base = trainer.base_eval()?;
     print_calibration(&base, trainer.config(), trainer.policies().specs());
     let dir = a.out.display();
-    if trainer.config().go.enforce && !base.families.iter().any(|f| f.go) {
+    if trainer.config().go.enforce && !base.families(&trainer.config().go).iter().any(|f| f.go) {
         println!("No family qualifies, so `trit improve run` will refuse to start (unless --set go.enforce=false).");
     } else {
         println!("Run initialised in {dir}; continue with `trit improve run {dir}`.");
@@ -135,7 +135,7 @@ fn print_calibration(base: &BaseEval, cfg: &ImproveConfig, specs: &[TaskSpec]) {
         );
     }
     println!("Shares in %, greedy tokens per reply; {k} samples per task.");
-    for f in &base.families {
+    for f in base.families(&cfg.go) {
         let levels: Vec<String> = f.levels.iter().map(|&l| level_label(specs, &f.family, l)).collect();
         let verdict = if f.go { format!("go ({})", levels.join(", ")) } else { "no-go: no level has the headroom".into() };
         println!("{}: {verdict}", f.family);

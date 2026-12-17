@@ -1,6 +1,6 @@
 //! The base model's evaluation when a run starts: its greedy results on the
-//! gate set (the incumbent's until a round is accepted), a calibration
-//! table per level, and whether each family is worth improving.
+//! gate set (the incumbent's until a round is accepted) and a calibration
+//! table per level, which tells whether each family is worth improving.
 
 use std::time::Instant;
 
@@ -35,8 +35,6 @@ pub struct BaseEval {
     pub levels: Vec<LevelReport>,
     /// The samples per level, the curriculum's first estimate.
     pub level_stats: Vec<LevelStats>,
-    /// Go or no-go per family.
-    pub families: Vec<FamilyGo>,
     /// Perplexity of the guard text, if one is set.
     pub perplexity: Option<f64>,
     /// Wall-clock time.
@@ -65,20 +63,31 @@ impl BaseEval {
                 levels.push(LevelReport { label: spec.label(level), family: spec.family.name().to_string(), level, metrics });
             }
         }
-        let families = policies.specs().iter().map(|s| go(s.family.name(), &levels, &cfg.go)).collect();
         Ok(Self {
             gate: Scorecard::greedy(&rollouts),
             level_stats: LevelStats::of(&rollouts),
             levels,
-            families,
             perplexity: policies.perplexity(&model),
             secs: t0.elapsed().as_secs_f64(),
         })
     }
 
-    /// Whether `family` may be trained on: it qualified, or the criteria are not enforced.
+    /// Go or no-go per family under `criteria` (those of the run now,
+    /// which may have changed since the base was evaluated).
+    pub fn families(&self, criteria: &GoCriteria) -> Vec<FamilyGo> {
+        let mut names: Vec<&str> = Vec::new();
+        for l in &self.levels {
+            if !names.contains(&l.family.as_str()) {
+                names.push(&l.family);
+            }
+        }
+        names.into_iter().map(|f| go(f, &self.levels, criteria)).collect()
+    }
+
+    /// Whether `family` may be trained on: it qualifies under `criteria`,
+    /// or they are not enforced.
     pub fn allows(&self, family: &str, criteria: &GoCriteria) -> bool {
-        !criteria.enforce || self.families.iter().any(|f| f.family == family && f.go)
+        !criteria.enforce || go(family, &self.levels, criteria).go
     }
 }
 
@@ -116,15 +125,12 @@ mod tests {
         let levels = [level("a", 1, 0.95, 1.0), level("a", 2, 0.5, 0.7), level("a", 3, 0.1, 0.15), level("b", 1, 0.9, 1.0)];
         assert_eq!(go("a", &levels, &c), FamilyGo { family: "a".into(), go: true, levels: vec![2] });
         assert!(!go("b", &levels, &c).go);
-        let base = BaseEval {
-            gate: Scorecard::default(),
-            levels: levels.to_vec(),
-            level_stats: Vec::new(),
-            families: vec![go("a", &levels, &c), go("b", &levels, &c)],
-            perplexity: None,
-            secs: 0.0,
-        };
+        let base = BaseEval { gate: Scorecard::default(), levels: levels.to_vec(), level_stats: Vec::new(), perplexity: None, secs: 0.0 };
+        assert_eq!(base.families(&c), [go("a", &levels, &c), go("b", &levels, &c)]);
         assert!(base.allows("a", &c) && !base.allows("b", &c));
         assert!(base.allows("b", &GoCriteria { enforce: false, ..c }));
+        // Criteria changed since the base was evaluated apply.
+        assert!(base.allows("b", &GoCriteria { max_greedy: 0.9, min_gap: 0.05, ..c }));
+        assert!(!base.allows("a", &GoCriteria { min_gap: 0.25, ..c }));
     }
 }

@@ -271,7 +271,7 @@ fn an_honest_run_improves_and_an_interrupted_round_resumes_exactly() {
 fn settings_change_only_once_a_run_starts() {
     let dir = workspace("improve-settings");
     // No level can qualify: the run refuses to start.
-    let cfg = config(&dir, &["go.min_gap=2"]);
+    let cfg = config(&dir, &["go.min_gap=1"]);
     one_thread(|| {
         let mut trainer = SelfTrainer::init(dir.file("run"), cfg.clone(), |_| {}).unwrap();
         let saved = |trainer: &SelfTrainer| ImproveConfig::load(trainer.dir().file(files::CONFIG)).unwrap();

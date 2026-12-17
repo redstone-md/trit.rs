@@ -143,7 +143,8 @@ impl Default for GuardText {
     }
 }
 
-/// When a family is worth improving, judged on the base model.
+/// When a family is worth improving, judged on the base model's results
+/// (a change of these settings after init applies to them).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct GoCriteria {
@@ -282,6 +283,8 @@ impl ImproveConfig {
             ((0.0..1.0).contains(&self.replay.fraction), "replay.fraction must be in [0, 1)"),
             (self.curriculum.low <= self.curriculum.high, "curriculum.low must not exceed curriculum.high"),
             ((0.0..=1.0).contains(&self.curriculum.decay), "curriculum.decay must be in [0, 1]"),
+            ((0.0..=1.0).contains(&self.go.max_greedy), "go.max_greedy must be in [0, 1]"),
+            ((-1.0..=1.0).contains(&self.go.min_gap), "go.min_gap must be in [-1, 1]"),
             (self.guard.seq_len > 0, "guard.seq_len must be at least 1"),
         ];
         if let Some((_, msg)) = checks.iter().find(|(ok, _)| !ok) {
@@ -414,6 +417,7 @@ mod tests {
         assert!(err(&mut c, "seed=3", false).contains("'seed' is fixed"));
         assert!(err(&mut c, "sets.gate=3", false).contains("'sets.gate' is fixed"));
         assert!(err(&mut c, "max_new_tokens=64", false).contains("'sampling.max_new_tokens' is fixed"));
+        assert!(err(&mut c, "max_greedy=85", false).contains("go.max_greedy must be in [0, 1]"));
         c.apply(&["sampling.tasks=64".into(), "train.max_len=64".into()], false).unwrap();
         c.apply(&["seed=3".into()], true).unwrap();
         assert_eq!(c.seed, 3);
