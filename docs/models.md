@@ -103,3 +103,33 @@ The first four layers of Maple match an independent torch implementation of its
 Qwen3-MoE (`Qwen3MoeForCausalLM`) imports the same way but only makes sense for ternary
 checkpoints: ternarising a regular bf16 model without further training destroys its
 quality. MoE training is not supported (inference only).
+
+## LoRA adapters on converted models
+
+An adapter file (`trit finetune --adapter-out`, see [Adapter files](training.md#adapter-files))
+records the base fingerprint of the model it was trained on, a hash of the values its
+weights compute with rather than of how they are stored. It applies to that model and to its
+lossless conversions: a `.trit` file converted again with `--dense-dtype f32`, a bf16
+HuggingFace directory converted with `--dense-dtype bf16`, a checkpoint exported with
+`--dense-dtype f32`. A conversion that changes the values makes another base, which refuses
+the adapter: f32 values rounded to f16 (the default `--dense-dtype`), an 8-bit head
+(`--head-dtype q8`); bf16 values convert to f16 exactly unless they are below 2⁻¹⁷ in
+magnitude or beyond the range of f16. The refusal names the way out, baking the adapter into
+the model it was trained on, which goes with any conversion options:
+
+```bash
+trit convert model.trit tuned.trit --adapter lora.safetensors --head-dtype q8
+```
+
+The output stores the adapter and its settings with the model. A checkpoint takes one too:
+`trit convert <HuggingFace directory or checkpoint> out.safetensors --adapter lora.safetensors`
+writes the latent weights with the adapter, when they compute as the model it was trained
+on does (the latent weights of a 16-bit directory quantise to the ternary values that
+`trit finetune` packs it into). Weights that are already ternary in groups (Ternary-Bonsai)
+are the exception: the forward pass quantises latent weights again, with one absmean scale
+per tensor, so their checkpoint computes otherwise than the directory with its group scales,
+and the conversion refuses the adapter, naming such a weight; bake it into `.trit` output
+instead. Such a checkpoint is a base of its own, and its `.trit` export (with its dense
+values kept) computes as it does: an adapter trained on the checkpoint applies to the export
+and bakes into it alike. GGUF and `.trit` sources never become checkpoints (their
+projections load packed) and are refused before loading.
