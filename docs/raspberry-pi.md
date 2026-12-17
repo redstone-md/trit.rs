@@ -56,6 +56,12 @@ Pi 5, ~65% of the peak on prompts.
 | Ternary-Bonsai-2-4B | ~2.7 / ~1.9 tok/s | ~10 tok/s | ~8 tok/s | ~16 tok/s |
 | Ternary-Bonsai-2-9B | ~1.5 / ~1.2 tok/s | ~5 tok/s | ~4.5 tok/s | ~8 tok/s |
 
+A mixture of experts reads only its active experts per token: the ternary Maple-Preview
+(20B parameters, ~1.5B active) is estimated at ~13–20 tok/s on a Pi 5 (~20 with
+`--head-dtype q8`; ~7 GB in use, tight on an 8 GB Pi and comfortable on 16 GB) — a class of
+model that does not fit a Pi in bf16. See [Ternary
+models](models.md#mixture-of-experts-maple-preview-qwen3-moe).
+
 `--lookup` speeds up code edits (the model rewrites parts of the prompt): on x86 the rename
 runs 1.5–2 times faster with the 4B and 9B (85% of the guesses accepted, 3.4 tokens per
 pass). On a Pi 4 a pass over 4–6 tokens is already bound by compute (~0.5–0.8 s for the 9B
