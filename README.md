@@ -309,10 +309,11 @@ recurrent state of Gated DeltaNet layers returns exactly. Details and measuremen
 ## Server for coding tools and agents
 
 `trit serve` exposes an OpenAI-compatible subset (`/v1/chat/completions`,
-`/v1/completions`, llama.cpp's `/completion`, SSE streaming, function calling and
-`response_format` with grammar-constrained JSON) plus prompt caching: several
-conversations kept in memory, message-boundary checkpoints for hybrid models, and context
-files on disk that survive restarts. opencode, Continue, Cline, aider, the OpenAI Agents SDK
+`/v1/completions`, llama.cpp's `/completion`, SSE streaming, function calling,
+`response_format` with grammar-constrained JSON, several choices per request (`n`) sampled
+from one prefill, and token log-probabilities) plus prompt caching: several conversations
+kept in memory, message-boundary checkpoints for hybrid models, and context files on disk
+that survive restarts. opencode, Continue, Cline, aider, the OpenAI Agents SDK
 and LangChain work with it; recipes: [Server](docs/server.md).
 
 ## Images (vision-language models)

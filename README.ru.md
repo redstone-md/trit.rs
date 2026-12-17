@@ -311,11 +311,12 @@ safetensors). GGUF-файл можно и запускать напрямую (`
 ## Сервер для coding-инструментов и агентов
 
 `trit serve` предоставляет OpenAI-совместимое подмножество (`/v1/chat/completions`,
-`/v1/completions`, `/completion` в стиле llama.cpp, SSE-стриминг, function calling и
-`response_format` с JSON под грамматическим ограничением) плюс кэш промптов: несколько
-диалогов в памяти, контрольные точки на границах сообщений для гибридных моделей и файлы
-контекстов на диске, переживающие перезапуск. С ним работают opencode, Continue, Cline, aider,
-OpenAI Agents SDK и LangChain; рецепты: [Сервер](docs/ru/server.md).
+`/v1/completions`, `/completion` в стиле llama.cpp, SSE-стриминг, function calling,
+`response_format` с JSON под грамматическим ограничением, несколько вариантов ответа на
+запрос (`n`), сэмплированных из одного prefill, и логарифмы вероятностей токенов) плюс кэш
+промптов: несколько диалогов в памяти, контрольные точки на границах сообщений для гибридных
+моделей и файлы контекстов на диске, переживающие перезапуск. С ним работают opencode,
+Continue, Cline, aider, OpenAI Agents SDK и LangChain; рецепты: [Сервер](docs/ru/server.md).
 
 ## Изображения (vision-language модели)
 
