@@ -156,11 +156,12 @@ trit improve init -m model.trit --family arith:3x2-4x3 -o runs/arith --guard-tex
 ```
 
 Creates the run directory (new or empty), writes `config.json`, evaluates the base model on
-the gate set, greedily and with 4 samples per task, into `base_eval.json`, and prints a
-table per level and a verdict per family. A family qualifies when one of its levels has
-greedy pass@1 of at most 85% and pass@4 at least 10 points higher (`go.max_greedy`,
-`go.min_gap`): the headroom the loop can turn into greedy gains. Without such a family,
-`run` refuses to start, unless `--set go.enforce=false`.
+the gate set, greedily and with `sampling.samples` (4) samples per task, into
+`base_eval.json`, and prints a table per level and a verdict per family. A family qualifies
+when one of its levels has greedy pass@1 of at most 85% and pass@4 at least 10 points higher
+(`go.max_greedy`, `go.min_gap`; with more samples, pass@4 is estimated from all of them):
+the headroom the loop can turn into greedy gains. Without such a family, `run` refuses to
+start, unless `--set go.enforce=false`.
 
 | Option | Default | |
 |---|---|---|
@@ -243,6 +244,8 @@ are JSON, or text (`--set train.layers=14..`).
 Shares are fractions (`gate.min_delta=0.05` is 5 points), and values out of range are
 refused with the setting's name. `select.reward` also takes `shuffled` and `inverted`,
 controls that train on shuffled or on wrong replies and that the gate is expected to reject.
+More samples per task (`sampling.samples`) give more examples from hard tasks, at more
+sampling and training time; go still reads pass@4.
 
 **Fixed at `init`**: the settings that define the task sets and the base evaluation, against
 which every round is judged: the model, the tokenizer, the families, the seed, the layout,
