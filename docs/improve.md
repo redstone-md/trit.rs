@@ -86,7 +86,8 @@ fail, and a reply is well-formed when it has the expected shape, right or not (a
 
 A level holds a finite number of distinct prompts (`repeat:1` has 10, `repeat:2` 100), and
 the sets below need distinct ones: a level with too few is refused at `init`, with the
-numbers it lacks and the advice to lower the set sizes or leave the level out.
+numbers it lacks and the advice to lower the set sizes or leave the level out, and at `run`
+when `--rounds` asks for more confirm sets than it holds (ask for fewer rounds).
 
 ## The task sets
 
@@ -172,8 +173,8 @@ greedy pass@1 of at most 85% and pass@4 at least 10 points higher (`go.max_greed
 | `--set KEY=VALUE` | | any other setting (see [Settings](#settings)) |
 
 A base model that stores LoRA adapters is refused, since every round's adapter would replace
-them: improve the model they were trained on, or bake them into a new model with
-`trit convert --adapter`.
+them: improve the model they were trained on (`trit convert --adapter` does not help: its
+output stores the adapter too and is refused the same way).
 
 ### `trit improve run`
 
@@ -207,14 +208,15 @@ trit improve eval runs/arith --set final
 trit improve eval runs/arith --set confirm --adapter round-002 --json eval.json
 ```
 
-Compares an adapter of the run (`--adapter`: `best`, the default, or a round, `round-002` or
-`2`) with the base model, both greedily, on a task set: `gate` (biased upwards, as every
-round was judged on it), `confirm` (the fresh set, which no round trained or was judged on)
-or `final` (the sealed test set, the default, with `sampling.samples` (4) samples per task
-as well, so it also reports pass@k and maj@k). It prints both models' metrics, the
-difference of greedy pass@1 with a 95% bootstrap interval, the tasks gained and lost and
-both one-sided McNemar p-values. `final` is saved in the run as `final.json` (for `best`) or
-`final-round-00k.json`; `--json` writes any of them elsewhere too.
+Compares an adapter of the run (`--adapter`: `best`, the default, which exists once a round
+is accepted, or a round, `round-002` or `2`) with the base model, both greedily, on a task
+set: `gate` (biased upwards, as every round was judged on it), `confirm` (the fresh set,
+which no round trained or was judged on) or `final` (the sealed test set, the default, with
+`sampling.samples` (4) samples per task as well, so it also reports pass@k and maj@k). It
+prints both models' metrics, the difference of greedy pass@1 with a 95% bootstrap interval,
+the tasks gained and lost and both one-sided McNemar p-values. `final` is saved in the run
+as `final.json` (for `best`) or `final-round-00k.json`; `--json` writes any of them
+elsewhere too.
 
 ### Settings
 
@@ -302,8 +304,8 @@ it does.
 
 ## Using the adapter
 
-The adapter of the best round is an ordinary [adapter file](training.md#adapter-files),
-trained on the base model of the run:
+The adapter of the best round, once a round is accepted, is an ordinary
+[adapter file](training.md#adapter-files), trained on the base model of the run:
 
 ```bash
 trit chat -m model.trit --adapter runs/arith/best/adapter.safetensors
@@ -313,16 +315,20 @@ trit convert model.trit improved.trit --adapter runs/arith/best/adapter.safetens
 ```
 
 `chat` and `serve` lay out prompts with the chat template, as the run did; give them the
-run's `--template` settings for the layout the adapter was trained on. Without `--think`,
-the run's model answered after an empty reasoning block: Ternary-Bonsai's own template does
-that too, other models that reason need `--no-think` for it. `trit generate -p` takes its
-prompt as it is, so lay it out as the template does.
+run's `--template` settings for the layout the adapter was trained on. Without `--think`, a
+run lets a model that reasons answer after an empty reasoning block; `chat` and `serve` do
+the same by default only when the model keeps a chat template that does (Ternary-Bonsai
+converted by this version). Give them `--no-think` for other models that reason and for
+`.trit` files converted by earlier versions, which keep no template, such as the model of
+the [run below](#a-real-run). `trit generate -p` takes its prompt as it is, so lay it out as
+the template does.
 `runs/arith/round-002/adapter.safetensors` is the adapter of any other round.
 
 ## A real run
 
-One run, made for this page, on Ternary-Bonsai-1.7B (`bonsai-1.7b.trit`, converted as in
-[Ternary models](models.md)) with settings small enough for half an hour on a CPU: one level
+One run, made for this page, on Ternary-Bonsai-1.7B (`bonsai-1.7b.trit`, converted with
+`trit convert` from the TQ2_0 GGUF `bonsai-1.7b-tq2_0.gguf` by an earlier version, which
+kept no chat template) with settings small enough for half an hour on a CPU: one level
 (`arith:3x2`), a gate set of 40 tasks, test and confirm sets of 20, and one round of 32
 tasks whose adapter adapts the upper half of the layers (`train.layers=14..`) in one pass.
 The guard text is this repository's `LICENSE-APACHE`, copied to `guard.txt`. Machine: a
@@ -399,13 +405,13 @@ truncated         10.0    20.0
 Greedy pass@1 Δ -15.0 pp (95% CI -40.0 to +10.0); 2 gained, 5 lost; p(better) 0.937, p(worse) 0.227.
 ```
 
-On these 20 tasks it did worse, though no more significantly than it did better on the gate
-set: both differences are within what chance gives on so few tasks. The whole run took 27
-minutes: 11 for the base evaluation (40 tasks, a greedy reply and 4 samples each), 7 for
-sampling, 3 for training, 3 for the gate and 3 for the evaluation. Scaled by these times,
-the default sizes (300 gate tasks, 192 tasks per round, every layer adapted) would take
-about an hour and a half for the base evaluation and around two hours per round on this
-machine: an estimate, not a measurement.
+On these 20 tasks it did worse (2 gained, 5 lost, p(worse) 0.227), but neither this drop nor
+its gain on the gate set (p = 0.377) is significant: both are within what chance gives on
+so few tasks. The whole run took 27 minutes: 11 for the base evaluation (40 tasks, a greedy
+reply and 4 samples each), 7 for sampling, 3 for training, 3 for the gate and 3 for the
+evaluation. Scaled by these times, the default sizes (300 gate tasks, 192 tasks per round,
+every layer adapted) would take about an hour and a half for the base evaluation and around
+two hours per round on this machine: an estimate, not a measurement.
 
 ## Limits
 
@@ -413,8 +419,11 @@ machine: an estimate, not a measurement.
   level it never solves gives no example to learn from, and a level it always solves has
   nothing left to gain. The go criteria check this before any round runs.
 - **Verifiers only.** The built-in families are `arith` and `repeat`; other skills need a
-  verifier of their own, written in Rust as a `TaskFamily` and run with
-  `SelfTrainer::init_with` ([Library](library.md)).
+  verifier of their own, written in Rust as a `TaskFamily`. A run of such a family is
+  started with `SelfTrainer::init_with` and reopened with `SelfTrainer::open_with`, as the
+  `trit improve` commands know only the built-in families ([Library](library.md)).
+- **Dense models only.** Mixture-of-experts models cannot be improved: their LoRA training is
+  not implemented, so `init` evaluates them but `run` stops at the first round's training.
 - **Statistical power.** A small gate set cannot tell a small gain from luck: with 40 gate
   tasks a candidate must gain 5 tasks and lose none, or gain 7 and lose 1 (12.5 points or
   more). The defaults (300 gate tasks per family) see gains of a few points; a real gain
