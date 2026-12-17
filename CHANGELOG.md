@@ -1,6 +1,7 @@
 # Changelog
 
-All notable changes to this project are documented here. The format follows
+All notable changes to this project are documented here; 0.2.0 and older are
+in [docs/changelog-0.2.md](docs/changelog-0.2.md). The format follows
 [Keep a Changelog](https://keepachangelog.com/).
 
 ## [0.3.0] — unreleased
@@ -173,6 +174,7 @@ All notable changes to this project are documented here. The format follows
 - Library: `inference::ChatSession` (the chat loop of `trit chat`),
   `Generator::rewind`, `Generator::sample_n`/`sample_n_text`/`check_samples`
   with `SamplingConfig::for_sample` and `derive_seed`, `TokenLogprob`,
+  `GenerationConfig::is_stop`, `GenerationStats::total`,
   `KvCache::fork_rows`/`retain_rows`/`rows`, `SamplingConfig::validate`,
   `kernels::tiled::matmul_add` (`C += A·Bᵀ`), `data::DataPosition` with
   `DataLoader::position`/`seek`, `Checkpoint::save_training`,
@@ -225,11 +227,13 @@ than the kernels. Numbers to quote will come from a quiet machine
   A `trit serve -t 1` chat request with `n` 8 (1250 tokens) took 42.0–42.7 s
   of CPU, eight single requests with the same seeds 80–81 s (load 5–8).
 - **Block-scaled ternary products of several 4-token tiles** (Bonsai-style)
-  run the register-resident run kernel once per tile, and int8 tile tasks
-  reuse per-thread scratch. `trit bench --dim`, 2 threads, 32 tokens, shared
-  4-vCPU AVX-VNNI host, best of 3: 2048² 1.108 → 0.952 ms, 4096²
-  3.677 → 2.985 ms (8 tokens: within noise); Bonsai-1.7B prefill of 192
-  tokens 68.7 → 73.0 tok/s (best of 4), 8 samples together 22 → 51 tok/s.
+  run the register-resident run kernel once per tile. `trit bench --dim`,
+  2 threads, 32 tokens, shared 4-vCPU AVX-VNNI host, best of 3: 2048²
+  1.108 → 0.952 ms, 4096² 3.677 → 2.985 ms (8 tokens: within noise);
+  Bonsai-1.7B prefill of 192 tokens 68.7 → 73.0 tok/s (best of 4), 8
+  samples together 22 → 51 tok/s. Int8 tile tasks then reuse per-thread
+  scratch: in `trit bench --samples 8` the allocator fell from 5.9% to 0.4%
+  of the `perf` samples and decoding went 50.95 → 51.99 tok/s (best of 4).
 - **Streaming `.trit` export**: peak conversion memory no longer includes the
   whole output file — payloads encode and write one tensor at a time under an
   analytically-planned layout. Measured: a 15.7B-param MoE GGUF converts in
@@ -480,21 +484,17 @@ than the kernels. Numbers to quote will come from a quiet machine
 - **Library API**: `Trainer::fit` returns `Result<()>` and, like
   `Trainer::evaluate` and `train::evaluate`, takes any dataset whose items
   `Batch` collates; `TrainEvent::Save` carries the data position;
-  `StepStats::tokens` counts the input positions processed and the logged
-  loss is weighted by learnt targets; the `Optimizer` trait has a new
-  required method, `set_steps`, which implementations outside the crate
-  must add; `LoraConfig`, `GenerationConfig` and `ServerConfig` have new
-  public fields (`layers`, `logprobs`, `choices_ram`), which struct
-  literals must set (`..LoraConfig::default()`); `server::api::Params::parse`
-  takes the `Endpoint`, and `Dialect::delta` the tokens of the piece, with
+  `StepStats::tokens` counts the input positions processed and the logged loss
+  is weighted by learnt targets; the `Optimizer` trait has a new required
+  method, `set_steps`, which implementations outside the crate must add;
+  struct literals of `TransformerConfig`, `LinearAttentionConfig`,
+  `CacheShape`, `LoraConfig`, `GenerationConfig`, `Generation`, `ServerConfig`
+  and `server::api`'s `Params`, `Finished` and `ChatRequest` must set their
+  new public fields (`..TransformerConfig::DEFAULTS`, `..Default::default()`
+  or `..ServerConfig::new(id, template)` fill them in); `Params::parse` takes
+  the `Endpoint`, and `Dialect::delta` the choice's tokens so far, with
   `finish`, `choice` and `respond` required instead of `tail` and `body`;
   `Shape::numel` panics when the product of the nonzero sizes overflows
-  `usize` (release builds wrapped); `Checkpoint::save` writes a LoRA
-  fine-tune of a packed model as an adapter-only checkpoint instead of
-  refusing it (other models with packed weights are still refused).
-
-## [0.2.0]
-
-The rebuild baseline: tensors with autograd, BitNet-style training, packed
-2-bit inference kernels, `.trit` format, HuggingFace safetensors and MLX
-import, OpenAI-compatible server, speculative decoding, vision tower support.
+  `usize` (release builds wrapped); `Checkpoint::save` writes a LoRA fine-tune
+  of a packed model as an adapter-only checkpoint instead of refusing it
+  (other models with packed weights are still refused).
