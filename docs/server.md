@@ -73,8 +73,8 @@ indentation in code and lowers the share of accepted `--lookup`/`--draft` guesse
   right after the headers, before the body is read; a body may have 32 MiB (413), and the
   bodies held by all connections 64 MiB (503, retry later). Every response carries
   `Access-Control-Allow-Origin: *` unless `TRIT_CORS_ORIGIN` names an origin, so a web page
-  in a local browser can call the server; see the
-  [operational notes](../README.md#operational-notes).
+  in a local browser can call the server; see
+  [Server exposure](operations.md#server-exposure).
 * **Speculative decoding** — `--draft small.trit` or `--mtp`, and/or `--lookup` (see
   [Speculative decoding](speculative.md)): greedy answers are the same, including tool calls
   and JSON under constraints; acceptance is reported in `timings.draft_n` /
