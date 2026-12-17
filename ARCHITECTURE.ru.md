@@ -54,14 +54,14 @@ src/
 | Модуль | Содержимое |
 |---|---|
 | `tensor` | `Tensor` (Arc-хэндл, непрерывный row-major), движок autograd, `no_grad`, broadcasting, `gradcheck` |
-| `kernels` | `gemm` и блочный тайловый f32 GEMM `tiled` (операнды `PanelSource`), целочисленные ядра `planar2`/`ternary`/`q8`, тернарный backward `dx += dy · W`, `attention`, 16-битные ядра (`half`), spin-пул `pool`, помощники `softmax`/`vector`/`par` |
+| `kernels` | `gemm` и блочный тайловый f32 GEMM `tiled` (операнды `PanelSource`), целочисленные ядра `planar2`/`ternary`/`q8`, тернарный backward `dx += dy · W`, `attention`, 16-битные ядра (`half`), `low_rank` (поправки LoRA `y += scale · (x Aᵀ) Bᵀ` при инференсе, разложенные по потокам), spin-пул `pool`, помощники `softmax`/`vector`/`par` |
 | `quant` | absmean/absmax-квантизация (одна реализация для обучения и инференса), `PackedTernary`, `HalfMatrix`, `Q8Matrix` |
 | `nn` | `Module` (параметры, буферы, дети, `state_dict`, заморозка), `Projection`, слои, LoRA, RoPE, `ParamBuilder`, `functional` |
-| `models` | `TransformerConfig` (пресеты nano…large), `Transformer` (с `fingerprint()` для кэшей на диске), варианты внимания, MoE, MLA, DeltaNet/KDA, визуальные башни, `KvCache` с контрольными точками, снимками `CacheState` и строками, ответвлёнными от одного промпта (`fork_rows`, `retain_rows`) |
+| `models` | `TransformerConfig` (пресеты nano…large), `Transformer` (с `fingerprint()` для кэшей на диске и `base_fingerprint()` — отпечатком значений, с которыми вычисляет база под LoRA-адаптерами, для файлов адаптеров), варианты внимания, MoE, MLA, DeltaNet/KDA, визуальные башни, `KvCache` с контрольными точками, снимками `CacheState` и строками, ответвлёнными от одного промпта (`fork_rows`, `retain_rows`) |
 | `optim` | `Optimizer`, `GradientOptimizer<R: UpdateRule>` (общая бухгалтерия), правила AdamW и SGD, `ParamGroup`, `LrScheduler`, `clip_grad_norm` |
 | `data` | `Dataset`, `DataLoader` (перемешивание, эпохи, `DataPosition` для возобновления), `Batch`, `TokenDataset` (mmap), `SftRecord`/`SftEncoder`/`SftDataset` и `Example` (цели промпта — `IGNORE_TARGET`) |
 | `tokenizer` | `AnyTokenizer`: `BpeTokenizer` (byte-level, обучаемый), `CharTokenizer`, `HfBpeTokenizer` (`tokenizer.json`); `StreamDecoder` |
-| `io` | реализации `TensorSource` (`TritFile`, `HfModel`, `GgufModel`, `Checkpoint`, safetensors), `SourceBuilder`, `export_trit`, `load_model` |
+| `io` | реализации `TensorSource` (`TritFile`, `HfModel`, `GgufModel`, `Checkpoint`, `Adapter`, safetensors), `SourceBuilder`, `export_trit`, `load_model`, `load_adapter`/`save_adapter` (LoRA-адаптеры, хранимые отдельно от базы) |
 | `inference` | `Generator` (постоянный KV-кэш, чанковый prefill, несколько сэмплов одного промпта, декодируемых в ногу: `sample_n`, `sample_n_text`; логарифмы вероятностей токенов: `TokenLogprob`), `Sampler` и `SamplingConfig`, спекулятивное декодирование, ограниченное декодирование, шаблоны чата (`ChatTemplate`, `Thinking`), `PromptCache`, сервер |
 | `train` | `Trainer` для любых примеров, которые собирает `Batch` (накопление градиентов, обрезка, расписания LR, оценка, события сохранения; завершается ошибкой после `MAX_NONFINITE_STEPS` шагов подряд с неконечной нормой градиента) |
 | `improve` | `TaskFamily` (`families::Arith`), `TaskSpec`, `RolloutSampler` (жадный ответ и `K` сэмплов с seed из одного prefill), строгая проверка строки `Answer:`, `Metrics` (pass@1, pass@k, maj@k), `Evaluation` |
@@ -246,6 +246,13 @@ JSON-заголовок содержит `config` (вся архитектура
 `model_fingerprint`, по которому узнаётся базовая модель, на которой запуск должен
 продолжиться; любая другая модель с упакованными весами отклоняется (её сохраняют через
 `export_trit`).
+
+**Файлы адаптеров** (`trit finetune --adapter-out`) — файлы safetensors с тензорами
+`lora_a` `[rank, in]` и `lora_b` `[out, rank]` (f16) каждой адаптированной проекции под
+именами параметров модели и метаданными `format = trit-lora`, `version = 2`, `lora_config`
+(ранг, alpha, цели и необязательный диапазон слоёв, в JSON) и `base_fingerprint`
+(16 шестнадцатеричных цифр). Читается только версия 2: файлы промежуточных версий, у
+которых нет `version`, отвергаются, как и база с другим отпечатком.
 
 ## Ввод-вывод и экономика конвертации
 

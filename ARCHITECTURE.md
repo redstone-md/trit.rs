@@ -54,14 +54,14 @@ Main types per module:
 | Module | Contents |
 |---|---|
 | `tensor` | `Tensor` (Arc handle, contiguous row-major), the autograd engine, `no_grad`, broadcasting, `gradcheck` |
-| `kernels` | `gemm` and the cache-blocked `tiled` f32 GEMM (`PanelSource` operands), `planar2`/`ternary`/`q8` integer kernels, the ternary backward `dx += dy · W`, `attention`, 16-bit (`half`) kernels, the spin `pool`, `softmax`/`vector`/`par` helpers |
+| `kernels` | `gemm` and the cache-blocked `tiled` f32 GEMM (`PanelSource` operands), `planar2`/`ternary`/`q8` integer kernels, the ternary backward `dx += dy · W`, `attention`, 16-bit (`half`) kernels, `low_rank` (the LoRA updates `y += scale · (x Aᵀ) Bᵀ` of inference, spread over the threads), the spin `pool`, `softmax`/`vector`/`par` helpers |
 | `quant` | absmean/absmax quantization (one implementation for training and inference), `PackedTernary`, `HalfMatrix`, `Q8Matrix` |
 | `nn` | `Module` (parameters, buffers, children, `state_dict`, freezing), `Projection`, layers, LoRA, RoPE, `ParamBuilder`, `functional` |
-| `models` | `TransformerConfig` (presets nano…large), `Transformer` (with a `fingerprint()` for on-disk caches), attention variants, MoE, MLA, DeltaNet/KDA, vision towers, `KvCache` with checkpoints, `CacheState` snapshots and rows forked from one prompt (`fork_rows`, `retain_rows`) |
+| `models` | `TransformerConfig` (presets nano…large), `Transformer` (with a `fingerprint()` for on-disk caches and a `base_fingerprint()` of the values the base under its LoRA adapters computes with, for adapter files), attention variants, MoE, MLA, DeltaNet/KDA, vision towers, `KvCache` with checkpoints, `CacheState` snapshots and rows forked from one prompt (`fork_rows`, `retain_rows`) |
 | `optim` | `Optimizer`, `GradientOptimizer<R: UpdateRule>` (shared bookkeeping), AdamW and SGD rules, `ParamGroup`, `LrScheduler`, `clip_grad_norm` |
 | `data` | `Dataset`, `DataLoader` (shuffling, epochs, a `DataPosition` to resume from), `Batch`, `TokenDataset` (mmap), `SftRecord`/`SftEncoder`/`SftDataset` and `Example` (prompt targets are `IGNORE_TARGET`) |
 | `tokenizer` | `AnyTokenizer`: `BpeTokenizer` (byte-level, trainable), `CharTokenizer`, `HfBpeTokenizer` (`tokenizer.json`); `StreamDecoder` |
-| `io` | `TensorSource` implementations (`TritFile`, `HfModel`, `GgufModel`, `Checkpoint`, safetensors), `SourceBuilder`, `export_trit`, `load_model` |
+| `io` | `TensorSource` implementations (`TritFile`, `HfModel`, `GgufModel`, `Checkpoint`, `Adapter`, safetensors), `SourceBuilder`, `export_trit`, `load_model`, `load_adapter`/`save_adapter` (LoRA adapters stored apart from their base) |
 | `inference` | `Generator` (persistent KV cache, chunked prefill, several samples of one prompt decoded in lockstep: `sample_n`, `sample_n_text`; token log-probabilities: `TokenLogprob`), `Sampler` and `SamplingConfig`, speculative decoding, constrained decoding, chat templates (`ChatTemplate`, `Thinking`), `PromptCache`, the server |
 | `train` | `Trainer` over any samples a `Batch` collates (gradient accumulation, clipping, LR schedules, evaluation, save events; it fails after `MAX_NONFINITE_STEPS` non-finite steps in a row) |
 | `improve` | `TaskFamily` (`families::Arith`), `TaskSpec`, `RolloutSampler` (a greedy reply and `K` seeded samples from one prefill), the strict `Answer:` verifier, `Metrics` (pass@1, pass@k, maj@k), `Evaluation` |
@@ -242,6 +242,13 @@ size, epoch, cursor and the order of shuffled epochs). A LoRA fine-tune of a mod
 packed weights keeps only its adapters (`contents = trainable`) and `model_fingerprint`,
 which identifies the base model the run must continue on; any other model with packed
 weights is refused (it is saved with `export_trit`).
+
+**Adapter files** (`trit finetune --adapter-out`) are safetensors files of the `lora_a`
+`[rank, in]` and `lora_b` `[out, rank]` tensors (f16) of every adapted projection, under the
+model's parameter names, with metadata `format = trit-lora`, `version = 2`, `lora_config`
+(rank, alpha, targets and an optional layer range, as JSON) and `base_fingerprint` (16 hex
+digits). Only version 2 is read: files of development versions, which lack `version`, are
+refused, and so is a base with another fingerprint.
 
 ## I/O and conversion economics
 
