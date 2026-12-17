@@ -182,10 +182,11 @@ fn print_table(report: &EvalReport) {
     let t = &report.throughput;
     println!(
         "Shares in %, tokens per reply; pass@k (unbiased) and maj@k from the samples. \
-         {} tokens generated in {:.0} s ({:.1} tok/s decode, {:.1} tok/s prefill).",
+         {} tokens generated in {:.0} s ({:.1} tok/s decode, {}; {:.1} tok/s prefill).",
         t.generated_tokens,
         report.secs,
         t.decode_tokens_per_sec(),
+        t.batching(),
         t.prefill_tokens_per_sec()
     );
 }

@@ -148,7 +148,7 @@ impl SelfTrainer {
         let rollout = cfg.sampling.rollout(true, samples, Purpose::FinalSamples.seed(cfg.seed));
         let answer = |adapter| -> Result<Vec<TaskRollouts>> {
             let model = self.policies().load(adapter)?;
-            self.policies().answer(&model, &tasks, rollout.clone(), |_| Ok(()))
+            self.policies().answer(&model, &tasks, rollout.clone(), |_, _| Ok(()))
         };
         let (base, adapted) = (answer(None)?, answer(Some(&adapter))?);
         let (b, a) = (Scorecard::greedy(&base), Scorecard::greedy(&adapted));

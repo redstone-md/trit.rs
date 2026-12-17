@@ -263,13 +263,20 @@ fn replies_of_reasoning_templates_are_verified_after_the_reasoning() {
 
 /// Run `trit eval-tasks` with `args`, returning its stdout (or its stderr as the error).
 fn eval_tasks(args: &[&str]) -> std::result::Result<String, String> {
-    let out = common::cli::trit(2, &[&["eval-tasks"], args].concat());
-    let text = |b: Vec<u8>| String::from_utf8(b).unwrap();
-    if out.status.success() {
-        Ok(text(out.stdout))
+    let (ok, stdout, stderr) = eval_tasks_with(&[], args);
+    if ok {
+        Ok(stdout)
     } else {
-        Err(text(out.stderr))
+        Err(stderr)
     }
+}
+
+/// Run `trit eval-tasks` with `args` and the environment variables `env`:
+/// whether it succeeded, its stdout and its stderr.
+fn eval_tasks_with(env: &[(&str, &str)], args: &[&str]) -> (bool, String, String) {
+    let out = common::cli::trit_with_env(2, env, &[&["eval-tasks"], args].concat());
+    let text = |b: Vec<u8>| String::from_utf8(b).unwrap();
+    (out.status.success(), text(out.stdout), text(out.stderr))
 }
 
 /// A report without its timings.
@@ -286,29 +293,25 @@ fn cli_writes_the_same_report_twice() {
     let dir = TempDir::new("eval-tasks-cli");
     let model = dir.file("tiny.trit");
     export_tiny(&model);
-    let run = |json: &Path| {
+    // Decoding the replies to a task (greedy and 2 samples) together or one
+    // by one gives the same report; a value of TRIT_ROWS that is no switch
+    // is ignored with a warning.
+    let run = |rows: &str, json: &Path| {
         let (m, j) = (model.to_str().unwrap(), json.to_str().unwrap());
-        eval_tasks(&[
-            "-m",
-            m,
-            "--family",
-            "arith:2x1,arith:3x2",
-            "--n",
-            "2",
-            "--samples",
-            "2",
-            "--max-new",
-            "6",
-            "--seed",
-            "3",
-            "--json",
-            j,
-        ])
+        let args = ["-m", m, "--family", "arith:2x1,arith:3x2", "--n", "2", "--samples", "2", "--max-new", "6", "--seed", "3", "--json", j];
+        let (ok, stdout, stderr) = eval_tasks_with(&[("TRIT_ROWS", rows)], &args);
+        assert!(ok, "{stderr}");
+        (stdout, stderr)
     };
-    let (a, b) = (dir.file("a.json"), dir.file("b.json"));
-    let table = run(&a).unwrap();
-    run(&b).unwrap();
+    let (a, b, c) = (dir.file("a.json"), dir.file("b.json"), dir.file("c.json"));
+    let (table, _) = run("off", &a);
+    let (together, _) = run("on", &b);
+    let (_, warned) = run("maybe", &c);
     assert_eq!(untimed(&a), untimed(&b));
+    assert_eq!(untimed(&a), untimed(&c));
+    assert!(table.contains("tok/s decode, one reply at a time;"), "{table}");
+    assert!(together.contains("tokens per pass, up to 3 replies together;"), "{together}");
+    assert!(warned.contains("TRIT_ROWS=maybe is neither on, off, 1 nor 0; ignored"), "{warned}");
     for column in ["greedy", "samples", "pass@1", "format", "lenient", "pass@2", "maj@2", "arith:2x1", "arith:3x2", "all"] {
         assert!(table.contains(column), "{column} missing from\n{table}");
     }

@@ -19,6 +19,7 @@ use super::seed::derive_seed;
 use super::select::{SelectConfig, Selector, TrainRecord};
 use super::sets::{Purpose, Split, TaskSets};
 use super::task::{level_label, Task, TaskSpec};
+use super::throughput::progress_line;
 use super::trainer::SelfTrainer;
 use crate::io::{save_adapter, ExportOptions};
 use crate::memory::MemoryBudget;
@@ -177,11 +178,11 @@ impl SelfTrainer {
         let mut out = LineAppender::open(&path)?;
         let (total, log) = (plan.tasks.len(), &mut self.log);
         let mut n = done.len();
-        let fresh = self.policies.answer(&model, rest, cfg, |t| {
+        let fresh = self.policies.answer(&model, rest, cfg, |t, throughput| {
             out.push(t)?;
             n += 1;
-            if n.is_multiple_of(25) || n == total {
-                log(&format!("  samples: {n}/{total} tasks"));
+            if let Some(line) = progress_line("samples", "tasks", n, total, 25, throughput) {
+                log(&line);
             }
             Ok(())
         })?;

@@ -21,6 +21,7 @@ use super::phases::{ConfirmReport, GateReport};
 use super::policy::Policies;
 use super::sets::TaskSets;
 use super::task::{level_label, TaskSpec};
+use super::throughput::progress_line;
 use crate::{bail, Result, TritError};
 
 /// What a call of [`SelfTrainer::run`] did.
@@ -80,9 +81,9 @@ impl SelfTrainer {
         let total = this.cfg.sets.gate * this.policies.specs().len();
         this.say(&format!("evaluating the base model on {total} gate tasks"));
         let log = &mut this.log;
-        let base = BaseEval::measure(&this.policies, &model, &this.cfg, |done, n| {
-            if done.is_multiple_of(50) || done == n {
-                log(&format!("  base: {done}/{n} tasks"));
+        let base = BaseEval::measure(&this.policies, &model, &this.cfg, |done, n, throughput| {
+            if let Some(line) = progress_line("base", "tasks", done, n, 50, throughput) {
+                log(&line);
             }
         })?;
         this.dir.write(files::BASE_EVAL, &base)?;

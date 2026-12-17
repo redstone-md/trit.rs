@@ -13,7 +13,12 @@ fn command(threads: usize, args: &[&str]) -> Command {
 
 /// Run `trit -t <threads> <args>`.
 pub fn trit(threads: usize, args: &[&str]) -> Output {
-    command(threads, args).output().unwrap()
+    trit_with_env(threads, &[], args)
+}
+
+/// Run `trit -t <threads> <args>` with the environment variables `env` set.
+pub fn trit_with_env(threads: usize, env: &[(&str, &str)], args: &[&str]) -> Output {
+    command(threads, args).envs(env.iter().copied()).output().unwrap()
 }
 
 /// The standard output of a run that must have succeeded.

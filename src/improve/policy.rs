@@ -8,6 +8,7 @@ use super::rollout::{prompt_ids, RolloutConfig, RolloutSampler, TaskRollouts};
 use super::scorecard::Scorecard;
 use super::seed::{derive_seed, name_hash};
 use super::task::{Task, TaskFamily, TaskSpec};
+use super::throughput::Throughput;
 use crate::data::{DataLoader, TokenDataset};
 use crate::inference::ChatTemplate;
 use crate::io::{load_model, load_with_tokenizer, LoadOptions};
@@ -123,19 +124,20 @@ impl Policies {
     }
 
     /// Answer `tasks` with `model` as `cfg` says; `each` sees every task's
-    /// replies as soon as they are verified.
+    /// replies as soon as they are verified, with what was processed for the
+    /// tasks so far.
     pub fn answer(
         &self,
         model: &Transformer,
         tasks: &[Task],
         cfg: RolloutConfig,
-        mut each: impl FnMut(&TaskRollouts) -> Result<()>,
+        mut each: impl FnMut(&TaskRollouts, &Throughput) -> Result<()>,
     ) -> Result<Vec<TaskRollouts>> {
         let mut sampler = RolloutSampler::new(model, &self.tokenizer, self.template.clone(), cfg);
         let mut out = Vec::with_capacity(tasks.len());
         for task in tasks {
             let replies = sampler.rollouts(self.family(task)?, task)?;
-            each(&replies)?;
+            each(&replies, sampler.throughput())?;
             out.push(replies);
         }
         Ok(out)
@@ -144,7 +146,7 @@ impl Policies {
     /// Greedy results of `model` on `tasks`, replies of at most `max_new` tokens.
     pub fn scorecard(&self, model: &Transformer, tasks: &[Task], max_new: usize) -> Result<Scorecard> {
         let cfg = RolloutConfig { greedy: true, samples: 0, max_new_tokens: max_new, ..RolloutConfig::default() };
-        Ok(Scorecard::greedy(&self.answer(model, tasks, cfg, |_| Ok(()))?))
+        Ok(Scorecard::greedy(&self.answer(model, tasks, cfg, |_, _| Ok(()))?))
     }
 
     /// Perplexity of `model` on the guard text, if there is one.

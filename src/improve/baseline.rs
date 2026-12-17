@@ -17,6 +17,7 @@ use super::metrics::Metrics;
 use super::policy::Policies;
 use super::scorecard::Scorecard;
 use super::sets::{Purpose, Split, TaskSets};
+use super::throughput::Throughput;
 use crate::models::Transformer;
 use crate::{bail, Result, TritError};
 
@@ -61,15 +62,21 @@ pub struct BaseEval {
 impl BaseEval {
     /// Evaluate `model`, the base model of `policies` ([`Policies::load`]
     /// without an adapter), on the gate set of `cfg`: greedily and with `K`
-    /// samples per task.
-    pub fn measure(policies: &Policies, model: &Transformer, cfg: &ImproveConfig, mut progress: impl FnMut(usize, usize)) -> Result<Self> {
+    /// samples per task. `progress` sees the tasks answered, of how many,
+    /// and what was processed for them.
+    pub fn measure(
+        policies: &Policies,
+        model: &Transformer,
+        cfg: &ImproveConfig,
+        mut progress: impl FnMut(usize, usize, &Throughput),
+    ) -> Result<Self> {
         let t0 = Instant::now();
         let tasks = TaskSets::new(policies.specs(), cfg.seed, &cfg.sets).split(Split::Gate)?;
         let rollout = cfg.sampling.rollout(true, cfg.sampling.samples, Purpose::BaseSamples.seed(cfg.seed));
         let mut done = 0;
-        let rollouts = policies.answer(model, &tasks, rollout, |_| {
+        let rollouts = policies.answer(model, &tasks, rollout, |_, throughput| {
             done += 1;
-            progress(done, tasks.len());
+            progress(done, tasks.len(), throughput);
             Ok(())
         })?;
         let mut levels = Vec::new();
