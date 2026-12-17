@@ -175,17 +175,25 @@ impl<'a> TaskSets<'a> {
     fn too_few(&self, spec: &TaskSpec, level: u32, l: usize, found: usize, split: Split) -> String {
         let count = spec.levels.len();
         let [gate, test, confirm] = [self.sizes.gate, self.sizes.test, self.sizes.confirm].map(|n| share(n, count, l));
-        // Set sizes and levels are fixed once a run is initialised; rounds are not.
-        let (rounds, advice) = match split {
-            Split::Confirm(r) => (
-                format!(", and {confirm} for the confirm set of each of {r} round{}", if r == 1 { "" } else { "s" }),
-                "ask for fewer rounds, or, at `init`, lower the set sizes or leave the level out",
-            ),
-            _ => (String::new(), "lower the set sizes, or leave the level out"),
+        let rounds = |r: usize| format!("{r} round{}", if r == 1 { "" } else { "s" });
+        let sizes = "lower the set sizes, or leave the level out";
+        // Set sizes and levels are fixed once a run is initialised; rounds
+        // are not. A split that fails found every prompt of the level, so
+        // the confirm sets of `fit` rounds follow its fixed sets.
+        let (each, advice) = match split {
+            Split::Confirm(r) => {
+                let fit = found.saturating_sub(gate + test + confirm).checked_div(confirm).unwrap_or(0);
+                let advice = match fit {
+                    0 => sizes.into(),
+                    _ => format!("ask for at most {}, or, at `init`, lower the set sizes or leave the level out", rounds(fit)),
+                };
+                (format!(", and {confirm} for the confirm set of each of {}", rounds(r)), advice)
+            }
+            _ => (String::new(), sizes.into()),
         };
         format!(
             "{} has {found} distinct prompts to evaluate on, too few for its share of the sets ({gate} gate, {test} test, {confirm} \
-             fresh{rounds}): {advice}",
+             fresh{each}): {advice}",
             spec.label(level)
         )
     }
@@ -317,10 +325,16 @@ mod tests {
         let err = TaskSets::new(&all, 0, &SetSizes::default()).check(3).unwrap_err().to_string();
         assert!(err.contains("repeat:1 has") && err.contains("(25 gate, 42 test, 17 fresh): lower the set sizes"), "{err}");
         assert!(!err.contains("rounds"), "{err}");
-        // A level short of confirm sets alone is told to ask for fewer rounds.
+        // A level short of confirm sets alone is told how many rounds fit.
         let two = specs("repeat:2");
-        let err = TaskSets::new(&two, 0, &sizes(10, 10, 10)).check(10).unwrap_err().to_string();
-        assert!(err.contains("repeat:2 has") && err.contains("each of 10 rounds): ask for fewer rounds"), "{err}");
+        let sets = TaskSets::new(&two, 0, &sizes(10, 10, 10));
+        let err = sets.check(10).unwrap_err().to_string();
+        assert!(err.contains("repeat:2 has 71") && err.contains("each of 10 rounds): ask for at most 4 rounds,"), "{err}");
+        sets.check(4).unwrap();
+        assert!(sets.check(5).is_err());
+        // One without room for a single round is told to lower the sizes.
+        let err = TaskSets::new(&two, 0, &sizes(30, 30, 10)).check(1).unwrap_err().to_string();
+        assert!(err.contains("each of 1 round): lower the set sizes"), "{err}");
         let arith = specs("arith:2x1");
         let err = TaskSets::new(&arith, 0, &SetSizes::default()).split(Split::Test).unwrap_err().to_string();
         assert!(err.contains("arith:2x1 has") && err.contains("(300 gate, 500 test, 200 fresh): lower"), "{err}");
