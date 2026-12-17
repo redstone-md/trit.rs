@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use super::config::ImproveConfig;
-use super::rollout::{RolloutConfig, RolloutSampler, TaskRollouts};
+use super::rollout::{prompt_ids, RolloutConfig, RolloutSampler, TaskRollouts};
 use super::scorecard::Scorecard;
 use super::task::{Task, TaskFamily, TaskSpec};
 use crate::data::{DataLoader, TokenDataset};
@@ -88,7 +88,7 @@ impl Policies {
 
     /// Prompt ids of `task`, as rollouts lay it out.
     pub fn prompt(&self, task: &Task) -> Result<Vec<u32>> {
-        self.tokenizer.encode_prompt(&self.template.render(&task.messages))
+        prompt_ids(&self.tokenizer, &self.template, task)
     }
 
     /// The family that verifies `task`.

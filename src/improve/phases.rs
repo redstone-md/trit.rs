@@ -21,7 +21,7 @@ use super::sets::{task_key, Purpose, TaskSets};
 use super::task::{Task, TaskSpec};
 use super::trainer::SelfTrainer;
 use crate::io::{save_adapter, ExportOptions};
-use crate::{bail, Result};
+use crate::{bail, Result, TritError};
 
 /// A round's tasks, fixed when it starts.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -120,7 +120,14 @@ impl SelfTrainer {
     /// The round's rewarded replies, then replayed ones of accepted rounds.
     pub(super) fn select(&self, r: usize, rollouts: &[TaskRollouts], ledger: &Ledger) -> Result<Vec<TrainRecord>> {
         let seed = Purpose::Choices(r).seed(self.cfg.seed);
-        let mut records = Selector::new(&self.cfg.select, seed).select(r, rollouts, |t| self.policies.prompt(t))?.records;
+        let selected = Selector::new(&self.cfg.select, seed).select(r, rollouts, |t| self.policies.prompt(t));
+        // A prompt of another length than its samples': the samples are not this run's.
+        let mut records = selected
+            .map_err(|e| match e {
+                TritError::Format(_) => e.at(&self.dir.round(r).file(files::ROLLOUTS)),
+                e => e,
+            })?
+            .records;
         let mut buffer = ReplayBuffer::new(self.cfg.replay.clone());
         for past in ledger.rounds().iter().filter(|p| p.accepted) {
             buffer.add(read_lines::<TrainRecord>(&self.dir.round(past.round).file(files::TRAIN))?);

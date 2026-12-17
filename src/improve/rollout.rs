@@ -208,7 +208,7 @@ impl<'m> RolloutSampler<'m> {
 
     /// Prompt ids of `task`: its messages laid out by the template, ready for the reply.
     pub fn prompt(&self, task: &Task) -> Result<Vec<u32>> {
-        self.tokenizer.encode_prompt(&self.template.render(&task.messages))
+        prompt_ids(self.tokenizer, &self.template, task)
     }
 
     /// Answer `task` greedily (if configured) and with `K` samples, each
@@ -261,6 +261,13 @@ impl<'m> RolloutSampler<'m> {
         }
         Ok(self.generator.as_mut().expect("allocated above"))
     }
+}
+
+/// Prompt ids of `task` laid out by `template`, ready for the reply: what
+/// a [`RolloutSampler`] samples replies to, and so what they are trained
+/// after.
+pub(super) fn prompt_ids(tokenizer: &dyn Tokenizer, template: &ChatTemplate, task: &Task) -> Result<Vec<u32>> {
+    tokenizer.encode_prompt(&template.render(&task.messages))
 }
 
 /// What `family` makes of `reply` to `task` prompted with `template`: only

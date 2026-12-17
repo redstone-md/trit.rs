@@ -10,7 +10,7 @@ use super::rollout::TaskRollouts;
 use super::seed::derive_seed;
 use super::task::Task;
 use crate::data::Example;
-use crate::Result;
+use crate::{bail, Result};
 
 /// Which samples count as rewarded. Anything but `verified` is a control
 /// that the gate is expected to reject.
@@ -113,6 +113,8 @@ impl<'a> Selector<'a> {
     /// The rewarded replies of `rollouts` from `round`, with the prompt ids
     /// of each task from `prompt`: up to [`SelectConfig::per_task`] distinct
     /// ones per task (by token ids), one when every sample was rewarded.
+    /// Fails for a task whose prompt is not as long as the one its replies
+    /// were sampled from.
     pub fn select(&self, round: usize, rollouts: &[TaskRollouts], prompt: impl Fn(&Task) -> Result<Vec<u32>>) -> Result<Selection> {
         let mut out = Selection::default();
         for (r, rewards) in rollouts.iter().zip(self.rewards(rollouts)) {
@@ -135,6 +137,15 @@ impl<'a> Selector<'a> {
             }
             chosen.truncate(if all { 1 } else { self.cfg.per_task });
             let prompt_ids = prompt(&r.task)?;
+            if prompt_ids.len() != r.prompt_tokens {
+                bail!(
+                    Format,
+                    "task {}: its replies were sampled after a prompt of {} tokens, but it is laid out in {}",
+                    r.task.id,
+                    r.prompt_tokens,
+                    prompt_ids.len()
+                );
+            }
             out.records.extend(chosen.into_iter().map(|tokens| TrainRecord {
                 round,
                 task: r.task.id,
@@ -188,6 +199,10 @@ pub(crate) mod tests {
         assert_eq!((r.round, r.task, r.level, r.replay, r.prompt_ids.as_slice()), (4, rollouts[0].task.id, 3, false, &[7, 3][..]));
         assert_eq!(r.example().prompt(), [7, 3]);
         assert_eq!(Selector::new(&cfg, 1).select(4, &rollouts, prompt).unwrap(), s, "seeded");
+
+        // Replies are trained after the prompt they were sampled from.
+        let err = Selector::new(&cfg, 1).select(4, &rollouts, |_| Ok(vec![7])).unwrap_err().to_string();
+        assert!(err.contains("sampled after a prompt of 2 tokens, but it is laid out in 1"), "{err}");
 
         let short = SelectConfig { prefer_short: true, per_task: 1, ..cfg.clone() };
         let rollouts = [answered(0, vec![sample(&[1, 1, 1], true), sample(&[2], true), sample(&[3, 3], false)])];
