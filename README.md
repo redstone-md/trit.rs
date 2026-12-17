@@ -125,7 +125,8 @@ train. More: [Training from scratch](docs/cli.md#training-from-scratch).
 | **Run** | `generate` and `chat`; speculative decoding with a draft model, an MTP head or prompt lookup; images for Qwen3.5 vision models → [CLI](docs/cli.md#generation-chat-and-perplexity) · [Speculative](docs/speculative.md) · [Images](docs/vision.md) |
 | **Serve** | OpenAI-compatible API: streaming, tool calling, JSON output, prompt caching; works with opencode, Continue, Cline, aider → [Server](docs/server.md) |
 | **Train** | ternary transformers from scratch on a CPU; `trit plan` fits a model to a memory budget → [CLI](docs/cli.md#training-from-scratch) · [Budgets](docs/how-it-works.md#how-much-can-be-trained) |
-| **Fine-tune** | LoRA on frozen ternary weights, on token streams or supervised examples; adapter files of megabytes; pass@k with `eval-tasks`; gated self-improvement with `improve` → [Fine-tuning](docs/training.md) |
+| **Fine-tune** | LoRA on frozen ternary weights, on token streams or supervised examples; adapter files of megabytes; pass@k with `eval-tasks` → [Fine-tuning](docs/training.md) |
+| **Self-improve** | `improve`: LoRA adapters trained on the model's own verified answers to machine-checked tasks, each kept only if a statistical test on held-out tasks accepts it → [Self-improvement](docs/improve.md) |
 | **Convert** | HuggingFace (bf16, FP8, MLX) and GGUF to `.trit`, streaming, never holding the whole model in RAM → [Conversion](docs/conversion.md) |
 | **GPU** | optional wgpu backend (Vulkan, Metal, DX12) for the ternary projections, with a CPU fallback → [GPU](docs/gpu.md) |
 | **Raspberry&nbsp;Pi** | NEON kernels; a local coding assistant on a Pi 4 or 5 → [Raspberry Pi](docs/raspberry-pi.md) |
@@ -216,7 +217,8 @@ A whole language model, trained, exported to `.trit` and sampled, is
 | [Converting models](docs/conversion.md) | HuggingFace and GGUF to `.trit`, storage options, tokenizers |
 | [Supported architectures](docs/architectures.md) | Gemma 4, GLM, DeepSeek MLA/DSA, Qwen3/3.5, Kimi Linear; MoE, FP8, limitations |
 | [Ternary models](docs/models.md) | Bonsai (Qwen3, Qwen3.5/3.6 hybrids, 27B), Maple-Preview MoE: conversion, memory, speeds |
-| [Fine-tuning and evaluation](docs/training.md) | LoRA on token streams and supervised examples, adapter files, `eval-tasks`, self-improvement with `improve` |
+| [Fine-tuning and evaluation](docs/training.md) | LoRA on token streams and supervised examples, adapter files, `eval-tasks` |
+| [Self-improvement](docs/improve.md) | `trit improve`: verified samples, a fresh adapter per round, the McNemar gate, resumable runs |
 | [Server](docs/server.md) | OpenAI-compatible API, prompt caching, tool calling, client recipes |
 | [Speculative decoding](docs/speculative.md) | prompt lookup, draft models, the MTP head, measurements |
 | [Images](docs/vision.md) | the Qwen3.5 vision tower: CLI, server, accuracy and speed |
