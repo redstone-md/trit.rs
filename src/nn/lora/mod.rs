@@ -22,6 +22,7 @@ use crate::{bail, Result, TritError};
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LoraConfig {
     pub rank: usize,
+    #[serde(deserialize_with = "narrowed")]
     pub alpha: f32,
     /// Projection names to adapt (e.g. `q_proj`, `v_proj`); empty = all.
     #[serde(default)]
@@ -31,6 +32,13 @@ pub struct LoraConfig {
     /// records no autograd graph for them and skips their backward pass.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layers: Option<LayerRange>,
+}
+
+/// An `f32` read as the `f64` a file holds, so that one beyond the range of
+/// an `f32` (1e39) reads as infinite, which [`LoraConfig::validate`] names,
+/// rather than as a number out of range somewhere in the file.
+fn narrowed<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<f32, D::Error> {
+    f64::deserialize(d).map(|x| x as f32)
 }
 
 impl LoraConfig {

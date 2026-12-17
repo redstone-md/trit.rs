@@ -347,6 +347,28 @@ mod tests {
         assert_eq!(read_lines::<u32>(&path).unwrap(), [7]);
     }
 
+    /// Floats read back from a run's files are the values written, so that
+    /// a round finished from its phase files records what an uninterrupted
+    /// one does.
+    #[test]
+    fn floats_survive_a_round_trip_through_their_files() {
+        use rand::{Rng, SeedableRng};
+        let mut rng = rand::rngs::StdRng::seed_from_u64(1);
+        for _ in 0..100_000 {
+            let (x, y) = (f64::from_bits(rng.gen()), f32::from_bits(rng.gen()));
+            if x.is_finite() {
+                let back: f64 = serde_json::from_str(&serde_json::to_string(&x).unwrap()).unwrap();
+                assert_eq!(back.to_bits(), x.to_bits(), "{x:e}");
+            }
+            if y.is_finite() {
+                let back: f32 = serde_json::from_str(&serde_json::to_string(&y).unwrap()).unwrap();
+                assert_eq!(back.to_bits(), y.to_bits(), "{y:e}");
+            }
+            let share: f64 = rng.gen_range(1.0..2.0);
+            assert_eq!(serde_json::from_str::<f64>(&serde_json::to_string(&share).unwrap()).unwrap(), share);
+        }
+    }
+
     #[test]
     fn the_ledger_tracks_the_incumbent_and_points_best_at_it() {
         let dir = TempDir::new("improve-ledger");

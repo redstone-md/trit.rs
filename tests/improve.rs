@@ -23,7 +23,7 @@ use common::cli::{failure, trit, trit_ok};
 use common::models::qwen_like_tokenizer;
 use trit::data::{DataLoader, Example, SftDataset, SftEncoder};
 use trit::improve::ledger::files;
-use trit::improve::{derive_seed, families::Repeat, EvalSet, ImproveConfig, Ledger, RunDir, SelfTrainer, TaskFamily};
+use trit::improve::{derive_seed, families::Repeat, EvalSet, ImproveConfig, Ledger, RoundRecord, RunDir, SelfTrainer, TaskFamily};
 use trit::inference::{ChatMessage, ChatTemplate, Role, Thinking};
 use trit::io::{export_trit, ExportOptions};
 use trit::nn::ProjectionKind;
@@ -256,6 +256,15 @@ fn an_honest_run_improves_and_an_interrupted_round_resumes_exactly() {
     let (was, is) = (&rounds[1], &again.rounds[0]);
     assert_eq!((&is.gate, &is.confirm, is.accepted), (&was.gate, &was.confirm, was.accepted));
     assert_eq!(Ledger::open(copy.clone()).unwrap().best(), summary.best);
+
+    // Interrupted after its last phase, before its ledger line, round 2
+    // records on resuming what it did uninterrupted, to the last bit.
+    let late = RunDir::new(dir.file("late"));
+    copy_dir(run.root(), late.root());
+    std::fs::write(late.file(files::ROUNDS), ledger.lines().next().unwrap().to_string() + "\n").unwrap();
+    one_thread(|| SelfTrainer::open(late.root()).unwrap().run(true)).unwrap();
+    let round_2 = |dir: &RunDir| RoundRecord { secs: 0.0, ..Ledger::open(dir.clone()).unwrap().rounds()[1].clone() };
+    assert_eq!(round_2(&late), round_2(run));
 }
 
 #[test]
