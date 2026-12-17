@@ -32,7 +32,7 @@ pub struct ModelArgs {
     /// LoRA adapter to apply (written by `trit finetune --adapter-out`,
     /// which also trains a given one further). It must have been trained on
     /// this model or a lossless conversion of it (such as f16 values stored
-    /// as f32); for a conversion that changes the weights (bf16 rounded to
+    /// as f32); for a conversion that changes the weights (f32 rounded to
     /// f16, --head-dtype q8), bake the adapter into the model it was trained
     /// on instead: `trit convert <that model> out.trit --adapter <file>`.
     #[arg(long, value_name = "FILE")]

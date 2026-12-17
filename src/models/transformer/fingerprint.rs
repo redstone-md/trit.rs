@@ -31,7 +31,7 @@ impl Transformer {
     /// forward pass quantises them, 16-bit and 8-bit values decoded. So a
     /// lossless conversion keeps the fingerprint (16-bit values widened to
     /// `f32`, a checkpoint exported to `.trit` with its dense values kept),
-    /// and one that changes the values (an 8-bit head, `bf16` rounded to
+    /// and one that changes the values (an 8-bit head, `f32` rounded to
     /// `f16`) changes it, unlike [`Self::fingerprint`], which hashes stored
     /// bytes.
     pub fn base_fingerprint(&self) -> u64 {
