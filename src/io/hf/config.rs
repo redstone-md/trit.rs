@@ -4,7 +4,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use super::{CONFIG_FILE, MAX_IMPORTED_CONTEXT, PREPROCESSOR_CONFIG_FILE};
+use super::{MAX_IMPORTED_CONTEXT, PREPROCESSOR_CONFIG_FILE};
 use crate::image::ImageProcessorConfig;
 use crate::models::{
     ActivationKind, AttentionOverride, LayerAttention, LinearAttentionConfig, LinearKind, MoeConfig, PerLayerInputs, Routing,
@@ -13,17 +13,12 @@ use crate::models::{
 use crate::nn::{Mrope, RopeScaling};
 use crate::{bail, Result, TritError};
 
-/// `checked`, the result of checking settings read from `config.json`, its
-/// error naming that file.
-pub(super) fn in_config_file<T>(checked: Result<T>) -> Result<T> {
-    checked.map_err(|e| e.at(Path::new(CONFIG_FILE)))
-}
-
-/// Map a HuggingFace `config.json` onto [`TransformerConfig`].
+/// Map a HuggingFace `config.json` onto [`TransformerConfig`]. Errors do
+/// not name the file (`HfModel::open` does).
 pub fn config_from_hf(v: &Value, has_lm_head: bool) -> Result<TransformerConfig> {
     // Multimodal configs (Gemma 4, Qwen-VL) nest the language model in `text_config`.
     let v = if v["text_config"].is_object() { &v["text_config"] } else { v };
-    let req = |k: &str| v[k].as_u64().map(|x| x as usize).ok_or_else(|| TritError::format(format!("config.json: missing '{k}'")));
+    let req = |k: &str| v[k].as_u64().map(|x| x as usize).ok_or_else(|| TritError::format(format!("missing '{k}'")));
     let opt = |k: &str| v[k].as_u64().map(|x| x as usize);
     let hidden = req("hidden_size")?;
     let heads = req("num_attention_heads")?;
@@ -152,8 +147,7 @@ pub fn config_from_hf(v: &Value, has_lm_head: bool) -> Result<TransformerConfig>
             .as_array()
             .map(|s| -> Result<Mrope> {
                 let section: Vec<usize> = s.iter().filter_map(Value::as_u64).map(|x| x as usize).collect();
-                let section =
-                    section.try_into().map_err(|_| TritError::config(format!("config.json: mrope_section {s:?} must hold 3 sizes")))?;
+                let section = section.try_into().map_err(|_| TritError::config(format!("mrope_section {s:?} must hold 3 sizes")))?;
                 Ok(Mrope { section, interleaved: rope["mrope_interleaved"].as_bool().unwrap_or(false) })
             })
             .transpose()?,
@@ -168,31 +162,27 @@ pub fn config_from_hf(v: &Value, has_lm_head: bool) -> Result<TransformerConfig>
         tie_embeddings: !has_lm_head || v["tie_word_embeddings"].as_bool().unwrap_or(false),
         ..TransformerConfig::DEFAULTS
     };
-    in_config_file(cfg.validate())?;
+    cfg.validate()?;
     Ok(cfg)
 }
 
 /// The vision tower of a vision-language `config.json` (`vision_config` and
-/// the image token ids at the top level) with the image preprocessing of
-/// the directory's `preprocessor_config.json` (Qwen3.5's when missing, as in
-/// the MLX packs of Ternary-Bonsai 2.5).
-pub(super) fn vision_from_hf(raw: &Value, dir: &Path) -> Result<Option<VisionConfig>> {
+/// the image token ids at the top level), with the default image
+/// preprocessing (see [`preprocessing_from_hf`]). Errors do not name the
+/// file, as those of [`config_from_hf`].
+pub(super) fn vision_from_hf(raw: &Value) -> Result<Option<VisionConfig>> {
     let v = &raw["vision_config"];
     if !v.is_object() {
         return Ok(None);
     }
     let field = |k: &str| v[k].as_u64().map(|x| x as usize).ok_or_else(|| TritError::format(format!("vision_config: missing '{k}'")));
-    let token = |k: &str| raw[k].as_u64().map(|x| x as u32).ok_or_else(|| TritError::format(format!("config.json: missing '{k}'")));
+    let token = |k: &str| raw[k].as_u64().map(|x| x as u32).ok_or_else(|| TritError::format(format!("missing '{k}'")));
     if v["deepstack_visual_indexes"].as_array().is_some_and(|d| !d.is_empty()) {
         bail!(Config, "vision towers with deepstack mergers are not supported");
     }
     let act = v["hidden_act"].as_str().unwrap_or("gelu_pytorch_tanh");
     let hidden_act =
         VisionActivation::from_hf(act).ok_or_else(|| TritError::config(format!("vision activation '{act}' is not supported")))?;
-    let preprocessing = match std::fs::read_to_string(dir.join(PREPROCESSOR_CONFIG_FILE)) {
-        Ok(text) => ImageProcessorConfig::from_hf(&serde_json::from_str(&text)?),
-        Err(_) => ImageProcessorConfig::default(),
-    };
     let rope = &v["rope_parameters"];
     let config = VisionConfig {
         depth: field("depth")?,
@@ -210,10 +200,20 @@ pub(super) fn vision_from_hf(raw: &Value, dir: &Path) -> Result<Option<VisionCon
         image_token_id: token("image_token_id")?,
         vision_start_token_id: token("vision_start_token_id")?,
         vision_end_token_id: token("vision_end_token_id")?,
-        preprocessing,
+        preprocessing: ImageProcessorConfig::default(),
     };
-    in_config_file(config.validate())?;
+    config.validate()?;
     Ok(Some(config))
+}
+
+/// The image preprocessing of the directory's `preprocessor_config.json`
+/// (Qwen3.5's when missing, as in the MLX packs of Ternary-Bonsai 2.5).
+pub(super) fn preprocessing_from_hf(dir: &Path) -> Result<ImageProcessorConfig> {
+    let path = dir.join(PREPROCESSOR_CONFIG_FILE);
+    Ok(match std::fs::read_to_string(&path) {
+        Ok(text) => ImageProcessorConfig::from_hf(&serde_json::from_str(&text).map_err(|e| TritError::from(e).at(&path))?),
+        Err(_) => ImageProcessorConfig::default(),
+    })
 }
 
 /// Per-layer inputs of Gemma 4 (E2B/E4B), with `transformers`' defaults for
@@ -230,7 +230,7 @@ fn per_layer_inputs_from_hf(v: &Value) -> Option<PerLayerInputs> {
 fn kimi_layer_types(v: &Value) -> Result<Option<Vec<LayerAttention>>> {
     let Some(kda) = v["linear_attn_config"]["kda_layers"].as_array() else { return Ok(None) };
     let kda: Vec<u64> = kda.iter().filter_map(Value::as_u64).collect();
-    let layers = v["num_hidden_layers"].as_u64().ok_or_else(|| TritError::format("config.json: missing 'num_hidden_layers'"))?;
+    let layers = v["num_hidden_layers"].as_u64().ok_or_else(|| TritError::format("missing 'num_hidden_layers'"))?;
     if kda.iter().any(|&l| l == 0 || l > layers) {
         bail!(Config, "linear_attn_config.kda_layers {kda:?} must count layers from 1 to {layers}");
     }
@@ -240,8 +240,7 @@ fn kimi_layer_types(v: &Value) -> Result<Option<Vec<LayerAttention>>> {
 /// Shape of the linear-attention layers: Gated DeltaNet (Qwen3.5 /
 /// Qwen3-Next naming) or KDA (Kimi Linear's `linear_attn_config`).
 fn linear_attention_from_hf(v: &Value) -> Result<LinearAttentionConfig> {
-    let field =
-        |v: &Value, k: &str| v[k].as_u64().map(|x| x as usize).ok_or_else(|| TritError::format(format!("config.json: missing '{k}'")));
+    let field = |v: &Value, k: &str| v[k].as_u64().map(|x| x as usize).ok_or_else(|| TritError::format(format!("missing '{k}'")));
     if v["hidden_act"].as_str().is_some_and(|a| a != "silu") {
         bail!(Config, "linear attention with activation '{}' is not supported", v["hidden_act"]);
     }
@@ -282,7 +281,7 @@ fn moe_from_hf(v: &Value) -> Result<Option<MoeConfig>> {
     }
     // Kimi spells most settings its own way: the first name found wins.
     let any = |keys: &[&str]| keys.iter().map(|k| &v[*k]).find(|x| !x.is_null()).unwrap_or(&Value::Null);
-    let field = |k: &str| v[k].as_u64().map(|x| x as usize).ok_or_else(|| TritError::format(format!("config.json: missing '{k}'")));
+    let field = |k: &str| v[k].as_u64().map(|x| x as usize).ok_or_else(|| TritError::format(format!("missing '{k}'")));
     // DeepSeek/GLM: `n_shared_experts` expert-sized MLPs always on; sigmoid
     // scoring with the aux-loss-free correction bias.
     let shared = any(&["n_shared_experts", "num_shared_experts"]).as_u64().unwrap_or(0) as usize * field("moe_intermediate_size")?;
@@ -300,7 +299,7 @@ fn moe_from_hf(v: &Value) -> Result<Option<MoeConfig>> {
     let top_k = any(&["num_experts_per_tok", "num_experts_per_token"]).as_u64().map(|x| x as usize);
     Ok(Some(MoeConfig {
         num_experts: num_experts as usize,
-        experts_per_token: top_k.ok_or_else(|| TritError::format("config.json: missing 'num_experts_per_tok'"))?,
+        experts_per_token: top_k.ok_or_else(|| TritError::format("missing 'num_experts_per_tok'"))?,
         expert_intermediate_size: field("moe_intermediate_size")?,
         normalize_weights: any(&["norm_topk_prob", "moe_renormalize"]).as_bool().unwrap_or(false),
         routing: if sigmoid { Routing::Sigmoid } else { Routing::Softmax },
@@ -325,7 +324,7 @@ fn rope_scaling_from_hf(rope: &Value, max_positions: Option<u64>) -> Result<Opti
         "yarn" => {
             let original = rope["original_max_position_embeddings"]
                 .as_u64()
-                .ok_or_else(|| TritError::format("config.json: YaRN needs 'original_max_position_embeddings'"))?;
+                .ok_or_else(|| TritError::format("YaRN needs 'original_max_position_embeddings'"))?;
             let factor =
                 rope["factor"].as_f64().map(|f| f as f32).or_else(|| max_positions.map(|m| m as f32 / original as f32)).unwrap_or(1.0);
             let RopeScaling::Yarn { mut attention_factor, .. } = RopeScaling::yarn(factor, original as usize);

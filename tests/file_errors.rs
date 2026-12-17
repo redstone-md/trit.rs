@@ -3,9 +3,13 @@
 
 mod common;
 
+use common::adapters::{arg, hf_base};
+use common::cli::{failure, trit};
 use common::models::tiny_config;
+use serde_json::{json, Value};
 use trit::data::{SftDataset, TokenDataset};
-use trit::io::{export_trit, load_model, load_tokenizer, Checkpoint, ExportOptions, LoadOptions, ModelFormat};
+use trit::dtype::DType;
+use trit::io::{export_trit, hf, load_model, load_tokenizer, Checkpoint, ExportOptions, LoadOptions, ModelFormat};
 use trit::prelude::*;
 use trit::storage::read_json;
 use trit::testing::TempDir;
@@ -92,4 +96,28 @@ fn zero_length_sequences_are_refused() {
     trit::data::write_token_file(&path, &[1, 2, 3]).unwrap();
     assert!(TokenDataset::open(&path, 0).is_err());
     assert_eq!(TokenDataset::open(&path, 1).unwrap().num_tokens(), 3);
+}
+
+/// Settings of a HuggingFace config.json that trit refuses, as invalid or
+/// unsupported, or keys it lacks are errors that name that file once, so
+/// that a draft model's is told from the model's.
+#[test]
+fn hugging_face_config_errors_name_the_file_once() {
+    let dir = TempDir::new("hf-config-errors");
+    let model = hf_base(&dir, "model", 1, DType::F32, false);
+    for (name, key, value, expected) in [
+        ("heads", "num_key_value_heads", json!(3), "num_heads (4) must be a positive multiple of num_kv_heads (3)"),
+        ("bias", "mlp_bias", json!(true), "models with MLP biases are not supported"),
+        ("rope", "rope_scaling", json!({"rope_type": "longrope"}), "RoPE scaling 'longrope' is not supported"),
+        ("vocab", "vocab_size", Value::Null, "missing 'vocab_size'"),
+    ] {
+        let draft = hf_base(&dir, name, 1, DType::F32, false);
+        let config = draft.join(hf::CONFIG_FILE);
+        let mut json: Value = serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        json[key] = value;
+        std::fs::write(&config, json.to_string()).unwrap();
+        let (failed, err) = failure(trit(1, &["generate", "-m", &arg(&model), "--draft", &arg(&draft), "-p", "hi", "-n", "1"]));
+        let file = config.display().to_string();
+        assert!(failed && err.contains(&format!("{file}: {expected}")) && err.matches(&file).count() == 1, "{name}: {err}");
+    }
 }

@@ -24,7 +24,7 @@ use crate::tokenizer::{AnyTokenizer, HfBpeTokenizer};
 use crate::{bail, Result, TritError};
 
 pub use config::config_from_hf;
-use config::{in_config_file, vision_from_hf};
+use config::{preprocessing_from_hf, vision_from_hf};
 
 /// File holding the model hyper-parameters.
 pub const CONFIG_FILE: &str = "config.json";
@@ -76,7 +76,8 @@ fn is_zero_centred_norm(name: &str) -> bool {
 impl HfModel {
     pub fn open(dir: impl AsRef<Path>) -> Result<Self> {
         let dir = dir.as_ref().to_path_buf();
-        let raw: Value = read_json(dir.join(CONFIG_FILE))?;
+        let config_path = dir.join(CONFIG_FILE);
+        let raw: Value = read_json(&config_path)?;
         let mut paths: Vec<PathBuf> = std::fs::read_dir(&dir)
             .map_err(|e| TritError::io_at(&dir, e))?
             .filter_map(|e| e.ok().map(|e| e.path()))
@@ -101,35 +102,40 @@ impl HfModel {
         let has_lm_head = has(&format!("{head_prefix}{LM_HEAD}"));
         // Multimodal checkpoints nest the language model's settings.
         let text = if raw["text_config"].is_object() { &raw["text_config"] } else { &raw };
-        let mut config = config_from_hf(text, has_lm_head)?;
+        // The errors of the settings in config.json name it, once.
+        let in_config = |e: TritError| e.at(&config_path);
+        let mut config = config_from_hf(text, has_lm_head).map_err(in_config)?;
         // Vision-language checkpoints: the tower is imported when its weights are there.
         if let Some(prefix) = VISION_PREFIXES.iter().find(|p| has(&format!("{p}patch_embed"))) {
-            config.vision = vision_from_hf(&raw, &dir)?;
-            if config.vision.is_none() {
-                eprintln!("warning: ignoring the vision tower ({prefix}*): config.json has no vision_config");
+            config.vision = vision_from_hf(&raw).map_err(in_config)?;
+            match &mut config.vision {
+                Some(vision) => vision.preprocessing = preprocessing_from_hf(&dir)?,
+                None => eprintln!("warning: ignoring the vision tower ({prefix}*): config.json has no vision_config"),
             }
-            in_config_file(config.validate())?;
+            config.validate().map_err(in_config)?;
         }
         // Folded PrismML packs rotate the inputs of listed weights (signs stored
         // next to them); the block size comes from the pack's Hadamard manifest.
         if let Some(file) = raw["hadamard_config"].as_str() {
-            let manifest: Value = read_json(dir.join(file))?;
+            let path = dir.join(file);
+            let manifest: Value = read_json(&path)?;
             if manifest["prism.hadamard.transform"].as_str() != Some("normalized-sylvester-walsh-hadamard")
                 || manifest["prism.hadamard.axis"].as_str() != Some("input-last-dimension")
             {
-                bail!(Config, "unsupported Hadamard manifest {file}");
+                return Err(TritError::config("unsupported Hadamard manifest").at(&path));
             }
             config.hadamard_block = manifest["prism.hadamard.block_size"].as_u64().map(|b| b as usize);
         }
         let model_type = text["model_type"].as_str().unwrap_or_default();
         let q = &raw["quantization"];
-        let mlx = MlxQuant::parse(q)?;
+        let mlx = MlxQuant::parse(q).map_err(in_config)?;
         let mlx_overrides = match q.as_object() {
             Some(entries) if mlx.is_some() => entries
                 .iter()
                 .filter(|(_, v)| v.is_object())
                 .map(|(name, v)| Ok((name.clone(), MlxQuant::parse(v)?.unwrap_or(mlx.expect("checked above")))))
-                .collect::<Result<_>>()?,
+                .collect::<Result<_>>()
+                .map_err(in_config)?,
             _ => HashMap::new(),
         };
         let norm_offset = (model_type.starts_with("qwen3_5") || model_type.starts_with("qwen3_next")) && !Self::mlx_layout(&shards, mlx);
