@@ -57,12 +57,12 @@ src/
 | `kernels` | `gemm` и блочный тайловый f32 GEMM `tiled` (операнды `PanelSource`), целочисленные ядра `planar2`/`ternary`/`q8`, тернарный backward `dx += dy · W`, `attention`, 16-битные ядра (`half`), spin-пул `pool`, помощники `softmax`/`vector`/`par` |
 | `quant` | absmean/absmax-квантизация (одна реализация для обучения и инференса), `PackedTernary`, `HalfMatrix`, `Q8Matrix` |
 | `nn` | `Module` (параметры, буферы, дети, `state_dict`, заморозка), `Projection`, слои, LoRA, RoPE, `ParamBuilder`, `functional` |
-| `models` | `TransformerConfig` (пресеты nano…large), `Transformer` (с `fingerprint()` для кэшей на диске), варианты внимания, MoE, MLA, DeltaNet/KDA, визуальные башни, `KvCache` с контрольными точками и снимками `CacheState` |
+| `models` | `TransformerConfig` (пресеты nano…large), `Transformer` (с `fingerprint()` для кэшей на диске), варианты внимания, MoE, MLA, DeltaNet/KDA, визуальные башни, `KvCache` с контрольными точками, снимками `CacheState` и строками, ответвлёнными от одного промпта (`fork_rows`, `retain_rows`) |
 | `optim` | `Optimizer`, `GradientOptimizer<R: UpdateRule>` (общая бухгалтерия), правила AdamW и SGD, `ParamGroup`, `LrScheduler`, `clip_grad_norm` |
 | `data` | `Dataset`, `DataLoader` (перемешивание, эпохи, `DataPosition` для возобновления), `Batch`, `TokenDataset` (mmap), `SftRecord`/`SftEncoder`/`SftDataset` и `Example` (цели промпта — `IGNORE_TARGET`) |
 | `tokenizer` | `AnyTokenizer`: `BpeTokenizer` (byte-level, обучаемый), `CharTokenizer`, `HfBpeTokenizer` (`tokenizer.json`); `StreamDecoder` |
 | `io` | реализации `TensorSource` (`TritFile`, `HfModel`, `GgufModel`, `Checkpoint`, safetensors), `SourceBuilder`, `export_trit`, `load_model` |
-| `inference` | `Generator` (постоянный KV-кэш, чанковый prefill), `Sampler` и `SamplingConfig`, спекулятивное декодирование, ограниченное декодирование, шаблоны чата (`ChatTemplate`, `Thinking`), `PromptCache`, сервер |
+| `inference` | `Generator` (постоянный KV-кэш, чанковый prefill, несколько сэмплов одного промпта, декодируемых в ногу: `sample_n`, `sample_n_text`; логарифмы вероятностей токенов: `TokenLogprob`), `Sampler` и `SamplingConfig`, спекулятивное декодирование, ограниченное декодирование, шаблоны чата (`ChatTemplate`, `Thinking`), `PromptCache`, сервер |
 | `train` | `Trainer` для любых примеров, которые собирает `Batch` (накопление градиентов, обрезка, расписания LR, оценка, события сохранения; завершается ошибкой после `MAX_NONFINITE_STEPS` шагов подряд с неконечной нормой градиента) |
 | `improve` | `TaskFamily` (`families::Arith`), `TaskSpec`, `RolloutSampler` (жадный ответ и `K` сэмплов с seed из одного prefill), строгая проверка строки `Answer:`, `Metrics` (pass@1, pass@k, maj@k), `Evaluation` |
 | `memory` | `MemoryBudget` (определение RAM, проверки перед запуском), `TrainingFootprint` (пиковая память шага обучения) |
@@ -85,7 +85,10 @@ src/
   умолчанию при запуске), `with_overrides` — поля запроса, счётчики которого (`top_k`,
   `repeat_last_n`, `seed`) проверяет `json_count`.
 * Оптимизаторы различаются только своим `UpdateRule`; генерация текста со стоп-строками —
-  `Generator::generate_text` для CLI, чата и сервера; оценка памяти обучения —
+  `Generator::generate_text` для CLI и чата и `Generator::sample_n_text` для сервера, оба
+  режут текст одним `TextSink`; правила декодирования каждого токена (лимит токенов, конец
+  контекста, guide или сэмплер, логарифм вероятности, стоп-токен) — `Decoding::step`, общий
+  для `generate` и строк сэмплирования в ногу; оценка памяти обучения —
   `TrainingFootprint` для проверки перед запуском и для `trit plan`.
 
 ## Два лица веса
@@ -175,6 +178,20 @@ AArch64 векторизуется в NEON; процессоры с AVX-512F з�
 считаются прямо по латентам — математически точная перестановка скобок, сверенная с эталоном
 в развёрнутой форме в `tests/mla_parity.rs`, включая путь декодирования с кэшем и
 YaRN-масштабирование.
+
+**Строки.** Несколько сэмплов одного промпта (`Generator::sample_n`, `n` сервера) делят его
+prefill: `KvCache::fork_rows` копирует обработанный промпт в отдельную строку кэша для
+каждого сэмпла (ключи и значения или латенты MLA, а также ключи индексатора DSA; слои с
+общим KV по-прежнему указывают на свой исходный слой), оставляя место только для токенов,
+которые строка ещё может подать, и строки декодируются одним батчем: один прямой проход
+подаёт каждой незавершённой строке её следующий токен. Ядра не делят ни одну сумму по
+батчу, поэтому каждая строка выбирает ровно те токены, которые выбрало бы её декодирование
+в одиночку с её seed (`tests/parallel_sampling.rs`). Строка покидает батч, как только её
+сэмпл заканчивается: `retain_rows` переносит последние строки на места закончившихся,
+поскольку декодирование батча упирается в арифметику int8-ядер, а не в чтение весов, и
+оставленная строка стоит почти целого токена. Рекуррентные слои, чьи состояния нельзя
+ответвить, и спекулятивное декодирование, чьи догадки следуют одной последовательности,
+декодируют сэмплы один за другим.
 
 **Маршрутизация MoE** поддерживает softmax и sigmoid-схему без вспомогательной потери
 (поправочное смещение влияет только на выбор), routed scaling, общих экспертов, плотные первые

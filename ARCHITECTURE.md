@@ -57,12 +57,12 @@ Main types per module:
 | `kernels` | `gemm` and the cache-blocked `tiled` f32 GEMM (`PanelSource` operands), `planar2`/`ternary`/`q8` integer kernels, the ternary backward `dx += dy · W`, `attention`, 16-bit (`half`) kernels, the spin `pool`, `softmax`/`vector`/`par` helpers |
 | `quant` | absmean/absmax quantization (one implementation for training and inference), `PackedTernary`, `HalfMatrix`, `Q8Matrix` |
 | `nn` | `Module` (parameters, buffers, children, `state_dict`, freezing), `Projection`, layers, LoRA, RoPE, `ParamBuilder`, `functional` |
-| `models` | `TransformerConfig` (presets nano…large), `Transformer` (with a `fingerprint()` for on-disk caches), attention variants, MoE, MLA, DeltaNet/KDA, vision towers, `KvCache` with checkpoints and `CacheState` snapshots |
+| `models` | `TransformerConfig` (presets nano…large), `Transformer` (with a `fingerprint()` for on-disk caches), attention variants, MoE, MLA, DeltaNet/KDA, vision towers, `KvCache` with checkpoints, `CacheState` snapshots and rows forked from one prompt (`fork_rows`, `retain_rows`) |
 | `optim` | `Optimizer`, `GradientOptimizer<R: UpdateRule>` (shared bookkeeping), AdamW and SGD rules, `ParamGroup`, `LrScheduler`, `clip_grad_norm` |
 | `data` | `Dataset`, `DataLoader` (shuffling, epochs, a `DataPosition` to resume from), `Batch`, `TokenDataset` (mmap), `SftRecord`/`SftEncoder`/`SftDataset` and `Example` (prompt targets are `IGNORE_TARGET`) |
 | `tokenizer` | `AnyTokenizer`: `BpeTokenizer` (byte-level, trainable), `CharTokenizer`, `HfBpeTokenizer` (`tokenizer.json`); `StreamDecoder` |
 | `io` | `TensorSource` implementations (`TritFile`, `HfModel`, `GgufModel`, `Checkpoint`, safetensors), `SourceBuilder`, `export_trit`, `load_model` |
-| `inference` | `Generator` (persistent KV cache, chunked prefill), `Sampler` and `SamplingConfig`, speculative decoding, constrained decoding, chat templates (`ChatTemplate`, `Thinking`), `PromptCache`, the server |
+| `inference` | `Generator` (persistent KV cache, chunked prefill, several samples of one prompt decoded in lockstep: `sample_n`, `sample_n_text`; token log-probabilities: `TokenLogprob`), `Sampler` and `SamplingConfig`, speculative decoding, constrained decoding, chat templates (`ChatTemplate`, `Thinking`), `PromptCache`, the server |
 | `train` | `Trainer` over any samples a `Batch` collates (gradient accumulation, clipping, LR schedules, evaluation, save events; it fails after `MAX_NONFINITE_STEPS` non-finite steps in a row) |
 | `improve` | `TaskFamily` (`families::Arith`), `TaskSpec`, `RolloutSampler` (a greedy reply and `K` seeded samples from one prefill), the strict `Answer:` verifier, `Metrics` (pass@1, pass@k, maj@k), `Evaluation` |
 | `memory` | `MemoryBudget` (RAM detection, pre-flight checks), `TrainingFootprint` (peak memory of a training step) |
@@ -86,8 +86,11 @@ Main types per module:
   `eval-tasks` (and the server's defaults at start), `with_overrides` the fields of a request,
   whose counts (`top_k`, `repeat_last_n`, `seed`) `json_count` checks.
 * Optimizers differ only in their `UpdateRule`; text generation with stop strings is
-  `Generator::generate_text` for the CLI, chat and the server; the training memory estimate
-  is `TrainingFootprint` for the pre-flight check and for `trit plan`.
+  `Generator::generate_text` for the CLI and chat and `Generator::sample_n_text` for the
+  server, both cutting the text with one `TextSink`; the per-token rules of decoding (token
+  limit, end of context, guide or sampler, log-probability, stop token) are
+  `Decoding::step`, shared by `generate` and the rows of lockstep sampling; the training
+  memory estimate is `TrainingFootprint` for the pre-flight check and for `trit plan`.
 
 ## The two faces of a weight
 
@@ -175,6 +178,18 @@ in *absorbed form*: queries are projected into latent space (`q·W_ukᵀ`) and s
 computed against latents directly — mathematically exact reassociation, verified against
 an expanded-form reference in `tests/mla_parity.rs` including the cached decode path and
 YaRN scaling.
+
+**Rows.** Several samples of one prompt (`Generator::sample_n`, the server's `n`) share its
+prefill: `KvCache::fork_rows` copies the processed prompt into one cache row per sample
+(keys and values, or MLA's latents, and DSA indexer keys; KV-shared layers keep pointing at
+their source), with room only for the tokens a row may still feed, and the rows decode as
+one batch, one forward pass feeding each unfinished row its next token. The kernels split no
+sum by batch, so every row draws exactly the tokens that decoding it alone with its seed
+draws (`tests/parallel_sampling.rs`). A row leaves the batch as soon as its sample ends:
+`retain_rows` moves the last rows into the places of ended ones, since decoding a batch is
+bound by the arithmetic of the int8 kernels, not by streaming the weights, and a kept row
+costs nearly a whole token. Recurrent layers, whose states cannot be forked, and speculative
+decoding, whose guesses follow one sequence, decode the samples one after another instead.
 
 **MoE** routing supports softmax and the aux-loss-free sigmoid scheme (correction bias
 affects selection only), routed scaling, shared experts, dense-first layers and
