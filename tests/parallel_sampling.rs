@@ -33,15 +33,15 @@ fn packed() -> Transformer {
     load_model(&path, &LoadOptions::default()).unwrap().model
 }
 
-fn config(eos: u32) -> GenerationConfig {
+fn config(eos: Option<u32>) -> GenerationConfig {
     let sampling = SamplingConfig { temperature: 1.3, top_k: 0, top_p: 0.98, min_p: 0.0, seed: Some(29), ..SamplingConfig::DEFAULT };
-    GenerationConfig { max_new_tokens: 16, sampling, eos_id: Some(eos), logprobs: Some(2), ..Default::default() }
+    GenerationConfig { max_new_tokens: 16, sampling, eos_id: eos, logprobs: Some(2), ..Default::default() }
 }
 
-fn check(name: &str, model: &Transformer, n: usize, threads: usize) -> Vec<Generation> {
+fn check(name: &str, model: &Transformer, n: usize, threads: usize, eos: Option<u32>) -> Vec<Generation> {
     let vocab = model.config().vocab_size as u32;
     let prompt: Vec<u32> = (0..9).map(|i| (i * 7 + 3) % vocab).collect();
-    let cfg = config(vocab / 2);
+    let cfg = config(eos);
     let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
     let got = pool.install(|| Generator::with_cache(model, CONTEXT, DType::F32).unwrap().sample_n(&prompt, &cfg, n).unwrap());
     for (i, got) in got.iter().enumerate() {
@@ -53,11 +53,20 @@ fn check(name: &str, model: &Transformer, n: usize, threads: usize) -> Vec<Gener
     got
 }
 
+/// A token that some of `samples` drew and others did not: as the end of
+/// sequence, it ends some rows early while the others go on. The tokens
+/// drawn depend on how the platform rounds, so it is picked from them.
+fn ending_some(samples: &[Generation]) -> u32 {
+    let drawn_by_all = |t: u32| samples.iter().all(|g| g.tokens.contains(&t));
+    samples.iter().flat_map(|g| g.tokens.iter().copied()).find(|&t| !drawn_by_all(t)).expect("samples that differ")
+}
+
 #[test]
 fn packed_ternary_rows_match_batch_one_decoding() {
     let model = packed();
     for threads in [1, 4] {
-        let got = check("packed", &model, 9, threads);
+        let eos = ending_some(&check("packed", &model, 9, threads, None));
+        let got = check("packed", &model, 9, threads, Some(eos));
         let ended = got.iter().filter(|g| g.stop == StopReason::StopToken).count();
         assert!(ended > 0 && ended < got.len(), "some rows end early, others go on: {ended} of {}", got.len());
     }
@@ -68,7 +77,7 @@ fn rows_of_other_architectures_match_batch_one_decoding() {
     for name in ["mla_dsa_tiny", "gemma4tiny_kvshare", "glm4moe_tiny"] {
         let model = fixture(name);
         for threads in [1, 4] {
-            check(name, &model, 5, threads);
+            check(name, &model, 5, threads, Some(model.config().vocab_size as u32 / 2));
         }
     }
 }
