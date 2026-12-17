@@ -1,6 +1,8 @@
-//! One process at a time writes a run: it holds the lock of `run.lock`
-//! (which holds its pid and what it does), released by the operating
-//! system when the process ends, however it ends.
+//! One process at a time writes a run: it holds the lock of `run.lock`,
+//! released by the operating system when the process ends, however it
+//! ends, and `run.holder` tells its pid and what it does. That is a file
+//! of its own because some systems (Windows) keep a locked file from being
+//! read by other processes.
 
 use std::fmt;
 use std::fs::{File, OpenOptions, TryLockError};
@@ -8,6 +10,7 @@ use std::io::Write;
 use std::time::Duration;
 
 use super::ledger::{files, RunDir};
+use crate::storage::write_atomic;
 use crate::{bail, Result, TritError};
 
 /// Tries to lock a run that only [`RunDir::holder`] holds, which it does for
@@ -30,7 +33,7 @@ pub enum RunActivity {
 impl RunActivity {
     const ALL: [Self; 3] = [Self::Init, Self::Run, Self::Eval];
 
-    /// Its name in `run.lock`.
+    /// Its name in `run.holder`.
     pub fn name(self) -> &'static str {
         match self {
             Self::Init => "init",
@@ -40,12 +43,12 @@ impl RunActivity {
     }
 }
 
-/// The process holding a run's lock, as far as `run.lock` tells.
+/// The process holding a run's lock, as far as `run.holder` tells.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LockHolder {
-    /// Its pid (none where a locked file cannot be read).
+    /// Its pid (none until the holder has written it).
     pub pid: Option<u32>,
-    /// What it does (none where a locked file cannot be read).
+    /// What it does (none until the holder has written it).
     pub activity: Option<RunActivity>,
 }
 
@@ -78,7 +81,7 @@ impl RunDir {
     pub fn lock(&self, activity: RunActivity) -> Result<RunLock> {
         let path = self.file(files::LOCK);
         let at = |e| TritError::io_at(&path, e);
-        let mut file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path).map_err(at)?;
+        let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path).map_err(at)?;
         let mut tries = 1;
         loop {
             match file.try_lock() {
@@ -98,8 +101,9 @@ impl RunDir {
                 Err(TryLockError::Error(e)) => return Err(at(e)),
             }
         }
-        file.set_len(0).map_err(at)?;
-        write!(file, "{} {}", std::process::id(), activity.name()).map_err(at)?;
+        // Written whole, so a probe never reads half of it.
+        let record = format!("{} {}", std::process::id(), activity.name());
+        write_atomic(self.file(files::HOLDER), |w| w.write_all(record.as_bytes()).map_err(TritError::from))?;
         Ok(RunLock { file })
     }
 
@@ -109,8 +113,8 @@ impl RunDir {
         let file = File::open(&path).ok()?;
         match file.try_lock_shared() {
             Err(TryLockError::WouldBlock) => {
-                // Some systems keep a locked file from being read.
-                let text = std::fs::read_to_string(&path).unwrap_or_default();
+                // Missing or stale only until the holder writes it, just after locking.
+                let text = std::fs::read_to_string(self.file(files::HOLDER)).unwrap_or_default();
                 let mut words = text.split_whitespace();
                 let pid = words.next().and_then(|w| w.parse().ok());
                 let activity = words.next().and_then(|w| RunActivity::ALL.into_iter().find(|a| a.name() == w));
@@ -125,14 +129,18 @@ impl RunDir {
         }
     }
 
-    /// Fails unless the directory holds nothing (but its lock): where a run starts.
+    /// Fails unless the directory holds nothing (but its lock and holder):
+    /// where a run starts.
     pub fn check_empty(&self) -> Result<()> {
         if self.file(files::CONFIG).exists() {
             bail!(Config, "{} already holds a run (see `trit improve run`)", self.root().display());
         }
         let Ok(entries) = std::fs::read_dir(self.root()) else { return Ok(()) };
-        let mut names: Vec<String> =
-            entries.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n != files::LOCK).collect();
+        let mut names: Vec<String> = entries
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n != files::LOCK && n != files::HOLDER)
+            .collect();
         names.sort();
         if let Some(first) = names.first() {
             bail!(Config, "{} is not empty (it holds {first}): a run starts in a new or empty directory", self.root().display());
@@ -153,15 +161,11 @@ mod tests {
         assert_eq!(run.holder(), None);
         run.check_empty().unwrap();
         let lock = run.lock(RunActivity::Eval).unwrap();
-        let holder = run.holder().unwrap();
-        if cfg!(unix) {
-            assert_eq!(holder, LockHolder { pid: Some(std::process::id()), activity: Some(RunActivity::Eval) });
-            let err = run.lock(RunActivity::Run).err().unwrap().to_string();
-            let held = format!("is in use by process {}, which runs `trit improve eval`: wait", std::process::id());
-            assert!(err.contains(&held), "{err}");
-        }
+        // On every system: the holder is told by a file that is not locked.
+        assert_eq!(run.holder().unwrap(), LockHolder { pid: Some(std::process::id()), activity: Some(RunActivity::Eval) });
         let err = run.lock(RunActivity::Run).err().unwrap().to_string();
-        assert!(err.contains("is in use by") && err.contains("wait for it to finish"), "{err}");
+        let held = format!("is in use by process {}, which runs `trit improve eval`: wait for it to finish", std::process::id());
+        assert!(err.contains(&held), "{err}");
         run.check_empty().unwrap();
         drop(lock);
         assert_eq!(run.holder(), None);

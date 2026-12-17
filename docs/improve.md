@@ -261,7 +261,8 @@ runs/arith/
   rounds.jsonl         one line per finished round: samples, training, gate, verdict
   best                 the last accepted round: a link on Unix, elsewhere a copy of its adapter
   final.json           `eval --set final` of the best adapter
-  run.lock             held by the process that writes the run
+  run.lock             locked by the process that writes the run
+  run.holder           that process's id and what it does
   round-001/
     round.json         the round's tasks and the settings it runs with
     rollouts.jsonl     the samples, one task per line
@@ -294,8 +295,8 @@ are taken from their files. The round continues with the settings it started wit
 directory is removed (`run` then starts it over). Without `--resume`, `run` refuses an
 interrupted round and says both ways out; `status` names it too.
 
-One process at a time writes a run: `init`, `run` and `eval` lock `run.lock`, which holds
-the process id and what it does, and another one is refused:
+One process at a time writes a run: `init`, `run` and `eval` lock `run.lock` and write
+their process id and what they do to `run.holder`, and another one is refused:
 
 ```
 error: configuration error: runs/arith is in use by process 7074, which runs `trit improve run`: wait for it to finish

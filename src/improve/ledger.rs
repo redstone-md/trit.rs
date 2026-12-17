@@ -3,7 +3,7 @@
 //! done exactly when its file exists) and the `best` link.
 //!
 //! ```text
-//! config.json  base_eval.json  rounds.jsonl  final.json  best -> round-002  run.lock
+//! config.json  base_eval.json  rounds.jsonl  final.json  best -> round-002  run.lock  run.holder
 //! round-001/  round.json rollouts.jsonl train.jsonl train.log train.json
 //!             adapter.safetensors gate.json confirm.json
 //! ```
@@ -32,8 +32,10 @@ pub mod files {
     pub const ROUNDS: &str = "rounds.jsonl";
     /// Link to the round directory of the best adapter.
     pub const BEST: &str = "best";
-    /// Locked by the process writing the run; holds its pid.
+    /// Locked by the process writing the run.
     pub const LOCK: &str = "run.lock";
+    /// The pid of the process holding [`LOCK`] and what it does.
+    pub const HOLDER: &str = "run.holder";
     /// The final evaluation on the sealed test set.
     pub const FINAL: &str = "final.json";
     /// A round's tasks and the settings it runs with, from when it started.

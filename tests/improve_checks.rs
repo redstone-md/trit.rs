@@ -106,10 +106,7 @@ fn status_tells_what_holds_a_run() {
     init(&dir, config(&dir, &[]));
     let lock = run.lock(RunActivity::Eval).unwrap();
     let out = status();
-    // Some systems keep a locked file, and what it says, from being read.
-    if cfg!(unix) {
-        assert!(out.contains(&format!("Being evaluated by process {}.", std::process::id())) && !out.contains("In progress"), "{out}");
-    }
+    assert!(out.contains(&format!("Being evaluated by process {}.", std::process::id())) && !out.contains("In progress"), "{out}");
     drop(lock);
     assert!(!status().contains("Being evaluated"));
 }
