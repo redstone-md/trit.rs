@@ -37,7 +37,19 @@ ranges train faster in less memory. `checkpoint.safetensors` is written every
 packed base (anything but a training checkpoint) the checkpoint holds only the adapters,
 the optimizer state, the step and the data position; `--resume` continues such a run on the
 same base and data, with the rank, alpha, targets and layer range of the checkpoint
-(`--rank`, `--alpha`, `--targets` and `--lora-layers` cannot be given with it).
+(`--rank`, `--alpha`, `--targets` and `--lora-layers` cannot be given with it). It builds
+the adapters from the checkpoint's own tensors, in place of any adapters the base stores,
+so a run started with [`--adapter`](#adapter-files) on such a base resumes on it too; on
+another base the checkpoint is refused (`... was fine-tuned on another base model (its
+weights or configuration differ from this one); resume it on the model it was trained on`).
+`--alpha` takes a finite number (negative ones too); a model, checkpoint or adapter file
+whose stored alpha is not finite is refused, with an error that names the file.
+
+Shuffled data is ordered anew in every epoch, by a seed derived from `--seed` and the epoch
+(in `trit train` too), so a resumed run takes the batches of the uninterrupted one in any
+epoch. Development versions of trit shuffled the epochs after the first in another order: a
+checkpoint they saved past its first epoch resumes with a warning that its data restarts
+from the beginning.
 
 `trit eval-tasks` measures accuracy on generated, machine-checked tasks. `arith` asks for
 the product of two integers at levels `2x1`, `2x2`, `3x2`, `3x3`, `4x3`, `4x4`, `5x4` and
@@ -56,3 +68,56 @@ tokenizer knows `<think>` answer after a pre-filled empty reasoning block; `--th
 pre-fills an open one so they reason first, except for models whose own chat template
 always pre-fills an empty block (Ternary-Bonsai). `--json` saves every reply with its
 tokens and verdict.
+
+## Adapter files
+
+`--adapter-out FILE` saves the trained adapter alone, every `--save-every` steps and at the
+end, instead of the checkpoint and `model.trit` of `-o` (the two cannot be combined). An
+adapter file is a safetensors file of the `lora_a`/`lora_b` tensors, stored as f16, with
+metadata holding its format (`trit-lora`, version 2), the LoRA settings and the base
+fingerprint of the model it was trained on. It takes megabytes where the model takes
+hundreds: rank 16 on every projection of Ternary-Bonsai-1.7B is 17.4 M values, 33 MiB. Its
+directory is created and the path checked before the first step, so a path that cannot be
+written (a directory, for one) fails at once rather than after the training.
+
+```bash
+trit finetune -m model.trit --sft train.jsonl --targets all --rank 16 --steps 500 --adapter-out lora/chat.safetensors
+trit chat -m model.trit --adapter lora/chat.safetensors
+trit finetune -m model.trit --sft more.jsonl --adapter lora/chat.safetensors --steps 200 --adapter-out lora/chat2.safetensors
+```
+
+`--adapter FILE` applies an adapter as the model loads, in `generate`, `chat`, `serve`,
+`perplexity`, `eval-tasks` and `bench` (which reports the speed with it), and `trit convert`
+stores it in its output (see [LoRA adapters on converted
+models](models.md#lora-adapters-on-converted-models)). It replaces the adapters the model
+stores, if any. The base fingerprint hashes the configuration and samples of the values
+every weight computes with, leaving out the LoRA tensors, the vision tower and the
+multi-token prediction head (`trit finetune` loads a model without its vision tower, and the
+adapters it trains apply to the whole model). So an adapter applies to the model it was
+trained on and to lossless conversions of it; any other model refuses it and names the way
+out:
+
+```
+error: configuration error: adapter lora/chat.safetensors was trained on another base model, or on a conversion of this one that changes its weights (base fingerprint b020eedd803a384a, this model a56249e8d403cba4): apply it to the model it was trained on or a lossless conversion of it, or bake it into that model with `trit convert <that model> out.trit --adapter lora/chat.safetensors`
+```
+
+Adapter files of development versions of trit, which have no format version, are refused
+with a request to train them again.
+
+With `trit finetune`, `--adapter FILE` trains the adapter further, in its own settings
+(`--rank`, `--alpha`, `--targets` and `--lora-layers` cannot be given with it, nor
+`--resume`, whose checkpoint holds the adapters to train): a new run, with a fresh
+optimizer, learning-rate schedule and data position, that saves to `--adapter-out` or, as
+a checkpoint and a model, to `-o`. A run resumed from its checkpoint can also save its
+adapter alone with `--adapter-out`.
+
+An adapter is not merged into the ternary weights: its update `scale · (x Aᵀ) Bᵀ` is added
+to the output of the projection by a kernel that spreads both small products over the
+threads (the matrix kernels would leave them to one core in one-token decoding), the updates
+of the projections that share an input (q/k/v, gate/up) in the same two parallel loops.
+Applied at load time to a `.trit` model, an adapter computes bit for bit what the model with
+the adapter baked in by `trit convert --adapter` computes, when the conversion keeps the
+values of the base and of the adapter at the width of the base's dense values:
+`--dense-dtype` f16 (the default) for a base with f16 or bf16 dense values, f32 for one with
+f32 values. `--dense-dtype bf16` rounds the adapter's f16 values, and f32 storage keeps
+16-bit values but computes with other kernels, which can change the last bits.
