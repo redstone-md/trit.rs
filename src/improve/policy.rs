@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use super::config::ImproveConfig;
 use super::rollout::{prompt_ids, RolloutConfig, RolloutSampler, TaskRollouts};
 use super::scorecard::Scorecard;
+use super::seed::{derive_seed, name_hash};
 use super::task::{Task, TaskFamily, TaskSpec};
 use crate::data::{DataLoader, TokenDataset};
 use crate::inference::ChatTemplate;
@@ -25,6 +26,8 @@ pub struct Policies {
     /// Tokens of the guard text, if any.
     guard: Option<Vec<u32>>,
     guard_seq_len: usize,
+    /// [`Transformer::base_fingerprint`] of the base model.
+    fingerprint: u64,
 }
 
 impl Policies {
@@ -55,7 +58,19 @@ impl Policies {
             None => None,
         };
         let guard_seq_len = cfg.guard.seq_len.min(loaded.model.config().max_seq_len);
-        Ok(Self { model: cfg.model.clone(), tokenizer, template, specs, guard, guard_seq_len })
+        let fingerprint = loaded.model.base_fingerprint();
+        Ok(Self { model: cfg.model.clone(), tokenizer, template, specs, guard, guard_seq_len, fingerprint })
+    }
+
+    /// [`Transformer::base_fingerprint`] of the base model.
+    pub fn fingerprint(&self) -> u64 {
+        self.fingerprint
+    }
+
+    /// A hash of the tokens of the guard text, if one is set.
+    pub fn guard_fingerprint(&self) -> Option<u64> {
+        let ids = self.guard.as_ref()?;
+        Some(ids.iter().fold(name_hash(""), |h, &id| derive_seed(h, &[id.into()])))
     }
 
     /// The tokenizer.

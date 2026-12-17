@@ -272,6 +272,17 @@ impl ImproveConfig {
         write_json(path, self)
     }
 
+    /// These settings with relative paths of files (the model, tokenizer
+    /// and guard text) taken from `root`.
+    pub fn rooted(&self, root: &Path) -> Self {
+        let at = |p: &Path| if p.is_relative() { root.join(p) } else { p.to_path_buf() };
+        let mut cfg = self.clone();
+        cfg.model = at(&self.model);
+        cfg.tokenizer = self.tokenizer.as_deref().map(at);
+        cfg.guard.path = self.guard.path.as_deref().map(at);
+        cfg
+    }
+
     /// The task specs of the families.
     pub fn specs(&self) -> Result<Vec<TaskSpec>> {
         self.families.iter().map(|s| TaskSpec::parse(s)).collect()

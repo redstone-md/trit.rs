@@ -292,6 +292,30 @@ fn settings_change_only_once_a_run_starts() {
 }
 
 #[test]
+fn a_run_finds_its_files_from_anywhere_and_refuses_others() {
+    let dir = workspace("improve-files");
+    let trainer = one_thread(|| SelfTrainer::init(dir.file("run"), config(&dir, &[]), |_| {}).unwrap());
+    let (run, cfg) = (trainer.dir().root().to_path_buf(), trainer.config().clone());
+    assert!(cfg.model.is_absolute() && cfg.guard.path.as_deref().is_some_and(Path::is_absolute), "{cfg:?}");
+    // Paths of a config.json written by hand are relative to the run.
+    let relative = ImproveConfig { model: "../base.trit".into(), ..cfg.clone() };
+    relative.save(run.join(files::CONFIG)).unwrap();
+    SelfTrainer::open(&run).unwrap().base_eval().unwrap();
+    let refused = |what: &str| {
+        let err = SelfTrainer::open(&run).unwrap().run(false).unwrap_err().to_string();
+        assert!(err.contains(what) && err.contains("base_eval.json"), "{err}");
+    };
+    std::fs::write(dir.file("guard.txt"), "Some other text.").unwrap();
+    refused("guard text");
+    std::fs::write(dir.file("guard.txt"), &base().guard).unwrap();
+    let tok = qwen_like_tokenizer();
+    let mut other = TransformerConfig::preset("nano", tok.vocab_size()).unwrap();
+    other.projection = ProjectionKind::Dense;
+    export_trit(dir.file("base.trit"), &Transformer::new(other).unwrap(), Some(&tok), &ExportOptions::default()).unwrap();
+    refused("base.trit");
+}
+
+#[test]
 fn training_on_wrong_answers_is_rejected() {
     let dir = workspace("improve-inverted");
     let (trainer, summary) = run(&dir, &["select.reward=inverted", "schedule.rounds=1"]);

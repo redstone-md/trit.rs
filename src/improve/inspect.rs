@@ -122,6 +122,7 @@ impl SelfTrainer {
         if !adapter.is_file() {
             bail!(Config, "round {round} has no adapter ({})", adapter.display());
         }
+        self.base_eval()?;
         let cfg = self.config();
         let sets = TaskSets::new(self.policies().specs(), cfg.seed, &cfg.sets);
         let tasks = sets.split(match set {

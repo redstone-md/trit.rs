@@ -88,6 +88,16 @@ fn settings_are_bounded() {
 }
 
 #[test]
+fn relative_paths_are_taken_from_a_root() {
+    let root = std::env::temp_dir();
+    let mut c = config();
+    c.guard.path = Some(root.join("guard.txt"));
+    let rooted = c.rooted(&root.join("run"));
+    assert_eq!(rooted.model, root.join("run").join("m.trit"));
+    assert_eq!((rooted.tokenizer, rooted.guard.path), (None, c.guard.path));
+}
+
+#[test]
 fn configs_roundtrip_and_reject_unknown_fields() {
     let dir = crate::testing::TempDir::new("improve-config");
     let mut c = config();

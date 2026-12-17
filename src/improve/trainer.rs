@@ -7,7 +7,7 @@
 //! phase leaves a file behind (see [`phases`](super::phases)), so a run
 //! killed at any point resumes where it stopped.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use super::baseline::BaseEval;
@@ -68,6 +68,9 @@ impl SelfTrainer {
             bail!(Config, "{} already holds a run (see `trit improve run`)", dir.root().display());
         }
         cfg.validate()?;
+        // Its files are found from any directory later.
+        let cwd = std::env::current_dir().map_err(|e| TritError::io_at(Path::new("."), e))?;
+        let cfg = cfg.rooted(&cwd);
         TaskSets::new(&specs, cfg.seed, &cfg.sets).check(cfg.schedule.rounds)?;
         std::fs::create_dir_all(dir.root()).map_err(|e| TritError::io_at(dir.root(), e))?;
         let mut this = Self::build(dir, cfg, specs)?.with_log(log);
@@ -101,7 +104,8 @@ impl SelfTrainer {
     }
 
     fn build(dir: RunDir, cfg: ImproveConfig, specs: Vec<TaskSpec>) -> Result<Self> {
-        let policies = Policies::new(&cfg, specs)?;
+        // Paths of a config.json written by hand are relative to the run.
+        let policies = Policies::new(&cfg.rooted(dir.root()), specs)?;
         Ok(Self { dir, cfg, unsaved: Vec::new(), policies, log: Box::new(|_| {}) })
     }
 
@@ -126,9 +130,12 @@ impl SelfTrainer {
         &self.policies
     }
 
-    /// The base model's evaluation.
+    /// The base model's evaluation; fails unless the run's model and
+    /// guard text are those it measured.
     pub fn base_eval(&self) -> Result<BaseEval> {
-        self.dir.read(files::BASE_EVAL)
+        let base: BaseEval = self.dir.read(files::BASE_EVAL)?;
+        base.check(&self.policies, &self.cfg, &self.dir.file(files::BASE_EVAL))?;
+        Ok(base)
     }
 
     /// The finished rounds.

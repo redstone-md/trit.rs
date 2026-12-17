@@ -2,6 +2,7 @@
 //! gate set (the incumbent's until a round is accepted) and a calibration
 //! table per level, which tells whether each family is worth improving.
 
+use std::path::Path;
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
@@ -13,7 +14,7 @@ use super::metrics::Metrics;
 use super::policy::Policies;
 use super::scorecard::Scorecard;
 use super::sets::{Purpose, Split, TaskSets};
-use crate::{bail, Result};
+use crate::{bail, Result, TritError};
 
 /// Whether a family is worth improving.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -37,6 +38,11 @@ pub struct BaseEval {
     pub level_stats: Vec<LevelStats>,
     /// Perplexity of the guard text, if one is set.
     pub perplexity: Option<f64>,
+    /// [`Transformer::base_fingerprint`](crate::models::Transformer::base_fingerprint)
+    /// of the model evaluated.
+    pub model_fingerprint: u64,
+    /// [`Policies::guard_fingerprint`] of the guard text measured.
+    pub guard_fingerprint: Option<u64>,
     /// Wall-clock time.
     pub secs: f64,
 }
@@ -72,8 +78,25 @@ impl BaseEval {
             level_stats: LevelStats::of(&rollouts),
             levels,
             perplexity,
+            model_fingerprint: policies.fingerprint(),
+            guard_fingerprint: policies.guard_fingerprint(),
             secs: t0.elapsed().as_secs_f64(),
         })
+    }
+
+    /// Fails unless `policies` have the model and the guard text this
+    /// evaluation measured (`path` is its file).
+    pub fn check(&self, policies: &Policies, cfg: &ImproveConfig, path: &Path) -> Result<()> {
+        let differs =
+            |what: String| TritError::config(format!("{what}: not the one {} measured (its fingerprint differs)", path.display()));
+        if self.model_fingerprint != policies.fingerprint() {
+            return Err(differs(format!("model {}", cfg.model.display())));
+        }
+        if self.guard_fingerprint != policies.guard_fingerprint() {
+            let guard = cfg.guard.path.as_deref().map_or("none".into(), |p| p.display().to_string());
+            return Err(differs(format!("guard text {guard}")));
+        }
+        Ok(())
     }
 
     /// Go or no-go per family under `criteria` (those of the run now,
@@ -129,7 +152,15 @@ mod tests {
         let levels = [level("a", 1, 0.95, 1.0), level("a", 2, 0.5, 0.7), level("a", 3, 0.1, 0.15), level("b", 1, 0.9, 1.0)];
         assert_eq!(go("a", &levels, &c), FamilyGo { family: "a".into(), go: true, levels: vec![2] });
         assert!(!go("b", &levels, &c).go);
-        let base = BaseEval { gate: Scorecard::default(), levels: levels.to_vec(), level_stats: Vec::new(), perplexity: None, secs: 0.0 };
+        let base = BaseEval {
+            gate: Scorecard::default(),
+            levels: levels.to_vec(),
+            level_stats: Vec::new(),
+            perplexity: None,
+            model_fingerprint: 0,
+            guard_fingerprint: None,
+            secs: 0.0,
+        };
         assert_eq!(base.families(&c), [go("a", &levels, &c), go("b", &levels, &c)]);
         assert!(base.allows("a", &c) && !base.allows("b", &c));
         assert!(base.allows("b", &GoCriteria { enforce: false, ..c }));
