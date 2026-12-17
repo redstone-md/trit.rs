@@ -213,11 +213,15 @@ fn half_closed_clients_get_every_choice() {
 #[test]
 fn a_failure_while_sampling_choices_fails_only_its_request() {
     let plain = ChatTemplate::Plain { user: "User: ".into(), assistant: "Assistant:".into() };
-    let addr = serve_with(|| PanicsOnce::at(30), plain, CONTEXT, Guesses::None);
-    let request = json!({ "prompt": "Once upon a time", "n": 3, "max_tokens": 20 });
+    // The 4th token decoded panics: one of the second step of the choices,
+    // which they reach every time, seeded to draw the same tokens.
+    let addr = serve_with(|| PanicsOnce::at(4), plain, CONTEXT, Guesses::None);
+    let request = json!({ "prompt": "Once upon a time", "n": 3, "seed": 8, "max_tokens": 20 });
     let failed = post(addr, "/v1/completions", &request);
     assert_eq!((failed.status, failed.json()["error"]["type"].as_str()), (500, Some("server_error")), "{}", failed.body);
     // The server goes on.
     let reply = post(addr, "/v1/completions", &request);
     assert_eq!((reply.status, reply.json()["choices"].as_array().map(Vec::len)), (200, Some(3)), "{}", reply.body);
+    // Every choice spells two tokens or more (one a character), so the first two steps decode six.
+    assert!(reply.json()["choices"].as_array().unwrap().iter().all(|c| c["text"].as_str().unwrap().chars().count() >= 2), "{}", reply.body);
 }
