@@ -173,13 +173,17 @@ impl<'a> TaskSets<'a> {
     fn too_few(&self, spec: &TaskSpec, level: u32, l: usize, found: usize, split: Split) -> String {
         let count = spec.levels.len();
         let [gate, test, confirm] = [self.sizes.gate, self.sizes.test, self.sizes.confirm].map(|n| share(n, count, l));
-        let rounds = match split {
-            Split::Confirm(r) => format!(", and {confirm} for the confirm set of each of {r} round{}", if r == 1 { "" } else { "s" }),
-            _ => String::new(),
+        // Set sizes and levels are fixed once a run is initialised; rounds are not.
+        let (rounds, advice) = match split {
+            Split::Confirm(r) => (
+                format!(", and {confirm} for the confirm set of each of {r} round{}", if r == 1 { "" } else { "s" }),
+                "ask for fewer rounds, or, at `init`, lower the set sizes or leave the level out",
+            ),
+            _ => (String::new(), "lower the set sizes, or leave the level out"),
         };
         format!(
             "{} has {found} distinct prompts to evaluate on, too few for its share of the sets ({gate} gate, {test} test, {confirm} \
-             fresh{rounds}): lower the set sizes, or leave the level out",
+             fresh{rounds}): {advice}",
             spec.label(level)
         )
     }
@@ -309,12 +313,14 @@ mod tests {
         let all = specs("repeat");
         let err = TaskSets::new(&all, 0, &SetSizes::default()).check(3).unwrap_err().to_string();
         assert!(
-            err.contains("repeat:1 has") && err.contains("(25 gate, 42 test, 17 fresh, and 17 for the confirm set of each of 3 rounds)"),
+            err.contains("repeat:1 has")
+                && err.contains("(25 gate, 42 test, 17 fresh, and 17 for the confirm set of each of 3 rounds)")
+                && err.contains("ask for fewer rounds"),
             "{err}"
         );
         let arith = specs("arith:2x1");
         let err = TaskSets::new(&arith, 0, &SetSizes::default()).split(Split::Test).unwrap_err().to_string();
-        assert!(err.contains("arith:2x1 has") && err.contains("(300 gate, 500 test, 200 fresh)"), "{err}");
+        assert!(err.contains("arith:2x1 has") && err.contains("(300 gate, 500 test, 200 fresh): lower"), "{err}");
         // The end-to-end test's sets fit, for more rounds than it runs.
         TaskSets::new(&specs("repeat:3"), 1, &sizes(200, 50, 60)).check(5).unwrap();
         let one = specs("repeat:1");
