@@ -14,29 +14,30 @@ trit serve -m bonsai-8b.trit --host 0.0.0.0 --port 8080 --ctx 8192 --no-think
 
 | Endpoint | What it does |
 |---|---|
-| `POST /v1/chat/completions` | chat: `messages` (`system`/`developer`/`user`/`assistant`/`tool`; a string or an array of `{type: "text", text}` and `{type: "image_url", image_url: {url: "data:image/…;base64,…"}}` parts — see [Images](vision.md#images-through-the-server); `assistant` messages may carry `tool_calls` and `reasoning_content`), `tools`, `tool_choice`, `parallel_tool_calls`, `response_format`, the legacy `functions`/`function_call`, `max_tokens`/`max_completion_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `repeat_penalty`/`repetition_penalty`, `repeat_last_n`, `stop`, `stream`, `stream_options.include_usage` |
-| `POST /v1/completions` | text continuation (`prompt` is a string or token ids), the same sampling parameters |
-| `POST /completion` | llama.cpp style (`prompt`, `n_predict`, `stream`) |
+| `POST /v1/chat/completions` | chat: `messages` (`system`/`developer`/`user`/`assistant`/`tool`; a string or an array of `{type: "text", text}` and `{type: "image_url", image_url: {url: "data:image/…;base64,…"}}` parts — see [Images](vision.md#images-through-the-server); `assistant` messages may carry `tool_calls` and `reasoning_content`), `tools`, `tool_choice`, `parallel_tool_calls`, `response_format`, the legacy `functions`/`function_call`, `max_tokens`/`max_completion_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `repeat_penalty`/`repetition_penalty`, `repeat_last_n`, `stop`, `stream`, `stream_options.include_usage`, `n`, `logprobs`/`top_logprobs` (see [Several choices](#several-choices-and-log-probabilities)) |
+| `POST /v1/completions` | text continuation (`prompt` is a string or token ids), the same sampling parameters, `n`, `logprobs` (a count) |
+| `POST /completion` | llama.cpp style (`prompt`, `n_predict`, `stream`; one choice) |
 | `GET /v1/models`, `GET /v1/models/{id}` | the model id is the file name without its extension; the `model` field of requests may be anything |
 | `GET /health` | liveness check (no key needed) |
 
 The `/v1` prefix is optional. Unknown fields (`presence_penalty`, `store`, …) are ignored,
 but a known one of the wrong type or out of range is not; errors come in the OpenAI format
 `{"error": {"message", "type"}}` (400, e.g., for a `tool_choice` naming an unknown function,
-an invalid JSON schema, `n` other than 1, a non-`assistant` message without `content`, a
-negative `temperature`, `top_p` or `min_p` outside 0–1, a `repetition_penalty` that is not
-above 0). Counts (`max_tokens`, `top_k`, `seed`, …) are non-negative integers (`5.0`
-too); `-1` means the default for `seed`, `top_k` and `repeat_last_n`. Generation requests
-are served one at a time (see Network below); a non-streaming generation stops when the
-client disconnects, but a client that only shut down its sending side (as `nc -N` does)
-still gets the whole reply: the connection is checked every 16 generated pieces, and once
-the half-close is noticed the reply is sent in chunked encoding (a shorter one comes as an
-ordinary response). A chat request without `max_tokens` generates to the end of the reply
-(bounded by the context). The sampling flags of `trit serve` (`--temp`,
-`--repeat-penalty`, …) are the defaults, which a request can override field by field. The
-repetition penalty (applied once to each distinct token among the last `repeat_last_n`,
-64) defaults to 1.0 (off, as in llama.cpp): it spoils indentation in code and lowers the
-share of accepted `--lookup`/`--draft` guesses (see [Raspberry Pi](raspberry-pi.md)).
+an invalid JSON schema, `n` outside 1–64, `top_logprobs` above 20, `echo: true` in a text
+completion, a non-`assistant` message without `content`, a negative `temperature`, `top_p`
+or `min_p` outside 0–1, a `repetition_penalty` that is not above 0). Counts (`max_tokens`,
+`top_k`, `seed`, …) are non-negative integers (`5.0` too); `-1` means the default for
+`seed`, `top_k` and `repeat_last_n`. Generation requests are served one at a time (see
+Network below); a non-streaming generation stops when the client disconnects, but a client
+that only shut down its sending side (as `nc -N` does) still gets the whole reply: the
+connection is checked every 16 generated pieces, and once the half-close is noticed the
+reply is sent in chunked encoding (a shorter one comes as an ordinary response). A chat
+request without `max_tokens` generates to the end of the reply (bounded by the context). The
+sampling flags of `trit serve` (`--temp`, `--repeat-penalty`, …) are the defaults, which a
+request can override field by field. The repetition penalty (applied once to each distinct
+token among the last `repeat_last_n`, 64) defaults to 1.0 (off, as in llama.cpp): it spoils
+indentation in code and lowers the share of accepted `--lookup`/`--draft` guesses (see
+[Raspberry Pi](raspberry-pi.md)).
 
 * **Chat template** — `--template auto|plain|chatml`: `auto` picks ChatML when the tokenizer
   has `<|im_start|>`/`<|im_end|>` (Qwen), else the `--user-prefix`/`--assistant-prefix`
@@ -254,6 +255,98 @@ SDK and LangChain (`bind_tools`, streaming included): the model calls
 `json_schema` work too. Limitations: models of other families (Llama 3, Mistral) with their
 own call formats are not supported — only the Hermes/Qwen format is used; a schema sets the
 structure, but not `pattern`, `format`, `minLength`, `minimum` and similar constraints.
+
+## Several choices and log-probabilities
+
+`n` (1–64; `null` means 1) asks chat and text completions for several choices. The prompt is
+processed once, its KV cache is copied into one row per choice, and the rows are decoded
+together, one forward pass feeding every unfinished choice its next token; a choice leaves
+the batch as soon as it ends. Choice `i` is sampled with the seed `derive_seed(seed, i)`
+(`seed` itself for choice 0, a SplitMix64 step from it for the others;
+`trit::inference::derive_seed`) and is token for token what a single request with that seed
+gets: `n: 1` changes nothing, without a seed (from the request or `trit serve --seed`) the
+choices are drawn at random, and at temperature 0 they are all the same. Each choice follows
+its own copy of the tool-call or `response_format` constraint and ends on its own; `usage`
+counts the tokens of all choices. On Bonsai-1.7B with one thread, one chat request with
+`n: 8` (`max_tokens` 200, temperature 0.7, 1250 tokens in all) took 42.0–42.7 s of server
+CPU, eight single requests with the same seeds 80–81 s (load average 5–8);
+`trit bench --samples K` measures the decoding speed of `K` samples together.
+
+Log-probabilities: chat completions take `"logprobs": true` and `top_logprobs` (0–20
+alternatives per token; a nonzero `top_logprobs` needs `logprobs`), text completions
+`"logprobs": k` (0–20). They are natural logarithms of the model's own distribution at each
+position, the softmax of the raw logits before temperature, penalties, filters and
+constraints, as in the OpenAI API; alternatives come most likely first. A choice lists the
+tokens that spell the text it shows: the `content` of a chat message (not its reasoning or
+tool calls), the `text` of a completion. A token cut by a stop string is listed whole; the
+stop token that ends a reply (end of turn or of text) is not listed. Without these fields
+nothing is computed and `logprobs` is `null`. A tiny model (`trit train --preset tiny`, 150
+steps, so the text is noise) answered this request as follows (`id`, `created` and `timings`
+left out):
+
+```bash
+curl -s http://localhost:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "messages": [{"role": "user", "content": "What is trit?"}],
+  "n": 2, "seed": 7, "max_tokens": 2, "logprobs": true, "top_logprobs": 1
+}'
+```
+
+```json
+{"object": "chat.completion", "model": "model", "choices": [
+  {"index": 0, "message": {"role": "assistant", "content": " R"}, "finish_reason": "length",
+   "logprobs": {"content": [
+     {"token": " ", "logprob": -2.6895089149475098, "bytes": [32],
+      "top_logprobs": [{"token": ":", "logprob": -2.374300956726074, "bytes": [58]}]},
+     {"token": "R", "logprob": -3.3453259468078613, "bytes": [82],
+      "top_logprobs": [{"token": "R", "logprob": -3.3453259468078613, "bytes": [82]}]}]}},
+  {"index": 1, "message": {"role": "assistant", "content": " `f"}, "finish_reason": "length",
+   "logprobs": {"content": [
+     {"token": " `", "logprob": -2.8529019355773926, "bytes": [32, 96],
+      "top_logprobs": [{"token": ":", "logprob": -2.374300956726074, "bytes": [58]}]},
+     {"token": "f", "logprob": -3.4632186889648438, "bytes": [102],
+      "top_logprobs": [{"token": "to", "logprob": -3.3271589279174805, "bytes": [116, 111]}]}]}}],
+ "usage": {"prompt_tokens": 20, "completion_tokens": 4, "total_tokens": 24,
+           "prompt_tokens_details": {"cached_tokens": 0}}}
+```
+
+A text completion choice (`"prompt": "The server"`, `"logprobs": 1`) carries the legacy
+shape, alternatives keyed by their text (of alternatives spelled alike, such as the byte
+pieces of one character, the most likely is kept) and `text_offset` in characters from the
+start of the choice's text:
+
+```json
+{"index": 1, "text": "pep", "finish_reason": "length",
+ "logprobs": {"tokens": ["pe", "p"], "token_logprobs": [-4.482978343963623, -3.9225070476531982],
+              "top_logprobs": [{" `": -3.043001174926758}, {"c": -1.6649246215820312}],
+              "text_offset": [0, 2]}}
+```
+
+**Streaming.** Each choice first gets its own role chunk (an empty one in text
+completions); then the chunks of all choices interleave, each naming its choice in
+`choices[0].index`. A chunk with content carries the log-probabilities of the tokens it is
+the first to show (in text completions `text_offset` goes on counting across chunks), so
+the chunks of a choice add up to its whole `logprobs`; role, reasoning, tool-call and finish
+chunks carry `null`. Every choice ends with its own finish chunk (with its `timings`: the
+prompt's processing counts in choice 0's), then one usage chunk for the whole request
+(`stream_options.include_usage`) and `data: [DONE]`.
+
+**Limits.**
+
+* Choices sampled together each get a KV cache with room for the prompt and `max_tokens`
+  (the rest of the context when it is not set, as in a chat request without it). When the
+  memory available once the prompt was resumed from the prompt cache cannot hold them, the
+  request gets 400 before any response starts, streamed or not, e.g. for 64 choices of a
+  262144-token context at 1 KiB per token: `not enough memory for KV cache of the samples:
+  need 16.00 GiB, available 15.12 GiB; ask for fewer choices ('n') or a lower
+  'max_tokens'`. In the library, `ServerConfig::choices_ram` sets that bound instead.
+* Speculative servers (`--draft`, `--mtp`, `--lookup`) and models with recurrent layers
+  (Qwen3.5, Bonsai 2/2.5, Kimi Linear) sample the choices one after another, each resuming
+  from the prompt, with no cache of their own.
+* After a request with several choices the live context ends at the prompt: the next turn
+  of the conversation reuses the prompt and recomputes the reply it continues.
+* `/v1/completions` refuses `echo: true`, since the prompt's log-probabilities are not
+  reported; llama.cpp's `/completion` answers one choice, refuses `n` above 1 and ignores
+  `logprobs`.
 
 ## Clients
 
