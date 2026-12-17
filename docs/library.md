@@ -43,7 +43,8 @@ the full surface, and [ARCHITECTURE.md](../ARCHITECTURE.md#layers) the main type
   server restarts.
 * **improve** — machine-checked task families, seeded rollouts and pass@1/pass@k/maj@k
   metrics (`trit eval-tasks`); self-improvement rounds that train LoRA adapters on verified
-  replies and keep those a statistical gate accepts (`SelfTrainer`, `trit improve`).
+  replies and keep those a statistical gate accepts (`SelfTrainer`, `trit improve`). See
+  [Self-improvement](improve.md).
 * **gpu** (optional, `--features gpu`) — portable wgpu backend (Vulkan/Metal/DX12) for the
   W2A8 projections of one token or a batch (prefill, speculative verification, MoE experts):
   the same packed 2-bit weights, uploaded once, decoded in shader registers and reused across

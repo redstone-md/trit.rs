@@ -1,0 +1,436 @@
+# Self-improvement
+
+*[Русская версия](ru/improve.md) · [README](../README.md)*
+
+`trit improve` makes a model better at tasks whose answers a program can check, using
+nothing but the model itself: it lets the model answer such tasks, keeps the replies a
+verifier accepts, trains a LoRA adapter on them and keeps the adapter only if a statistical
+test on tasks it never saw says the model got better. This is verified expert iteration
+(rejection-sampling fine-tuning): the model learns from its own right answers, and every
+step is checked by machine.
+
+It helps where a model is right *sometimes*: a level whose greedy answer is often wrong but
+which a few samples often solve (pass@4 well above greedy pass@1) holds right replies to
+learn from, and training on them can make the greedy answer right more often. It cannot
+teach what the model never gets right, it brings no new knowledge, and it only works on
+tasks a verifier checks: the built-in families are listed
+[below](#task-families-and-levels).
+
+## The loop
+
+A run lives in a directory. `init` evaluates the base model once; each round of `run` then
+goes through these steps, each of which leaves a file behind:
+
+```
+init      base model ── gate set, greedy + 4 samples ──► base_eval.json (go / no-go per family)
+
+round r   incumbent ── samples tasks the curriculum picks ──► rollouts.jsonl
+          verifier ── keeps right replies, + replay of accepted rounds ──► train.jsonl
+          frozen base + a fresh LoRA adapter ── trained on them ──► adapter.safetensors
+          candidate vs incumbent on the gate set: McNemar test + guards ──► gate.json
+          candidate vs incumbent on a fresh confirm set ──► confirm.json
+          accepted (the candidate becomes the incumbent, `best` points to it) or rejected
+          ──► a line of rounds.jsonl
+```
+
+1. **Sample.** The incumbent (the base model, or the last accepted adapter) answers
+   `sampling.tasks` (192) training tasks with `sampling.samples` (4) samples each, at
+   temperature 0.7 (top-p 0.95, min-p 0.05), at most `sampling.max_new_tokens` (384) tokens
+   per reply.
+2. **Verify and select.** The verifier checks every sample. Up to `select.per_task` (2)
+   distinct right replies per task are kept, chosen at random, as the token ids that were
+   generated; a task every sample solved gives one, a task no sample solved none. Examples
+   of earlier accepted rounds are mixed in, at most `replay.fraction` (30%) of the mix,
+   those of levels the incumbent now does worse on first.
+3. **Train.** A fresh adapter (rank 16, alpha 32, on the attention and MLP projections of
+   every layer) is trained on the frozen base model, learning only the replies: AdamW at
+   3·10⁻⁴ falling to 3·10⁻⁵ on a cosine, 8 examples per step, 1 pass over the examples (2
+   below 150 examples). Every round starts from the base model; what earlier rounds learnt
+   carries over through their replayed examples and the incumbent's samples, not through
+   their weights.
+4. **Gate.** The candidate answers the gate set greedily, and is compared with the
+   incumbent's answers to the same tasks ([The gate](#the-gate)).
+5. **Confirm.** A candidate that passes the gate answers the round's fresh confirm set, as
+   does the incumbent; it must solve more of it.
+6. **Record.** The round becomes a line of `rounds.jsonl`. An accepted adapter becomes the
+   incumbent and `best` points to its round.
+
+The **curriculum** picks the levels a round samples: it estimates each level's per-sample
+accuracy from the base evaluation's samples and every round's, older rounds counting half as
+much at each round, and trains on the levels from 20% to 80% (`curriculum.low`,
+`curriculum.high`), or on the closest one when none is within. The tasks of a round are
+split evenly over the families, then over their levels. Only families that qualify take part
+(judged on the base evaluation, by the go criteria the run has now).
+
+The run stops after `schedule.rounds` rounds (3; `--rounds`), or after `schedule.patience`
+(2) rejected rounds in a row. A round whose samples hold no right reply, or whose training
+diverged, is rejected without a gate.
+
+## Task families and levels
+
+Tasks are generated from a seed and checked by a deterministic verifier. The families are
+those of [`trit eval-tasks`](training.md):
+
+| Family | Levels | The task | Passes when |
+|---|---|---|---|
+| `arith` | `2x1`, `2x2`, `3x2`, `3x3`, `4x3`, `4x4`, `5x4`, `5x5` (digits of the two factors) | `What is 618 * 72? Think step by step briefly, then give the final answer on the last line as 'Answer: <number>'.` | the last line is `Answer:` and the product (thousands may be grouped: `1,601,250`), with nothing after it, and the marker appears nowhere else |
+| `repeat` | `1` to `12` (digits) | `Repeat exactly: 30418` | the reply is the digits alone (surrounding whitespace aside) |
+
+`--family` names one or more families, separated by commas, each with its levels: `arith`
+(all of them), `arith:4x3` (levels by name or number), `arith:2x2-4x3` (a range),
+`arith:2x2+4x3` (a union), `repeat:3`; for example `--family arith:3x2-4x3,repeat:6+8`. A
+family is named once (join its levels with `+`). `repeat` is a toy that small models learn
+in seconds: the end-to-end tests improve a tiny model on it. Replies cut at the reply budget
+fail, and a reply is well-formed when it has the expected shape, right or not (a last line
+`Answer:` with an integer, digits alone): the gate watches that share too.
+
+A level holds a finite number of distinct prompts (`repeat:1` has 10, `repeat:2` 100), and
+the sets below need distinct ones: a level with too few is refused at `init`, with the
+numbers it lacks and the advice to lower the set sizes or leave the level out.
+
+## The task sets
+
+Every task set is drawn from the run's seed, and no two share a prompt:
+
+| Set | Size per family | Used by |
+|---|---|---|
+| training prompts | one prompt in four of every level, chosen by a hash of the prompt | the samples of every round |
+| gate set | `--gate-n` (300) | `init` (the base model) and every round's gate |
+| sealed test set | `--test-n` (500) | `trit improve eval --set final` only |
+| fresh set | `--confirm-n` (200) | `trit improve eval --set confirm` only |
+| confirm set of round r | `--confirm-n` (200), new in every round | that round's confirmation |
+
+The evaluation prompts of a level are one stream of distinct prompts cut into consecutive
+blocks (the gate set, the test set, the fresh set, then the confirm set of round 1, 2, …),
+so the sets stay apart however many rounds run, and no round trains on a prompt any set
+evaluates on. A set's tasks are spread evenly over the family's levels.
+
+Why several sets: the gate set is reused by every round, so the adapters that pass it are
+selected for doing well on it, and their score there is biased upwards; the confirm set, new
+in every round, checks that a gain carries over to tasks no gate has seen; the test set is
+read only when you ask for the number to report, so nothing was tuned on it.
+
+## The gate
+
+A candidate replaces the incumbent only if every check passes. The checks compare the two on
+the same gate tasks, greedily, task by task:
+
+- **Gain.** Only the tasks on which the two disagree say anything: `n01` tasks the candidate
+  solves and the incumbent does not, `n10` the reverse. Were the candidate no better, each
+  of these tasks would fall either way like a coin toss; the p-value is the chance of at
+  least `n01` heads in `n01 + n10` tosses (the exact one-sided McNemar test, an exact
+  binomial tail, which holds for the handful of disagreements a small set gives). The gain
+  passes when the p-value is at most `gate.alpha` (0.05) and greedy pass@1 rises by
+  `gate.min_delta` (2 points) or more, counted in whole tasks (`n01 − n10` at least 2% of
+  the set: 6 tasks of 300). 6 tasks gained and none lost give p = 1/64 ≈ 0.016 and pass; 8
+  gained and 4 lost give p ≈ 0.19 and fail.
+- **Well-formed.** The share of well-formed replies must not drop significantly below the
+  incumbent's (the same test the other way: `p(worse)` above `gate.well_formed_alpha`,
+  0.05).
+- **Truncated.** The share of replies cut at the budget may rise by at most
+  `gate.truncation_tolerance` (2 points) over the incumbent's.
+- **Length.** The mean reply length must stay within `gate.length_ratio` (1.5) times the
+  base model's.
+- **Perplexity.** With `--guard-text`, the perplexity of that general text must stay within
+  `gate.perplexity_tolerance` (3%) of the base model's: a guard against forgetting what the
+  tasks do not exercise. Without it there is no such guard.
+- **Families.** With several families, none may lose more than 2 points
+  (`gate.family_min_delta`, in whole tasks) or drop significantly (`p(worse)` at most
+  `gate.family_alpha`, 0.10).
+
+A candidate that passes must then gain on the round's confirm set (`gate.confirm`, on by
+default): any gain will do there, as the gate set has already judged its size. Every check,
+with the numbers behind it, is in the round's `gate.json`, and the failed ones are the
+reasons a rejected round gives.
+
+## Commands
+
+### `trit improve init`
+
+```bash
+trit improve init -m model.trit --family arith:3x2-4x3 -o runs/arith --guard-text general.txt
+```
+
+Creates the run directory (new or empty), writes `config.json`, evaluates the base model on
+the gate set, greedily and with 4 samples per task, into `base_eval.json`, and prints a
+table per level and a verdict per family. A family qualifies when one of its levels has
+greedy pass@1 of at most 85% and pass@4 at least 10 points higher (`go.max_greedy`,
+`go.min_gap`): the headroom the loop can turn into greedy gains. Without such a family,
+`run` refuses to start, unless `--set go.enforce=false`.
+
+| Option | Default | |
+|---|---|---|
+| `-m`, `--model` | | the base model: `.trit`, GGUF, training checkpoint or HuggingFace directory, storing no LoRA adapters; it is never changed |
+| `--family` | | families and levels to improve |
+| `-o`, `--out` | | the run directory |
+| `--gate-n`, `--test-n`, `--confirm-n` | 300, 500, 200 | sizes of the sets, per family |
+| `--guard-text FILE` | none | general text for the perplexity guard (its first `guard.tokens`, 16384, in windows of `guard.seq_len`, 512) |
+| `--seed` | 0 | every task set, sample and adapter derives from it |
+| `--tokenizer` | the model's | a tokenizer JSON, or a model whose tokenizer to use |
+| `--template`, `--user-prefix`, `--assistant-prefix` | `auto` | the prompt layout, as in `trit eval-tasks` |
+| `--think` | off | let models that reason (`<think>`) do so before answering; by default an empty reasoning block is pre-filled |
+| `--set KEY=VALUE` | | any other setting (see [Settings](#settings)) |
+
+A base model that stores LoRA adapters is refused, since every round's adapter would replace
+them: improve the model they were trained on, or bake them into a new model with
+`trit convert --adapter`.
+
+### `trit improve run`
+
+```bash
+trit improve run runs/arith --rounds 3 --set samples=8,lr=2e-4
+```
+
+Runs rounds until `--rounds` rounds are done (counting finished ones: `--rounds 5` on a run
+that finished 3 runs two more) or the patience runs out, printing progress on stderr and a
+table of every round of the run at the end. `--set` changes settings; both are checked
+before the model loads and saved in `config.json` once the run starts. `--resume` continues
+a round an earlier run left unfinished ([Interruptions](#interruptions-and-the-lock)). A run
+that stopped after `schedule.patience` rejections in a row stops again at once: raise the
+patience with `--set schedule.patience=3` to try more rounds.
+
+### `trit improve status`
+
+```bash
+trit improve status runs/arith --samples 3
+```
+
+Prints the run, the base model's greedy pass@1 on the gate set, the table of rounds, whether
+a round is in progress or was interrupted, the best round, and `--samples` (3) of the
+replies each round trained on. It reads the files only, and works while another process runs
+the run.
+
+### `trit improve eval`
+
+```bash
+trit improve eval runs/arith --set final
+trit improve eval runs/arith --set confirm --adapter round-002 --json eval.json
+```
+
+Compares an adapter of the run (`--adapter`: `best`, the default, or a round, `round-002` or
+`2`) with the base model, both greedily, on a task set: `gate` (biased upwards, as every
+round was judged on it), `confirm` (the fresh set, which no round trained or was judged on)
+or `final` (the sealed test set, the default, with `sampling.samples` (4) samples per task
+as well, so it also reports pass@k and maj@k). It prints both models' metrics, the
+difference of greedy pass@1 with a 95% bootstrap interval, the tasks gained and lost and
+both one-sided McNemar p-values. `final` is saved in the run as `final.json` (for `best`) or
+`final-round-00k.json`; `--json` writes any of them elsewhere too.
+
+### Settings
+
+`config.json` holds every setting, by section; `--set` takes `section.key=value` or, for a
+key only one section has, `key=value` (`samples`, `lr`), several separated by commas. Values
+are JSON, or text (`--set train.layers=14..`).
+
+| Section | Settings (defaults) |
+|---|---|
+| `sampling` | `tasks` 192, `samples` 4, `temperature` 0.7, `top_k` 0, `top_p` 0.95, `min_p` 0.05, `max_new_tokens` 384 |
+| `select` | `per_task` 2, `prefer_short` false, `reward` `verified` |
+| `replay` | `fraction` 0.3, `limit` 20000 examples |
+| `train` | `rank` 16, `alpha` 32, `targets` q/k/v/o and gate/up/down projections, `layers` all, `lr` 3e-4, `min_lr` 3e-5, `warmup` 10 steps (at most a quarter of them), `weight_decay` 0, `grad_clip` 1, `grad_accum` 8, `epochs` 1, `small_epochs` 2 below `small_examples` 150, `max_len` 2048 |
+| `gate` | `min_delta` 0.02, `alpha` 0.05, `perplexity_tolerance` 0.03, `well_formed_alpha` 0.05, `well_formed_tolerance` 0, `truncation_tolerance` 0.02, `length_ratio` 1.5, `family_min_delta` -0.02, `family_alpha` 0.10, `confirm` true |
+| `curriculum` | `low` 0.2, `high` 0.8, `decay` 0.5 |
+| `schedule` | `rounds` 3, `patience` 2 |
+| `go` | `enforce` true, `max_greedy` 0.85, `min_gap` 0.10 |
+| `sets`, `guard` | the set sizes; the guard text's `path`, `tokens` 16384, `seq_len` 512 |
+
+Shares are fractions (`gate.min_delta=0.05` is 5 points), and values out of range are
+refused with the setting's name. `select.reward` also takes `shuffled` and `inverted`,
+controls that train on shuffled or on wrong replies and that the gate is expected to reject.
+
+**Fixed at `init`**: the settings that define the task sets and the base evaluation, against
+which every round is judged: the model, the tokenizer, the families, the seed, the layout,
+the set sizes, the guard text (the `guard` section) and the reply budget
+(`sampling.max_new_tokens`: a longer budget would be a gain the adapter did not make).
+`--set` refuses to change them, a `config.json` edited by hand to change them is refused,
+naming the setting, and so is a run whose model, tokenizer (with its chat template) or guard
+text changed on disk since `init` (their fingerprints are kept in `base_eval.json`). To
+change any of them, start a new run.
+
+## Files of a run
+
+```
+runs/arith/
+  config.json          the settings
+  base_eval.json       the base model on the gate set: calibration, fingerprints
+  rounds.jsonl         one line per finished round: samples, training, gate, verdict
+  best                 the last accepted round: a link on Unix, elsewhere a copy of its adapter
+  final.json           `eval --set final` of the best adapter
+  run.lock             held by the process that writes the run
+  round-001/
+    round.json         the round's tasks and the settings it runs with
+    rollouts.jsonl     the samples, one task per line
+    train.jsonl        the examples trained on (prompt and reply token ids)
+    train.log          the training log
+    train.json         the training summary: steps, first and last loss
+    adapter.safetensors  the candidate adapter
+    gate.json          the candidate on the gate set and every check
+    confirm.json       both models on the confirm set
+```
+
+`train.jsonl` holds `prompt_ids`/`completion_ids` lines, which `trit finetune --sft` reads
+too. Rejected rounds keep their files: their samples and adapter can be looked at, but no
+later round replays them.
+
+## Interruptions and the lock
+
+Every phase's file is written whole (to a temporary file, then renamed), so the phase is
+done exactly when its file exists; `rollouts.jsonl` grows a task at a time, and a line torn
+by a kill is dropped. A run killed at any point (Ctrl-C, `kill -9`) continues where it
+stopped:
+
+```bash
+trit improve run runs/arith --resume
+```
+
+Sampling continues after the last task written, training starts over, and the other phases
+are taken from their files. The round continues with the settings it started with (its
+`round.json`): settings changed since apply from the next round, or to this one once its
+directory is removed (`run` then starts it over). Without `--resume`, `run` refuses an
+interrupted round and says both ways out; `status` names it too.
+
+One process at a time writes a run: `init`, `run` and `eval` lock `run.lock`, which holds
+the process id and what it does, and another one is refused:
+
+```
+error: configuration error: runs/arith is in use by process 7074, which runs `trit improve run`: wait for it to finish
+```
+
+The operating system releases the lock when the process ends, however it ends, so a killed
+run leaves no stale lock. `status` only looks: it tells which process holds the run and what
+it does.
+
+## Using the adapter
+
+The adapter of the best round is an ordinary [adapter file](training.md#adapter-files),
+trained on the base model of the run:
+
+```bash
+trit chat -m model.trit --adapter runs/arith/best/adapter.safetensors
+trit serve -m model.trit --adapter runs/arith/best/adapter.safetensors
+trit eval-tasks -m model.trit --adapter runs/arith/best/adapter.safetensors --family arith:3x2
+trit convert model.trit improved.trit --adapter runs/arith/best/adapter.safetensors
+```
+
+`chat` and `serve` lay out prompts with the chat template, as the run did; give them the
+run's `--template` settings for the layout the adapter was trained on. Without `--think`,
+the run's model answered after an empty reasoning block: Ternary-Bonsai's own template does
+that too, other models that reason need `--no-think` for it. `trit generate -p` takes its
+prompt as it is, so lay it out as the template does.
+`runs/arith/round-002/adapter.safetensors` is the adapter of any other round.
+
+## A real run
+
+One run, made for this page, on Ternary-Bonsai-1.7B (`bonsai-1.7b.trit`, converted as in
+[Ternary models](models.md)) with settings small enough for half an hour on a CPU: one level
+(`arith:3x2`), a gate set of 40 tasks, test and confirm sets of 20, and one round of 32
+tasks whose adapter adapts the upper half of the layers (`train.layers=14..`) in one pass.
+The guard text is this repository's `LICENSE-APACHE`, copied to `guard.txt`. Machine: a
+shared VM with 4 vCPUs (Intel Xeon @ 2.30GHz under KVM) and 15 GiB of RAM, the release build
+on all 4 threads; the times are the commands' own progress stamps and `time`.
+
+```
+$ trit improve init -m bonsai-1.7b.trit --family arith:3x2 -o runs/arith \
+    --gate-n 40 --test-n 20 --confirm-n 20 --guard-text guard.txt
+[    0.7s] evaluating the base model on 40 gate tasks
+[  670.6s]   base: 40/40 tasks
+level        tasks  greedy  sample  pass@4  format  tokens     cut
+arith:3x2       40    70.0    61.9    97.5    77.5   139.2     2.5
+Shares in %, greedy tokens per reply; 4 samples per task.
+arith: go (arith:3x2)
+Guard text perplexity: 9.280
+Run initialised in runs/arith; continue with `trit improve run runs/arith`.
+```
+
+The base model answers 70% of the gate tasks right greedily but 97.5% within 4 samples: the
+headroom the loop needs, so the family qualifies.
+
+```
+$ trit improve run runs/arith --rounds 1 --set sampling.tasks=32,train.layers=14..,train.small_epochs=1
+[    0.0s] settings saved in config.json: sampling.tasks, train.layers, train.small_epochs, schedule.rounds
+[    0.0s] round 1: sampling arith:3x2 x32 with the base model
+[  328.5s]   samples: 25/32 tasks
+[  426.9s]   samples: 32/32 tasks
+[  426.9s] round 1: training on 44 examples (0 replayed)
+[  599.9s]   6 steps, loss 0.1030 -> 0.0831 in 172 s
+[  600.0s] round 1: gate
+[  772.3s] round 1 rejected: gain: pass@1 70.0% -> 75.0% (+5.0 pp, need +2.0), 6 gained / 4 lost, p = 0.3770 (need <= 0.05)
+round policy    levels           sampled examples          loss  gate Δ gain/loss         p   ppl Δ  conf Δ  verdict
+1     base      arith:3x2           53.1     44+0   0.103→0.083    +5.0       6/4     0.377    +0.3       -  rejected: gain: …
+Sampled: verified share of the samples in %; examples: new + replayed; gate and confirm Δ in percentage points; …
+Stopped: 1 round done. Best: base.
+```
+
+53.1% of the 128 samples were right; 44 of them, at most two per task, became the training
+set. The adapter solved 6 gate tasks the base model failed and failed 4 it solved: 5 points
+up, more than the 2 asked, but with 10 disagreements, 6 or more go the candidate's way by
+chance 38% of the time (p = 0.377), so the round is rejected and the base model stays the
+incumbent. Every guard passed (`round-001/gate.json`): the perplexity of the guard text
+9.312 against 9.280 (+0.34%, limit 3%), 82.5% well-formed replies against 77.5%, 2.5% cut
+against 2.5%, 136.9 tokens per reply against a limit of 208.8. `status` shows the round and
+what it trained on:
+
+```
+$ trit improve status runs/arith --samples 2
+runs/arith: …/bonsai-1.7b.trit on arith:3x2 (seed 0); base greedy pass@1 70.0% on 40 gate tasks
+round policy    levels           sampled examples          loss  gate Δ gain/loss         p   ppl Δ  conf Δ  verdict
+1     base      arith:3x2           53.1     44+0   0.103→0.083    +5.0       6/4     0.377    +0.3       -  rejected: gain: …
+…
+Best: base.
+
+round-001 (rejected: gain: pass@1 70.0% -> 75.0% (+5.0 pp, need +2.0), 6 gained / 4 lost, p = 0.3770 (need <= 0.05)) was trained on replies such as:
+  Q: What is 718 * 71? Think step by step briefly, then give the final answer on the last line as 'Answer: <number>'.
+  A: Step 1: Multiply 718 by 71. Step 2: Break down the multiplication into parts: 718 × 71 = 718 × (70 + 1) = (718 × 70) + (…
+  Q: What is 710 * 19? Think step by step briefly, then give the final answer on the last line as 'Answer: <number>'.
+  A: Step 1: Multiply 710 by 19. Step 2: Break down 19 as 10 + 9. Step 3: Multiply 710 by 10: 7100 Step 4: Multiply 710 by 9:…
+```
+
+On the fresh set, which no round trained or was judged on, the rejected adapter does not
+keep its gain:
+
+```
+$ trit improve eval runs/arith --set confirm --adapter round-001
+evaluating round-001 and the base model on the confirm set
+confirm set, 20 tasks: base model against round-001
+                  base adapted
+greedy pass@1     60.0    45.0
+well-formed       70.0    60.0
+truncated         10.0    20.0
+Greedy pass@1 Δ -15.0 pp (95% CI -40.0 to +10.0); 2 gained, 5 lost; p(better) 0.937, p(worse) 0.227.
+```
+
+On these 20 tasks it did worse, though no more significantly than it did better on the gate
+set: both differences are within what chance gives on so few tasks. The whole run took 27
+minutes: 11 for the base evaluation (40 tasks, a greedy reply and 4 samples each), 7 for
+sampling, 3 for training, 3 for the gate and 3 for the evaluation. Scaled by these times,
+the default sizes (300 gate tasks, 192 tasks per round, every layer adapted) would take
+about an hour and a half for the base evaluation and around two hours per round on this
+machine: an estimate, not a measurement.
+
+## Limits
+
+- **Headroom, not knowledge.** The loop sharpens what the model can already do sometimes; a
+  level it never solves gives no example to learn from, and a level it always solves has
+  nothing left to gain. The go criteria check this before any round runs.
+- **Verifiers only.** The built-in families are `arith` and `repeat`; other skills need a
+  verifier of their own, written in Rust as a `TaskFamily` and run with
+  `SelfTrainer::init_with` ([Library](library.md)).
+- **Statistical power.** A small gate set cannot tell a small gain from luck: with 40 gate
+  tasks a candidate must gain 5 tasks and lose none, or gain 7 and lose 1 (12.5 points or
+  more). The defaults (300 gate tasks per family) see gains of a few points; a real gain
+  that is too small to tell from luck is rejected, which is the gate doing its job.
+- **Many rounds, many chances.** Each round is a test at `gate.alpha`; a run of many rounds
+  gives a useless adapter more chances to pass the gate by luck, which the confirm set and,
+  in the end, the sealed test set check. Report `eval --set final`, not the gate's numbers.
+- **The gate set's bias.** The gate set's numbers of an accepted adapter are biased upwards;
+  the confirm and test sets are not.
+- **Narrow guards.** The perplexity guard watches one text, and the other guards the task
+  families of the run: an adapter can still lose skills that none of them measures.
+- **Cost.** A round samples, trains and evaluates the model several times over: the small
+  round [above](#a-real-run) took 13 minutes on a 1.7B model and 4 vCPUs, and the default
+  sizes several times as long. Sampling and the evaluations share one prefill between the
+  samples of a task.
+- **Reproducibility.** Tasks, samples and the choices of training derive from `--seed`, so a
+  rerun asks the same questions and samples with the same seeds. The end-to-end tests train
+  on one thread, where a round resumed after an interruption writes the same files as one
+  that was not interrupted, bit for bit; on several threads that is not checked.
