@@ -1,5 +1,5 @@
-//! LoRA adapters on tiny models: bases, adapted models, fine-tuning data and
-//! the outputs to compare.
+//! LoRA adapters on tiny models: bases, adapted models and their adapter
+//! files, fine-tuning data and the outputs to compare.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -8,7 +8,7 @@ use super::models::{export_random, group_ternary, logits, tiny_chat_config, PROB
 use trit::data::Tokens;
 use trit::dtype::DType;
 use trit::io::safetensors::{self, RawTensor};
-use trit::io::{hf, load_model, HfModel, LoadOptions};
+use trit::io::{hf, load_model, save_adapter, HfModel, LoadOptions};
 use trit::nn::names::LORA_B;
 use trit::prelude::*;
 use trit::testing::{qwen_like_tokenizer_json, TempDir};
@@ -51,6 +51,14 @@ pub fn adapted(base: &Path, b_std: f32) -> Transformer {
         randomize_b(&model, b_std);
     }
     model
+}
+
+/// The adapters of [`adapted`]`(base, b_std)` saved with their factors
+/// stored as `dtype` to `dir/a.safetensors`, whose path is returned.
+pub fn adapter_file(dir: &TempDir, base: &Path, b_std: f32, dtype: DType) -> PathBuf {
+    let path = dir.file("a.safetensors");
+    save_adapter(&path, &adapted(base, b_std), dtype).unwrap();
+    path
 }
 
 /// A tiny random base model (block-scaled int8 activations, as in Bonsai)

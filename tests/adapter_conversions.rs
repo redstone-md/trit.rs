@@ -12,7 +12,7 @@ mod common;
 
 use std::path::Path;
 
-use common::adapters::{adapted, arg, base, data, finetune_args, hf_base, load, outputs, randomize_b};
+use common::adapters::{adapted, adapter_file, arg, base, data, finetune_args, hf_base, load, outputs, randomize_b};
 use common::cli::{failure, trit, trit_ok};
 use common::models::{assert_same_logits, lossless, tiny_chat_config};
 use trit::dtype::DType;
@@ -69,8 +69,8 @@ fn adapters_apply_to_lossless_conversions_of_their_base() {
 #[test]
 fn conversions_that_change_the_weights_refuse_the_adapter_which_bakes_into_its_own_base() {
     let dir = TempDir::new("adapter-lossy");
-    let (base, adapter) = (base(&dir, "base.trit", 18), dir.file("a.safetensors"));
-    save_adapter(&adapter, &adapted(&base, 0.05), DType::F16).unwrap();
+    let base = base(&dir, "base.trit", 18);
+    let adapter = adapter_file(&dir, &base, 0.05, DType::F16);
     let [base_arg, adapter_arg, q8, baked] = [base.clone(), adapter, dir.file("q8.trit"), dir.file("baked.trit")].map(|p| arg(&p));
 
     // An 8-bit head rounds every value of the head.

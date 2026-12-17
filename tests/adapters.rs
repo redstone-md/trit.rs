@@ -10,7 +10,7 @@ mod common;
 
 use std::path::{Path, PathBuf};
 
-use common::adapters::{adapted, arg, base, data, finetune_args, load, outputs, randomize_b};
+use common::adapters::{adapted, adapter_file, arg, base, data, finetune_args, load, outputs, randomize_b};
 use common::cli::{failure, logged, trit, trit_ok, trit_ok_with_input, Served};
 use common::models::{export_random, qwen_like_tokenizer, tiny_chat_config};
 use common::server::post;
@@ -40,8 +40,7 @@ fn base_and_adapter_equal_the_exported_model_bit_for_bit() {
 fn adapter_with_zero_b_is_the_base_bit_for_bit() {
     let dir = TempDir::new("adapter-fresh");
     let base = base(&dir, "base.trit", 6);
-    let adapter = dir.file("fresh.safetensors");
-    save_adapter(&adapter, &adapted(&base, 0.0), DType::F32).unwrap();
+    let adapter = adapter_file(&dir, &base, 0.0, DType::F32);
     let with_adapter = load(&base, Some(&adapter)).unwrap();
     assert!(with_adapter.num_parameters() > load(&base, None).unwrap().num_parameters());
     assert_eq!(outputs(&with_adapter), outputs(&load(&base, None).unwrap()));
@@ -53,17 +52,16 @@ fn adapters_of_other_bases_are_refused() {
     let (base, other) = (base(&dir, "base.trit", 7), base(&dir, "other.trit", 8));
     let wider = dir.file("wider.trit");
     export_random(&wider, TransformerConfig { intermediate_size: 512, ..tiny_chat_config() }, 7);
-    let adapter = dir.file("a.safetensors");
-    let model = adapted(&base, 0.05);
-    save_adapter(&adapter, &model, DType::F16).unwrap();
-    assert_eq!(load_adapter(&adapter).unwrap().base_fingerprint(), load(&base, None).unwrap().base_fingerprint());
+    let adapter = adapter_file(&dir, &base, 0.05, DType::F16);
+    let stored = load_adapter(&adapter).unwrap();
+    assert_eq!(stored.base_fingerprint(), load(&base, None).unwrap().base_fingerprint());
 
     let err = load(&other, Some(&adapter)).err().unwrap().to_string();
     assert!(err.contains("was trained on another base model"), "{err}");
     let err = load(&wider, Some(&adapter)).err().unwrap().to_string();
     assert!(err.contains("does not fit the model"), "{err}");
     // An adapter brings its own settings.
-    let both = LoadOptions { lora: model.config().lora.clone(), adapter: Some(adapter), ..Default::default() };
+    let both = LoadOptions { lora: Some(stored.config().clone()), adapter: Some(adapter), ..Default::default() };
     let err = load_model(&base, &both).err().unwrap().to_string();
     assert!(err.contains("not both"), "{err}");
     let err = load_model(&base, &LoadOptions { train_adapter: true, ..Default::default() }).err().unwrap().to_string();
@@ -173,10 +171,9 @@ fn chat_and_serve_apply_adapters() {
 /// `dir/a.safetensors`.
 fn tuned_and_adapter(dir: &TempDir, base: &Path) -> (PathBuf, PathBuf) {
     let stored = load_model(base, &LoadOptions { lora: Some(LoraConfig::default()), ..Default::default() }).unwrap().model;
-    let (tuned, adapter) = (dir.file("tuned.trit"), dir.file("a.safetensors"));
+    let tuned = dir.file("tuned.trit");
     export_trit(&tuned, &stored, Some(&qwen_like_tokenizer()), &ExportOptions::default()).unwrap();
-    save_adapter(&adapter, &adapted(base, 0.05), DType::F16).unwrap();
-    (tuned, adapter)
+    (tuned, adapter_file(dir, base, 0.05, DType::F16))
 }
 
 #[test]
