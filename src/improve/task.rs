@@ -74,6 +74,14 @@ pub trait TaskFamily: Send + Sync {
         None
     }
 
+    /// Version of the family's tasks and verdicts. Raise it with any change
+    /// that changes a generated task (a prompt byte or a gold value) or a
+    /// verdict: a run initialised before then refuses to continue (its
+    /// `base_eval.json` records the version, see [`BaseEval`](super::BaseEval)).
+    fn version(&self) -> u32 {
+        0
+    }
+
     /// Name of `level` in specs and reports (default: its number).
     fn level_name(&self, level: u32) -> String {
         level.to_string()

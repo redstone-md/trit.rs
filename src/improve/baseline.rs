@@ -17,6 +17,7 @@ use super::metrics::Metrics;
 use super::policy::Policies;
 use super::scorecard::Scorecard;
 use super::sets::{Purpose, Split, TaskSets};
+use super::task::TaskSpec;
 use super::throughput::Throughput;
 use crate::models::Transformer;
 use crate::{bail, Result, TritError};
@@ -51,6 +52,11 @@ pub struct BaseEval {
     /// [`Policies::prompt_fingerprint`] of the gate set: the tokenizer and
     /// the template its prompts were laid out with.
     pub prompt_fingerprint: u64,
+    /// [`TaskFamily::version`](super::TaskFamily::version) of each family
+    /// of the run that is not at version 0 (none in files written before
+    /// versions: every family at 0).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub family_versions: BTreeMap<String, u32>,
     /// The settings fixed by `trit improve init` it was measured with, the
     /// reply budget among them, but the files
     /// ([`ImproveConfig::fixed_settings`]).
@@ -99,14 +105,16 @@ impl BaseEval {
             model_fingerprint: policies.fingerprint(),
             guard_fingerprint: policies.guard_fingerprint(),
             prompt_fingerprint: policies.prompt_fingerprint(&tasks)?,
+            family_versions: family_versions(policies.specs()),
             settings: cfg.fixed_settings(false)?,
             secs: t0.elapsed().as_secs_f64(),
         })
     }
 
-    /// Fails unless `policies` have the model, the guard text and the
-    /// tokenizer (with its template) this evaluation measured, and `cfg`
-    /// its fixed settings (`path` is its file, beside the run's config.json).
+    /// Fails unless `policies` have the model, the guard text, the task
+    /// families' versions and the tokenizer (with its template) this
+    /// evaluation measured, and `cfg` its fixed settings (`path` is its
+    /// file, beside the run's config.json).
     pub fn check(&self, policies: &Policies, cfg: &ImproveConfig, path: &Path) -> Result<()> {
         let differs =
             |what: String| TritError::config(format!("{what}: not the one {} measured (its fingerprint differs)", path.display()));
@@ -128,6 +136,19 @@ impl BaseEval {
                 value(&self.settings),
                 path.display()
             );
+        }
+        // Before the prompts: a family that changed is named, not the tokenizer.
+        for spec in policies.specs() {
+            let (name, now) = (spec.family.name(), spec.family.version());
+            let then = self.family_versions.get(name).copied().unwrap_or(0);
+            if now != then {
+                bail!(
+                    Config,
+                    "{}: task family {name} is at version {now}, not {then} as when it was measured (its tasks or verdicts \
+                     changed): start a new run",
+                    path.display()
+                );
+            }
         }
         let gate = TaskSets::new(policies.specs(), cfg.seed, &cfg.sets).split(Split::Gate)?;
         if self.prompt_fingerprint != policies.prompt_fingerprint(&gate)? {
@@ -157,6 +178,11 @@ impl BaseEval {
     pub fn allows(&self, family: &str, criteria: &GoCriteria) -> bool {
         !criteria.enforce || go(family, &self.levels, criteria).go
     }
+}
+
+/// [`TaskFamily::version`](super::TaskFamily::version) of each family of `specs` that is not 0.
+fn family_versions(specs: &[TaskSpec]) -> BTreeMap<String, u32> {
+    specs.iter().map(|s| (s.family.name().to_string(), s.family.version())).filter(|&(_, v)| v != 0).collect()
 }
 
 /// The verdict on `family` from its `levels`: a level qualifies when its
@@ -206,6 +232,7 @@ mod tests {
             model_fingerprint: 0,
             guard_fingerprint: None,
             prompt_fingerprint: 0,
+            family_versions: BTreeMap::new(),
             settings: BTreeMap::new(),
             secs: 0.0,
         };

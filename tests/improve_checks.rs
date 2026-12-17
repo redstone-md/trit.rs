@@ -60,6 +60,26 @@ fn fixed_settings_changed_by_hand_are_refused() {
     opened().base_eval().unwrap();
 }
 
+/// A run whose task family generates or verifies otherwise than when it
+/// was initialised (its version in base_eval.json differs) is refused,
+/// naming the family; a file written before versions reads as version 0.
+#[test]
+fn a_task_family_changed_since_init_is_refused() {
+    let dir = workspace("improve-family-version");
+    let trainer = init(&dir, config(&dir, &[]));
+    let path = trainer.dir().file(files::BASE_EVAL);
+    let mut base: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert!(base.get("family_versions").is_none(), "versions 0 are not written: {base}");
+    let opened = || SelfTrainer::open(trainer.dir().root()).unwrap();
+    base["family_versions"] = serde_json::json!({"repeat": 1});
+    std::fs::write(&path, base.to_string()).unwrap();
+    let err = opened().base_eval().unwrap_err().to_string();
+    assert!(err.contains("task family repeat is at version 0, not 1") && err.contains("base_eval.json"), "{err}");
+    base.as_object_mut().unwrap().remove("family_versions");
+    std::fs::write(&path, base.to_string()).unwrap();
+    opened().base_eval().unwrap();
+}
+
 /// A tokenizer file replaced in place changes the prompts the base model
 /// was evaluated on (here from the plain template to ChatML).
 #[test]
