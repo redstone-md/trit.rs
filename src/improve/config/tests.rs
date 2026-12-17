@@ -1,0 +1,102 @@
+//! Tests of the settings of a run.
+
+use super::*;
+use crate::improve::Reward;
+
+fn config() -> ImproveConfig {
+    ImproveConfig::new("m.trit", vec!["arith:4x3".into()])
+}
+
+#[test]
+fn settings_are_set_by_path_or_unique_name() {
+    let mut c = config();
+    let keys = c.apply(&["samples=8,lr=2e-4".into(), "gate.alpha=0.1".into(), "reward=shuffled".into()], false).unwrap();
+    assert_eq!(keys, ["sampling.samples", "train.lr", "gate.alpha", "select.reward"]);
+    assert_eq!((c.sampling.samples, c.train.lr, c.gate.alpha, c.select.reward), (8, 2e-4, 0.1, Reward::Shuffled));
+    c.set("layers=14..").unwrap();
+    c.set("train.layers=3").unwrap();
+    assert_eq!(c.train.layers.unwrap().to_string(), "3");
+    c.set(r#"targets=["q_proj","v_proj"]"#).unwrap();
+    assert_eq!(c.train.targets, ["q_proj", "v_proj"]);
+    assert_eq!(split_assignments(r#"targets=["a","b"],rounds=2,"#), [r#"targets=["a","b"]"#, "rounds=2"]);
+    c.set("guard.path=general.txt").unwrap();
+    assert_eq!(c.guard.path.as_deref(), Some(Path::new("general.txt")));
+}
+
+#[test]
+fn bad_settings_are_refused() {
+    let mut c = config();
+    let err = |c: &mut ImproveConfig, a: &str, fixed: bool| c.apply(&[a.to_string()], fixed).unwrap_err().to_string();
+    assert!(err(&mut c, "alpha=1", true).contains("ambiguous setting 'alpha': gate.alpha, train.alpha"));
+    assert!(err(&mut c, "nope=1", true).contains("unknown setting 'nope'"));
+    assert!(err(&mut c, "samples=many", true).contains("samples"));
+    assert!(err(&mut c, "samples", true).contains("expected key=value"));
+    assert!(err(&mut c, "samples=0", true).contains("sampling.samples must be from 1 to 1024, not 0"));
+    assert!(err(&mut c, "temperature=-1", true).contains("'temperature' must be a number >= 0"));
+    assert!(err(&mut c, "top_p=1.5", true).contains("'top_p' must be between 0 and 1"));
+    assert!(err(&mut c, "seed=3", false).contains("'seed' is fixed"));
+    assert!(err(&mut c, "sets.gate=3", false).contains("'sets.gate' is fixed"));
+    assert!(err(&mut c, "max_new_tokens=64", false).contains("'sampling.max_new_tokens' is fixed"));
+    assert!(err(&mut c, "max_greedy=85", false).contains("go.max_greedy must be in [0, 1]"));
+    c.apply(&["sampling.tasks=64".into(), "train.max_len=64".into()], false).unwrap();
+    c.apply(&["seed=3".into()], true).unwrap();
+    assert_eq!(c.seed, 3);
+}
+
+/// Sizes too large to run and shares out of range are refused, before a
+/// model is loaded (config.json is read from disk).
+#[test]
+fn settings_are_bounded() {
+    let mut c = config();
+    let err = |c: &mut ImproveConfig, a: &str| c.apply(&[a.to_string()], true).unwrap_err().to_string();
+    for (assignment, message) in [
+        ("sets.test=1000000000000", "sets.test must be at most 100000"),
+        ("sets.gate=0", "sets.gate must be from 1 to 100000, not 0"),
+        ("sampling.tasks=1000000000000", "sampling.tasks must be from 1 to 100000"),
+        ("samples=2000", "sampling.samples must be from 1 to 1024"),
+        ("max_new_tokens=100000000", "sampling.max_new_tokens must be from 1"),
+        ("rounds=5000", "schedule.rounds must be at most 1000"),
+        ("guard.seq_len=0", "guard.seq_len must be from 1"),
+        ("train.rank=1000000000", "train.rank must be from 1 to 4096"),
+        ("grad_accum=100000000", "train.grad_accum must be from 1 to 4096"),
+        ("epochs=0", "train.epochs must be from 1"),
+        ("gate.alpha=5", "gate.alpha must be in (0, 1], not 5"),
+        ("gate.alpha=0", "gate.alpha must be in (0, 1], not 0"),
+        ("perplexity_tolerance=3", "gate.perplexity_tolerance must be in [0, 1], not 3"),
+        ("well_formed_alpha=-1", "gate.well_formed_alpha must be in (0, 1]"),
+        ("truncation_tolerance=2", "gate.truncation_tolerance must be in [0, 1]"),
+        ("min_delta=2", "gate.min_delta must be in [0, 1]"),
+        ("family_min_delta=0.5", "gate.family_min_delta must be in [-1, 0]"),
+        ("family_alpha=10", "gate.family_alpha must be in (0, 1]"),
+        ("length_ratio=0", "gate.length_ratio must be a positive number"),
+        ("curriculum.high=80", "curriculum.high must be in [0, 1]"),
+        (r#"families=["arith:2x2","arith:3x3"]"#, "families: arith is named twice"),
+    ] {
+        assert!(err(&mut c, assignment).contains(message), "{assignment}: {}", err(&mut c, assignment));
+    }
+    // Sizes that fit alone but not together.
+    let sets = ["sets.gate=100000".into(), "sets.test=100000".into(), "sets.confirm=10000".into(), "rounds=100".into()];
+    assert!(c.apply(&sets, true).unwrap_err().to_string().contains("1210000 evaluation prompts per family"));
+    let many = ["sampling.tasks=100000".into(), "samples=1000".into()];
+    assert!(c.apply(&many, true).unwrap_err().to_string().contains("would sample 100100000 replies"));
+    assert_eq!(c, config(), "nothing changes unless every assignment applies");
+    // From a file, naming it.
+    let dir = crate::testing::TempDir::new("improve-config-bounds");
+    std::fs::write(dir.file("config.json"), r#"{"model": "m", "families": ["repeat:2"], "sets": {"test": 1000000000000}}"#).unwrap();
+    let err = ImproveConfig::load(dir.file("config.json")).unwrap_err().to_string();
+    assert!(err.contains("config.json") && err.contains("sets.test must be at most"), "{err}");
+}
+
+#[test]
+fn configs_roundtrip_and_reject_unknown_fields() {
+    let dir = crate::testing::TempDir::new("improve-config");
+    let mut c = config();
+    c.set("rounds=5").unwrap();
+    c.save(dir.file("config.json")).unwrap();
+    assert_eq!(ImproveConfig::load(dir.file("config.json")).unwrap(), c);
+    std::fs::write(dir.file("bad.json"), r#"{"model": "m", "families": ["arith"], "gate": {"alpah": 1}}"#).unwrap();
+    let err = ImproveConfig::load(dir.file("bad.json")).unwrap_err().to_string();
+    assert!(err.contains("alpah"), "{err}");
+    let partial: ImproveConfig = serde_json::from_str(r#"{"model": "m", "families": ["arith"]}"#).unwrap();
+    assert_eq!(partial.sampling, RoundSampling::default());
+}

@@ -18,6 +18,10 @@ use crate::storage::{read_json, write_json};
 use crate::tokenizer::Tokenizer;
 use crate::{bail, Result, TritError};
 
+mod validate;
+
+pub(crate) use validate::{count, ensure, share};
+
 /// Everything a run needs, fixed by `trit improve init`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -273,31 +277,6 @@ impl ImproveConfig {
         self.families.iter().map(|s| TaskSpec::parse(s)).collect()
     }
 
-    /// Fails on settings a run cannot use.
-    pub fn validate(&self) -> Result<()> {
-        if self.families.is_empty() {
-            bail!(Config, "no task family to improve");
-        }
-        let s = &self.sampling;
-        let checks = [
-            (self.sets.gate > 0 && self.sets.confirm > 0, "sets.gate and sets.confirm must be at least 1"),
-            (s.tasks > 0 && s.samples > 0 && s.max_new_tokens > 0, "sampling.tasks, samples and max_new_tokens must be at least 1"),
-            (self.select.per_task > 0, "select.per_task must be at least 1"),
-            ((0.0..1.0).contains(&self.replay.fraction), "replay.fraction must be in [0, 1)"),
-            (self.curriculum.low <= self.curriculum.high, "curriculum.low must not exceed curriculum.high"),
-            ((0.0..=1.0).contains(&self.curriculum.decay), "curriculum.decay must be in [0, 1]"),
-            ((0.0..=1.0).contains(&self.go.max_greedy), "go.max_greedy must be in [0, 1]"),
-            ((-1.0..=1.0).contains(&self.go.min_gap), "go.min_gap must be in [-1, 1]"),
-            (self.guard.seq_len > 0, "guard.seq_len must be at least 1"),
-        ];
-        if let Some((_, msg)) = checks.iter().find(|(ok, _)| !ok) {
-            bail!(Config, "{msg}");
-        }
-        // Bad sampling settings are refused before a model is loaded.
-        s.rollout(false, s.samples, self.seed).sampling.validate()?;
-        self.train.validate()
-    }
-
     /// Apply `key=value` assignments (see [`ImproveConfig::set`]); with
     /// `fixed` false, keys of [`ImproveConfig::FIXED`] are refused. Returns
     /// the full keys set. Nothing changes unless every assignment applies.
@@ -382,61 +361,4 @@ fn pointer<'a>(tree: &'a mut Value, path: &[String]) -> &'a mut Value {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::improve::Reward;
-
-    fn config() -> ImproveConfig {
-        ImproveConfig::new("m.trit", vec!["arith:4x3".into()])
-    }
-
-    #[test]
-    fn settings_are_set_by_path_or_unique_name() {
-        let mut c = config();
-        let keys = c.apply(&["samples=8,lr=2e-4".into(), "gate.alpha=0.1".into(), "reward=shuffled".into()], false).unwrap();
-        assert_eq!(keys, ["sampling.samples", "train.lr", "gate.alpha", "select.reward"]);
-        assert_eq!((c.sampling.samples, c.train.lr, c.gate.alpha, c.select.reward), (8, 2e-4, 0.1, Reward::Shuffled));
-        c.set("layers=14..").unwrap();
-        c.set("train.layers=3").unwrap();
-        assert_eq!(c.train.layers.unwrap().to_string(), "3");
-        c.set(r#"targets=["q_proj","v_proj"]"#).unwrap();
-        assert_eq!(c.train.targets, ["q_proj", "v_proj"]);
-        assert_eq!(split_assignments(r#"targets=["a","b"],rounds=2,"#), [r#"targets=["a","b"]"#, "rounds=2"]);
-        c.set("guard.path=general.txt").unwrap();
-        assert_eq!(c.guard.path.as_deref(), Some(Path::new("general.txt")));
-    }
-
-    #[test]
-    fn bad_settings_are_refused() {
-        let mut c = config();
-        let err = |c: &mut ImproveConfig, a: &str, fixed: bool| c.apply(&[a.to_string()], fixed).unwrap_err().to_string();
-        assert!(err(&mut c, "alpha=1", true).contains("ambiguous setting 'alpha': gate.alpha, train.alpha"));
-        assert!(err(&mut c, "nope=1", true).contains("unknown setting 'nope'"));
-        assert!(err(&mut c, "samples=many", true).contains("samples"));
-        assert!(err(&mut c, "samples", true).contains("expected key=value"));
-        assert!(err(&mut c, "samples=0", true).contains("at least 1"));
-        assert!(err(&mut c, "temperature=-1", true).contains("'temperature' must be a number >= 0"));
-        assert!(err(&mut c, "top_p=1.5", true).contains("'top_p' must be between 0 and 1"));
-        assert!(err(&mut c, "seed=3", false).contains("'seed' is fixed"));
-        assert!(err(&mut c, "sets.gate=3", false).contains("'sets.gate' is fixed"));
-        assert!(err(&mut c, "max_new_tokens=64", false).contains("'sampling.max_new_tokens' is fixed"));
-        assert!(err(&mut c, "max_greedy=85", false).contains("go.max_greedy must be in [0, 1]"));
-        c.apply(&["sampling.tasks=64".into(), "train.max_len=64".into()], false).unwrap();
-        c.apply(&["seed=3".into()], true).unwrap();
-        assert_eq!(c.seed, 3);
-    }
-
-    #[test]
-    fn configs_roundtrip_and_reject_unknown_fields() {
-        let dir = crate::testing::TempDir::new("improve-config");
-        let mut c = config();
-        c.set("rounds=5").unwrap();
-        c.save(dir.file("config.json")).unwrap();
-        assert_eq!(ImproveConfig::load(dir.file("config.json")).unwrap(), c);
-        std::fs::write(dir.file("bad.json"), r#"{"model": "m", "families": ["arith"], "gate": {"alpah": 1}}"#).unwrap();
-        let err = ImproveConfig::load(dir.file("bad.json")).unwrap_err().to_string();
-        assert!(err.contains("alpah"), "{err}");
-        let partial: ImproveConfig = serde_json::from_str(r#"{"model": "m", "families": ["arith"]}"#).unwrap();
-        assert_eq!(partial.sampling, RoundSampling::default());
-    }
-}
+mod tests;

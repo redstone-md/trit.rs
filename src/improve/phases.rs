@@ -10,7 +10,7 @@ use super::baseline::BaseEval;
 use super::config::{ImproveConfig, RoundSampling};
 use super::curriculum::{Curriculum, LevelQuota, LevelStats};
 use super::gate::{Confirmation, Decision, Gate, GateConfig, GuardStats, Perplexities};
-use super::learn::{train_adapter, AdapterTraining, TrainReport};
+use super::learn::{check_adapter_memory, train_adapter, AdapterTraining, TrainReport};
 use super::ledger::{files, read_lines, Ledger, LineAppender, RoundDir};
 use super::replay::{ReplayBuffer, ReplayConfig};
 use super::rollout::TaskRollouts;
@@ -21,6 +21,8 @@ use super::sets::{Purpose, Split, TaskSets};
 use super::task::{level_label, Task, TaskSpec};
 use super::trainer::SelfTrainer;
 use crate::io::{save_adapter, ExportOptions};
+use crate::memory::MemoryBudget;
+use crate::nn::LoraConfig;
 use crate::{bail, Result, TritError};
 
 /// A round's tasks and settings, fixed when it starts: a round continued
@@ -210,13 +212,17 @@ impl SelfTrainer {
 
     /// Train the round's adapter from the base model on `train`.
     pub(super) fn train(&mut self, plan: &RoundPlan, rd: &RoundDir, train: &[TrainRecord]) -> Result<TrainReport> {
-        let settings = &plan.settings.train;
+        let (settings, examples): (_, Vec<_>) = (&plan.settings.train, train.iter().map(TrainRecord::example).collect());
+        let lora = settings.lora();
+        // Checked on adapters of rank 1, before those of the round's rank are allocated.
+        let one = self.policies.load_trainable(LoraConfig { rank: 1, ..lora.clone() })?;
+        check_adapter_memory(&one, lora.rank, &examples, settings, &MemoryBudget::detect())?;
+        drop(one);
         let seed = derive_seed(Purpose::Choices(plan.round).seed(self.cfg.seed), &[2]);
         crate::manual_seed(seed);
-        let model = self.policies.load_trainable(settings.lora())?;
+        let model = self.policies.load_trainable(lora)?;
         // Training starts over after an interruption, and so does its log.
         let mut log = LineAppender::create(&rd.file(files::TRAIN_LOG))?;
-        let examples = train.iter().map(TrainRecord::example).collect();
         let report = train_adapter(&model, examples, settings, seed, |line| {
             log.push(&line).ok();
         })?;

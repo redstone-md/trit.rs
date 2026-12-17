@@ -6,9 +6,10 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
+use super::config::{count, ensure};
 use crate::data::{DataLoader, Example, SftDataset};
 use crate::memory::{MemoryBudget, TrainingFootprint, TrainingShape};
-use crate::models::Transformer;
+use crate::models::{Transformer, TransformerConfig};
 use crate::nn::{LayerRange, LoraConfig, Module};
 use crate::optim::{AdamW, AdamWConfig, CosineWithWarmup, UpdateRule};
 use crate::train::{TrainEvent, Trainer, TrainerConfig};
@@ -75,6 +76,12 @@ impl Default for AdapterTraining {
 impl AdapterTraining {
     /// The projections adapted by default.
     pub const TARGETS: [&'static str; 7] = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"];
+    /// Largest rank.
+    pub const MAX_RANK: usize = 4096;
+    /// Most examples per optimiser step.
+    pub const MAX_GRAD_ACCUM: usize = 4096;
+    /// Most passes over the examples.
+    pub const MAX_EPOCHS: usize = 1000;
 
     /// The adapters to train.
     pub fn lora(&self) -> LoraConfig {
@@ -92,15 +99,25 @@ impl AdapterTraining {
         self.warmup.min(steps / 4)
     }
 
-    /// Fails on settings that cannot train.
+    /// Fails on settings that cannot train, or not in bounded memory.
     pub fn validate(&self) -> Result<()> {
-        if self.rank == 0 || self.grad_accum == 0 || self.epochs == 0 || self.small_epochs == 0 {
-            bail!(Config, "train: rank, grad_accum, epochs and small_epochs must be at least 1");
-        }
-        if !(self.lr > 0.0 && self.min_lr >= 0.0 && self.lr.is_finite()) {
-            bail!(Config, "train: the learning rate must be positive");
-        }
-        Ok(())
+        let number = |name: &str, v: f32, least: f32| {
+            ensure(v.is_finite() && v >= least, || format!("train.{name} must be a finite number of at least {least}, not {v}"))
+        };
+        [
+            count("train.rank", self.rank, Self::MAX_RANK),
+            count("train.grad_accum", self.grad_accum, Self::MAX_GRAD_ACCUM),
+            count("train.epochs", self.epochs, Self::MAX_EPOCHS),
+            count("train.small_epochs", self.small_epochs, Self::MAX_EPOCHS),
+            count("train.max_len", self.max_len, TransformerConfig::MAX_SEQ_LEN),
+            ensure(self.lr > 0.0 && self.lr.is_finite(), || format!("train.lr must be a positive number, not {}", self.lr)),
+            number("min_lr", self.min_lr, 0.0),
+            number("weight_decay", self.weight_decay, 0.0),
+            number("grad_clip", self.grad_clip, 0.0),
+            self.lora().validate(),
+        ]
+        .into_iter()
+        .collect()
     }
 }
 
@@ -121,6 +138,31 @@ pub struct TrainReport {
     pub last_loss: f32,
     /// Wall-clock time.
     pub secs: f64,
+}
+
+/// Fails unless training adapters of rank `rank` on `examples` fits in
+/// memory, judged on `model` with adapters of rank 1: the adapters grow
+/// with their rank, so none of theirs needs to be allocated for the check.
+pub fn check_adapter_memory(
+    model: &Transformer,
+    rank: usize,
+    examples: &[Example],
+    cfg: &AdapterTraining,
+    budget: &MemoryBudget,
+) -> Result<()> {
+    model.freeze_except(&LoraConfig::is_adapter_param);
+    let limit = cfg.max_len.min(model.config().max_seq_len + 1);
+    let longest = examples.iter().map(|e| e.ids.len()).filter(|&n| n <= limit).max().unwrap_or(0);
+    budget.check(footprint(model, model.num_trainable_parameters().saturating_mul(rank), longest), "adapter training")
+}
+
+/// Bytes of training `trainable` parameters of `model` on examples of at
+/// most `longest` tokens.
+fn footprint(model: &Transformer, trainable: usize, longest: usize) -> u64 {
+    // Inputs are every token of an example but the last.
+    let shape = TrainingShape { batch: 1, seq: longest.saturating_sub(1) };
+    let latent = model.named_buffers().is_empty();
+    TrainingFootprint::estimate(model.config(), shape, trainable, latent, AdamWConfig::SLOTS.len()).total()
 }
 
 /// Train the LoRA adapters of `model` (built with [`AdapterTraining::lora`],
@@ -147,11 +189,7 @@ pub fn train_adapter(
         bail!(Config, "no example to train on ({skipped} longer than {} tokens)", cfg.max_len);
     }
     data.check_vocab(model.config().vocab_size)?;
-    // Inputs are every token of an example but the last.
-    let shape = TrainingShape { batch: 1, seq: data.max_len().saturating_sub(1) };
-    let latent = model.named_buffers().is_empty();
-    let footprint = TrainingFootprint::estimate(model.config(), shape, model.num_trainable_parameters(), latent, AdamWConfig::SLOTS.len());
-    MemoryBudget::detect().check(footprint.total(), "adapter training")?;
+    MemoryBudget::detect().check(footprint(model, model.num_trainable_parameters(), data.max_len()), "adapter training")?;
 
     let examples = data.examples().len();
     let (tokens, steps) = (data.num_supervised(), cfg.steps(examples));
@@ -201,6 +239,36 @@ mod tests {
         assert_eq!((cfg.lora().rank, cfg.lora().scale()), (16, 2.0));
         cfg.validate().unwrap();
         assert!(AdapterTraining { grad_accum: 0, ..cfg.clone() }.validate().is_err());
-        assert!(AdapterTraining { lr: 0.0, ..cfg }.validate().is_err());
+        assert!(AdapterTraining { lr: 0.0, ..cfg.clone() }.validate().is_err());
+        let err = |c: AdapterTraining| c.validate().unwrap_err().to_string();
+        assert!(err(AdapterTraining { rank: 1 << 30, ..cfg.clone() }).contains("train.rank must be from 1 to 4096"));
+        assert!(err(AdapterTraining { grad_accum: 1 << 40, ..cfg.clone() }).contains("train.grad_accum must be from 1 to 4096"));
+        assert!(err(AdapterTraining { max_len: usize::MAX, ..cfg.clone() }).contains("train.max_len"));
+        assert!(err(AdapterTraining { weight_decay: f32::NAN, ..cfg }).contains("train.weight_decay"));
+    }
+
+    /// Adapters grow with their rank, so the memory of training them is
+    /// known from adapters of rank 1, before those of the rank asked for
+    /// are allocated.
+    #[test]
+    fn adapter_memory_is_checked_on_adapters_of_rank_one() {
+        let model = |rank| {
+            let mut c = TransformerConfig::new(17, 16, 2, 4, 2, 32);
+            c.intermediate_size = 24;
+            c.lora = Some(LoraConfig { rank, ..AdapterTraining::default().lora() });
+            let m = Transformer::new(c).unwrap();
+            m.freeze_except(&LoraConfig::is_adapter_param);
+            m
+        };
+        let (one, cfg) = (model(1), AdapterTraining::default());
+        assert_eq!(one.num_trainable_parameters() * 8, model(8).num_trainable_parameters());
+        let examples = [Example::new(&[1, 2, 3], &[4, 5]), Example::new(&[1; 25], &[2])];
+        let bytes = |rank: usize| footprint(&one, one.num_trainable_parameters() * rank, 5);
+        let budget = MemoryBudget { total: bytes(64), available: bytes(64) };
+        check_adapter_memory(&one, 64, &examples, &AdapterTraining { max_len: 16, ..cfg.clone() }, &budget).unwrap();
+        // The longest example counts, unless it is left out for its length.
+        assert!(check_adapter_memory(&one, 64, &examples, &cfg, &budget).is_err());
+        let err = check_adapter_memory(&one, 4096, &examples, &AdapterTraining { max_len: 16, ..cfg }, &budget).unwrap_err();
+        assert!(err.to_string().contains("adapter training"), "{err}");
     }
 }

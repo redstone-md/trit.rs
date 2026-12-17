@@ -4,6 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::config::{ensure, share};
 use super::paired::Paired;
 use super::scorecard::Scorecard;
 use crate::Result;
@@ -51,6 +52,27 @@ impl Default for GateConfig {
             family_alpha: 0.10,
             confirm: true,
         }
+    }
+}
+
+impl GateConfig {
+    /// Fails on thresholds out of their range: a percentage typed for a
+    /// share would turn a check off.
+    pub fn validate(&self) -> Result<()> {
+        let length = self.length_ratio;
+        [
+            share("gate.min_delta", self.min_delta, 0.0, 1.0, false),
+            share("gate.alpha", self.alpha, 0.0, 1.0, true),
+            share("gate.perplexity_tolerance", self.perplexity_tolerance, 0.0, 1.0, false),
+            share("gate.well_formed_alpha", self.well_formed_alpha, 0.0, 1.0, true),
+            share("gate.well_formed_tolerance", self.well_formed_tolerance, 0.0, 1.0, false),
+            share("gate.truncation_tolerance", self.truncation_tolerance, 0.0, 1.0, false),
+            share("gate.family_min_delta", self.family_min_delta, -1.0, 0.0, false),
+            share("gate.family_alpha", self.family_alpha, 0.0, 1.0, true),
+            ensure(length > 0.0 && length.is_finite(), || format!("gate.length_ratio must be a positive number, not {length}")),
+        ]
+        .into_iter()
+        .collect()
     }
 }
 
