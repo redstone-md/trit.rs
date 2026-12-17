@@ -150,6 +150,16 @@ All notable changes to this project are documented here. The format follows
   refuses a base other than the one it was trained on
   (`model_fingerprint`). `trit info` marks such files `contents: LoRA
   adapters only`; checkpoints of other packed models are refused.
+- **Several choices and log-probabilities in `trit serve`**: `n` (1 to 64)
+  choices sampled together from one prefill, choice `i` being what a single
+  request seeded with `derive_seed(seed, i)` gets, each following its own
+  copy of a tool-call or JSON constraint; `logprobs: true` and
+  `top_logprobs` (chat) or `logprobs: k` (text), at most 20 alternatives,
+  in the OpenAI shapes for the text a choice shows, streamed with its
+  chunks. Choices whose caches do not fit in memory get 400 before the
+  response starts; speculative servers and recurrent models sample them one
+  after another; `/completion` refuses `n` > 1 and ignores `logprobs`
+  ([Server](docs/server.md#several-choices-and-log-probabilities)).
 - `TRIT_CORS_ORIGIN` sets the server's `Access-Control-Allow-Origin` (default
   `*`, as before).
 - Model descriptions (`trit info`, `run`, `serve`, `bench`, `train`) show the
@@ -158,14 +168,16 @@ All notable changes to this project are documented here. The format follows
   to use (`.trit`, GGUF, checkpoint, HuggingFace directory).
 - `trit bench --train` times, besides the usual benchmark, the input
   gradient through frozen ternary weights, as in LoRA fine-tuning, at 64,
-  256 and 512 tokens.
+  256 and 512 tokens; `--samples K` decodes K samples of the prompt
+  together, as the server does for `n`, and reports their combined speed.
 - Library: `inference::ChatSession` (the chat loop of `trit chat`),
-  `Generator::rewind`, `SamplingConfig::validate`,
+  `Generator::rewind`, `Generator::sample_n`/`sample_n_text`/`check_samples`
+  with `SamplingConfig::for_sample` and `derive_seed`, `TokenLogprob`,
+  `KvCache::fork_rows`/`retain_rows`/`rows`, `SamplingConfig::validate`,
   `kernels::tiled::matmul_add` (`C += A·Bᵀ`), `data::DataPosition` with
   `DataLoader::position`/`seek`, `Checkpoint::save_training`,
-  `io::load_tokenizer`, `io::TensorEntry`,
-  `storage::check_writable`, `Shape::checked_numel`,
-  `TokenDataset::check_vocab`.
+  `io::load_tokenizer`, `io::TensorEntry`, `storage::check_writable`,
+  `Shape::checked_numel`, `TokenDataset::check_vocab`.
 - `scripts/bench/compare.sh` compares trit with llama.cpp on the same GGUF in
   interleaved runs (best and median tok/s, matched perplexity scoring), and
   `scripts/bench/fetch.sh` fetches the pinned model, text and llama.cpp; the
@@ -206,6 +218,18 @@ than the kernels. Numbers to quote will come from a quiet machine
   bit-identical results: 2.3× in a 1-thread attention
   micro-benchmark (prefill of 256 tokens 17.2 → 7.4 ms, decode at 4096 keys
   4.26 → 1.83 ms) on a shared, loaded 4-vCPU Xeon.
+- **Samples of one prompt decode as the rows of one batch** (`n` choices,
+  `trit bench --samples`), each row leaving once its sample ends.
+  Bonsai-1.7B, 2 threads, 64-token prompt, 32 tokens per sample, shared
+  4-vCPU host, best of 3: 26.8 tok/s for 1 sample, 46.9 for 4, 51.4 for 8.
+  A `trit serve -t 1` chat request with `n` 8 (1250 tokens) took 42.0–42.7 s
+  of CPU, eight single requests with the same seeds 80–81 s (load 5–8).
+- **Block-scaled ternary products of several 4-token tiles** (Bonsai-style)
+  run the register-resident run kernel once per tile, and int8 tile tasks
+  reuse per-thread scratch. `trit bench --dim`, 2 threads, 32 tokens, shared
+  4-vCPU AVX-VNNI host, best of 3: 2048² 1.108 → 0.952 ms, 4096²
+  3.677 → 2.985 ms (8 tokens: within noise); Bonsai-1.7B prefill of 192
+  tokens 68.7 → 73.0 tok/s (best of 4), 8 samples together 22 → 51 tok/s.
 - **Streaming `.trit` export**: peak conversion memory no longer includes the
   whole output file — payloads encode and write one tensor at a time under an
   analytically-planned layout. Measured: a 15.7B-param MoE GGUF converts in
@@ -440,8 +464,10 @@ than the kernels. Numbers to quote will come from a quiet machine
   -1 means unset only for `seed`, `top_k` and `repeat_last_n`. `max_tokens`
   and its aliases must be non-negative integers (-1 only for `n_predict`):
   `"5"` and `-5` counted as absent and ran the reply to the end of the
-  context. `n` must be 1, `stream` and `stream_options.include_usage`
-  booleans, and only an assistant message may come without content.
+  context. `n` must be an integer from 1 to 64, `stream` and
+  `stream_options.include_usage` booleans, and only an assistant message
+  may come without content. `echo: true`, which `/v1/completions` ignored,
+  is refused: the log-probabilities of the prompt are not reported.
 - **The repetition penalty applies once per distinct token** of the last
   `repeat_last_n` tokens, as in llama.cpp and HF `transformers`; a token
   seen k times had its logit scaled by penalty^k, which punished spaces and
@@ -457,12 +483,15 @@ than the kernels. Numbers to quote will come from a quiet machine
   `StepStats::tokens` counts the input positions processed and the logged
   loss is weighted by learnt targets; the `Optimizer` trait has a new
   required method, `set_steps`, which implementations outside the crate
-  must add; `LoraConfig` has a new public field, `layers`, which struct
-  literals must set (`..LoraConfig::default()`); `Shape::numel` panics when
-  the product of the nonzero sizes overflows `usize` (release builds
-  wrapped); `Checkpoint::save` writes a LoRA fine-tune of a packed model as an
-  adapter-only checkpoint instead of refusing it (other models with packed
-  weights are still refused).
+  must add; `LoraConfig`, `GenerationConfig` and `ServerConfig` have new
+  public fields (`layers`, `logprobs`, `choices_ram`), which struct
+  literals must set (`..LoraConfig::default()`); `server::api::Params::parse`
+  takes the `Endpoint`, and `Dialect::delta` the tokens of the piece, with
+  `finish`, `choice` and `respond` required instead of `tail` and `body`;
+  `Shape::numel` panics when the product of the nonzero sizes overflows
+  `usize` (release builds wrapped); `Checkpoint::save` writes a LoRA
+  fine-tune of a packed model as an adapter-only checkpoint instead of
+  refusing it (other models with packed weights are still refused).
 
 ## [0.2.0]
 
