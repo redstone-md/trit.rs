@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="830" height="396" viewBox="0 0 830 396" role="img" aria-labelledby="title desc">
+<title id="title">trit vs llama.cpp on one thread</title>
+<desc id="desc">Tokens per second on one thread, the same GGUF file in both engines, median of 5 runs (fastest in brackets): decode (32 tokens) trit 9.00 (11.47), llama.cpp 5.83 (7.04), 1.54× faster; prefill (64 tokens) trit 25.36 (34.82), llama.cpp 19.61 (24.39), 1.29× faster, within the run's noise. Perplexity on WikiText-2: trit 29.845, llama.cpp 29.865. Provisional: a noisy shared VM, see BENCHMARKS.md.</desc>
+<style>text{font-family:-apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif}.m{font-family:ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace}</style>
+<text x="0" y="22" font-size="20" font-weight="700" fill="#e6edf3">trit vs llama.cpp on one thread</text>
+<text x="0" y="50" font-size="16" fill="#a1aab5">tokens per second · Ternary-Bonsai-1.7B TQ2_0 · Xeon 2.1 GHz, 4 vCPUs</text>
+<rect x="679.83" y="2" width="149.17" height="32" rx="16" fill="#151b23" stroke="#3d444d" stroke-width="1"/>
+<path d="M700.83 9L710.33 26H691.33Z" fill="#fbb315" stroke="#fbb315" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="700.83" y="24.5" font-size="12" font-weight="800" text-anchor="middle" fill="#0b0b0b">!</text>
+<text x="717.83" y="24" font-size="16" font-weight="600" fill="#e6edf3">Provisional</text>
+<text x="646" y="90" font-size="16" fill="#a1aab5">trit ÷ llama.cpp</text>
+<text x="0" y="90" font-size="16" fill="#a1aab5"><tspan font-weight="700" fill="#e6edf3" font-size="18">Decode</tspan>  32 tokens</text>
+<line x1="96" y1="100" x2="96" y2="170" stroke="#3d444d" stroke-width="1"/>
+<line x1="224.5" y1="100" x2="224.5" y2="170" stroke="#262c36" stroke-width="1"/>
+<line x1="353" y1="100" x2="353" y2="170" stroke="#262c36" stroke-width="1"/>
+<line x1="481.5" y1="100" x2="481.5" y2="170" stroke="#262c36" stroke-width="1"/>
+<line x1="610" y1="100" x2="610" y2="170" stroke="#262c36" stroke-width="1"/>
+<text x="84" y="125" font-size="16" font-weight="600" text-anchor="end" fill="#e6edf3">trit</text>
+<path d="M96 106H207.65A4 4 0 0 1 211.65 110V128A4 4 0 0 1 207.65 132H96Z" fill="#0f766e"/>
+<rect x="241.89" y="102" width="3" height="34" rx="1.5" fill="#a1aab5"/>
+<text x="202.65" y="125" font-size="17" font-weight="600" text-anchor="end" fill="#ffffff">9.00</text>
+<text x="84" y="157" font-size="16" text-anchor="end" fill="#a1aab5">llama.cpp</text>
+<path d="M96 138H166.92A4 4 0 0 1 170.92 142V160A4 4 0 0 1 166.92 164H96Z" fill="#5c636d"/>
+<rect x="184.96" y="134" width="3" height="34" rx="1.5" fill="#a1aab5"/>
+<text x="161.92" y="157" font-size="17" font-weight="600" text-anchor="end" fill="#e6edf3">5.83</text>
+<text x="646" y="136" font-size="28" font-weight="700" fill="#e6edf3">1.54×</text>
+<text x="646" y="160" font-size="16" fill="#a1aab5">fastest runs 1.63×</text>
+<text x="0" y="198" font-size="16" fill="#a1aab5"><tspan font-weight="700" fill="#e6edf3" font-size="18">Prefill</tspan>  64 tokens</text>
+<line x1="96" y1="208" x2="96" y2="278" stroke="#3d444d" stroke-width="1"/>
+<line x1="224.5" y1="208" x2="224.5" y2="278" stroke="#262c36" stroke-width="1"/>
+<line x1="353" y1="208" x2="353" y2="278" stroke="#262c36" stroke-width="1"/>
+<line x1="481.5" y1="208" x2="481.5" y2="278" stroke="#262c36" stroke-width="1"/>
+<line x1="610" y1="208" x2="610" y2="278" stroke="#262c36" stroke-width="1"/>
+<text x="84" y="233" font-size="16" font-weight="600" text-anchor="end" fill="#e6edf3">trit</text>
+<path d="M96 214H417.88A4 4 0 0 1 421.88 218V236A4 4 0 0 1 417.88 240H96Z" fill="#0f766e"/>
+<rect x="541.94" y="210" width="3" height="34" rx="1.5" fill="#a1aab5"/>
+<text x="412.88" y="233" font-size="17" font-weight="600" text-anchor="end" fill="#ffffff">25.36</text>
+<text x="84" y="265" font-size="16" text-anchor="end" fill="#a1aab5">llama.cpp</text>
+<path d="M96 246H343.99A4 4 0 0 1 347.99 250V268A4 4 0 0 1 343.99 272H96Z" fill="#5c636d"/>
+<rect x="407.91" y="242" width="3" height="34" rx="1.5" fill="#a1aab5"/>
+<text x="338.99" y="265" font-size="17" font-weight="600" text-anchor="end" fill="#e6edf3">19.61</text>
+<text x="646" y="242" font-size="22" font-weight="600" fill="#a1aab5">1.29×</text>
+<text x="646" y="266" font-size="16" fill="#a1aab5">within the noise</text>
+<text x="96" y="308" font-size="16" text-anchor="middle" fill="#a1aab5">0</text>
+<text x="224.5" y="308" font-size="16" text-anchor="middle" fill="#a1aab5">10</text>
+<text x="353" y="308" font-size="16" text-anchor="middle" fill="#a1aab5">20</text>
+<text x="481.5" y="308" font-size="16" text-anchor="middle" fill="#a1aab5">30</text>
+<text x="610" y="308" font-size="16" text-anchor="middle" fill="#a1aab5">40</text>
+<rect x="0" y="333" width="22" height="6" rx="1.5" fill="#0f766e"/>
+<rect x="0" y="340" width="22" height="6" rx="1.5" fill="#5c636d"/>
+<text x="30" y="346" font-size="16" fill="#a1aab5">median of 5 runs</text>
+<rect x="191.04" y="331" width="3" height="19" rx="1.5" fill="#a1aab5"/>
+<text x="202.04" y="346" font-size="16" fill="#a1aab5">fastest run</text>
+<text x="0" y="388" font-size="16" fill="#a1aab5"><tspan font-weight="600" fill="#e6edf3">Quality: </tspan>perplexity 29.845 (trit) vs 29.865 (llama.cpp), 0.07% apart</text>
+</svg>

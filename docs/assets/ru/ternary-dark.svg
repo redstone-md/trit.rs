@@ -1,0 +1,104 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="830" height="400" viewBox="0 0 830 400" role="img" aria-labelledby="title desc">
+<title id="title">От 16-битного веса к целочисленному скалярному произведению</title>
+<desc id="desc">Четыре шага. 1: 16-битные веса, например 0,42, -0,07, -0,61, 0,03, 0,18, -0,35, 0,71, -0,02. 2: каждый становится -1, 0 или +1, умноженным на масштаб s = mean |w| = 0,30. 3: хранится 2-битным кодом w + 1, по четыре в байте, так что восемь весов занимают 16 бит одного веса f16. 4: на int8-активациях x +1 прибавляет x, 0 пропускает его, -1 вычитает.</desc>
+<style>text{font-family:-apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif}.m{font-family:ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace}</style>
+<rect x="1" y="1" width="394" height="190" rx="14" fill="#151b23" stroke="#3d444d" stroke-width="1"/>
+<circle cx="38" cy="33" r="13" fill="#e6edf3"/>
+<text x="38" y="39" font-size="16" font-weight="700" text-anchor="middle" fill="#0d1117">1</text>
+<text x="61" y="40" font-size="20" font-weight="700" fill="#e6edf3">16-битные веса</text>
+<text x="25" y="71" font-size="17" fill="#a1aab5">как их хранит чекпоинт</text>
+<rect x="25" y="91" width="72" height="32" rx="6" fill="#0d1117" stroke="#3d444d" stroke-width="1"/>
+<text x="61" y="113" class="m" font-size="17" text-anchor="middle" fill="#e6edf3">0,42</text>
+<rect x="107" y="91" width="72" height="32" rx="6" fill="#0d1117" stroke="#3d444d" stroke-width="1"/>
+<text x="143" y="113" class="m" font-size="17" text-anchor="middle" fill="#e6edf3">−0,07</text>
+<rect x="189" y="91" width="72" height="32" rx="6" fill="#0d1117" stroke="#3d444d" stroke-width="1"/>
+<text x="225" y="113" class="m" font-size="17" text-anchor="middle" fill="#e6edf3">−0,61</text>
+<rect x="271" y="91" width="72" height="32" rx="6" fill="#0d1117" stroke="#3d444d" stroke-width="1"/>
+<text x="307" y="113" class="m" font-size="17" text-anchor="middle" fill="#e6edf3">0,03</text>
+<rect x="25" y="133" width="72" height="32" rx="6" fill="#0d1117" stroke="#3d444d" stroke-width="1"/>
+<text x="61" y="155" class="m" font-size="17" text-anchor="middle" fill="#e6edf3">0,18</text>
+<rect x="107" y="133" width="72" height="32" rx="6" fill="#0d1117" stroke="#3d444d" stroke-width="1"/>
+<text x="143" y="155" class="m" font-size="17" text-anchor="middle" fill="#e6edf3">−0,35</text>
+<rect x="189" y="133" width="72" height="32" rx="6" fill="#0d1117" stroke="#3d444d" stroke-width="1"/>
+<text x="225" y="155" class="m" font-size="17" text-anchor="middle" fill="#e6edf3">0,71</text>
+<rect x="271" y="133" width="72" height="32" rx="6" fill="#0d1117" stroke="#3d444d" stroke-width="1"/>
+<text x="307" y="155" class="m" font-size="17" text-anchor="middle" fill="#e6edf3">−0,02</text>
+<rect x="435" y="1" width="394" height="190" rx="14" fill="#151b23" stroke="#3d444d" stroke-width="1"/>
+<circle cx="472" cy="33" r="13" fill="#e6edf3"/>
+<text x="472" y="39" font-size="16" font-weight="700" text-anchor="middle" fill="#0d1117">2</text>
+<text x="495" y="40" font-size="20" font-weight="700" fill="#e6edf3">−1, 0 или +1</text>
+<text x="459" y="71" font-size="17" fill="#a1aab5">w ÷ mean|w| с округлением</text>
+<line x1="404" y1="96" x2="426" y2="96" stroke="#a1aab5" stroke-width="1.75" stroke-linecap="round"/>
+<path d="M420 100.2L426 96L420 91.8" fill="none" stroke="#a1aab5" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="459" y="91" width="72" height="32" rx="6" fill="#0f766e"/>
+<text x="495" y="113" font-size="18" font-weight="700" text-anchor="middle" fill="#ffffff">+1</text>
+<rect x="541" y="91" width="72" height="32" rx="6" fill="#4b535d"/>
+<text x="577" y="113" font-size="18" font-weight="700" text-anchor="middle" fill="#e6edf3">0</text>
+<rect x="623" y="91" width="72" height="32" rx="6" fill="#c2410c"/>
+<text x="659" y="113" font-size="18" font-weight="700" text-anchor="middle" fill="#ffffff">−1</text>
+<rect x="705" y="91" width="72" height="32" rx="6" fill="#4b535d"/>
+<text x="741" y="113" font-size="18" font-weight="700" text-anchor="middle" fill="#e6edf3">0</text>
+<rect x="459" y="133" width="72" height="32" rx="6" fill="#0f766e"/>
+<text x="495" y="155" font-size="18" font-weight="700" text-anchor="middle" fill="#ffffff">+1</text>
+<rect x="541" y="133" width="72" height="32" rx="6" fill="#c2410c"/>
+<text x="577" y="155" font-size="18" font-weight="700" text-anchor="middle" fill="#ffffff">−1</text>
+<rect x="623" y="133" width="72" height="32" rx="6" fill="#0f766e"/>
+<text x="659" y="155" font-size="18" font-weight="700" text-anchor="middle" fill="#ffffff">+1</text>
+<rect x="705" y="133" width="72" height="32" rx="6" fill="#4b535d"/>
+<text x="741" y="155" font-size="18" font-weight="700" text-anchor="middle" fill="#e6edf3">0</text>
+<rect x="1" y="209" width="394" height="190" rx="14" fill="#151b23" stroke="#3d444d" stroke-width="1"/>
+<circle cx="38" cy="241" r="13" fill="#e6edf3"/>
+<text x="38" y="247" font-size="16" font-weight="700" text-anchor="middle" fill="#0d1117">3</text>
+<text x="61" y="248" font-size="20" font-weight="700" fill="#e6edf3">2 бита на вес</text>
+<text x="25" y="279" font-size="17" fill="#a1aab5">4 в байте, в 8 раз меньше f16</text>
+<text x="25" y="321" font-size="16" fill="#a1aab5">1 × f16</text>
+<rect x="165" y="300" width="9" height="30" rx="2" fill="#4b535d"/>
+<rect x="176" y="300" width="9" height="30" rx="2" fill="#4b535d"/>
+<rect x="191" y="300" width="9" height="30" rx="2" fill="#4b535d"/>
+<rect x="202" y="300" width="9" height="30" rx="2" fill="#4b535d"/>
+<rect x="217" y="300" width="9" height="30" rx="2" fill="#4b535d"/>
+<rect x="228" y="300" width="9" height="30" rx="2" fill="#4b535d"/>
+<rect x="243" y="300" width="9" height="30" rx="2" fill="#4b535d"/>
+<rect x="254" y="300" width="9" height="30" rx="2" fill="#4b535d"/>
+<rect x="269" y="300" width="9" height="30" rx="2" fill="#4b535d"/>
+<rect x="280" y="300" width="9" height="30" rx="2" fill="#4b535d"/>
+<rect x="295" y="300" width="9" height="30" rx="2" fill="#4b535d"/>
+<rect x="306" y="300" width="9" height="30" rx="2" fill="#4b535d"/>
+<rect x="321" y="300" width="9" height="30" rx="2" fill="#4b535d"/>
+<rect x="332" y="300" width="9" height="30" rx="2" fill="#4b535d"/>
+<rect x="347" y="300" width="9" height="30" rx="2" fill="#4b535d"/>
+<rect x="358" y="300" width="9" height="30" rx="2" fill="#4b535d"/>
+<text x="25" y="365" font-size="16" fill="#a1aab5">8 × тернарных</text>
+<rect x="165" y="344" width="9" height="30" rx="2" fill="#0f766e"/>
+<rect x="176" y="344" width="9" height="30" rx="2" fill="#0f766e"/>
+<rect x="191" y="344" width="9" height="30" rx="2" fill="#4b535d"/>
+<rect x="202" y="344" width="9" height="30" rx="2" fill="#4b535d"/>
+<rect x="217" y="344" width="9" height="30" rx="2" fill="#c2410c"/>
+<rect x="228" y="344" width="9" height="30" rx="2" fill="#c2410c"/>
+<rect x="243" y="344" width="9" height="30" rx="2" fill="#4b535d"/>
+<rect x="254" y="344" width="9" height="30" rx="2" fill="#4b535d"/>
+<rect x="269" y="344" width="9" height="30" rx="2" fill="#0f766e"/>
+<rect x="280" y="344" width="9" height="30" rx="2" fill="#0f766e"/>
+<rect x="295" y="344" width="9" height="30" rx="2" fill="#c2410c"/>
+<rect x="306" y="344" width="9" height="30" rx="2" fill="#c2410c"/>
+<rect x="321" y="344" width="9" height="30" rx="2" fill="#0f766e"/>
+<rect x="332" y="344" width="9" height="30" rx="2" fill="#0f766e"/>
+<rect x="347" y="344" width="9" height="30" rx="2" fill="#4b535d"/>
+<rect x="358" y="344" width="9" height="30" rx="2" fill="#4b535d"/>
+<rect x="435" y="209" width="394" height="190" rx="14" fill="#151b23" stroke="#3d444d" stroke-width="1"/>
+<circle cx="472" cy="241" r="13" fill="#e6edf3"/>
+<text x="472" y="247" font-size="16" font-weight="700" text-anchor="middle" fill="#0d1117">4</text>
+<text x="495" y="248" font-size="20" font-weight="700" fill="#e6edf3">Целые суммы</text>
+<text x="459" y="279" font-size="17" fill="#a1aab5">на int8-активациях x</text>
+<line x1="404" y1="304" x2="426" y2="304" stroke="#a1aab5" stroke-width="1.75" stroke-linecap="round"/>
+<path d="M420 308.2L426 304L420 299.8" fill="none" stroke="#a1aab5" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="459" y="293" width="44" height="25" rx="6" fill="#0f766e"/>
+<text x="481" y="311.5" font-size="17" font-weight="700" text-anchor="middle" fill="#ffffff">+1</text>
+<text x="517" y="311.5" font-size="17" fill="#e6edf3">прибавить x</text>
+<rect x="459" y="323" width="44" height="25" rx="6" fill="#4b535d"/>
+<text x="481" y="341.5" font-size="17" font-weight="700" text-anchor="middle" fill="#e6edf3">0</text>
+<text x="517" y="341.5" font-size="17" fill="#e6edf3">пропустить</text>
+<rect x="459" y="353" width="44" height="25" rx="6" fill="#c2410c"/>
+<text x="481" y="371.5" font-size="17" font-weight="700" text-anchor="middle" fill="#ffffff">−1</text>
+<text x="517" y="371.5" font-size="17" fill="#e6edf3">вычесть x</text>
+</svg>

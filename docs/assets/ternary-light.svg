@@ -1,0 +1,104 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="830" height="400" viewBox="0 0 830 400" role="img" aria-labelledby="title desc">
+<title id="title">From a 16-bit weight to an integer dot product</title>
+<desc id="desc">Four steps. 1: 16-bit weights such as 0.42, -0.07, -0.61, 0.03, 0.18, -0.35, 0.71, -0.02. 2: each becomes -1, 0 or +1 times a scale s = mean |w| = 0.30. 3: stored as 2-bit codes w + 1, four per byte, so eight weights take the 16 bits of one f16 weight. 4: with int8 activations x, +1 adds x, 0 skips it and -1 subtracts it.</desc>
+<style>text{font-family:-apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif}.m{font-family:ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace}</style>
+<rect x="1" y="1" width="394" height="190" rx="14" fill="#f6f8fa" stroke="#d1d9e0" stroke-width="1"/>
+<circle cx="38" cy="33" r="13" fill="#1f2328"/>
+<text x="38" y="39" font-size="16" font-weight="700" text-anchor="middle" fill="#ffffff">1</text>
+<text x="61" y="40" font-size="20" font-weight="700" fill="#1f2328">16-bit weights</text>
+<text x="25" y="71" font-size="17" fill="#59636e">as a checkpoint stores them</text>
+<rect x="25" y="91" width="72" height="32" rx="6" fill="#ffffff" stroke="#d1d9e0" stroke-width="1"/>
+<text x="61" y="113" class="m" font-size="17" text-anchor="middle" fill="#1f2328">0.42</text>
+<rect x="107" y="91" width="72" height="32" rx="6" fill="#ffffff" stroke="#d1d9e0" stroke-width="1"/>
+<text x="143" y="113" class="m" font-size="17" text-anchor="middle" fill="#1f2328">−0.07</text>
+<rect x="189" y="91" width="72" height="32" rx="6" fill="#ffffff" stroke="#d1d9e0" stroke-width="1"/>
+<text x="225" y="113" class="m" font-size="17" text-anchor="middle" fill="#1f2328">−0.61</text>
+<rect x="271" y="91" width="72" height="32" rx="6" fill="#ffffff" stroke="#d1d9e0" stroke-width="1"/>
+<text x="307" y="113" class="m" font-size="17" text-anchor="middle" fill="#1f2328">0.03</text>
+<rect x="25" y="133" width="72" height="32" rx="6" fill="#ffffff" stroke="#d1d9e0" stroke-width="1"/>
+<text x="61" y="155" class="m" font-size="17" text-anchor="middle" fill="#1f2328">0.18</text>
+<rect x="107" y="133" width="72" height="32" rx="6" fill="#ffffff" stroke="#d1d9e0" stroke-width="1"/>
+<text x="143" y="155" class="m" font-size="17" text-anchor="middle" fill="#1f2328">−0.35</text>
+<rect x="189" y="133" width="72" height="32" rx="6" fill="#ffffff" stroke="#d1d9e0" stroke-width="1"/>
+<text x="225" y="155" class="m" font-size="17" text-anchor="middle" fill="#1f2328">0.71</text>
+<rect x="271" y="133" width="72" height="32" rx="6" fill="#ffffff" stroke="#d1d9e0" stroke-width="1"/>
+<text x="307" y="155" class="m" font-size="17" text-anchor="middle" fill="#1f2328">−0.02</text>
+<rect x="435" y="1" width="394" height="190" rx="14" fill="#f6f8fa" stroke="#d1d9e0" stroke-width="1"/>
+<circle cx="472" cy="33" r="13" fill="#1f2328"/>
+<text x="472" y="39" font-size="16" font-weight="700" text-anchor="middle" fill="#ffffff">2</text>
+<text x="495" y="40" font-size="20" font-weight="700" fill="#1f2328">−1, 0 or +1</text>
+<text x="459" y="71" font-size="17" fill="#59636e">w ÷ mean|w|, rounded</text>
+<line x1="404" y1="96" x2="426" y2="96" stroke="#59636e" stroke-width="1.75" stroke-linecap="round"/>
+<path d="M420 100.2L426 96L420 91.8" fill="none" stroke="#59636e" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="459" y="91" width="72" height="32" rx="6" fill="#0f766e"/>
+<text x="495" y="113" font-size="18" font-weight="700" text-anchor="middle" fill="#ffffff">+1</text>
+<rect x="541" y="91" width="72" height="32" rx="6" fill="#afb8c1"/>
+<text x="577" y="113" font-size="18" font-weight="700" text-anchor="middle" fill="#1f2328">0</text>
+<rect x="623" y="91" width="72" height="32" rx="6" fill="#c2410c"/>
+<text x="659" y="113" font-size="18" font-weight="700" text-anchor="middle" fill="#ffffff">−1</text>
+<rect x="705" y="91" width="72" height="32" rx="6" fill="#afb8c1"/>
+<text x="741" y="113" font-size="18" font-weight="700" text-anchor="middle" fill="#1f2328">0</text>
+<rect x="459" y="133" width="72" height="32" rx="6" fill="#0f766e"/>
+<text x="495" y="155" font-size="18" font-weight="700" text-anchor="middle" fill="#ffffff">+1</text>
+<rect x="541" y="133" width="72" height="32" rx="6" fill="#c2410c"/>
+<text x="577" y="155" font-size="18" font-weight="700" text-anchor="middle" fill="#ffffff">−1</text>
+<rect x="623" y="133" width="72" height="32" rx="6" fill="#0f766e"/>
+<text x="659" y="155" font-size="18" font-weight="700" text-anchor="middle" fill="#ffffff">+1</text>
+<rect x="705" y="133" width="72" height="32" rx="6" fill="#afb8c1"/>
+<text x="741" y="155" font-size="18" font-weight="700" text-anchor="middle" fill="#1f2328">0</text>
+<rect x="1" y="209" width="394" height="190" rx="14" fill="#f6f8fa" stroke="#d1d9e0" stroke-width="1"/>
+<circle cx="38" cy="241" r="13" fill="#1f2328"/>
+<text x="38" y="247" font-size="16" font-weight="700" text-anchor="middle" fill="#ffffff">3</text>
+<text x="61" y="248" font-size="20" font-weight="700" fill="#1f2328">2 bits each</text>
+<text x="25" y="279" font-size="17" fill="#59636e">4 per byte, 8× smaller than f16</text>
+<text x="25" y="321" font-size="16" fill="#59636e">1 × f16</text>
+<rect x="165" y="300" width="9" height="30" rx="2" fill="#afb8c1"/>
+<rect x="176" y="300" width="9" height="30" rx="2" fill="#afb8c1"/>
+<rect x="191" y="300" width="9" height="30" rx="2" fill="#afb8c1"/>
+<rect x="202" y="300" width="9" height="30" rx="2" fill="#afb8c1"/>
+<rect x="217" y="300" width="9" height="30" rx="2" fill="#afb8c1"/>
+<rect x="228" y="300" width="9" height="30" rx="2" fill="#afb8c1"/>
+<rect x="243" y="300" width="9" height="30" rx="2" fill="#afb8c1"/>
+<rect x="254" y="300" width="9" height="30" rx="2" fill="#afb8c1"/>
+<rect x="269" y="300" width="9" height="30" rx="2" fill="#afb8c1"/>
+<rect x="280" y="300" width="9" height="30" rx="2" fill="#afb8c1"/>
+<rect x="295" y="300" width="9" height="30" rx="2" fill="#afb8c1"/>
+<rect x="306" y="300" width="9" height="30" rx="2" fill="#afb8c1"/>
+<rect x="321" y="300" width="9" height="30" rx="2" fill="#afb8c1"/>
+<rect x="332" y="300" width="9" height="30" rx="2" fill="#afb8c1"/>
+<rect x="347" y="300" width="9" height="30" rx="2" fill="#afb8c1"/>
+<rect x="358" y="300" width="9" height="30" rx="2" fill="#afb8c1"/>
+<text x="25" y="365" font-size="16" fill="#59636e">8 × ternary</text>
+<rect x="165" y="344" width="9" height="30" rx="2" fill="#0f766e"/>
+<rect x="176" y="344" width="9" height="30" rx="2" fill="#0f766e"/>
+<rect x="191" y="344" width="9" height="30" rx="2" fill="#afb8c1"/>
+<rect x="202" y="344" width="9" height="30" rx="2" fill="#afb8c1"/>
+<rect x="217" y="344" width="9" height="30" rx="2" fill="#c2410c"/>
+<rect x="228" y="344" width="9" height="30" rx="2" fill="#c2410c"/>
+<rect x="243" y="344" width="9" height="30" rx="2" fill="#afb8c1"/>
+<rect x="254" y="344" width="9" height="30" rx="2" fill="#afb8c1"/>
+<rect x="269" y="344" width="9" height="30" rx="2" fill="#0f766e"/>
+<rect x="280" y="344" width="9" height="30" rx="2" fill="#0f766e"/>
+<rect x="295" y="344" width="9" height="30" rx="2" fill="#c2410c"/>
+<rect x="306" y="344" width="9" height="30" rx="2" fill="#c2410c"/>
+<rect x="321" y="344" width="9" height="30" rx="2" fill="#0f766e"/>
+<rect x="332" y="344" width="9" height="30" rx="2" fill="#0f766e"/>
+<rect x="347" y="344" width="9" height="30" rx="2" fill="#afb8c1"/>
+<rect x="358" y="344" width="9" height="30" rx="2" fill="#afb8c1"/>
+<rect x="435" y="209" width="394" height="190" rx="14" fill="#f6f8fa" stroke="#d1d9e0" stroke-width="1"/>
+<circle cx="472" cy="241" r="13" fill="#1f2328"/>
+<text x="472" y="247" font-size="16" font-weight="700" text-anchor="middle" fill="#ffffff">4</text>
+<text x="495" y="248" font-size="20" font-weight="700" fill="#1f2328">Integer sums</text>
+<text x="459" y="279" font-size="17" fill="#59636e">on int8 activations x</text>
+<line x1="404" y1="304" x2="426" y2="304" stroke="#59636e" stroke-width="1.75" stroke-linecap="round"/>
+<path d="M420 308.2L426 304L420 299.8" fill="none" stroke="#59636e" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="459" y="293" width="44" height="25" rx="6" fill="#0f766e"/>
+<text x="481" y="311.5" font-size="17" font-weight="700" text-anchor="middle" fill="#ffffff">+1</text>
+<text x="517" y="311.5" font-size="17" fill="#1f2328">add x</text>
+<rect x="459" y="323" width="44" height="25" rx="6" fill="#afb8c1"/>
+<text x="481" y="341.5" font-size="17" font-weight="700" text-anchor="middle" fill="#1f2328">0</text>
+<text x="517" y="341.5" font-size="17" fill="#1f2328">skip</text>
+<rect x="459" y="353" width="44" height="25" rx="6" fill="#c2410c"/>
+<text x="481" y="371.5" font-size="17" font-weight="700" text-anchor="middle" fill="#ffffff">−1</text>
+<text x="517" y="371.5" font-size="17" fill="#1f2328">subtract x</text>
+</svg>
