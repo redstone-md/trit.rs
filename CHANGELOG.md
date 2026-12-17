@@ -15,7 +15,7 @@ and older are in [docs/changelog/0.2.md](docs/changelog/0.2.md). The format foll
 - **[Kimi Linear][a-formats]** (Kimi Delta Attention), from HF checkpoints and GGUF files.
 - **[FP8 safetensors import][a-formats]** and the DeepSeek tokenizer chain.
 - **[Optional GPU backend][a-gpu]** (`--features gpu`, wgpu) for the W2A8 projections.
-- **[`trit eval-tasks`][a-eval]**: accuracy on machine-checked tasks (pass@1, pass@k, maj@k).
+- **[`trit eval-tasks`][a-eval]**: accuracy on checked arithmetic, countdown, field extraction and tool calls.
 - **[`trit improve`][a-improve]**: self-improvement on machine-checked tasks behind a statistical gate.
 - **[`trit finetune`][a-finetune]**: `--sft`, `--lora-layers`, `--targets all` and `--resume`.
 - **[LoRA adapter files][a-adapters]**: `finetune --adapter-out` writes one, `--adapter` applies it.
