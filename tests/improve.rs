@@ -313,6 +313,11 @@ fn a_run_finds_its_files_from_anywhere_and_refuses_others() {
     other.projection = ProjectionKind::Dense;
     export_trit(dir.file("base.trit"), &Transformer::new(other).unwrap(), Some(&tok), &ExportOptions::default()).unwrap();
     refused("base.trit");
+    // A run starts in a new or empty directory.
+    std::fs::create_dir_all(dir.file("leftover")).unwrap();
+    std::fs::write(dir.file("leftover").join(files::ROUNDS), "").unwrap();
+    let err = SelfTrainer::init(dir.file("leftover"), config(&dir, &[]), |_| {}).err().unwrap().to_string();
+    assert!(err.contains("is not empty (it holds rounds.jsonl)"), "{err}");
 }
 
 #[test]
@@ -379,9 +384,15 @@ fn a_killed_run_resumes_from_the_command_line() {
         assert!(Instant::now() < deadline && child.try_wait().unwrap().is_none(), "the run ended before answering");
         std::thread::sleep(Duration::from_millis(10));
     }
+    // While it runs, status says so and a second run is refused.
+    let status = trit_ok(1, &["improve", "status", run]);
+    assert!(status.contains("In progress (process "), "{status}");
+    let (failed, err) = failure(trit(1, &["improve", "run", run, "--resume"]));
+    assert!(failed && err.contains("is in use by"), "{err}");
     child.kill().unwrap();
     child.wait().unwrap();
     assert!(Ledger::open(RunDir::new(run)).unwrap().rounds().is_empty(), "round 1 finished before the kill");
+    assert!(trit_ok(1, &["improve", "status", run]).contains("Round 1 was interrupted"));
 
     // Refused without --resume, it leaves the settings as they were.
     let config = read(Path::new(run).join(files::CONFIG));

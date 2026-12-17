@@ -118,6 +118,7 @@ impl SelfTrainer {
     /// round) or `final-round-00k.json`.
     pub fn evaluate(&self, set: EvalSet, round: usize) -> Result<SetEvaluation> {
         let t0 = Instant::now();
+        let _lock = self.dir().lock()?;
         let adapter = self.dir().round(round).file(files::ADAPTER);
         if !adapter.is_file() {
             bail!(Config, "round {round} has no adapter ({})", adapter.display());

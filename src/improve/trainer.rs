@@ -64,15 +64,16 @@ impl SelfTrainer {
         log: impl FnMut(&str) + Send + Sync + 'static,
     ) -> Result<Self> {
         let dir = RunDir::new(dir);
-        if dir.file(files::CONFIG).exists() {
-            bail!(Config, "{} already holds a run (see `trit improve run`)", dir.root().display());
-        }
+        dir.check_empty()?;
         cfg.validate()?;
         // Its files are found from any directory later.
         let cwd = std::env::current_dir().map_err(|e| TritError::io_at(Path::new("."), e))?;
         let cfg = cfg.rooted(&cwd);
         TaskSets::new(&specs, cfg.seed, &cfg.sets).check(cfg.schedule.rounds)?;
         std::fs::create_dir_all(dir.root()).map_err(|e| TritError::io_at(dir.root(), e))?;
+        let lock = dir.lock()?;
+        // Another init may have started in the meantime.
+        dir.check_empty()?;
         let mut this = Self::build(dir, cfg, specs)?.with_log(log);
         let total = this.cfg.sets.gate * this.policies.specs().len();
         this.say(&format!("evaluating the base model on {total} gate tasks"));
@@ -85,6 +86,7 @@ impl SelfTrainer {
         this.dir.write(files::BASE_EVAL, &base)?;
         // Written last: a run exists once its base model is evaluated.
         this.cfg.save(this.dir.file(files::CONFIG))?;
+        drop(lock);
         Ok(this)
     }
 
@@ -162,6 +164,7 @@ impl SelfTrainer {
     /// with `resume`. Settings [`SelfTrainer::configure`] changed are saved
     /// once the run starts.
     pub fn run(&mut self, resume: bool) -> Result<Summary> {
+        let _lock = self.dir.lock()?;
         let mut ledger = self.ledger()?;
         ledger.sync_best()?;
         let base = self.base_eval()?;

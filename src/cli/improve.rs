@@ -70,8 +70,12 @@ fn status(a: StatusArgs) -> Result<()> {
     );
     print_rounds(ledger.rounds(), &base, &specs);
     let next = ledger.next_round();
-    if dir.round(next).path().exists() {
-        println!("Round {next} was interrupted: `trit improve run {} --resume` continues it.", a.dir.display());
+    match dir.holder() {
+        Some(holder) => println!("In progress ({holder}): round {next}."),
+        None if dir.round(next).path().exists() => {
+            println!("Round {next} was interrupted: `trit improve run {} --resume` continues it.", a.dir.display())
+        }
+        None => {}
     }
     println!("Best: {}.", policy_name(ledger.best()));
     for record in ledger.rounds() {
