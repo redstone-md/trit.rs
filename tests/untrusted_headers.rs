@@ -171,20 +171,23 @@ fn q_lora() -> LoraConfig {
     LoraConfig { rank: 2, alpha: 4.0, targets: vec!["q_proj".into()], layers: None }
 }
 
-/// A `.trit` and a checkpoint whose configs hold LoRA settings with
-/// [`INFINITE_ALPHA`] are config errors that name the file: whether a model
-/// is loaded from it, trained further or fine-tuned with other settings
-/// (the stored alpha is the error, not a mismatch with the flags, which
-/// cannot give it).
+/// A `.trit`, a checkpoint and a `trit train --config` file whose configs
+/// hold LoRA settings with [`INFINITE_ALPHA`] are config errors that name
+/// the file: whether a model is loaded from it, trained further, built from
+/// it or fine-tuned with other settings (the stored alpha is the error, not
+/// a mismatch with the flags, which cannot give it).
 #[test]
 fn infinite_lora_alphas_in_configs_are_errors() {
     let dir = TempDir::new("untrusted-alpha-config");
     let model = Transformer::new(TransformerConfig { lora: Some(q_lora()), ..tiny_config(16) }).unwrap();
-    let (packed, ckpt, data) = (dir.file("m.trit"), dir.file("c.safetensors"), dir.file("t.bin"));
+    let (packed, ckpt, config, data) = (dir.file("m.trit"), dir.file("c.safetensors"), dir.file("config.json"), dir.file("t.bin"));
     export_trit(&packed, &model, None, &ExportOptions::default()).unwrap();
     rewrite_trit_header(&packed, |h| h["config"]["lora"]["alpha"] = INFINITE_ALPHA.into());
     Checkpoint::save(&ckpt, &model, None, 0, None).unwrap();
     rewrite_header(&ckpt, 0, 1, |h| edit_metadata(h, "config", |c| c["lora"]["alpha"] = INFINITE_ALPHA.into()));
+    let mut json = serde_json::to_value(model.config()).unwrap();
+    json["lora"]["alpha"] = INFINITE_ALPHA.into();
+    std::fs::write(&config, json.to_string()).unwrap();
     write_token_file(&data, &(0..64).map(|i| i % 16).collect::<Vec<_>>()).unwrap();
     // The error names the file, once.
     let named = |path: &Path, err: &str| {
@@ -195,8 +198,12 @@ fn infinite_lora_alphas_in_configs_are_errors() {
         let err = load_error(path);
         assert!(named(path, &err), "{err}");
     }
-    let [packed_arg, ckpt_arg, data_arg, out] = [&packed, &ckpt, &data, &dir.file("out")].map(|p| arg(p));
-    for (path, args) in [(&ckpt, ["train", "--resume", &ckpt_arg]), (&packed, ["finetune", "-m", &packed_arg])] {
+    let [packed_arg, ckpt_arg, config_arg, data_arg, out] = [&packed, &ckpt, &config, &data, &dir.file("out")].map(|p| arg(p));
+    for (path, args) in [
+        (&ckpt, ["train", "--resume", &ckpt_arg]),
+        (&config, ["train", "--config", &config_arg]),
+        (&packed, ["finetune", "-m", &packed_arg]),
+    ] {
         let (failed, err) = failure(trit(1, &[&args[..], &["-d", &data_arg, "-o", &out]].concat()));
         assert!(failed && named(path, &err), "{args:?}: {err}");
     }

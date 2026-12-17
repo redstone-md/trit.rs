@@ -1,6 +1,7 @@
 //! Value parsers of flags that refuse values with no meaning.
 
 use trit::dtype::DType;
+use trit::models::TransformerConfig;
 use trit::Result;
 
 /// Parse a number flag that `valid` accepts, else fail with `rule`.
@@ -20,6 +21,13 @@ fn number<T: std::str::FromStr<Err: std::fmt::Display>>(
 /// Parse a strictly positive integer flag.
 pub fn positive(text: &str) -> std::result::Result<usize, String> {
     number(text, |&v| v > 0, "must be at least 1")
+}
+
+/// Parse the context length of a new model: at least 1, at most
+/// [`TransformerConfig::MAX_SEQ_LEN`].
+pub fn context_length(text: &str) -> std::result::Result<usize, String> {
+    let max = TransformerConfig::MAX_SEQ_LEN;
+    number(text, |v| (1..=max).contains(v), &format!("must be at least 1 and at most {max}"))
 }
 
 /// Parse a fraction flag: at least 0, below 1.

@@ -7,7 +7,7 @@ use clap::Args;
 
 use super::common::{describe, ModelArgs};
 use super::loaders::Loaders;
-use super::parse::{finite, fraction, non_negative, positive};
+use super::parse::{context_length, finite, fraction, non_negative, positive};
 use super::resume::{checkpoint_model, load_adapters, Resume};
 use super::template::TemplateArgs;
 use trit::data::{Batch, Collate, DataPosition, Dataset, SftEncoder, TokenDataset};
@@ -91,7 +91,7 @@ pub struct TrainArgs {
     #[arg(long)]
     pub tokenizer: Option<PathBuf>,
     /// Context length of the model.
-    #[arg(long, value_parser = positive)]
+    #[arg(long, value_parser = context_length)]
     pub ctx: Option<usize>,
     /// Use full-precision projections instead of ternary ones.
     #[arg(long)]
@@ -99,7 +99,7 @@ pub struct TrainArgs {
     /// Keep activations in f32 (W1.58A32 instead of W1.58A8).
     #[arg(long)]
     pub no_act_quant: bool,
-    #[arg(long, default_value_t = 0.0)]
+    #[arg(long, default_value_t = 0.0, value_parser = fraction)]
     pub dropout: f32,
     /// Resume from a checkpoint.
     #[arg(long)]
@@ -172,6 +172,8 @@ pub struct FinetuneArgs {
     pub adapter_out: Option<PathBuf>,
 }
 
+/// The configuration of a new model for `vocab` tokens: that of `--config`
+/// or `--preset`, changed by the other flags.
 fn build_config(a: &TrainArgs, vocab: usize) -> Result<TransformerConfig> {
     let mut cfg = match &a.config {
         Some(p) => read_json(p)?,
@@ -188,7 +190,13 @@ fn build_config(a: &TrainArgs, vocab: usize) -> Result<TransformerConfig> {
         cfg.quantize_activations = false;
     }
     cfg.dropout = a.dropout;
-    cfg.validate()?;
+    // The parsers of the flags refuse every value that the configuration
+    // does, and a larger vocabulary invalidates none: what it refuses comes
+    // from a `--config` file.
+    cfg.validate().map_err(|e| match &a.config {
+        Some(p) => e.at(p),
+        None => e,
+    })?;
     Ok(cfg)
 }
 
@@ -422,6 +430,22 @@ mod tests {
     struct Finetune {
         #[command(flatten)]
         args: FinetuneArgs,
+    }
+
+    #[derive(Parser)]
+    struct Train {
+        #[command(flatten)]
+        args: TrainArgs,
+    }
+
+    #[test]
+    fn new_models_take_only_valid_context_lengths_and_dropouts() {
+        let parse = |flag: &str| Train::try_parse_from(["train", "-d", "t.bin", flag]);
+        let max = TransformerConfig::MAX_SEQ_LEN;
+        assert!(parse(&format!("--ctx={max}")).is_ok() && parse("--dropout=0.5").is_ok());
+        for bad in [format!("--ctx={}", max + 1), "--ctx=0".into(), "--dropout=1".into(), "--dropout=nan".into()] {
+            assert_eq!(parse(&bad).err().expect(&bad).kind(), clap::error::ErrorKind::ValueValidation, "{bad}");
+        }
     }
 
     #[test]
