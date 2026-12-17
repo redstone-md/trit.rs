@@ -105,14 +105,22 @@ impl Scorecard {
         Self { outcomes: self.outcomes.iter().filter(|o| o.family == family).cloned().collect() }
     }
 
-    /// This scorecard (the first policy) against `other` on the same tasks;
-    /// fails unless both hold the same tasks in the same order.
+    /// This scorecard (the first policy) against `other` on the same tasks,
+    /// by the tasks passed; fails unless both hold the same tasks in the
+    /// same order.
     pub fn paired(&self, other: &Self) -> Result<Paired> {
+        self.paired_by(other, |o| o.passed)
+    }
+
+    /// [`Scorecard::paired`] by what `holds` says of each task's reply
+    /// (e.g. that it was well-formed) instead of whether it passed.
+    pub fn paired_by(&self, other: &Self, holds: impl Fn(&Outcome) -> bool) -> Result<Paired> {
         let same = self.len() == other.len() && self.outcomes.iter().zip(&other.outcomes).all(|(a, b)| a.id == b.id);
         if !same {
             bail!(Config, "cannot compare results of different task sets ({} and {} tasks)", self.len(), other.len());
         }
-        Paired::of(&self.passed(), &other.passed())
+        let of = |s: &Self| s.outcomes.iter().map(&holds).collect::<Vec<_>>();
+        Paired::of(&of(self), &of(other))
     }
 
     fn share(&self, keep: impl Fn(&Outcome) -> bool) -> f64 {
@@ -140,6 +148,9 @@ pub(crate) mod tests {
         b.outcomes[2].passed = true;
         let p = a.paired(&b).unwrap();
         assert_eq!((p.n01, p.n10), (1, 0));
+        (b.outcomes[0].well_formed, b.outcomes[2].well_formed) = (false, true);
+        let p = a.paired_by(&b, |o| o.well_formed).unwrap();
+        assert_eq!((p.n01, p.n10, p.first, p.second), (1, 1, 2.0 / 3.0, 2.0 / 3.0));
         b.outcomes[0].id = 9;
         assert!(a.paired(&b).is_err());
         assert!(a.paired(&Scorecard::default()).is_err());

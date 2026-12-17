@@ -18,7 +18,11 @@ pub struct GateConfig {
     pub alpha: f64,
     /// Largest relative rise of the perplexity of the guard text over the base model's.
     pub perplexity_tolerance: f64,
-    /// Largest drop of the share of well-formed replies below the incumbent's.
+    /// A drop of the share of well-formed replies below the incumbent's
+    /// fails when its exact one-sided McNemar p-value is at most this.
+    pub well_formed_alpha: f64,
+    /// Largest drop of the share of well-formed replies that passes even
+    /// when it is significant.
     pub well_formed_tolerance: f64,
     /// Largest rise of the share of truncated replies over the incumbent's.
     pub truncation_tolerance: f64,
@@ -39,6 +43,7 @@ impl Default for GateConfig {
             min_delta: 0.02,
             alpha: 0.05,
             perplexity_tolerance: 0.03,
+            well_formed_alpha: 0.05,
             well_formed_tolerance: 0.0,
             truncation_tolerance: 0.02,
             length_ratio: 1.5,
@@ -162,7 +167,7 @@ impl Gate {
                 }
                 None => check("perplexity", true, "no guard text".into()),
             },
-            share_check("well-formed", cand.well_formed_rate(), best.well_formed_rate(), -c.well_formed_tolerance),
+            well_formed_check(best, cand, c)?,
             share_check("truncated", -cand.truncation_rate(), -best.truncation_rate(), -c.truncation_tolerance),
             {
                 let limit = c.length_ratio * guards.base_mean_tokens;
@@ -209,6 +214,26 @@ fn check(name: &str, passed: bool, detail: String) -> Check {
 fn share_check(name: &str, cand: f64, best: f64, slack: f64) -> Check {
     let detail = format!("{:.1}% of replies vs {:.1}% (slack {:.1} pp)", 100.0 * cand.abs(), 100.0 * best.abs(), -100.0 * slack);
     check(name, cand >= best + slack - 1e-12, detail)
+}
+
+/// The candidate's share of well-formed replies must not drop below the
+/// incumbent's: a drop fails when an exact one-sided McNemar test on the
+/// replies that became malformed against those that became well-formed
+/// finds it significant, unless it is within the tolerance.
+fn well_formed_check(best: &Scorecard, cand: &Scorecard, c: &GateConfig) -> Result<Check> {
+    let p = best.paired_by(cand, |o| o.well_formed)?;
+    let ok = p.p_worse > c.well_formed_alpha || -p.delta <= c.well_formed_tolerance + 1e-12;
+    let detail = format!(
+        "{:.1}% of replies vs {:.1}%, {} became malformed / {} well-formed, p(worse) = {:.4} (need > {} or a drop of at most {:.1} pp)",
+        100.0 * p.second,
+        100.0 * p.first,
+        p.n10,
+        p.n01,
+        p.p_worse,
+        c.well_formed_alpha,
+        100.0 * c.well_formed_tolerance
+    );
+    Ok(check("well-formed", ok, detail))
 }
 
 #[cfg(test)]
@@ -277,12 +302,44 @@ mod tests {
         let mut cut = cand.clone();
         cut.outcomes[60..63].iter_mut().for_each(|o| o.truncated = true);
         assert_eq!(failed(&cut, &guards()), ["truncated"]);
-        // Well-formed: 70% of the incumbent's replies, 60% of these.
+        // Well-formed: 70% of the incumbent's replies, 40% of these (30 became malformed).
         let mut sloppy = cand.clone();
-        sloppy.outcomes[60..].iter_mut().for_each(|o| o.well_formed = false);
+        sloppy.outcomes[40..].iter_mut().for_each(|o| o.well_formed = false);
         assert_eq!(failed(&sloppy, &guards()), ["well-formed"]);
         let d = gate.decide(&best, &cand, &GuardStats { perplexity: None, ..guards() }).unwrap();
         assert!(d.accept && d.checks[1].detail == "no guard text");
+    }
+
+    #[test]
+    fn only_a_significant_drop_of_well_formed_replies_is_rejected() {
+        let gate = Gate::default();
+        let well_formed = |passed: Vec<bool>| {
+            let mut c = card(0, "a", &passed);
+            c.outcomes.iter_mut().for_each(|o| o.well_formed = true);
+            c
+        };
+        let best = well_formed(pattern(300, |i| i < 100));
+        let mut cand = well_formed(pattern(300, |i| i < 130));
+        // One malformed reply of 300 (99.7% against 100%) is chance: p = 1/2.
+        cand.outcomes[200].well_formed = false;
+        let d = gate.decide(&best, &cand, &guards()).unwrap();
+        assert!(d.accept, "{:?}", d.reasons());
+        assert!(d.checks[2].detail.contains("1 became malformed / 0 well-formed, p(worse) = 0.5000"), "{}", d.checks[2].detail);
+        // Four malformed are not significant (p = 1/16), five are (p = 1/32).
+        cand.outcomes[201..204].iter_mut().for_each(|o| o.well_formed = false);
+        assert!(gate.decide(&best, &cand, &guards()).unwrap().accept);
+        cand.outcomes[204].well_formed = false;
+        let d = gate.decide(&best, &cand, &guards()).unwrap();
+        assert_eq!(d.reasons().len(), 1);
+        assert!(d.reasons()[0].starts_with("well-formed: 98.3% of replies vs 100.0%"), "{:?}", d.reasons());
+        // Replies that became well-formed offset those that did not.
+        let mut worse = best.clone();
+        worse.outcomes[250..253].iter_mut().for_each(|o| o.well_formed = false);
+        let d = gate.decide(&worse, &cand, &guards()).unwrap();
+        assert!(d.accept, "{:?}", d.reasons());
+        // A drop within the tolerance passes however significant.
+        let tolerant = Gate::new(GateConfig { well_formed_tolerance: 0.02, ..GateConfig::default() });
+        assert!(tolerant.decide(&best, &cand, &guards()).unwrap().accept);
     }
 
     #[test]
