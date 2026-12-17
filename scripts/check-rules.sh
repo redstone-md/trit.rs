@@ -13,6 +13,7 @@ TYPES='feat|fix|perf|refactor|docs|test|ci|chore|build|style|revert'
 SUBJECT_RE="^($TYPES)(\([a-z0-9][a-z0-9._/,-]*\))?!?: [^ ].{0,99}$"
 BRANCH_RE="^(main|release/v[0-9]+(\.[0-9]+)*|($TYPES)/[a-z0-9][a-z0-9._-]*)$"
 FORBIDDEN_RE='co-authored-by|generated (with|by)([^a-z]|$)|claude|chatgpt|copilot|openai codex|ai[- ]generated|anthropic\.com|noreply@anthropic'
+AUTHOR_NAME=${AUTHOR_NAME:-Rxflex}
 AUTHOR_EMAIL=${AUTHOR_EMAIL:-39628283+Rxflex@users.noreply.github.com}
 
 fail=0
@@ -41,12 +42,16 @@ check_message_text() {
     fi
 }
 
+# Author and committer are both the maintainer identity: a commit made or
+# rebased with another git identity fails here.
 check_commits() {
-    local sha email
+    local sha who identity="$AUTHOR_NAME <$AUTHOR_EMAIL>"
     for sha in $(git rev-list --no-merges "$1"); do
         check_message_text "$(git log -1 --format=%B "$sha")" "${sha:0:7}"
-        email=$(git log -1 --format=%ae "$sha")
-        [ "$email" = "$AUTHOR_EMAIL" ] || err "${sha:0:7}: author $email is not $AUTHOR_EMAIL"
+        who=$(git log -1 --format='%an <%ae>' "$sha")
+        [ "$who" = "$identity" ] || err "${sha:0:7}: author $who is not $identity"
+        who=$(git log -1 --format='%cn <%ce>' "$sha")
+        [ "$who" = "$identity" ] || err "${sha:0:7}: committer $who is not $identity"
     done
 }
 

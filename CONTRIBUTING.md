@@ -11,8 +11,8 @@ git config core.hooksPath .githooks
 
 ## 1. Authorship
 
-Every commit is authored by the maintainer identity
-(`Rxflex <39628283+Rxflex@users.noreply.github.com>`). Commit messages, code and
+Every commit is authored and committed by the maintainer identity
+(`Rxflex <39628283+Rxflex@users.noreply.github.com>`), rebases included. Commit messages, code and
 documentation carry no tool attribution of any kind: no `Co-Authored-By`, no
 "Generated with/by" lines, no mention of code assistants.
 
