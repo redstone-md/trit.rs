@@ -17,6 +17,7 @@ pub mod trit_file;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use adapter::Adapted;
 pub use adapter::{load_adapter, save_adapter, Adapter};
 pub use checkpoint::{Checkpoint, TrainingState};
 pub use gguf::GgufModel;
@@ -322,7 +323,8 @@ pub struct LoadOptions {
     /// Attach LoRA adapters; missing adapter tensors are initialised. Every
     /// target must name a projection of the model, and a model that already
     /// has adapters only takes the same configuration (its trained adapters
-    /// are loaded), since any other would drop them.
+    /// are loaded), since any other would drop them (unless they are
+    /// dropped on purpose: `drop_stored_adapters`).
     pub lora: Option<LoraConfig>,
     /// Apply the adapter file at this path (see [`adapter`]), which must
     /// have been trained on the model; it replaces any adapters stored in
@@ -331,6 +333,11 @@ pub struct LoadOptions {
     /// Load the tensors of `adapter` as `f32` tensors that can be trained
     /// further, instead of frozen 16-bit storage.
     pub train_adapter: bool,
+    /// Leave out the LoRA adapters stored in the model, so that `lora`
+    /// attaches fresh ones whatever their settings (or the model loads
+    /// without any): for resuming a fine-tune whose checkpoint holds the
+    /// adapters it trains, which may have replaced those of the model.
+    pub drop_stored_adapters: bool,
     /// For HuggingFace sources: keep latent weights instead of packing.
     pub latent: bool,
     /// Leave out the vision tower of a vision-language model (it is never
@@ -359,6 +366,9 @@ pub fn load_model(path: impl AsRef<Path>, opts: &LoadOptions) -> Result<LoadedMo
     }
     let adapter = opts.adapter.as_ref().map(Adapter::open).transpose()?;
     let with_lora = |mut cfg: TransformerConfig| -> Result<TransformerConfig> {
+        if opts.drop_stored_adapters {
+            cfg.lora = None;
+        }
         if let Some(lora) = &opts.lora {
             if let Some(stored) = cfg.lora.as_ref().filter(|s| !s.same_adapters(lora)) {
                 bail!(
@@ -395,6 +405,7 @@ pub fn load_model(path: impl AsRef<Path>, opts: &LoadOptions) -> Result<LoadedMo
         let cfg = with_lora(cfg)?;
         match &adapter {
             Some(adapter) => adapter.build(source, cfg, build),
+            None if opts.drop_stored_adapters => build(&Adapted::without_adapters(source), cfg),
             None => build(source, cfg),
         }
     };

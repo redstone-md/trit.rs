@@ -3,13 +3,14 @@
 //! does, an adapter whose `B` is zero changes nothing, adapters of other
 //! bases are refused and those trained without a vision tower apply with
 //! it. `trit finetune --adapter-out` writes the adapter alone, `--adapter`
-//! applies it in the inference commands and trains it further.
+//! applies it in the inference commands and trains it further, also after
+//! `--resume`.
 
 mod common;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use common::adapters::{adapted, base, data, finetune_args, load, outputs, randomize_b};
+use common::adapters::{adapted, arg, base, data, finetune_args, load, outputs, randomize_b};
 use common::cli::{failure, logged, trit, trit_ok, trit_ok_with_input, Served};
 use common::models::{export_random, qwen_like_tokenizer, tiny_chat_config};
 use common::server::post;
@@ -167,18 +168,24 @@ fn chat_and_serve_apply_adapters() {
     assert_ne!(reply(&[&base_arg]), reply(&[&tuned_arg]));
 }
 
+/// `base` exported to `dir/tuned.trit` with adapters of rank 8 on
+/// q/k/v/o_proj, and an adapter of rank 16 on every projection of it in
+/// `dir/a.safetensors`.
+fn tuned_and_adapter(dir: &TempDir, base: &Path) -> (PathBuf, PathBuf) {
+    let stored = load_model(base, &LoadOptions { lora: Some(LoraConfig::default()), ..Default::default() }).unwrap().model;
+    let (tuned, adapter) = (dir.file("tuned.trit"), dir.file("a.safetensors"));
+    export_trit(&tuned, &stored, Some(&qwen_like_tokenizer()), &ExportOptions::default()).unwrap();
+    save_adapter(&adapter, &adapted(base, 0.05), DType::F16).unwrap();
+    (tuned, adapter)
+}
+
 #[test]
 fn finetune_trains_an_adapter_further_on_a_base_that_stores_others() {
     let dir = TempDir::new("adapter-warm-start");
     let base = base(&dir, "base.trit", 11);
     let data = data(&dir);
-    // The base exported with adapters of rank 8 on q/k/v/o_proj, and an
-    // adapter of rank 16 on every projection of it.
-    let stored = load_model(&base, &LoadOptions { lora: Some(LoraConfig::default()), ..Default::default() }).unwrap().model;
-    let tuned = dir.file("tuned.trit");
-    export_trit(&tuned, &stored, Some(&qwen_like_tokenizer()), &ExportOptions::default()).unwrap();
-    let (adapter, further) = (dir.file("a.safetensors"), dir.file("further.safetensors"));
-    save_adapter(&adapter, &adapted(&base, 0.05), DType::F16).unwrap();
+    let (tuned, adapter) = tuned_and_adapter(&dir, &base);
+    let further = dir.file("further.safetensors");
 
     // Without a learning rate, training it further saves it unchanged: it
     // starts from the adapter's tensors, not from those of the base.
@@ -189,6 +196,28 @@ fn finetune_trains_an_adapter_further_on_a_base_that_stores_others() {
     let (first, next) = (load_adapter(&adapter).unwrap(), load_adapter(&further).unwrap());
     assert_eq!((first.config(), first.base_fingerprint()), (next.config(), next.base_fingerprint()));
     assert_eq!(outputs(&load(&tuned, Some(&further)).unwrap()), outputs(&load(&base, Some(&adapter)).unwrap()));
+}
+
+#[test]
+fn finetune_resumes_an_adapter_on_a_base_that_stores_others() {
+    let dir = TempDir::new("adapter-resume");
+    let (base, other) = (base(&dir, "base.trit", 15), base(&dir, "other.trit", 16));
+    let (tuned, adapter) = tuned_and_adapter(&dir, &base);
+    let run = dir.file("run");
+    let [tuned_arg, other_arg, data_arg, adapter_arg, run_arg] = [&tuned, &other, &data(&dir), &adapter, &run].map(|p| arg(p));
+    let checkpoint = arg(&run.join("checkpoint.safetensors"));
+    let (saves, resume) = (["-o", &run_arg, "--save-every", "1"], ["--resume", &checkpoint]);
+
+    // Two steps of the adapter, which replaces those the base stores, then
+    // two more from the checkpoint of its adapters, on the same base.
+    trit_ok(1, &[&finetune_args(&tuned_arg, &data_arg, "2")[..], &saves, &["--adapter", &adapter_arg]].concat());
+    let stdout = trit_ok(1, &[&finetune_args(&tuned_arg, &data_arg, "4")[..], &saves, &resume].concat());
+    assert!(stdout.contains(&format!("resuming {checkpoint} at step 2")), "{stdout}");
+    assert!(stdout.contains("LoRA rank 16, alpha 32 on all projections"), "{stdout}");
+    assert_eq!(logged(&stdout, "step", "loss").len(), 2, "{stdout}");
+    // Not on another one.
+    let (failed, err) = failure(trit(1, &[&finetune_args(&other_arg, &data_arg, "4")[..], &saves, &resume].concat()));
+    assert!(failed && err.contains("was fine-tuned on another base model"), "{err}");
 }
 
 #[test]

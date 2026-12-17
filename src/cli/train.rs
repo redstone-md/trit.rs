@@ -222,7 +222,15 @@ pub fn finetune(a: FinetuneArgs) -> Result<()> {
         Some((path, ckpt)) => checkpoint_lora(path, ckpt)?,
         None => LoraConfig { rank: a.rank, alpha: a.alpha, targets: lora_targets(a.targets.as_deref()), layers: a.lora_layers },
     };
-    let opts = LoadOptions { lora: (!train_adapter).then_some(lora), train_adapter, no_vision: true, ..Default::default() };
+    // The adapters of a checkpoint replace any the model stores, as those
+    // of an `--adapter` did when the run started.
+    let opts = LoadOptions {
+        lora: (!train_adapter).then_some(lora),
+        train_adapter,
+        drop_stored_adapters: ckpt.is_some(),
+        no_vision: true,
+        ..Default::default()
+    };
     let (loaded, tokenizer) = a.model.load(&opts)?;
     let model = loaded.model;
     check_trainable(model.config())?;

@@ -182,4 +182,13 @@ fn trained_adapters_are_never_silently_dropped() {
     // The same adapters, in any target order, load as trained.
     let again = load_model(&tuned_path, &lora_options(4, &["v_proj", "q_proj"])).unwrap().model;
     assert_same_logits(&again, &tuned, 1e-6);
+    // Dropped on purpose, they give way to fresh adapters of any settings,
+    // or to none.
+    let plain = load_model(&base, &LoadOptions::default()).unwrap().model;
+    for opts in [lora_options(8, &["o_proj"]), LoadOptions::default()] {
+        let lora = opts.lora.clone();
+        let model = load_model(&tuned_path, &LoadOptions { drop_stored_adapters: true, ..opts }).unwrap().model;
+        assert_eq!(model.config().lora, lora);
+        assert_same_logits(&model, &plain, 1e-6);
+    }
 }
