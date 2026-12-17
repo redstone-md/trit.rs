@@ -117,6 +117,15 @@ impl RunDir {
         RoundDir { path: self.root.join(Self::round_name(round)) }
     }
 
+    /// The adapter of `round`, which must have one.
+    pub fn adapter(&self, round: usize) -> Result<PathBuf> {
+        let adapter = self.round(round).file(files::ADAPTER);
+        if !adapter.is_file() {
+            return Err(TritError::config(format!("round {round} has no adapter ({})", adapter.display())));
+        }
+        Ok(adapter)
+    }
+
     /// Read the JSON file `name`.
     pub fn read<T: DeserializeOwned>(&self, name: &str) -> Result<T> {
         read_json(self.file(name))

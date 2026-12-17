@@ -119,10 +119,7 @@ impl SelfTrainer {
     pub fn evaluate(&self, set: EvalSet, round: usize) -> Result<SetEvaluation> {
         let t0 = Instant::now();
         let _lock = self.dir().lock()?;
-        let adapter = self.dir().round(round).file(files::ADAPTER);
-        if !adapter.is_file() {
-            bail!(Config, "round {round} has no adapter ({})", adapter.display());
-        }
+        let adapter = self.dir().adapter(round)?;
         self.base_eval()?;
         let cfg = self.config();
         let sets = TaskSets::new(self.policies().specs(), cfg.seed, &cfg.sets);

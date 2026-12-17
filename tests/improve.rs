@@ -313,6 +313,20 @@ fn a_run_finds_its_files_from_anywhere_and_refuses_others() {
     other.projection = ProjectionKind::Dense;
     export_trit(dir.file("base.trit"), &Transformer::new(other).unwrap(), Some(&tok), &ExportOptions::default()).unwrap();
     refused("base.trit");
+    // Settings and adapters named on the command line are checked before
+    // the model is loaded: here, from a path that does not exist.
+    ImproveConfig { model: "missing.trit".into(), ..cfg }.save(run.join(files::CONFIG)).unwrap();
+    let run = run.to_str().unwrap();
+    for (args, message) in [
+        (&["run", run, "--set", "samples=0"][..], "sampling.samples must be from 1"),
+        (&["run", run, "--set", "seed=4"], "'seed' is fixed"),
+        (&["run", run, "--set", "nope=4"], "unknown setting 'nope'"),
+        (&["eval", run, "--adapter", "bogus"], "not a round: 'bogus'"),
+        (&["eval", run, "--adapter", "7"], "round 7 has no adapter"),
+    ] {
+        let (failed, err) = failure(trit(1, &[&["improve"][..], args].concat()));
+        assert!(failed && err.contains(message), "{args:?}: {err}");
+    }
     // A run starts in a new or empty directory.
     std::fs::create_dir_all(dir.file("leftover")).unwrap();
     std::fs::write(dir.file("leftover").join(files::ROUNDS), "").unwrap();

@@ -98,6 +98,20 @@ impl SelfTrainer {
         Self::build(dir, cfg, specs)
     }
 
+    /// [`SelfTrainer::open`] with settings changed (see
+    /// [`SelfTrainer::configure`]), which are checked, with the sets they
+    /// ask for, before the model is loaded.
+    pub fn open_configured(dir: impl Into<PathBuf>, assignments: &[String]) -> Result<Self> {
+        let dir = RunDir::new(dir);
+        let mut cfg = ImproveConfig::load(dir.file(files::CONFIG))?;
+        let keys = cfg.apply(assignments, false)?;
+        let specs = cfg.specs()?;
+        TaskSets::new(&specs, cfg.seed, &cfg.sets).check(cfg.schedule.rounds)?;
+        let mut this = Self::build(dir, cfg, specs)?;
+        this.unsaved_too(keys);
+        Ok(this)
+    }
+
     /// [`SelfTrainer::open`] with families of `specs`.
     pub fn open_with(dir: impl Into<PathBuf>, specs: Vec<TaskSpec>) -> Result<Self> {
         let dir = RunDir::new(dir);
@@ -150,12 +164,17 @@ impl SelfTrainer {
     /// so that a run that refuses to leaves them as they were.
     pub fn configure(&mut self, assignments: &[String]) -> Result<Vec<String>> {
         let keys = self.cfg.apply(assignments, false)?;
-        for key in &keys {
-            if !self.unsaved.contains(key) {
-                self.unsaved.push(key.clone());
+        self.unsaved_too(keys.clone());
+        Ok(keys)
+    }
+
+    /// Count `keys` among the settings to save.
+    fn unsaved_too(&mut self, keys: Vec<String>) {
+        for key in keys {
+            if !self.unsaved.contains(&key) {
+                self.unsaved.push(key);
             }
         }
-        Ok(keys)
     }
 
     /// Run rounds until [`Schedule::rounds`](super::config::Schedule) are

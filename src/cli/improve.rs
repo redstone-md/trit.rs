@@ -42,9 +42,8 @@ fn init(a: InitArgs) -> Result<()> {
 }
 
 fn run(a: RunArgs) -> Result<()> {
-    let mut trainer = SelfTrainer::open(&a.dir)?.with_log(progress_log());
-    // Saved in config.json once the run starts.
-    trainer.configure(&a.assignments())?;
+    // Checked before the model loads, and saved in config.json once the run starts.
+    let mut trainer = SelfTrainer::open_configured(&a.dir, &a.assignments())?.with_log(progress_log());
     let summary = trainer.run(a.resume)?;
     let base = trainer.base_eval()?;
     let specs = trainer.config().specs()?;
@@ -96,8 +95,11 @@ fn eval(a: EvalArgs) -> Result<()> {
     if let Some(path) = &a.json {
         check_writable(path)?;
     }
+    // The round and its adapter are checked before the model loads.
+    let dir = RunDir::new(&a.dir);
+    let round = parse_round(Some(&a.adapter), Ledger::open(dir.clone())?.best())?;
+    dir.adapter(round)?;
     let trainer = SelfTrainer::open(&a.dir)?;
-    let round = parse_round(Some(&a.adapter), trainer.ledger()?.best())?;
     eprintln!("evaluating {} and the base model on the {} set", RunDir::round_name(round), set.name());
     let report = trainer.evaluate(set, round)?;
     print_evaluation(&report);
