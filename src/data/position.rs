@@ -1,8 +1,6 @@
 //! Where a [`DataLoader`] stands in its stream of epochs, so that an
 //! interrupted training run continues with the batches it has not seen yet.
 
-use rand::rngs::StdRng;
-use rand::SeedableRng;
 use serde::{Deserialize, Serialize};
 
 use super::{DataLoader, Dataset};
@@ -50,14 +48,10 @@ impl<D: Dataset> DataLoader<D> {
         if pos.cursor > samples {
             bail!(Config, "the saved data position {} is past the end of its epoch ({samples} samples)", pos.cursor);
         }
-        // Every epoch reshuffles the previous order, starting from the
-        // dataset order: replay the shuffles up to and including `pos.epoch`.
-        self.order = (0..samples).collect();
-        self.rng = StdRng::seed_from_u64(self.seed);
-        for _ in 0..=pos.epoch {
-            self.reshuffle();
-        }
+        // The order of an epoch depends on the seed and the epoch alone, so
+        // that a position in any epoch is reached at once.
         self.epoch = pos.epoch;
+        self.reshuffle();
         self.cursor = pos.cursor;
         Ok(())
     }
@@ -73,7 +67,7 @@ fn order(seed: Option<u64>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use crate::data::{Batch, DataLoader, TokenDataset};
+    use crate::data::{Batch, DataLoader, DataPosition, TokenDataset};
 
     fn loader(seed: Option<u64>, batch: usize) -> DataLoader<TokenDataset> {
         let dl = DataLoader::new(TokenDataset::from_tokens((0..200).collect(), 4), batch);
@@ -103,6 +97,33 @@ mod tests {
             assert_eq!(resumed.position(), pos);
             assert_eq!(next_ids(&mut resumed, 20), expected);
         }
+    }
+
+    /// The order of an epoch is found from the seed and the epoch alone: a
+    /// position in epoch 10^15, as a crafted checkpoint may claim, is
+    /// reached at once (seeking replayed the shuffles of every epoch before
+    /// it, which never ended), and one in a near epoch as stepping through
+    /// the epochs before it reaches it.
+    #[test]
+    fn seek_takes_no_longer_in_later_epochs() {
+        let mut far = loader(Some(7), 4);
+        let pos = DataPosition { epoch: 1_000_000_000_000_000, cursor: 8, ..far.position() };
+        let start = std::time::Instant::now();
+        far.seek(&pos).unwrap();
+        assert!(start.elapsed() < std::time::Duration::from_secs(1), "{:?}", start.elapsed());
+        assert_eq!(far.position(), pos);
+        assert_eq!(next_ids(&mut far, 2).len(), 2);
+
+        // 12 batches per epoch: 62 batches end two into the sixth epoch.
+        let mut stepped = loader(Some(7), 4);
+        let first = next_ids(&mut stepped, 62);
+        let pos = stepped.position();
+        assert_eq!((pos.epoch, pos.cursor), (5, 8));
+        let mut sought = loader(Some(7), 4);
+        sought.seek(&pos).unwrap();
+        assert_eq!(next_ids(&mut sought, 30), next_ids(&mut stepped, 30));
+        // Every epoch has an order of its own.
+        assert_ne!(first[..12], first[12..24]);
     }
 
     #[test]

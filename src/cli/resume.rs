@@ -30,7 +30,7 @@ impl Resume {
         match &self.state.data {
             Some(pos) => match train.seek(pos) {
                 Ok(()) => {
-                    println!("data: continuing at epoch {}, sample {} of {}", pos.epoch + 1, pos.cursor, pos.samples);
+                    println!("data: continuing at epoch {}, sample {} of {}", pos.epoch as u128 + 1, pos.cursor, pos.samples);
                     if pos.batch_size != train.batch_size() {
                         println!("note: batch size {} (the checkpoint was trained with {})", train.batch_size(), pos.batch_size);
                     }

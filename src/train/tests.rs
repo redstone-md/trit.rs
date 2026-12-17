@@ -68,7 +68,9 @@ fn ternary_model_learns_a_repeating_pattern() {
 /// Step losses and gradient norms, then evaluation losses, of a seeded run
 /// set up like `trit train` (AdamW, warmup and cosine decay, clipping) with
 /// two accumulated micro-batches of token windows, as logged on one thread
-/// before the trainer learnt to mask prompts.
+/// before the trainer learnt to mask prompts. The last micro-batch starts
+/// the second epoch: the last step and evaluation were logged again when
+/// every epoch came to be shuffled with a seed of its own.
 const SEEDED_STEPS: [(f32, f32); 12] = [
     (2.88033, 1.9643278),
     (2.8275962, 1.9145776),
@@ -81,9 +83,9 @@ const SEEDED_STEPS: [(f32, f32); 12] = [
     (2.3295536, 1.3133824),
     (2.2822123, 1.1108475),
     (2.275108, 1.1955619),
-    (2.2518957, 1.1920178),
+    (2.2483888, 1.1829978),
 ];
-const SEEDED_EVALS: [f32; 2] = [2.401447, 2.241856];
+const SEEDED_EVALS: [f32; 2] = [2.401447, 2.2414596];
 
 /// Whether this is the platform that recorded [`SEEDED_STEPS`]: x86-64
 /// Linux with the AVX2 and FMA kernels, which reproduces the curve bit for

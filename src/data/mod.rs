@@ -16,6 +16,8 @@ use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
 use rand::SeedableRng;
 
+use crate::inference::derive_seed;
+
 /// Fails when `max`, the largest token id of some data, is outside a
 /// vocabulary of `vocab_size` entries.
 fn check_vocab(max: Option<u32>, vocab_size: usize) -> crate::Result<()> {
@@ -177,7 +179,6 @@ pub struct DataLoader<D: Dataset> {
     shuffle: bool,
     drop_last: bool,
     seed: u64,
-    rng: StdRng,
     order: Vec<usize>,
     cursor: usize,
     epoch: usize,
@@ -187,14 +188,13 @@ impl<D: Dataset> DataLoader<D> {
     pub fn new(dataset: D, batch_size: usize) -> Self {
         assert!(batch_size > 0, "batch size must be positive");
         let order = (0..dataset.len()).collect();
-        Self { dataset, batch_size, shuffle: false, drop_last: true, seed: 0, rng: StdRng::seed_from_u64(0), order, cursor: 0, epoch: 0 }
+        Self { dataset, batch_size, shuffle: false, drop_last: true, seed: 0, order, cursor: 0, epoch: 0 }
     }
 
     /// Shuffle every epoch with a reproducible seed.
     pub fn shuffle(mut self, seed: u64) -> Self {
         self.shuffle = true;
         self.seed = seed;
-        self.rng = StdRng::seed_from_u64(seed);
         self.reshuffle();
         self
     }
@@ -230,9 +230,14 @@ impl<D: Dataset> DataLoader<D> {
         self.len() == 0
     }
 
+    /// Order the samples of the current epoch: with a shuffle, the dataset
+    /// order shuffled by a seed of the epoch's own, [`derive_seed`]`(seed,
+    /// epoch)` (`seed` itself for the first epoch), so that the order of
+    /// any epoch is found without those of the epochs before it.
     fn reshuffle(&mut self) {
         if self.shuffle {
-            self.order.shuffle(&mut self.rng);
+            self.order.iter_mut().enumerate().for_each(|(i, o)| *o = i);
+            self.order.shuffle(&mut StdRng::seed_from_u64(derive_seed(self.seed, self.epoch)));
         }
     }
 
@@ -256,7 +261,8 @@ impl<D: Dataset> DataLoader<D> {
         if self.is_empty() {
             return None;
         }
-        self.epoch += 1;
+        // Wrapping: a resumed position may start the count anywhere.
+        self.epoch = self.epoch.wrapping_add(1);
         self.cursor = 0;
         self.reshuffle();
         self.next_in_epoch::<B>()
