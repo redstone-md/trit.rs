@@ -375,6 +375,7 @@ pub fn load_model(path: impl AsRef<Path>, opts: &LoadOptions) -> Result<LoadedMo
     let resumed = resumed.as_ref().map(|(path, ckpt)| Adapters::of_checkpoint(path, ckpt)).transpose()?;
     let with_lora = |mut cfg: TransformerConfig| -> Result<TransformerConfig> {
         if let Some(lora) = &opts.lora {
+            // Opening the file checked the stored settings: flags can give the same.
             if let Some(stored) = cfg.lora.as_ref().filter(|s| !s.same_adapters(lora)) {
                 bail!(
                     Config,

@@ -90,6 +90,8 @@ impl Checkpoint {
         safetensors::save(path, &tensors, &meta)
     }
 
+    /// Open the checkpoint at `path`, checking that its configuration is
+    /// valid ([`TransformerConfig::validate`]); errors name the file.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         let file = SafeTensors::open(path)?;
@@ -97,7 +99,7 @@ impl Checkpoint {
         if meta.get("format").map(String::as_str) != Some(FORMAT) {
             return Err(TritError::format_at(path, "not a trit checkpoint"));
         }
-        let config = serde_json::from_str(meta.get("config").ok_or_else(|| TritError::format("checkpoint has no config"))?)?;
+        let config = stored_config(meta).map_err(|e| e.at(path))?;
         let step = meta.get("step").and_then(|s| s.parse().ok()).unwrap_or(0);
         Ok(Self { file, config, step })
     }
@@ -171,6 +173,13 @@ impl Checkpoint {
         let sd = self.prefixed(OPTIM_PREFIX)?;
         Ok((!sd.is_empty()).then_some(sd))
     }
+}
+
+/// The configuration in the checkpoint metadata `meta`, which must be valid.
+fn stored_config(meta: &BTreeMap<String, String>) -> Result<TransformerConfig> {
+    let config: TransformerConfig = serde_json::from_str(meta.get("config").ok_or_else(|| TritError::format("checkpoint has no config"))?)?;
+    config.validate()?;
+    Ok(config)
 }
 
 /// The parameters of a model with packed weights that a checkpoint keeps:

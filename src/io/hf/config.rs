@@ -4,7 +4,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use super::{MAX_IMPORTED_CONTEXT, PREPROCESSOR_CONFIG_FILE};
+use super::{CONFIG_FILE, MAX_IMPORTED_CONTEXT, PREPROCESSOR_CONFIG_FILE};
 use crate::image::ImageProcessorConfig;
 use crate::models::{
     ActivationKind, AttentionOverride, LayerAttention, LinearAttentionConfig, LinearKind, MoeConfig, PerLayerInputs, Routing,
@@ -12,6 +12,12 @@ use crate::models::{
 };
 use crate::nn::{Mrope, RopeScaling};
 use crate::{bail, Result, TritError};
+
+/// `checked`, the result of checking settings read from `config.json`, its
+/// error naming that file.
+pub(super) fn in_config_file<T>(checked: Result<T>) -> Result<T> {
+    checked.map_err(|e| e.at(Path::new(CONFIG_FILE)))
+}
 
 /// Map a HuggingFace `config.json` onto [`TransformerConfig`].
 pub fn config_from_hf(v: &Value, has_lm_head: bool) -> Result<TransformerConfig> {
@@ -162,7 +168,7 @@ pub fn config_from_hf(v: &Value, has_lm_head: bool) -> Result<TransformerConfig>
         tie_embeddings: !has_lm_head || v["tie_word_embeddings"].as_bool().unwrap_or(false),
         ..TransformerConfig::DEFAULTS
     };
-    cfg.validate()?;
+    in_config_file(cfg.validate())?;
     Ok(cfg)
 }
 
@@ -206,7 +212,7 @@ pub(super) fn vision_from_hf(raw: &Value, dir: &Path) -> Result<Option<VisionCon
         vision_end_token_id: token("vision_end_token_id")?,
         preprocessing,
     };
-    config.validate()?;
+    in_config_file(config.validate())?;
     Ok(Some(config))
 }
 

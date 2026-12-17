@@ -84,7 +84,11 @@ pub struct TritFile {
 }
 
 impl TritFile {
+    /// Open the file at `path`, checking its layout, every tensor and that
+    /// its configuration is valid ([`TransformerConfig::validate`]); errors
+    /// name the file.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
         let file = MappedFile::open(path)?;
         let map = file.bytes();
         if map.len() < PREAMBLE || &map[..MAGIC.len()] != MAGIC {
@@ -96,6 +100,7 @@ impl TritFile {
         }
         let header_range = file.length_prefixed(LEN_AT)?;
         let header: Header = serde_json::from_slice(&map[header_range.clone()]).map_err(|e| file.error(e))?;
+        header.config.validate().map_err(|e| e.at(path))?;
         let data_start = header_range.end.next_multiple_of(ALIGN);
         for (name, r) in &header.tensors {
             // Checked arithmetic throughout: a hostile header can carry offsets

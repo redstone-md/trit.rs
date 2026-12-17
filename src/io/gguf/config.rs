@@ -204,7 +204,7 @@ impl GgufModel {
             },
             ..TransformerConfig::DEFAULTS
         };
-        cfg.validate()?;
+        cfg.validate().map_err(|e| e.at(&self.path))?;
         Ok(cfg)
     }
 }

@@ -24,7 +24,7 @@ use crate::tokenizer::{AnyTokenizer, HfBpeTokenizer};
 use crate::{bail, Result, TritError};
 
 pub use config::config_from_hf;
-use config::vision_from_hf;
+use config::{in_config_file, vision_from_hf};
 
 /// File holding the model hyper-parameters.
 pub const CONFIG_FILE: &str = "config.json";
@@ -108,7 +108,7 @@ impl HfModel {
             if config.vision.is_none() {
                 eprintln!("warning: ignoring the vision tower ({prefix}*): config.json has no vision_config");
             }
-            config.validate()?;
+            in_config_file(config.validate())?;
         }
         // Folded PrismML packs rotate the inputs of listed weights (signs stored
         // next to them); the block size comes from the pack's Hadamard manifest.
