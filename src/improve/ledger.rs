@@ -3,7 +3,8 @@
 //! done exactly when its file exists) and the `best` link.
 //!
 //! ```text
-//! config.json  base_eval.json  rounds.jsonl  final.json  best -> round-002  run.lock  run.holder
+//! config.json  base_eval.json  anchors.jsonl  rounds.jsonl  final.json  best -> round-002
+//! run.lock  run.holder
 //! round-001/  round.json rollouts.jsonl train.jsonl train.log train.json
 //!             adapter.safetensors gate.json confirm.json
 //! ```
@@ -28,6 +29,8 @@ pub mod files {
     pub const CONFIG: &str = "config.json";
     /// The base model's evaluation.
     pub const BASE_EVAL: &str = "base_eval.json";
+    /// The base model's replies to the anchor prompts, one per line.
+    pub const ANCHORS: &str = "anchors.jsonl";
     /// One [`RoundRecord`](super::RoundRecord) per finished round.
     pub const ROUNDS: &str = "rounds.jsonl";
     /// Link to the round directory of the best adapter.

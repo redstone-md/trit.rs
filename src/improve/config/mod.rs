@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::anchors::AnchorConfig;
 use super::curriculum::CurriculumConfig;
 use super::gate::GateConfig;
 use super::learn::AdapterTraining;
@@ -42,6 +43,10 @@ pub struct ImproveConfig {
     pub sets: SetSizes,
     #[serde(default)]
     pub guard: GuardText,
+    /// Absent from the config.json of a run initialised before anchors
+    /// existed: none.
+    #[serde(default = "AnchorConfig::none")]
+    pub anchors: AnchorConfig,
     #[serde(default)]
     pub go: GoCriteria,
     #[serde(default)]
@@ -197,13 +202,15 @@ impl ImproveConfig {
     /// Settings (sections, or single keys) that define the task sets and
     /// the base evaluation: fixed once a run is initialised, since every
     /// round is judged against results measured with them (the reply
-    /// budget included: a longer one is no gain of the adapter).
-    pub const FIXED: [&'static str; 8] = ["model", "tokenizer", "families", "seed", "layout", "sets", "guard", "sampling.max_new_tokens"];
+    /// budget included: a longer one is no gain of the adapter), and the
+    /// anchors, whose base replies are sampled once.
+    pub const FIXED: [&'static str; 9] =
+        ["model", "tokenizer", "families", "seed", "layout", "sets", "guard", "anchors", "sampling.max_new_tokens"];
 
     /// The fixed settings that name files: the base evaluation fingerprints
     /// what they hold, and a config.json written by hand may name them
     /// relative to the run.
-    pub const FILES: [&'static str; 3] = ["model", "tokenizer", "guard.path"];
+    pub const FILES: [&'static str; 4] = ["model", "tokenizer", "guard.path", "anchors.path"];
 
     /// Default settings for improving `model` on `families`.
     pub fn new(model: impl Into<PathBuf>, families: Vec<String>) -> Self {
@@ -215,6 +222,7 @@ impl ImproveConfig {
             layout: Layout::default(),
             sets: SetSizes::default(),
             guard: GuardText::default(),
+            anchors: AnchorConfig::default(),
             go: GoCriteria::default(),
             sampling: RoundSampling::default(),
             select: SelectConfig::default(),
@@ -239,14 +247,15 @@ impl ImproveConfig {
         write_json(path, self)
     }
 
-    /// These settings with relative paths of files (the model, tokenizer
-    /// and guard text) taken from `root`.
+    /// These settings with relative paths of files (the model, tokenizer,
+    /// guard text and anchor prompts) taken from `root`.
     pub fn rooted(&self, root: &Path) -> Self {
         let at = |p: &Path| if p.is_relative() { root.join(p) } else { p.to_path_buf() };
         let mut cfg = self.clone();
         cfg.model = at(&self.model);
         cfg.tokenizer = self.tokenizer.as_deref().map(at);
         cfg.guard.path = self.guard.path.as_deref().map(at);
+        cfg.anchors.path = self.anchors.path.as_deref().map(at);
         cfg
     }
 
@@ -294,6 +303,14 @@ impl ImproveConfig {
         }
         let at = |key: &str| key.split('.').try_fold(&tree, |node, p| node.get(p)).cloned();
         Ok(Self::FIXED.iter().filter_map(|&key| Some((key.to_string(), at(key)?))).collect())
+    }
+
+    /// [`ImproveConfig::fixed_settings`] of a config.json naming only what
+    /// every run names (the model, the families): what a run initialised
+    /// before a fixed setting existed had in its place.
+    pub(crate) fn absent_fixed_settings(files: bool) -> Result<BTreeMap<String, Value>> {
+        let bare: Self = serde_json::from_value(serde_json::json!({ "model": "", "families": [] }))?;
+        bare.fixed_settings(files)
     }
 
     /// Set one value, `key=value`: `key` is a path (`gate.alpha`) or a name

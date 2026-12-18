@@ -98,6 +98,62 @@ fn settings_are_bounded() {
     assert!(err.contains("config.json") && err.contains("sets.test must be at most"), "{err}");
 }
 
+/// The settings M7 added are bounded as the others are.
+#[test]
+fn gate_settings_are_bounded() {
+    let mut c = config();
+    let err = |c: &mut ImproveConfig, a: &str| c.apply(&[a.to_string()], true).unwrap_err().to_string();
+    for (assignment, message) in [
+        ("anchors.guard_share=1.5", "anchors.guard_share must be in [0, 1], not 1.5"),
+        ("anchors.guard_share=-0.1", "anchors.guard_share must be in [0, 1], not -0.1"),
+        ("anchors.reply_tokens=0", "anchors.reply_tokens must be from 1 to 1048576, not 0"),
+    ] {
+        assert!(err(&mut c, assignment).contains(message), "{assignment}: {}", err(&mut c, assignment));
+    }
+    c.apply(&["guard_share=0".into(), "reply_tokens=64".into()], true).unwrap();
+    assert_eq!((c.anchors.guard_share, c.anchors.reply_tokens), (0.0, 64));
+}
+
+/// The anchors are sampled at init: none of their settings changes later.
+#[test]
+fn anchor_settings_are_fixed_at_init() {
+    let mut c = config();
+    let err = |c: &mut ImproveConfig, a: &str, fixed: bool| c.apply(&[a.to_string()], fixed).unwrap_err().to_string();
+    assert!(err(&mut c, "anchors.builtin=false", false).contains("'anchors.builtin' is fixed"));
+    assert!(err(&mut c, "reply_tokens=64", false).contains("'anchors.reply_tokens' is fixed"));
+    assert!(err(&mut c, r#"anchors={"builtin":true}"#, false).contains("'anchors' is fixed"));
+    // `path` names the guard text and the anchors alike: the full key is needed.
+    assert!(err(&mut c, "path=g.txt", true).contains("ambiguous setting 'path': anchors.path, guard.path"));
+    c.apply(&["anchors.path=a.txt".into(), "builtin=false".into()], true).unwrap();
+    assert_eq!((c.anchors.path.as_deref(), c.anchors.builtin), (Some(Path::new("a.txt")), false));
+    assert!(ImproveConfig::FILES.contains(&"anchors.path") && !c.fixed_settings(false).unwrap()["anchors"].to_string().contains("a.txt"));
+}
+
+/// A config.json written before anchors existed reads as a run without
+/// them, whose stored fixed settings still match.
+#[test]
+fn a_config_without_anchors_has_none() {
+    use crate::improve::AnchorConfig;
+    assert_eq!(config().anchors, AnchorConfig::default());
+    assert!(config().anchors.builtin && !config().anchors.is_none());
+    let old: ImproveConfig = serde_json::from_str(r#"{"model": "m", "families": ["arith"]}"#).unwrap();
+    assert_eq!(old.anchors, AnchorConfig::none());
+    assert!(old.anchors.is_none());
+    let mut stored = old.fixed_settings(false).unwrap();
+    stored.remove("anchors");
+    assert!(fixed_change(&stored, &old.fixed_settings(false).unwrap()).is_some());
+    let mut filled = ImproveConfig::absent_fixed_settings(false).unwrap();
+    filled.extend(stored);
+    assert_eq!(fixed_change(&filled, &old.fixed_settings(false).unwrap()), None);
+    // Whereas a run with anchors must have measured them.
+    let new = ImproveConfig { anchors: AnchorConfig::default(), ..old };
+    assert_eq!(fixed_change(&filled, &new.fixed_settings(false).unwrap()), Some("anchors"));
+    let mut c = config();
+    c.anchors.path = Some("anchors.txt".into());
+    let root = std::env::temp_dir();
+    assert_eq!(c.rooted(&root).anchors.path, Some(root.join("anchors.txt")));
+}
+
 #[test]
 fn relative_paths_are_taken_from_a_root() {
     let root = std::env::temp_dir();

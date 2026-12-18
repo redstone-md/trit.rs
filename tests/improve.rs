@@ -226,9 +226,10 @@ fn a_killed_run_resumes_from_the_command_line() {
     let dir = workspace("improve-cli");
     let run = dir.file("run");
     let run = run.to_str().unwrap();
-    let (model, guard) = (dir.file("base.trit"), dir.file("guard.txt"));
+    let (model, guard, anchors) = (dir.file("base.trit"), dir.file("guard.txt"), dir.file("anchors.txt"));
     let mut init = vec!["improve", "init", "-m", model.to_str().unwrap(), "--family", FAMILY, "-o", run, "--seed", "1"];
     init.extend(["--gate-n", "200", "--test-n", "50", "--confirm-n", "60", "--guard-text", guard.to_str().unwrap()]);
+    init.extend(["--anchors", anchors.to_str().unwrap()]);
     let settings = format!("{},guard.seq_len={}", SETTINGS.join(","), base().window);
     init.extend(["--set", &settings]);
     let out = trit_ok(1, &init);

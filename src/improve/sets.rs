@@ -13,6 +13,7 @@ use super::config::SetSizes;
 use super::curriculum::{share, LevelQuota};
 use super::seed::{derive_seed, name_hash};
 use super::task::{Task, TaskSpec};
+use crate::inference::ChatMessage;
 use crate::{bail, Result};
 
 /// One prompt in this many is kept for training, the others for evaluation.
@@ -39,6 +40,8 @@ pub enum Purpose {
     BaseSamples,
     /// Samples of a final evaluation.
     FinalSamples,
+    /// The base model's replies to the anchor prompts.
+    Anchors,
 }
 
 impl Purpose {
@@ -52,6 +55,7 @@ impl Purpose {
             Self::Choices(r) => &[6, r as u64],
             Self::BaseSamples => &[7],
             Self::FinalSamples => &[8],
+            Self::Anchors => &[9],
         };
         derive_seed(seed, parts)
     }
@@ -81,6 +85,11 @@ impl<'a> TaskSets<'a> {
     /// The sets of the families `specs`, of `sizes`, in the run seeded with `seed`.
     pub fn new(specs: &'a [TaskSpec], seed: u64, sizes: &SetSizes) -> Self {
         Self { specs, seed, sizes: sizes.clone() }
+    }
+
+    /// The families and levels the sets are drawn from.
+    pub fn specs(&self) -> &[TaskSpec] {
+        self.specs
     }
 
     /// The tasks of `split`: its size per family, spread over each
@@ -222,7 +231,12 @@ fn distinct(task: impl Fn(u64) -> Task, mut keep: impl FnMut(&Task) -> bool, ski
 
 /// The text of a task's prompt, for spotting repeats across sets.
 pub fn task_key(task: &Task) -> String {
-    task.messages.iter().map(|m| format!("{}\u{1}{}", m.role.name(), m.content)).collect::<Vec<_>>().join("\u{2}")
+    messages_key(&task.messages)
+}
+
+/// The text of a prompt of `messages` ([`task_key`] of a task asking them).
+pub(super) fn messages_key(messages: &[ChatMessage]) -> String {
+    messages.iter().map(|m| format!("{}\u{1}{}", m.role.name(), m.content)).collect::<Vec<_>>().join("\u{2}")
 }
 
 /// A hash of [`task_key`].

@@ -2,6 +2,11 @@
 //! few seconds to repeat digit strings (the `repeat` family), the guard
 //! text it learnt, and runs of it with small settings.
 //!
+//! The runs improve 3-digit copies; their anchor prompts are 1- and 2-digit
+//! ones, the base's "general" skill, which it does right (as the guard text
+//! is 3-digit conversations it answers right). They break the built-in
+//! list's rule of no copying of digits, which binds only that list.
+//!
 //! The data, not the rounding of the platform, sets what the base gets
 //! right: its weights are dense, the first initialisation that learns to
 //! copy is kept, and its guard text is the conversations it learnt. Every
@@ -31,7 +36,8 @@ const RIGHT_TENTHS: u64 = 3;
 /// Seeds of the base's initialisation, tried in turn.
 const BASE_SEEDS: std::ops::RangeInclusive<u64> = 2..=25;
 
-/// Settings of every run besides the sets and the guard text: small rounds
+/// Settings of every run besides the sets, the guard text and the anchor
+/// prompts (16 held out, 16 to distil, replies of at most 8 tokens): small rounds
 /// of short replies; a small adapter trained gently (faster, it moves the
 /// perplexity of the guard text past the gate's limit), over 4 passes when
 /// a round has fewer than 60 examples; one reply per task, so that shuffled
@@ -51,6 +57,9 @@ pub const SETTINGS: &[&str] = &[
     "train.small_epochs=4",
     "train.small_examples=60",
     "gate.min_delta=0.05",
+    "anchors.builtin=false",
+    "anchors.reply_tokens=8",
+    "anchors.guard_share=0.5",
 ];
 
 /// The pretrained model (`.trit` bytes) and the guard text: 3-digit
@@ -148,11 +157,21 @@ fn pretrain() -> std::result::Result<Base, String> {
     Ok(Base { model: std::fs::read(&path).unwrap(), guard, window })
 }
 
-/// A directory holding the base model and the guard text.
+/// The anchor prompts of the runs: every 1-digit copy and 22 distinct
+/// 2-digit ones, enumerated (draws of `repeat:2` would repeat some).
+fn anchors() -> String {
+    let ones = (0..10).map(|d| d.to_string());
+    // 7 is prime to 100: distinct.
+    let twos = (0..22).map(|i| format!("{:02}", 7 * i % 100));
+    ones.chain(twos).map(|d| Repeat::question(&d) + "\n").collect()
+}
+
+/// A directory holding the base model, the guard text and the anchor prompts.
 pub fn workspace(name: &str) -> TempDir {
     let dir = TempDir::new(name);
     std::fs::write(dir.file("base.trit"), &base().model).unwrap();
     std::fs::write(dir.file("guard.txt"), &base().guard).unwrap();
+    std::fs::write(dir.file("anchors.txt"), anchors()).unwrap();
     dir
 }
 
@@ -165,6 +184,7 @@ pub fn config(dir: &TempDir, extra: &[&str]) -> ImproveConfig {
     cfg.sets.confirm = 60;
     cfg.guard.path = Some(dir.file("guard.txt"));
     cfg.guard.seq_len = base().window;
+    cfg.anchors.path = Some(dir.file("anchors.txt"));
     let settings: Vec<String> = SETTINGS.iter().chain(extra).map(|s| s.to_string()).collect();
     cfg.apply(&settings, true).unwrap();
     cfg

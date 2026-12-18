@@ -74,6 +74,7 @@ fn status(a: StatusArgs) -> Result<()> {
         cfg.seed,
         base.gate.len()
     );
+    println!("{}", anchors_line(&base, &cfg));
     print_rounds(ledger.rounds(), &base, &specs);
     let next = ledger.next_round();
     match holder {
@@ -159,6 +160,21 @@ fn print_calibration(base: &BaseEval, cfg: &ImproveConfig, specs: &[TaskSpec]) {
     }
     if let Some(ppl) = base.perplexity {
         println!("Guard text perplexity: {ppl:.3}");
+    }
+    println!("{}", anchors_line(base, cfg));
+    if let Some(warning) = base.anchors.as_ref().and_then(|a| a.cut_warning(cfg.anchors.reply_tokens)) {
+        println!("{warning}");
+    }
+}
+
+/// The anchors the base model replied to (`Anchors: none` without).
+fn anchors_line(base: &BaseEval, cfg: &ImproveConfig) -> String {
+    match &base.anchors {
+        Some(a) => format!(
+            "Anchors: {} held out for the guards, {} to distil; base replies of {:.1} tokens on average, {} cut at {}",
+            a.guard, a.distil, a.mean_tokens, a.truncated, cfg.anchors.reply_tokens
+        ),
+        None => "Anchors: none".into(),
     }
 }
 

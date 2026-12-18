@@ -66,6 +66,10 @@ pub struct InitArgs {
     /// forgetting); without it, no perplexity guard.
     #[arg(long, value_name = "FILE")]
     pub guard_text: Option<PathBuf>,
+    /// Anchor prompts, one per line, in place of the built-in ones (`none`:
+    /// no anchors, so no KL or entropy guard and no distillation).
+    #[arg(long, value_name = "FILE|none")]
+    pub anchors: Option<String>,
     /// Seed every task set, sample and adapter derives from.
     #[arg(long, default_value_t = 0)]
     pub seed: u64,
@@ -82,6 +86,10 @@ impl InitArgs {
         cfg.layout = self.layout.layout(self.think);
         cfg.sets = SetSizes { gate: self.gate_n, test: self.test_n, confirm: self.confirm_n };
         cfg.guard.path = self.guard_text.clone();
+        if let Some(anchors) = &self.anchors {
+            cfg.anchors.builtin = false;
+            cfg.anchors.path = (anchors != "none").then(|| anchors.into());
+        }
         cfg.seed = self.seed;
         cfg.apply(&self.settings, true)?;
         Ok(cfg)

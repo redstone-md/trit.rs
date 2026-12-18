@@ -23,6 +23,11 @@ impl ImproveConfig {
     pub const MAX_ROUNDS: usize = 1000;
     /// Most tokens of the guard text.
     pub const MAX_GUARD_TOKENS: usize = 1 << 24;
+    /// Most anchor prompts of a run, built-in ones included (checked by
+    /// [`AnchorSet::of`](crate::improve::AnchorSet::of) once they are read).
+    /// At the bound, on Bonsai-1.7B and 4 vCPUs, init answers them in about
+    /// 40 minutes and every gate measures its 40% in about 25.
+    pub const MAX_ANCHORS: usize = 1024;
 
     /// Fails on settings a run cannot use.
     pub fn validate(&self) -> Result<()> {
@@ -54,6 +59,8 @@ impl ImproveConfig {
             count("select.per_task", self.select.per_task, Self::MAX_SAMPLES),
             count("guard.tokens", self.guard.tokens, Self::MAX_GUARD_TOKENS),
             count("guard.seq_len", self.guard.seq_len, max_seq),
+            count("anchors.reply_tokens", self.anchors.reply_tokens, max_seq),
+            share("anchors.guard_share", self.anchors.guard_share, 0.0, 1.0, false),
             ensure(eval <= Self::MAX_EVAL_PROMPTS, || {
                 let max = Self::MAX_EVAL_PROMPTS;
                 format!("the sets take {eval} evaluation prompts per family (gate + test + confirm x (rounds + 1)); at most {max}")

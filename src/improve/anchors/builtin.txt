@@ -1,0 +1,178 @@
+# Anchor prompts of `trit improve` (docs/improve-anchors.md). Written for trit and licensed as
+# the repository. One prompt per line; `\n` is a line break, `\\` a backslash.
+#
+# Each asks for a short answer, so that most replies end within 128 tokens; none is a task of a
+# built-in family (no arithmetic, no copying of digits, no answer line, no tool call). Add or
+# remove lines rather than reword them, and note changes in the changelog.
+#
+# Everyday science and nature.
+Explain in two sentences why the sky looks blue during the day.
+Why do leaves change colour in autumn? Reply in two sentences.
+In two sentences, explain what causes the tides.
+Why does ice float on water? Explain in one or two sentences.
+What makes thunder? Explain in two sentences.
+In two sentences, explain how bees help plants make fruit.
+Why do we see lightning before we hear thunder? Reply in one sentence.
+Explain in two sentences why metal feels colder than wood in the same room.
+What is the difference between weather and climate? Reply in two sentences.
+Why does a spoon in a glass of water look bent? Explain in two sentences.
+In two sentences, explain why the Moon seems to change shape over a month.
+How do clouds form? Explain in two sentences.
+Why do cats purr? Give a short answer of two sentences.
+Explain in two sentences why bread dough rises when yeast is added.
+Why is the sea salty? Reply in two sentences.
+In one or two sentences, explain what a shadow is.
+Why do some birds fly to warmer places in winter? Reply in two sentences.
+Explain in two sentences why the Earth has seasons.
+What does a seed need to start growing? List three things.
+Why do onions make people's eyes water? Explain in two sentences.
+In two sentences, explain why a balloon rubbed on hair sticks to a wall.
+Why does a kettle whistle when the water boils? Reply in two sentences.
+# Practical how-to and advice.
+Give three short tips for keeping a houseplant alive.
+List three ways to save water at home, one line each.
+How can I remember people's names better? Give three short tips.
+Give four short steps for making a cup of tea.
+What should I pack for a day hike? List five items.
+Give three short tips for falling asleep more easily.
+How do I remove a sticky label from a glass jar? Reply in two sentences.
+Give three tips for keeping a desk tidy, one line each.
+What are three simple ways to stay focused while studying?
+How can I keep cut flowers fresh for longer? Give three short tips.
+Give three short tips for writing a clear email.
+How do I stop a bicycle chain from squeaking? Reply in two sentences.
+List four things to check before leaving home for a long trip.
+Give three short tips for someone learning to cook simple meals.
+How can I make my morning routine less rushed? Give three short tips.
+What is a good way to keep track of daily chores? Reply in two sentences.
+Give three short tips for staying calm in a disagreement.
+How should I store fresh herbs so they last longer? Reply in two sentences.
+# Short writing.
+Write a short, polite note asking a colleague to move our meeting to Thursday.
+Write a two-sentence invitation to a picnic in the park on Saturday afternoon.
+Write a four-line poem about the first snow of winter.
+Suggest a short slogan for a neighbourhood book swap.
+Write a one-sentence thank-you note to a neighbour who watered my plants.
+Write a four-line poem about a cat asleep in the sun.
+Write a short reminder to the team that the office kitchen will be cleaned on Friday.
+Write a two-sentence welcome message for new members of a hiking club.
+Suggest three names for a small bakery that sells bread and cakes.
+Write a short birthday message for a friend who loves gardening.
+Write a four-line poem about rain on a window.
+Write a one-sentence slogan encouraging people to cycle to work.
+Write a short note apologising for missing a friend's dinner party.
+Write a two-sentence description of a quiet beach at sunrise.
+Write a short sign asking visitors to close the garden gate.
+Write a four-line poem about an old oak tree.
+Write a two-sentence message congratulating a colleague on finishing a big project.
+Write a short, friendly notice that the library will be closed on Monday.
+# Rewriting a given sentence.
+Rewrite this sentence so it sounds more formal:\nwe gotta finish this by friday or the boss will be mad.
+Fix the grammar of this sentence:\nShe don't like going to the shops when it rain.
+Rewrite this sentence in simpler words:\nThe committee reached a consensus after a protracted deliberation.
+Make this sentence more polite:\nGive me the report now.
+Rewrite this sentence in the past tense:\nThe children play in the garden and laugh loudly.
+Rewrite this sentence so it sounds friendlier:\nYour request has been received and will be processed.
+Fix the spelling in this sentence:\nI recieved a beautifull letter from my freind.
+Shorten this sentence without losing its meaning:\nIn spite of the fact that it was raining, we made the decision to go for a walk.
+Rewrite this sentence in the active voice:\nThe cake was eaten by the children.
+Rewrite this sentence so a young child can understand it:\nPlants turn sunlight into the energy they need to grow.
+Make this sentence sound more confident:\nI think maybe I could possibly help with the project.
+Rewrite this sentence as a question:\nThe train leaves early in the morning.
+Fix the punctuation and capitals of this sentence:\nlets go to the market said anna
+Rewrite this sentence to be more concise:\nAt this point in time, we are currently in the process of reviewing the plan.
+# Summarising or extracting from a given passage.
+Summarise in one sentence:\nThe library closes early on Monday for repairs. Books due that day can be returned on Tuesday without a fine.
+Summarise in one sentence:\nThe park will plant new trees along the river this spring. Volunteers can help on weekend mornings, and gloves will be provided.
+On which day is the meeting this week? Reply with one word.\nThe team meeting usually happens on Tuesday. This week it will take place on Wednesday because of the holiday.
+Summarise in one sentence:\nMaya wanted to learn the guitar. She practised a little every evening, and after a few months she could play her favourite songs.
+Which animal is described? Reply in a few words.\nIt has black and white stripes, lives in herds on the grassland and looks like a small horse.
+Give this passage a title of at most five words:\nThe village holds a market every Saturday. Farmers sell vegetables, cheese and honey, and children play games in the square.
+List the fruits mentioned in this sentence:\nFor the picnic we packed apples, sandwiches, grapes, cheese and a few pears.
+Summarise in one sentence:\nThe bus to the city now leaves from the north gate. The old stop by the bakery is closed while the road is repaired.
+What is the main problem described? Reply in one sentence.\nThe new printer is fast, but it often jams when people print on both sides of the paper.
+Who found the key? Reply with one name.\nLena searched the kitchen while Omar checked the car. In the end, it was Omar who found the key under the seat.
+Summarise in one sentence:\nHedgehogs sleep through most of the winter. Before that, they eat as much as they can to build up fat.
+What does the writer ask people to bring? Reply in a few words.\nPlease join us for the school clean-up on Sunday. Bring a pair of gloves and a water bottle.
+Give the main idea in one sentence:\nOld maps were drawn by hand. Making one could take months, so they were rare and precious.
+Summarise in one sentence:\nThe town's clock tower stopped working years ago. Volunteers repaired it last summer, and now it rings every hour again.
+# Classification and sentiment.
+Classify the sentiment of this review as positive, negative or mixed: The soup was cold, but the staff were very kind.
+Is this sentence a fact or an opinion? Reply in one word: Blue is the most beautiful colour.
+Classify this message as a question, a request or a complaint: Could you send me the notes from today's class?
+Classify the sentiment of this review as positive, negative or mixed: The room was tiny and noisy, and the breakfast was cold.
+Which of these is a mammal: shark, dolphin or trout? Reply in one word.
+Classify each word as a fruit or a vegetable: apple, carrot, banana, potato.
+Is this message likely to be spam? Reply yes or no with one reason: You have won a free cruise! Click here now to claim your prize.
+Classify the tone of this sentence as happy, sad or angry: I can't believe you forgot my birthday again.
+Sort these animals into those that fly and those that swim: eagle, salmon, sparrow, whale.
+Classify the sentiment of this review as positive, negative or mixed: Great story and lovely pictures; my daughter asked for it every night.
+Which word does not belong, and why? Reply in one sentence: chair, table, sofa, apple.
+Is this sentence formal or informal? Reply in one word: Hey, what's up with the meeting?
+# Definitions and word use.
+What does the word "ephemeral" mean? Use it in a sentence.
+What is the difference between "affect" and "effect"? Reply in two sentences.
+Give two synonyms for the word "happy".
+What does the phrase "break the ice" mean? Reply in one sentence.
+Use the word "reluctant" in a sentence.
+What is the opposite of "generous"? Give two words.
+What does "procrastinate" mean? Reply in one sentence.
+Explain the difference between "their", "there" and "they're" in three short lines.
+What does the idiom "once in a blue moon" mean? Reply in one sentence.
+Define the word "habitat" in one sentence.
+Write a sentence that uses the word "curious" correctly.
+What is a compound word? Give two examples.
+# Small coding tasks and explaining a snippet.
+Write a Python function that returns the longest word in a list of words. Reply with only the code.
+Write a Python function that checks whether a string is a palindrome. Reply with only the code.
+What does this Python code print?\nfor c in "abc":\n    print(c.upper())
+Write a JavaScript function that reverses a string. Reply with only the code.
+Explain in two sentences what this Python line does:\nnames = [n.strip() for n in names if n]
+Write a Python function that counts the vowels in a string. Reply with only the code.
+What is the bug in this Python function? Reply in one sentence.\ndef last(items):\n    return items[len(items)]
+Write a SQL query that selects the names of all rows in a table called users.
+Explain in one sentence what a variable is in programming.
+Write a Python function that returns True when a number is even. Reply with only the code.
+What does this shell command do? Reply in one sentence.\nls -l | wc -l
+Write a Python function that removes repeated items from a list but keeps their order. Reply with only the code.
+What is the difference between a list and a tuple in Python? Reply in two sentences.
+Write one line of HTML that shows a link with the text "Home" pointing to /index.html.
+# Verbal reasoning, comparison and planning.
+Tom is taller than Ann, and Ann is taller than Ben. Who is the shortest? Reply in one sentence.
+Which is more useful on a rainy day out, an umbrella or sunglasses? Reply in one sentence.
+Plan a relaxed Sunday morning in three steps, one line per step.
+Give two advantages and two disadvantages of working from home, a few words each.
+All roses in this garden are red, and this flower is a rose from the garden. What colour is it? Reply in one sentence.
+Compare a bicycle and a car for a short trip in town, in two sentences.
+I have flour, eggs and milk. Suggest one simple dish I can make and say why in one sentence.
+What comes next in this pattern: Monday, Wednesday, Friday? Reply with one word.
+A shop is closed on Sundays, and today is Sunday. Can I buy bread there today? Reply in one sentence.
+List three things to consider when choosing a pet, one line each.
+Which is heavier, a kilogram of feathers or a kilogram of stones? Explain in one sentence.
+Make a packing list for a weekend at the beach, at most five items.
+# Conversational and customer replies.
+A friend feels nervous before a job interview. Reply with two sentences of encouragement.
+A customer says their order arrived late. Write a short, polite apology.
+Reply in two sentences to a guest asking where they can park their car.
+A colleague thanks you for your help with a report. Write a short, warm reply.
+A customer asks whether the shop is open on public holidays. Write a short reply saying it opens at noon on those days.
+Someone asks you for directions, but you are new in town. Write a polite one-sentence reply.
+A neighbour complains that your dog barks in the morning. Write a short, friendly reply.
+A friend says they just ran their first marathon. Reply with two sentences.
+A customer asks how to return a jumper that does not fit. Write a short reply with two steps.
+A classmate asks if you want to study together on Thursday. Write a short reply saying yes.
+# Other languages.
+Объясни в двух предложениях, зачем в машине нужны ремни безопасности.
+Напиши короткое поздравление с днём рождения для коллеги.
+Дай три коротких совета, как лучше запоминать новые слова.
+Перепиши это предложение вежливее:\nПринеси мне документы сейчас же.
+¿Qué es la fotosíntesis? Responde en una frase.
+Escribe un mensaje corto para invitar a un amigo a cenar el viernes.
+Explica en dos frases por qué llueve.
+Explique en deux phrases pourquoi les feuilles tombent en automne.
+Écris un court message pour remercier un voisin de son aide.
+Donne trois conseils courts pour garder une maison bien rangée.
+Erkläre in zwei Sätzen, warum der Himmel nachts dunkel ist.
+Schreibe eine kurze, freundliche Nachricht, um ein Treffen auf Donnerstag zu verschieben.
+用一句话解释彩虹是怎么形成的。
+请写一句简短的话，感谢朋友帮你搬家。

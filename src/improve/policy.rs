@@ -10,7 +10,7 @@ use super::seed::{derive_seed, name_hash};
 use super::task::{Task, TaskFamily, TaskSpec};
 use super::throughput::Throughput;
 use crate::data::{DataLoader, TokenDataset};
-use crate::inference::ChatTemplate;
+use crate::inference::{ChatMessage, ChatTemplate, Layout, Role};
 use crate::io::{load_model, load_with_tokenizer, LoadOptions};
 use crate::models::Transformer;
 use crate::nn::LoraConfig;
@@ -23,10 +23,14 @@ pub struct Policies {
     model: PathBuf,
     tokenizer: AnyTokenizer,
     template: ChatTemplate,
+    /// The template without reasoning, which anchor prompts are laid out with.
+    direct: ChatTemplate,
     specs: Vec<TaskSpec>,
     /// Tokens of the guard text, if any.
     guard: Option<Vec<u32>>,
     guard_seq_len: usize,
+    /// The model's context.
+    max_seq_len: usize,
     /// [`Transformer::base_fingerprint`] of the base model.
     fingerprint: u64,
 }
@@ -47,6 +51,7 @@ impl Policies {
             );
         }
         let template = cfg.layout.resolve(&tokenizer);
+        let direct = Layout { think: false, ..cfg.layout.clone() }.resolve(&tokenizer);
         let guard = match &cfg.guard.path {
             Some(path) => {
                 let mut ids = tokenizer.encode(&read_text(path)?);
@@ -58,9 +63,10 @@ impl Policies {
             }
             None => None,
         };
-        let guard_seq_len = cfg.guard.seq_len.min(loaded.model.config().max_seq_len);
+        let max_seq_len = loaded.model.config().max_seq_len;
+        let guard_seq_len = cfg.guard.seq_len.min(max_seq_len);
         let fingerprint = loaded.model.base_fingerprint();
-        Ok(Self { model: cfg.model.clone(), tokenizer, template, specs, guard, guard_seq_len, fingerprint })
+        Ok(Self { model: cfg.model.clone(), tokenizer, template, direct, specs, guard, guard_seq_len, max_seq_len, fingerprint })
     }
 
     /// [`Transformer::base_fingerprint`] of the base model.
@@ -92,6 +98,17 @@ impl Policies {
         &self.template
     }
 
+    /// The template without reasoning (the run's, but for models that
+    /// reason under `layout.think`): an empty reasoning block is pre-filled.
+    pub fn direct(&self) -> &ChatTemplate {
+        &self.direct
+    }
+
+    /// The model's context, in tokens.
+    pub fn max_seq_len(&self) -> usize {
+        self.max_seq_len
+    }
+
     /// The families and levels of the run.
     pub fn specs(&self) -> &[TaskSpec] {
         &self.specs
@@ -115,6 +132,17 @@ impl Policies {
         prompt_ids(&self.tokenizer, &self.template, &task.messages)
     }
 
+    /// Prompt ids of an anchor prompt `text`: one user message laid out
+    /// without reasoning ([`Policies::direct`]).
+    pub fn anchor_prompt(&self, text: &str) -> Result<Vec<u32>> {
+        prompt_ids(&self.tokenizer, &self.direct, &[ChatMessage::new(Role::User, text)])
+    }
+
+    /// A sampler of `model` laying out prompts with `template`.
+    pub fn sampler<'m>(&'m self, model: &'m Transformer, template: ChatTemplate, cfg: RolloutConfig) -> RolloutSampler<'m> {
+        RolloutSampler::new(model, &self.tokenizer, template, cfg)
+    }
+
     /// The family that verifies `task`.
     pub fn family(&self, task: &Task) -> Result<&dyn TaskFamily> {
         match self.specs.iter().find(|s| s.family.name() == task.family) {
@@ -133,7 +161,7 @@ impl Policies {
         cfg: RolloutConfig,
         mut each: impl FnMut(&TaskRollouts, &Throughput) -> Result<()>,
     ) -> Result<Vec<TaskRollouts>> {
-        let mut sampler = RolloutSampler::new(model, &self.tokenizer, self.template.clone(), cfg);
+        let mut sampler = self.sampler(model, self.template.clone(), cfg);
         let mut out = Vec::with_capacity(tasks.len());
         for task in tasks {
             let replies = sampler.rollouts(self.family(task)?, task)?;
@@ -159,6 +187,6 @@ impl Policies {
 }
 
 /// `h` with the token `ids` mixed in, one after the other.
-fn fold_ids(h: u64, ids: &[u32]) -> u64 {
+pub(super) fn fold_ids(h: u64, ids: &[u32]) -> u64 {
     ids.iter().fold(h, |h, &id| derive_seed(h, &[id.into()]))
 }

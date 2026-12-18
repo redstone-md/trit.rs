@@ -9,6 +9,7 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::anchors::AnchorBase;
 use super::config::{fixed_change, GoCriteria, ImproveConfig};
 use super::curriculum::LevelStats;
 use super::eval::LevelReport;
@@ -61,7 +62,10 @@ pub struct BaseEval {
     /// reply budget among them, but the files
     /// ([`ImproveConfig::fixed_settings`]).
     pub settings: BTreeMap<String, Value>,
-    /// Wall-clock time.
+    /// The base model's replies to the anchor prompts (none without anchors).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchors: Option<AnchorBase>,
+    /// Wall-clock time of the evaluation on the gate set.
     pub secs: f64,
 }
 
@@ -107,6 +111,7 @@ impl BaseEval {
             prompt_fingerprint: policies.prompt_fingerprint(&tasks)?,
             family_versions: family_versions(policies.specs()),
             settings: cfg.fixed_settings(false)?,
+            anchors: None,
             secs: t0.elapsed().as_secs_f64(),
         })
     }
@@ -126,14 +131,17 @@ impl BaseEval {
             return Err(differs(format!("guard text {guard}")));
         }
         let settings = cfg.fixed_settings(false)?;
-        if let Some(key) = fixed_change(&self.settings, &settings) {
+        // A setting fixed after this run was initialised has the value it had then.
+        let mut stored = ImproveConfig::absent_fixed_settings(false)?;
+        stored.extend(self.settings.clone());
+        if let Some(key) = fixed_change(&stored, &settings) {
             let value = |s: &BTreeMap<String, Value>| s.get(key).map_or("none".into(), Value::to_string);
             bail!(
                 Config,
                 "{}: {key} is {}, not {} as when {} was measured (it is fixed once a run is initialised)",
                 path.with_file_name(files::CONFIG).display(),
                 value(&settings),
-                value(&self.settings),
+                value(&stored),
                 path.display()
             );
         }
@@ -234,6 +242,7 @@ mod tests {
             prompt_fingerprint: 0,
             family_versions: BTreeMap::new(),
             settings: BTreeMap::new(),
+            anchors: None,
             secs: 0.0,
         };
         assert_eq!(base.families(&c), [go("a", &levels, &c), go("b", &levels, &c)]);

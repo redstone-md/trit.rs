@@ -10,6 +10,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use super::anchors::{AnchorSet, Anchors};
 use super::baseline::BaseEval;
 use super::config::ImproveConfig;
 use super::curriculum::LevelStats;
@@ -21,7 +22,7 @@ use super::phases::{ConfirmReport, GateReport};
 use super::policy::Policies;
 use super::sets::TaskSets;
 use super::task::{level_label, TaskSpec};
-use super::throughput::progress_line;
+use super::throughput::{progress_line, Throughput};
 use crate::{bail, Result, TritError};
 
 /// What a call of [`SelfTrainer::run`] did.
@@ -71,25 +72,44 @@ impl SelfTrainer {
         // Its files are found from any directory later.
         let cwd = std::env::current_dir().map_err(|e| TritError::io_at(Path::new("."), e))?;
         let cfg = cfg.rooted(&cwd);
-        TaskSets::new(&specs, cfg.seed, &cfg.sets).check(cfg.schedule.rounds)?;
+        let sets = TaskSets::new(&specs, cfg.seed, &cfg.sets);
+        sets.check(cfg.schedule.rounds)?;
+        // Read before the directory is created: a bad file leaves nothing behind.
+        let set = AnchorSet::of(&cfg.anchors)?;
+        set.check_disjoint(&sets, cfg.schedule.rounds)?;
         std::fs::create_dir_all(dir.root()).map_err(|e| TritError::io_at(dir.root(), e))?;
         let lock = dir.lock(RunActivity::Init)?;
         // Another init may have started in the meantime.
         dir.check_empty()?;
         let mut this = Self::build(dir, cfg, specs)?.with_log(log);
+        let reply_tokens = this.cfg.anchors.reply_tokens;
+        // Every anchor fits the context before anything is generated.
+        set.prompt_ids(&this.policies, reply_tokens)?;
         let model = this.policies.load(None)?;
+        // First: cheaper than the gate set, and they fail fast.
+        let anchors = match set.is_empty() {
+            true => None,
+            false => {
+                this.say(&format!("sampling the base model's replies to {} anchor prompts", set.len()));
+                let (t0, log) = (Instant::now(), progress(&mut this.log, "anchors", "prompts"));
+                let replies = Anchors::measure(&set, &this.policies, &model, reply_tokens, this.cfg.seed, log)?;
+                Some((replies, t0.elapsed().as_secs_f64()))
+            }
+        };
         let total = this.cfg.sets.gate * this.policies.specs().len();
         this.say(&format!("evaluating the base model on {total} gate tasks"));
-        let log = &mut this.log;
-        let base = BaseEval::measure(&this.policies, &model, &this.cfg, |done, n, throughput| {
-            if let Some(line) = progress_line("base", "tasks", done, n, 50, throughput) {
-                log(&line);
-            }
-        })?;
+        let mut base = BaseEval::measure(&this.policies, &model, &this.cfg, progress(&mut this.log, "base", "tasks"))?;
+        if let Some((replies, secs)) = &anchors {
+            replies.write(&this.dir)?;
+            base.anchors = Some(replies.summary(*secs));
+        }
         this.dir.write(files::BASE_EVAL, &base)?;
         // Written last: a run exists once its base model is evaluated.
         this.cfg.save(this.dir.file(files::CONFIG))?;
         drop(lock);
+        if let Some(warning) = base.anchors.and_then(|a| a.cut_warning(reply_tokens)) {
+            this.say(&warning);
+        }
         Ok(this)
     }
 
@@ -149,12 +169,19 @@ impl SelfTrainer {
         &self.policies
     }
 
-    /// The base model's evaluation; fails unless the run's model and
-    /// guard text are those it measured.
+    /// The base model's evaluation; fails unless the run's model, guard
+    /// text, fixed settings and anchor replies are those it measured.
     pub fn base_eval(&self) -> Result<BaseEval> {
         let base: BaseEval = self.dir.read(files::BASE_EVAL)?;
         base.check(&self.policies, &self.cfg, &self.dir.file(files::BASE_EVAL))?;
+        self.anchors(&base)?;
         Ok(base)
+    }
+
+    /// The base model's replies to the anchor prompts that `base` measured
+    /// (none for a run without anchors).
+    pub fn anchors(&self, base: &BaseEval) -> Result<Option<Anchors>> {
+        Anchors::open(&self.dir, base)
     }
 
     /// The finished rounds.
@@ -192,6 +219,9 @@ impl SelfTrainer {
         let base = self.base_eval()?;
         if self.cfg.guard.path.is_some() && base.perplexity.is_none() {
             bail!(Format, "{}: no perplexity of the guard text", self.dir.file(files::BASE_EVAL).display());
+        }
+        if !self.cfg.anchors.is_none() && base.anchors.is_none() {
+            bail!(Format, "{}: no anchor replies", self.dir.file(files::BASE_EVAL).display());
         }
         TaskSets::new(self.policies.specs(), self.cfg.seed, &self.cfg.sets).check(self.cfg.schedule.rounds)?;
         if !self.policies.specs().iter().any(|s| base.allows(s.family.name(), &self.cfg.go)) {
@@ -342,6 +372,15 @@ impl SelfTrainer {
 
     pub(super) fn say(&mut self, line: &str) {
         (self.log)(line);
+    }
+}
+
+/// Progress lines through `log` of a phase answering `unit`s ([`progress_line`], every 50).
+fn progress<'a>(log: &'a mut Box<Log>, what: &'a str, unit: &'a str) -> impl FnMut(usize, usize, &Throughput) + 'a {
+    move |done, n, throughput| {
+        if let Some(line) = progress_line(what, unit, done, n, 50, throughput) {
+            log(&line);
+        }
     }
 }
 
