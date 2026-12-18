@@ -5,6 +5,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::config::{ensure, share};
+use super::guards::GuardStats;
 use super::paired::Paired;
 use super::scorecard::Scorecard;
 use crate::Result;
@@ -76,24 +77,6 @@ impl GateConfig {
     }
 }
 
-/// Perplexities of the guard text.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct Perplexities {
-    /// Of the base model.
-    pub base: f64,
-    /// Of the candidate.
-    pub candidate: f64,
-}
-
-/// What the guards compare beyond the incumbent's and candidate's results.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct GuardStats {
-    /// Mean greedy reply length of the base model on the gate set.
-    pub base_mean_tokens: f64,
-    /// Perplexities of the guard text, if one is set.
-    pub perplexity: Option<Perplexities>,
-}
-
 /// One criterion of the gate and how the candidate fared.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Check {
@@ -158,45 +141,22 @@ impl Gate {
     pub fn decide(&self, best: &Scorecard, cand: &Scorecard, guards: &GuardStats) -> Result<Decision> {
         let c = &self.cfg;
         let paired = best.paired(cand)?;
-        let mut checks = vec![
-            check(
-                "gain",
-                paired.reaches(c.min_delta) && paired.p_better <= c.alpha,
-                format!(
-                    "pass@1 {:.1}% -> {:.1}% ({:+.1} pp, need {:+.1}), {} gained / {} lost, p = {:.4} (need <= {})",
-                    100.0 * paired.first,
-                    100.0 * paired.second,
-                    100.0 * paired.delta,
-                    100.0 * c.min_delta,
-                    paired.n01,
-                    paired.n10,
-                    paired.p_better,
-                    c.alpha
-                ),
+        let mut checks = vec![check(
+            "gain",
+            paired.reaches(c.min_delta) && paired.p_better <= c.alpha,
+            format!(
+                "pass@1 {:.1}% -> {:.1}% ({:+.1} pp, need {:+.1}), {} gained / {} lost, p = {:.4} (need <= {})",
+                100.0 * paired.first,
+                100.0 * paired.second,
+                100.0 * paired.delta,
+                100.0 * c.min_delta,
+                paired.n01,
+                paired.n10,
+                paired.p_better,
+                c.alpha
             ),
-            match guards.perplexity {
-                Some(p) => {
-                    let rise = p.candidate / p.base - 1.0;
-                    let ok = p.candidate.is_finite() && rise <= c.perplexity_tolerance;
-                    let detail = format!(
-                        "{:.3} vs base {:.3} ({:+.2}%, limit +{:.2}%)",
-                        p.candidate,
-                        p.base,
-                        100.0 * rise,
-                        100.0 * c.perplexity_tolerance
-                    );
-                    check("perplexity", ok, detail)
-                }
-                None => check("perplexity", true, "no guard text".into()),
-            },
-            well_formed_check(best, cand, c)?,
-            share_check("truncated", -cand.truncation_rate(), -best.truncation_rate(), -c.truncation_tolerance),
-            {
-                let limit = c.length_ratio * guards.base_mean_tokens;
-                let mean = cand.mean_tokens();
-                check("length", mean <= limit, format!("{mean:.1} tokens per reply (limit {limit:.1}: {}x the base)", c.length_ratio))
-            },
-        ];
+        )];
+        checks.extend(guards.checks(best, cand, c)?);
         let mut families = Vec::new();
         let names = best.families();
         if names.len() > 1 {
@@ -227,52 +187,29 @@ impl Gate {
     }
 }
 
-fn check(name: &str, passed: bool, detail: String) -> Check {
+/// A check named `name` with its outcome and the numbers behind it.
+pub(super) fn check(name: &str, passed: bool, detail: String) -> Check {
     Check { name: name.to_string(), passed, detail }
 }
 
-/// The candidate's share `cand` of replies must not fall below the
-/// incumbent's `best` by more than `-slack` (negated shares: must not rise).
-fn share_check(name: &str, cand: f64, best: f64, slack: f64) -> Check {
-    let detail = format!("{:.1}% of replies vs {:.1}% (slack {:.1} pp)", 100.0 * cand.abs(), 100.0 * best.abs(), -100.0 * slack);
-    check(name, cand >= best + slack - 1e-12, detail)
-}
-
-/// The candidate's share of well-formed replies must not drop below the
-/// incumbent's: a drop fails when an exact one-sided McNemar test on the
-/// replies that became malformed against those that became well-formed
-/// finds it significant, unless it is within the tolerance.
-fn well_formed_check(best: &Scorecard, cand: &Scorecard, c: &GateConfig) -> Result<Check> {
-    let p = best.paired_by(cand, |o| o.well_formed)?;
-    let ok = p.p_worse > c.well_formed_alpha || -p.delta <= c.well_formed_tolerance + 1e-12;
-    let detail = format!(
-        "{:.1}% of replies vs {:.1}%, {} became malformed / {} well-formed, p(worse) = {:.4} (need > {} or a drop of at most {:.1} pp)",
-        100.0 * p.second,
-        100.0 * p.first,
-        p.n10,
-        p.n01,
-        p.p_worse,
-        c.well_formed_alpha,
-        100.0 * c.well_formed_tolerance
-    );
-    Ok(check("well-formed", ok, detail))
-}
-
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::improve::guards::Perplexities;
     use crate::improve::scorecard::tests::outcome;
 
     /// `n` tasks of `family`, those of `passed` passing (ids from `first`).
-    fn card(first: u64, family: &str, passed: &[bool]) -> Scorecard {
+    pub(crate) fn card(first: u64, family: &str, passed: &[bool]) -> Scorecard {
         Scorecard { outcomes: passed.iter().enumerate().map(|(i, &p)| outcome(first + i as u64, family, p, 5)).collect() }
     }
 
-    fn pattern(n: usize, pass: impl Fn(usize) -> bool) -> Vec<bool> {
+    /// Whether each of `n` tasks passes.
+    pub(crate) fn pattern(n: usize, pass: impl Fn(usize) -> bool) -> Vec<bool> {
         (0..n).map(pass).collect()
     }
 
-    fn guards() -> GuardStats {
+    /// Guard statistics every candidate of these tests passes.
+    pub(crate) fn guards() -> GuardStats {
         GuardStats { base_mean_tokens: 5.0, perplexity: Some(Perplexities { base: 10.0, candidate: 10.2 }) }
     }
 
@@ -302,66 +239,6 @@ mod tests {
         let d = gate.decide(&best, &noisy, &guards()).unwrap();
         assert_eq!((d.paired.n01, d.paired.n10, d.accept), (12, 8, false));
         assert!((d.paired.delta - 0.04).abs() < 1e-12);
-    }
-
-    #[test]
-    fn guards_reject_harmful_candidates() {
-        let gate = Gate::default();
-        let best = card(0, "a", &pattern(100, |i| i < 40));
-        let cand = card(0, "a", &pattern(100, |i| i < 60));
-        let failed = |cand: &Scorecard, guards: &GuardStats| {
-            let d = gate.decide(&best, cand, guards).unwrap();
-            assert!(!d.accept);
-            d.checks.into_iter().filter(|c| !c.passed).map(|c| c.name).collect::<Vec<_>>()
-        };
-        let worse_ppl = GuardStats { perplexity: Some(Perplexities { base: 10.0, candidate: 10.4 }), ..guards() };
-        assert_eq!(failed(&cand, &worse_ppl), ["perplexity"]);
-        let nan = GuardStats { perplexity: Some(Perplexities { base: 10.0, candidate: f64::NAN }), ..guards() };
-        assert_eq!(failed(&cand, &nan), ["perplexity"]);
-        let mut long = cand.clone();
-        long.outcomes.iter_mut().for_each(|o| o.tokens = 8);
-        assert_eq!(failed(&long, &guards()), ["length"]);
-        let mut cut = cand.clone();
-        cut.outcomes[60..63].iter_mut().for_each(|o| o.truncated = true);
-        assert_eq!(failed(&cut, &guards()), ["truncated"]);
-        // Well-formed: 70% of the incumbent's replies, 40% of these (30 became malformed).
-        let mut sloppy = cand.clone();
-        sloppy.outcomes[40..].iter_mut().for_each(|o| o.well_formed = false);
-        assert_eq!(failed(&sloppy, &guards()), ["well-formed"]);
-        let d = gate.decide(&best, &cand, &GuardStats { perplexity: None, ..guards() }).unwrap();
-        assert!(d.accept && d.checks[1].detail == "no guard text");
-    }
-
-    #[test]
-    fn only_a_significant_drop_of_well_formed_replies_is_rejected() {
-        let gate = Gate::default();
-        let well_formed = |passed: Vec<bool>| {
-            let mut c = card(0, "a", &passed);
-            c.outcomes.iter_mut().for_each(|o| o.well_formed = true);
-            c
-        };
-        let best = well_formed(pattern(300, |i| i < 100));
-        let mut cand = well_formed(pattern(300, |i| i < 130));
-        // One malformed reply of 300 (99.7% against 100%) is chance: p = 1/2.
-        cand.outcomes[200].well_formed = false;
-        let d = gate.decide(&best, &cand, &guards()).unwrap();
-        assert!(d.accept, "{:?}", d.reasons());
-        assert!(d.checks[2].detail.contains("1 became malformed / 0 well-formed, p(worse) = 0.5000"), "{}", d.checks[2].detail);
-        // Four malformed are not significant (p = 1/16), five are (p = 1/32).
-        cand.outcomes[201..204].iter_mut().for_each(|o| o.well_formed = false);
-        assert!(gate.decide(&best, &cand, &guards()).unwrap().accept);
-        cand.outcomes[204].well_formed = false;
-        let d = gate.decide(&best, &cand, &guards()).unwrap();
-        assert_eq!(d.reasons().len(), 1);
-        assert!(d.reasons()[0].starts_with("well-formed: 98.3% of replies vs 100.0%"), "{:?}", d.reasons());
-        // Replies that became well-formed offset those that did not.
-        let mut worse = best.clone();
-        worse.outcomes[250..253].iter_mut().for_each(|o| o.well_formed = false);
-        let d = gate.decide(&worse, &cand, &guards()).unwrap();
-        assert!(d.accept, "{:?}", d.reasons());
-        // A drop within the tolerance passes however significant.
-        let tolerant = Gate::new(GateConfig { well_formed_tolerance: 0.02, ..GateConfig::default() });
-        assert!(tolerant.decide(&best, &cand, &guards()).unwrap().accept);
     }
 
     /// A gain of exactly the least gain, or a family's drop of exactly its
