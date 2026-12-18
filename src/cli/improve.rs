@@ -246,6 +246,12 @@ fn print_evaluation(e: &SetEvaluation) {
     for (family, p) in &e.families {
         println!("  {family}: {}", paired_line(p));
     }
+    if let Some(a) = &e.anchors {
+        println!(
+            "Anchors: KL {:.4} nats per token from the base model on {} held-out anchors; entropy {:.3} against the base's {:.3}.",
+            a.kl, a.prompts, a.entropy, a.base_entropy
+        );
+    }
 }
 
 /// A metric of a [`Metrics`], if measured.

@@ -10,6 +10,7 @@ use rand::seq::SliceRandom;
 use rand::SeedableRng;
 use serde::{Deserialize, Serialize};
 
+use super::anchors::AnchorStats;
 use super::ledger::{files, read_lines, RunDir};
 use super::lock::RunActivity;
 use super::metrics::Metrics;
@@ -19,6 +20,7 @@ use super::scorecard::Scorecard;
 use super::select::TrainRecord;
 use super::sets::{Purpose, Split, TaskSets};
 use super::trainer::SelfTrainer;
+use crate::models::Transformer;
 use crate::{bail, Result, TritError};
 
 /// A task set to evaluate on.
@@ -76,6 +78,10 @@ pub struct SetEvaluation {
     pub ci95: [f64; 2],
     /// The same per family, with several families.
     pub families: Vec<(String, Paired)>,
+    /// The adapted model against the base model on the guard anchors (the
+    /// final set only, in a run with anchors).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchors: Option<AnchorStats>,
     /// Wall-clock time.
     pub secs: f64,
 }
@@ -134,7 +140,7 @@ impl SelfTrainer {
         let t0 = Instant::now();
         let _lock = self.dir().lock(RunActivity::Eval)?;
         let adapter = self.dir().adapter(round)?;
-        self.base_eval()?;
+        let base_eval = self.base_eval()?;
         let cfg = self.config();
         let sets = TaskSets::new(self.policies().specs(), cfg.seed, &cfg.sets);
         let tasks = sets.split(match set {
@@ -147,11 +153,15 @@ impl SelfTrainer {
         }
         let samples = if set == EvalSet::Final { cfg.sampling.samples } else { 0 };
         let rollout = cfg.sampling.rollout(true, samples, Purpose::FinalSamples.seed(cfg.seed));
-        let answer = |adapter| -> Result<Vec<TaskRollouts>> {
-            let model = self.policies().load(adapter)?;
-            self.policies().answer(&model, &tasks, rollout.clone(), |_, _| Ok(()))
+        let answer = |model: &Transformer| self.policies().answer(model, &tasks, rollout.clone(), |_, _| Ok(()));
+        let base = answer(&self.policies().load(None)?)?;
+        let mut model = self.policies().load(Some(&adapter))?;
+        let adapted = answer(&model)?;
+        // The drift from the base takes as long as a gate's: the final set only.
+        let anchors = match self.anchors(&base_eval)? {
+            Some(a) if set == EvalSet::Final => a.divergence(&mut model)?.kept(),
+            _ => None,
         };
-        let (base, adapted) = (answer(None)?, answer(Some(&adapter))?);
         let (b, a) = (Scorecard::greedy(&base), Scorecard::greedy(&adapted));
         let paired = b.paired(&a)?;
         let (lo, hi) = bootstrap_delta(&b.passed(), &a.passed(), 2000, 0.95, cfg.seed);
@@ -170,6 +180,7 @@ impl SelfTrainer {
             paired,
             ci95: [lo, hi],
             families,
+            anchors,
             secs: t0.elapsed().as_secs_f64(),
         };
         if set == EvalSet::Final {

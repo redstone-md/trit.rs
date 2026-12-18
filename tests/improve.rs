@@ -70,6 +70,8 @@ fn an_honest_run_improves_and_an_interrupted_round_resumes_exactly() {
     let fin = one_thread(|| trainer.evaluate(EvalSet::Final, best)).unwrap();
     assert_eq!((fin.set.as_str(), fin.round, fin.tasks), ("final", best, 50));
     assert!(fin.paired.delta > 0.0, "{:?}", fin.paired);
+    // It measured the adapter's drift from the base on the guard anchors.
+    assert!(fin.anchors.is_some_and(|a| a.is_finite() && a.kl > 0.0 && a.prompts == 16), "{:?}", fin.anchors);
     assert!(run.file(files::FINAL).is_file());
 
     // Interrupt round 2 mid-sampling: half its rollouts, a torn line, no
@@ -346,7 +348,7 @@ fn a_killed_run_resumes_from_the_command_line() {
     assert!(round.distilled > 0 && status.lines().any(|l| l.starts_with("1 ") && l.contains(&examples)), "{status}");
     let json = dir.file("final.json");
     let out = trit_ok(1, &["improve", "eval", run, "--set", "final", "--adapter", "round-001", "--json", json.to_str().unwrap()]);
-    assert!(out.contains("final set, 50 tasks") && out.contains("greedy pass@1"), "{out}");
+    assert!(out.contains("final set, 50 tasks") && out.contains("greedy pass@1") && out.contains("Anchors: KL "), "{out}");
     let report: serde_json::Value = serde_json::from_slice(&read(&json)).unwrap();
     assert_eq!(report["round"], 1);
 }

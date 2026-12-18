@@ -302,7 +302,7 @@ impl SelfTrainer {
         let perplexity = perplexity.filter(|p| p.is_finite());
         let guards = GuardStats { base_mean_tokens: base.gate.mean_tokens(), perplexity: pair, anchors: drift };
         let decision = Gate::new(plan.settings.gate.clone()).decide(&best, &candidate, &guards)?;
-        let anchors = drift.filter(|d| d.prompts > 0 && d.is_finite());
+        let anchors = drift.and_then(AnchorStats::kept);
         let report = GateReport { candidate, perplexity, anchors, decision, secs: t0.elapsed().as_secs_f64() };
         rd.write(files::GATE, &report)?;
         Ok(report)

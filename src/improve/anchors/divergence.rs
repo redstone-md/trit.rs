@@ -39,6 +39,12 @@ impl AnchorStats {
     pub fn is_finite(&self) -> bool {
         [self.kl, self.worst_kl, self.base_entropy, self.entropy].iter().all(|v| v.is_finite())
     }
+
+    /// These statistics if they measured a guard anchor and are finite
+    /// (JSON holds no NaN): what reports keep.
+    pub fn kept(self) -> Option<Self> {
+        (self.prompts > 0 && self.is_finite()).then_some(self)
+    }
 }
 
 impl Anchors {
