@@ -75,11 +75,19 @@ mod tests {
     /// Set for the copy of a test that writes to the closed pipe.
     const WRITER: &str = "TRIT_TEST_CLOSED_PIPE_WRITER";
 
-    /// The error a write to a pipe whose reader has gone fails with.
+    /// The error a write to a pipe whose reader has gone fails with. A child
+    /// that a test on another thread spawns between `pipe` and `drop` holds a
+    /// copy of the reader until it execs, so the first writes may still
+    /// succeed: write until the last copy is gone.
     fn broken_pipe() -> std::io::Error {
         let (reader, mut writer) = std::io::pipe().unwrap();
         drop(reader);
-        writer.write(b"x").unwrap_err()
+        loop {
+            if let Err(e) = writer.write_all(b"x") {
+                return e;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
     }
 
     /// Runs `test` again as the writer, on a stdout pipe that this end closes
