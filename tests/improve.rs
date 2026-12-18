@@ -1,216 +1,27 @@
 //! `trit improve` end to end on a `nano` model pretrained for a few seconds
-//! to repeat digit strings (the `repeat` family). Most 3-digit answers it
-//! learnt lack their last digit, so it repeats few 3-digit strings greedily
-//! but about half within 4 samples: an honest run is accepted within two
-//! rounds, training on wrong answers or on shuffled rewards is rejected,
-//! and a round interrupted at any point (even by killing the process)
-//! resumes to the same result, with the settings it started with.
-//!
-//! The data, not the rounding of the platform, sets what the base gets
-//! right: its weights are dense, the first initialisation that learns to
-//! copy is kept, and its guard text is the conversations it learnt; no
-//! assertion depends on how many tasks a round gains. Every run uses one thread, which makes training
-//! bit-exact and lets the tests run side by side.
+//! to repeat digit strings (the `repeat` family; see `common::improve`).
+//! Most 3-digit answers it learnt lack their last digit, so it repeats few
+//! 3-digit strings greedily but about half within 4 samples: an honest run
+//! is accepted within two rounds, training on wrong answers or on shuffled
+//! rewards is rejected, and a round interrupted at any point (even by
+//! killing the process) resumes to the same result, with the settings it
+//! started with. No assertion depends on how many tasks a round gains.
 
 mod common;
 
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::cli::{failure, trit, trit_ok};
+use common::improve::{base, config, copy_dir, one_thread, read, run, workspace, FAMILY, SETTINGS};
 use common::models::qwen_like_tokenizer;
-use trit::data::{DataLoader, Example, SftDataset, SftEncoder};
 use trit::improve::ledger::files;
-use trit::improve::{
-    derive_seed, families::Repeat, trained_samples, EvalSet, ImproveConfig, Ledger, RoundRecord, RunDir, SelfTrainer, TaskFamily,
-};
-use trit::inference::{ChatMessage, ChatTemplate, Role, Thinking};
+use trit::improve::{trained_samples, EvalSet, ImproveConfig, Ledger, RoundRecord, RunDir, SelfTrainer};
 use trit::io::{export_trit, ExportOptions};
 use trit::nn::ProjectionKind;
-use trit::optim::{AdamW, AdamWConfig, CosineWithWarmup};
 use trit::prelude::*;
-use trit::testing::TempDir;
-use trit::train::{evaluate, Trainer, TrainerConfig};
-
-/// The family and level improved.
-const FAMILY: &str = "repeat:3";
-/// Seed of the pretraining conversations (the run's tasks use seed 1).
-const PRETRAIN_SEED: u64 = 100;
-/// Tenths of the 3-digit answers of the pretraining data that are right.
-const RIGHT_TENTHS: u64 = 3;
-/// Seeds of the base's initialisation, tried in turn.
-const BASE_SEEDS: std::ops::RangeInclusive<u64> = 2..=25;
-
-/// Settings of every run besides the sets and the guard text: small rounds
-/// of short replies; a small adapter trained gently (faster, it moves the
-/// perplexity of the guard text past the gate's limit), over 4 passes when
-/// a round has fewer than 60 examples; one reply per task, so that shuffled
-/// rewards train on replies as sampled (keeping two distinct ones would
-/// favour the rarer, right, ones). A gain must reach 5 points.
-const SETTINGS: &[&str] = &[
-    "sampling.tasks=128",
-    "sampling.max_new_tokens=8",
-    "select.per_task=1",
-    "train.rank=8",
-    "train.alpha=16",
-    "train.lr=1e-3",
-    "train.min_lr=1e-4",
-    "train.warmup=2",
-    "train.grad_accum=4",
-    "train.epochs=2",
-    "train.small_epochs=4",
-    "train.small_examples=60",
-    "gate.min_delta=0.05",
-];
-
-/// The pretrained model (`.trit` bytes) and the guard text: 3-digit
-/// conversations answered right, so that its perplexity measures forgetting.
-struct Base {
-    model: Vec<u8>,
-    guard: String,
-    /// Tokens per conversation of the guard text: the window of its
-    /// perplexity, so that each window holds one conversation.
-    window: usize,
-}
-
-/// The base, trained once per test binary: if no seed teaches it to copy,
-/// every test fails with the losses reached, without training again.
-fn base() -> &'static Base {
-    static BASE: OnceLock<std::result::Result<Base, String>> = OnceLock::new();
-    BASE.get_or_init(pretrain).as_ref().unwrap_or_else(|e| panic!("{e}"))
-}
-
-/// Run `f` on one thread (bit-exact training, no contention between tests).
-fn one_thread<T: Send>(f: impl FnOnce() -> T + Send) -> T {
-    rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap().install(f)
-}
-
-/// A conversation asking to repeat a string of `level` digits, answered
-/// right or, with 3 digits and unless `right`, 7 times in 10 without the
-/// last one.
-fn conversation(level: u32, i: u64, right: bool) -> Vec<ChatMessage> {
-    let task = Repeat.task(level, PRETRAIN_SEED, i);
-    let gold = task.gold.as_str().unwrap();
-    let cut = !right && level == 3 && derive_seed(PRETRAIN_SEED, &[i]) % 10 >= RIGHT_TENTHS;
-    let mut messages = task.messages.clone();
-    messages.push(ChatMessage::new(Role::Assistant, &gold[..gold.len() - usize::from(cut)]));
-    messages
-}
-
-/// 1000 steps on 1- to 3-digit strings; every fourth conversation is learnt
-/// whole and followed by the start of the next, as in the guard text.
-/// Whether a base learns to copy by then (a loss on 2-digit answers below
-/// 0.1) depends on its initialisation and on rounding: on x86-64 half of
-/// the seeds do and most others stay at the loss of uniform digits, so one
-/// that does not is trained again from the next seed. The seeds start at
-/// 2, the first that copies on x86-64.
-fn pretrain() -> std::result::Result<Base, String> {
-    let tok = qwen_like_tokenizer();
-    let template = ChatTemplate::ChatMl { think: Thinking::Unsupported };
-    let encoder = SftEncoder::new(&tok, template.clone());
-    let text = |messages: &[ChatMessage]| {
-        let (answer, prompt) = messages.split_last().unwrap();
-        template.render(prompt) + &answer.content + "<|im_end|>\n"
-    };
-    let (steps, batch, lr) = (1000, 16, 2e-2);
-    let examples: Vec<Example> = (0..steps * batch as u64)
-        .map(|i| {
-            let messages = conversation(1 + (i % 3) as u32, i, false);
-            if (i / 3) % 4 == 0 {
-                Example::new(&[], &tok.encode(&(text(&messages) + "<|im_start|>")))
-            } else {
-                encoder.encode_chat(&messages, &[]).unwrap()
-            }
-        })
-        .collect();
-    let pairs: Vec<Example> = (0..64).map(|i| encoder.encode_chat(&conversation(2, 50_000 + i, true), &[]).unwrap()).collect();
-    let mut cfg = TransformerConfig::preset("nano", tok.vocab_size()).unwrap();
-    cfg.projection = ProjectionKind::Dense;
-    cfg.quantize_activations = false;
-    let mut losses = Vec::new();
-    let model = BASE_SEEDS
-        .map(|seed| {
-            manual_seed(seed);
-            let model = Transformer::new(cfg.clone()).unwrap();
-            let opt = AdamW::for_model(model.trainable_parameters(), AdamWConfig { lr, ..AdamWConfig::DEFAULT });
-            let schedule = CosineWithWarmup { max_lr: lr, min_lr: lr / 100.0, warmup_steps: 20, total_steps: steps };
-            let train = TrainerConfig { max_steps: steps, grad_accum: 1, log_every: steps, ..TrainerConfig::DEFAULT };
-            let mut trainer = Trainer::new(&model, Box::new(opt), Box::new(schedule), train);
-            let mut loader = DataLoader::new(SftDataset::from_examples(examples.clone()), batch).shuffle(3);
-            one_thread(|| trainer.fit::<SftDataset>(&mut loader, None, |_| {})).unwrap();
-            drop(trainer);
-            model
-        })
-        .find(|model| {
-            let mut loader = DataLoader::new(SftDataset::from_examples(pairs.clone()), 16);
-            let loss = one_thread(|| evaluate(model, &mut loader, usize::MAX, 0)).loss;
-            losses.push(format!("{loss:.3}"));
-            loss < 0.1
-        })
-        .ok_or_else(|| format!("no seed of {BASE_SEEDS:?} taught the base to copy 2-digit strings: losses {}", losses.join(", ")))?;
-    let dir = TempDir::new("improve-base");
-    let path = dir.file("base.trit");
-    export_trit(&path, &model, Some(&tok), &ExportOptions::default()).unwrap();
-    let conversations: Vec<String> = (0..300).map(|i| text(&conversation(3, 10_000 + i, true))).collect();
-    let window = tok.encode(&conversations[0]).len();
-    let guard = conversations.concat();
-    assert_eq!(tok.encode(&guard).len(), conversations.len() * window, "guard conversations of unequal length");
-    Ok(Base { model: std::fs::read(&path).unwrap(), guard, window })
-}
-
-/// A directory holding the base model and the guard text.
-fn workspace(name: &str) -> TempDir {
-    let dir = TempDir::new(name);
-    std::fs::write(dir.file("base.trit"), &base().model).unwrap();
-    std::fs::write(dir.file("guard.txt"), &base().guard).unwrap();
-    dir
-}
-
-/// The test settings for a run in `dir` (see [`workspace`]), with `extra` ones.
-fn config(dir: &TempDir, extra: &[&str]) -> ImproveConfig {
-    let mut cfg = ImproveConfig::new(dir.file("base.trit"), vec![FAMILY.into()]);
-    cfg.seed = 1;
-    cfg.sets.gate = 200;
-    cfg.sets.test = 50;
-    cfg.sets.confirm = 60;
-    cfg.guard.path = Some(dir.file("guard.txt"));
-    cfg.guard.seq_len = base().window;
-    let settings: Vec<String> = SETTINGS.iter().chain(extra).map(|s| s.to_string()).collect();
-    cfg.apply(&settings, true).unwrap();
-    cfg
-}
-
-/// Start a run in `dir/run` and run it.
-fn run(dir: &TempDir, extra: &[&str]) -> (SelfTrainer, trit::improve::Summary) {
-    let cfg = config(dir, extra);
-    one_thread(|| {
-        let mut trainer = SelfTrainer::init(dir.file("run"), cfg, |_| {}).unwrap();
-        let summary = trainer.run(false).unwrap();
-        (trainer, summary)
-    })
-}
-
-/// Copy the files of `from` into `to`, leaving out links (`best`, which a
-/// run restores).
-fn copy_dir(from: &Path, to: &Path) {
-    std::fs::create_dir_all(to).unwrap();
-    for entry in std::fs::read_dir(from).unwrap() {
-        let entry = entry.unwrap();
-        let kind = entry.file_type().unwrap();
-        if kind.is_dir() {
-            copy_dir(&entry.path(), &to.join(entry.file_name()));
-        } else if kind.is_file() {
-            std::fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
-        }
-    }
-}
-
-fn read(path: impl AsRef<Path>) -> Vec<u8> {
-    let path = path.as_ref();
-    std::fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
-}
 
 #[test]
 fn an_honest_run_improves_and_an_interrupted_round_resumes_exactly() {

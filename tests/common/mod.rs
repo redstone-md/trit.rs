@@ -7,5 +7,6 @@ pub mod adapters;
 pub mod cli;
 #[cfg(feature = "gpu")]
 pub mod gpu;
+pub mod improve;
 pub mod models;
 pub mod server;
