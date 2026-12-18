@@ -5,7 +5,13 @@
 //! The runs improve 3-digit copies; their anchor prompts are 1- and 2-digit
 //! ones, the base's "general" skill, which it does right (as the guard text
 //! is 3-digit conversations it answers right). They break the built-in
-//! list's rule of no copying of digits, which binds only that list.
+//! list's rule of no copying of digits, which binds only that list, and
+//! confound the controls a little: a run that trains on wrong replies
+//! also distils about 10% of right 1- and 2-digit copies. They are the
+//! base's own replies, which pull the candidate towards the base the gate
+//! compares it with, so they cannot make a gain on 3-digit copies by
+//! themselves; were a control ever accepted, a run of it with
+//! `replay.distil=0` is the first thing to check.
 //!
 //! The data, not the rounding of the platform, sets what the base gets
 //! right: its weights are dense, the first initialisation that learns to
@@ -45,7 +51,7 @@ const BASE_SEEDS: std::ops::RangeInclusive<u64> = 2..=25;
 /// rewards train on replies as sampled (keeping two distinct ones would
 /// favour the rarer, right, ones). A gain must reach 5 points. The gate
 /// keeps its KL limit of 0.1: the honest run's first round measured a KL
-/// of 0.034 nats per token from the base on the guard anchors, and an
+/// of 0.041 nats per token from the base on the guard anchors, and an
 /// entropy of 0.027 against the base's 0.039 (within the slack).
 pub const SETTINGS: &[&str] = &[
     "sampling.tasks=128",
@@ -224,7 +230,9 @@ pub fn as_before_anchors(run: &Path) {
         }
         std::fs::write(&path, json.to_string()).unwrap();
     };
-    edit(files::CONFIG, &[&["anchors"], &["gate", "kl_limit"], &["gate", "entropy_ratio"], &["gate", "entropy_slack"]]);
+    let guards: [&[&str]; 5] =
+        [&["anchors"], &["replay", "distil"], &["gate", "kl_limit"], &["gate", "entropy_ratio"], &["gate", "entropy_slack"]];
+    edit(files::CONFIG, &guards);
     edit(files::BASE_EVAL, &[&["settings", "anchors"]]);
 }
 

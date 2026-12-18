@@ -2,7 +2,8 @@
 //!
 //! A round samples `K` replies to fresh tasks with the incumbent policy,
 //! keeps the verified ones, trains a fresh LoRA adapter on them (plus some
-//! replayed from accepted rounds) on the frozen base model, and lets the
+//! replayed from accepted rounds, and some of the base model's replies to
+//! anchor prompts) on the frozen base model, and lets the
 //! [`Gate`](super::Gate) decide whether it replaces the incumbent. Every
 //! phase leaves a file behind (see [`phases`](super::phases)), so a run
 //! killed at any point resumes where it stopped.
@@ -293,19 +294,20 @@ impl SelfTrainer {
         let train = match rd.has(files::TRAIN) {
             true => read_lines(&rd.file(files::TRAIN))?,
             false => {
-                let train = self.select(&plan, &rollouts, ledger)?;
+                let train = self.select(&plan, &rollouts, ledger, anchors)?;
                 write_lines(&rd.file(files::TRAIN), &train)?;
                 train
             }
         };
-        let replayed = train.iter().filter(|t| t.replay).count();
+        let (replayed, distilled) = (train.iter().filter(|t| t.replay).count(), train.iter().filter(|t| t.anchor).count());
         let mut record = RoundRecord {
             round: r,
             incumbent: plan.incumbent,
             levels: LevelStats::of(&rollouts),
             samples: ReplyStats::of(rollouts.iter().flat_map(|t| &t.samples)),
-            examples: train.len() - replayed,
+            examples: train.iter().filter(|t| !t.replay && !t.anchor).count(),
             replayed,
+            distilled,
             train: None,
             gate: None,
             perplexity: None,
@@ -320,7 +322,8 @@ impl SelfTrainer {
             record.secs = t0.elapsed().as_secs_f64();
             return Ok(record);
         }
-        self.say(&format!("round {r}: training on {} examples ({replayed} replayed)", train.len()));
+        let anchored = if distilled > 0 { format!(", {distilled} anchor replies") } else { String::new() };
+        self.say(&format!("round {r}: training on {} examples ({replayed} replayed{anchored})", train.len()));
         // Training is done once its report is written, with an adapter unless it diverged.
         let trained = match rd.has(files::TRAIN_REPORT) {
             true => Some(rd.read::<TrainReport>(files::TRAIN_REPORT)?).filter(|t| t.diverged.is_some() || rd.has(files::ADAPTER)),

@@ -75,6 +75,9 @@ pub struct RoundRecord {
     pub examples: usize,
     /// Examples replayed from earlier accepted rounds.
     pub replayed: usize,
+    /// The base model's replies to anchor prompts trained on besides.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub distilled: usize,
     /// The adapter's training (none without examples).
     pub train: Option<TrainReport>,
     /// The decision on the gate set (none without an adapter).
@@ -92,6 +95,11 @@ pub struct RoundRecord {
     pub reasons: Vec<String>,
     /// Time the process that finished the round spent on it.
     pub secs: f64,
+}
+
+/// Whether `n` is 0 (left out of `rounds.jsonl`).
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 /// A run directory.
@@ -343,6 +351,7 @@ mod tests {
             samples: ReplyStats::default(),
             examples: 3,
             replayed: 0,
+            distilled: 0,
             train: None,
             gate: Some(Decision { accept: accepted, paired: Paired::default(), families: Vec::new(), checks: Vec::new() }),
             perplexity: None,

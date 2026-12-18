@@ -199,6 +199,39 @@ fn anchor_fingerprints_follow_ids_roles_and_cuts() {
 }
 
 #[test]
+fn anchor_records_come_from_complete_distil_replies() {
+    let reply = |id: u64, role, truncated| AnchorReply {
+        id,
+        role,
+        prompt: format!("Prompt {id}."),
+        prompt_ids: vec![1, id as u32],
+        seed: id,
+        reply: "yes".into(),
+        reply_ids: vec![id as u32, 2, 3],
+        truncated,
+    };
+    // Distil anchors 10..20 are complete; 20 and 21 were cut, 30 is a guard anchor.
+    let mut replies: Vec<AnchorReply> = (10..20).map(|id| reply(id, AnchorRole::Distil, false)).collect();
+    replies.extend([reply(20, AnchorRole::Distil, true), reply(21, AnchorRole::Distil, true), reply(30, AnchorRole::Guard, false)]);
+    let anchors = Anchors::new(replies.clone());
+    let records = anchors.records(4, 6, 7);
+    assert_eq!(records.len(), 6);
+    assert_eq!(anchors.records(4, 6, 7), records, "seeded");
+    assert_ne!(anchors.records(4, 6, 8), records);
+    let ids: HashSet<u64> = records.iter().map(|r| r.task).collect();
+    assert!(ids.len() == 6 && ids.iter().all(|id| (10..20).contains(id)), "{ids:?}");
+    for r in &records {
+        let from = &replies[r.task as usize - 10];
+        assert!(r.anchor && !r.replay && r.round == 4 && r.family == "anchor" && r.level == 0, "{r:?}");
+        assert_eq!((&r.prompt_ids, &r.completion_ids), (&from.prompt_ids, &from.reply_ids));
+    }
+    // Capped by the complete distil replies; none without any.
+    assert_eq!(anchors.records(4, 50, 7).len(), 10);
+    assert_eq!(anchors.records(4, 0, 7), []);
+    assert_eq!(Anchors::new(replies[10..].to_vec()).records(4, 5, 7), []);
+}
+
+#[test]
 fn position_statistics_match_closed_forms() {
     let close = |got: [f64; 3], want: [f64; 3], tol: f64| {
         assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() < tol), "{got:?} against {want:?}");

@@ -174,7 +174,7 @@ fn anchors_line(base: &BaseEval, cfg: &ImproveConfig) -> String {
             "Anchors: {} held out for the KL and entropy guards, {} to distil; base replies of {:.1} tokens on average, {} cut at {}",
             a.guard, a.distil, a.mean_tokens, a.truncated, cfg.anchors.reply_tokens
         ),
-        None => "Anchors: none (no KL or entropy guard)".into(),
+        None => "Anchors: none (no KL or entropy guard, no distillation)".into(),
     }
 }
 
@@ -185,7 +185,7 @@ fn print_rounds(rounds: &[RoundRecord], base: &BaseEval, specs: &[TaskSpec]) {
         return;
     }
     println!(
-        "{:<5} {:<9} {:<16} {:>W$} {:>8} {:>13} {:>W$} {:>9} {:>9} {:>W$} {:>W$} {:>W$}  verdict",
+        "{:<5} {:<9} {:<16} {:>W$} {:>11} {:>13} {:>W$} {:>9} {:>9} {:>W$} {:>W$} {:>W$}  verdict",
         "round", "policy", "levels", "sampled", "examples", "loss", "gate Δ", "gain/loss", "p", "ppl Δ", "KL", "conf Δ"
     );
     for r in rounds {
@@ -195,12 +195,12 @@ fn print_rounds(rounds: &[RoundRecord], base: &BaseEval, specs: &[TaskSpec]) {
         let gate = r.gate.as_ref().map(|d| &d.paired);
         let ppl = r.perplexity.zip(base.perplexity).map(|(c, b)| c / b - 1.0);
         println!(
-            "{:<5} {:<9} {:<16}{} {:>8} {loss:>13} {} {:>9} {:>9} {} {:>W$} {}  {}",
+            "{:<5} {:<9} {:<16}{} {:>11} {loss:>13} {} {:>9} {:>9} {} {:>W$} {}  {}",
             r.round,
             policy_name(r.incumbent),
             levels.join(","),
             pct(Some(r.samples.passed)),
-            format!("{}+{}", r.examples, r.replayed),
+            examples(r),
             points(gate.map(|p| p.delta)),
             gate.map_or("-".into(), |p| format!("{}/{}", p.n01, p.n10)),
             gate.map_or("-".into(), |p| p_value(p.p_better)),
@@ -211,10 +211,18 @@ fn print_rounds(rounds: &[RoundRecord], base: &BaseEval, specs: &[TaskSpec]) {
         );
     }
     println!(
-        "Sampled: verified share of the samples in %; examples: new + replayed; gate and confirm Δ in percentage points; \
-         ppl Δ: change of the guard text's perplexity from the base model's, in %; KL: the candidate's divergence from the base \
-         model on the anchors' replies, in nats per token."
+        "Sampled: verified share of the samples in %; examples: new + replayed (+ anchor replies); gate and confirm Δ in \
+         percentage points; ppl Δ: change of the guard text's perplexity from the base model's, in %; KL: the candidate's \
+         divergence from the base model on the anchors' replies, in nats per token."
     );
+}
+
+/// A round's examples: new + replayed, + anchor replies if it distilled any.
+fn examples(r: &RoundRecord) -> String {
+    match r.distilled {
+        0 => format!("{}+{}", r.examples, r.replayed),
+        n => format!("{}+{}+{n}", r.examples, r.replayed),
+    }
 }
 
 /// The adapted model against the base model.

@@ -2,6 +2,9 @@
 //! `trit improve init`, stored in `anchors.jsonl` and pinned by the
 //! fingerprint `base_eval.json` keeps of them.
 
+use rand::rngs::StdRng;
+use rand::seq::SliceRandom;
+use rand::SeedableRng;
 use serde::{Deserialize, Serialize};
 
 use super::{AnchorRole, AnchorSet};
@@ -10,11 +13,15 @@ use crate::improve::ledger::{files, require_lines, write_lines, RunDir};
 use crate::improve::policy::{fold_ids, Policies};
 use crate::improve::rollout::RolloutConfig;
 use crate::improve::seed::{derive_seed, name_hash};
+use crate::improve::select::TrainRecord;
 use crate::improve::sets::Purpose;
 use crate::improve::throughput::Throughput;
 use crate::inference::SamplingConfig;
 use crate::models::Transformer;
 use crate::{bail, Result};
+
+/// The family of the training examples distilled from anchor replies.
+pub(crate) const ANCHOR_FAMILY: &str = "anchor";
 
 /// A line of `anchors.jsonl`: an anchor prompt and the base model's reply, sampled.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -141,6 +148,25 @@ impl Anchors {
     /// The replies, in order.
     pub fn replies(&self) -> &[AnchorReply] {
         &self.replies
+    }
+
+    /// `n` of the distil anchors' complete replies (all of them if there
+    /// are fewer), in a random order of `seed`, as training examples of
+    /// `round`: a cut reply would not teach the base model's way of ending.
+    pub fn records(&self, round: usize, n: usize, seed: u64) -> Vec<TrainRecord> {
+        let mut pool: Vec<&AnchorReply> = self.replies.iter().filter(|r| r.role == AnchorRole::Distil && !r.truncated).collect();
+        pool.shuffle(&mut StdRng::seed_from_u64(seed));
+        let record = |r: &AnchorReply| TrainRecord {
+            round,
+            task: r.id,
+            family: ANCHOR_FAMILY.into(),
+            level: 0,
+            replay: false,
+            anchor: true,
+            prompt_ids: r.prompt_ids.clone(),
+            completion_ids: r.reply_ids.clone(),
+        };
+        pool.into_iter().take(n).map(record).collect()
     }
 
     /// A hash of every reply's id, role, seed, prompt ids, reply ids and

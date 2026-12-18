@@ -236,6 +236,26 @@ fn a_run_initialised_before_anchors_opens_without_them() {
     assert!(failed && err.contains("'anchors.builtin' is fixed"), "{err}");
 }
 
+/// A round without a right sample trains nothing: neither replayed
+/// examples nor anchor replies are drawn without examples of its own.
+#[test]
+fn a_round_without_a_rewarded_sample_trains_nothing() {
+    let dir = workspace("improve-nothing-right");
+    // Replies long enough for some distil anchors' to end.
+    let settings = ["anchors.reply_tokens=96", "replay.distil=0.5", "schedule.rounds=1"];
+    let mut trainer = init(&dir, with_anchors(&dir, &settings));
+    let anchors = trainer.anchors(&trainer.base_eval().unwrap()).unwrap().unwrap();
+    assert!(!anchors.records(1, 1, 0).is_empty(), "no complete reply to distil");
+    let summary = trainer.run(false).unwrap();
+    assert_eq!(summary.rounds.len(), 1, "{}", summary.stopped);
+    let round = &summary.rounds[0];
+    assert_eq!(round.reasons, ["no rewarded sample to train on"]);
+    assert!(!round.accepted && round.examples == 0 && round.distilled == 0 && round.train.is_none() && round.gate.is_none(), "{round:?}");
+    let rd = trainer.dir().round(1);
+    assert_eq!(std::fs::read_to_string(rd.file(files::TRAIN)).unwrap(), "");
+    assert!(!rd.file(files::ADAPTER).exists());
+}
+
 /// A tokenizer file replaced in place changes the prompts the base model
 /// was evaluated on (here from the plain template to ChatML).
 #[test]

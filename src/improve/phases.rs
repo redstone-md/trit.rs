@@ -14,7 +14,7 @@ use super::gate::{Confirmation, Decision, Gate, GateConfig};
 use super::guards::{GuardStats, Perplexities};
 use super::learn::{check_adapter_memory, train_adapter, AdapterTraining, TrainReport};
 use super::ledger::{files, read_lines, require_lines, Ledger, LineAppender, RoundDir};
-use super::replay::{ReplayBuffer, ReplayConfig};
+use super::replay::{mix_quota, ReplayBuffer, ReplayConfig};
 use super::rollout::TaskRollouts;
 use super::scorecard::Scorecard;
 use super::seed::derive_seed;
@@ -197,8 +197,15 @@ impl SelfTrainer {
         Ok(done)
     }
 
-    /// The round's rewarded replies, then replayed ones of accepted rounds.
-    pub(super) fn select(&self, plan: &RoundPlan, rollouts: &[TaskRollouts], ledger: &Ledger) -> Result<Vec<TrainRecord>> {
+    /// The round's rewarded replies, then replayed ones of accepted rounds,
+    /// then the base model's replies to some distil `anchors`.
+    pub(super) fn select(
+        &self,
+        plan: &RoundPlan,
+        rollouts: &[TaskRollouts],
+        ledger: &Ledger,
+        anchors: Option<&Anchors>,
+    ) -> Result<Vec<TrainRecord>> {
         let (r, settings) = (plan.round, &plan.settings);
         let seed = Purpose::Choices(r).seed(self.cfg.seed);
         let selected = Selector::new(&settings.select, seed).select(r, rollouts, |t| self.policies.prompt(t));
@@ -223,23 +230,29 @@ impl SelfTrainer {
         let priority = |t: &TrainRecord| matches!((accuracy(&now, t), then(t)), (Some(a), Some(b)) if a < b);
         let replay = buffer.draw(buffer.quota(records.len()), priority, derive_seed(seed, &[1]));
         records.extend(replay);
+        if let Some(anchors) = anchors {
+            let distilled = anchors.records(r, mix_quota(records.len(), settings.replay.distil), derive_seed(seed, &[3]));
+            records.extend(distilled);
+        }
         Ok(records)
     }
 
     /// Train the round's adapter from the base model on `train`.
     pub(super) fn train(&mut self, plan: &RoundPlan, rd: &RoundDir, train: &[TrainRecord]) -> Result<TrainReport> {
-        let (settings, examples): (_, Vec<_>) = (&plan.settings.train, train.iter().map(TrainRecord::example).collect());
+        let settings = &plan.settings.train;
+        let (anchors, examples): (Vec<&TrainRecord>, Vec<&TrainRecord>) = train.iter().partition(|t| t.anchor);
+        let [examples, anchors] = [examples, anchors].map(|records| records.into_iter().map(TrainRecord::example).collect::<Vec<_>>());
         let lora = settings.lora();
         // Checked on adapters of rank 1, before those of the round's rank are allocated.
         let one = self.policies.load_trainable(LoraConfig { rank: 1, ..lora.clone() })?;
-        check_adapter_memory(&one, lora.rank, &examples, settings, &MemoryBudget::detect())?;
+        check_adapter_memory(&one, lora.rank, examples.iter().chain(&anchors), settings, &MemoryBudget::detect())?;
         drop(one);
         let seed = derive_seed(Purpose::Choices(plan.round).seed(self.cfg.seed), &[2]);
         crate::manual_seed(seed);
         let model = self.policies.load_trainable(lora)?;
         // Training starts over after an interruption, and so does its log.
         let mut log = LineAppender::create(&rd.file(files::TRAIN_LOG))?;
-        let report = train_adapter(&model, examples, settings, seed, |line| {
+        let report = train_adapter(&model, examples, anchors, settings, seed, |line| {
             log.push(&line).ok();
         })?;
         let loss = |l: Option<f32>| l.map_or("not finite".into(), |l| format!("{l:.4}"));

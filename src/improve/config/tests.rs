@@ -111,6 +111,8 @@ fn gate_settings_are_bounded() {
         ("gate.kl_limit=-1", "gate.kl_limit must be a positive number of nats per token, not -1"),
         ("gate.entropy_ratio=50", "gate.entropy_ratio must be in [0, 1], not 50"),
         ("gate.entropy_slack=-1", "gate.entropy_slack must be a finite number of nats of at least 0, not -1"),
+        ("replay.distil=1", "replay.distil must be in [0, 1)"),
+        ("distil=-0.1", "replay.distil must be in [0, 1)"),
     ] {
         assert!(err(&mut c, assignment).contains(message), "{assignment}: {}", err(&mut c, assignment));
     }
@@ -129,9 +131,11 @@ fn anchor_settings_are_fixed_at_init() {
     assert!(err(&mut c, "anchors.builtin=false", false).contains("'anchors.builtin' is fixed"));
     assert!(err(&mut c, "reply_tokens=64", false).contains("'anchors.reply_tokens' is fixed"));
     assert!(err(&mut c, r#"anchors={"builtin":true}"#, false).contains("'anchors' is fixed"));
-    // The guards' limits are not: rounds may change them.
-    c.apply(&["kl_limit=0.3".into(), "entropy_slack=0.1".into()], false).unwrap();
-    assert_eq!((c.gate.kl_limit, c.gate.entropy_slack), (0.3, 0.1));
+    // The guards' limits and the share distilled are not: rounds may change them.
+    c.apply(&["kl_limit=0.3".into(), "entropy_slack=0.1".into(), "replay.distil=0.2".into()], false).unwrap();
+    assert_eq!((c.gate.kl_limit, c.gate.entropy_slack, c.replay.distil), (0.3, 0.1, 0.2));
+    c.apply(&["distil=0".into()], false).unwrap();
+    assert_eq!(c.replay.distil, 0.0);
     // `path` names the guard text and the anchors alike: the full key is needed.
     assert!(err(&mut c, "path=g.txt", true).contains("ambiguous setting 'path': anchors.path, guard.path"));
     c.apply(&["anchors.path=a.txt".into(), "builtin=false".into()], true).unwrap();

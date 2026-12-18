@@ -59,6 +59,10 @@ pub struct TrainRecord {
     /// Drawn from the replay buffer of earlier rounds.
     #[serde(default)]
     pub replay: bool,
+    /// The base model's reply to an anchor prompt (`task` is the anchor's
+    /// id), distilled: never replayed, nor counted as the round's own.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub anchor: bool,
     /// The prompt, laid out by the chat template.
     pub prompt_ids: Vec<u32>,
     /// The reply, the token that ended it included.
@@ -152,6 +156,7 @@ impl<'a> Selector<'a> {
                 family: r.task.family.clone(),
                 level: r.task.level,
                 replay: false,
+                anchor: false,
                 prompt_ids: prompt_ids.clone(),
                 completion_ids: tokens.to_vec(),
             }));

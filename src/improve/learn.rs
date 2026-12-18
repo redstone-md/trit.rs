@@ -88,10 +88,11 @@ impl AdapterTraining {
         LoraConfig { rank: self.rank, alpha: self.alpha, targets: self.targets.clone(), layers: self.layers }
     }
 
-    /// Optimiser steps for `examples` examples.
-    pub fn steps(&self, examples: usize) -> u64 {
+    /// Optimiser steps for `examples` examples and `extra` ones trained on
+    /// as often, which do not decide how often (anchor replies).
+    pub fn steps(&self, examples: usize, extra: usize) -> u64 {
         let epochs = if examples < self.small_examples { self.small_epochs } else { self.epochs };
-        (examples * epochs).div_ceil(self.grad_accum.max(1)) as u64
+        ((examples + extra) * epochs).div_ceil(self.grad_accum.max(1)) as u64
     }
 
     /// Warm-up steps of a run of `steps` steps.
@@ -146,16 +147,16 @@ pub struct TrainReport {
 /// Fails unless training adapters of rank `rank` on `examples` fits in
 /// memory, judged on `model` with adapters of rank 1: the adapters grow
 /// with their rank, so none of theirs needs to be allocated for the check.
-pub fn check_adapter_memory(
+pub fn check_adapter_memory<'e>(
     model: &Transformer,
     rank: usize,
-    examples: &[Example],
+    examples: impl IntoIterator<Item = &'e Example>,
     cfg: &AdapterTraining,
     budget: &MemoryBudget,
 ) -> Result<()> {
     model.freeze_except(&LoraConfig::is_adapter_param);
     let limit = cfg.max_len.min(model.config().max_seq_len + 1);
-    let longest = examples.iter().map(|e| e.ids.len()).filter(|&n| n <= limit).max().unwrap_or(0);
+    let longest = examples.into_iter().map(|e| e.ids.len()).filter(|&n| n <= limit).max().unwrap_or(0);
     budget.check(footprint(model, model.num_trainable_parameters().saturating_mul(rank), longest), "adapter training")
 }
 
@@ -173,14 +174,18 @@ fn footprint(model: &Transformer, trainable: usize, longest: usize) -> u64 {
 const CHECKED_EXAMPLES: usize = 4;
 
 /// Train the LoRA adapters of `model` (built with [`AdapterTraining::lora`],
-/// everything else frozen here) on `examples`, shuffled with `seed`;
-/// `log` sees a line per step. Training that gives up on non-finite
-/// gradients, or ends with a non-finite loss or adapter weight, or whose
-/// adapter has a non-finite loss on the first [`CHECKED_EXAMPLES`] examples
-/// it was trained on, diverged: the report says why.
+/// everything else frozen here) on `examples` and `anchors`, shuffled
+/// together with `seed`, as many passes over both as `examples` alone ask
+/// for ([`AdapterTraining::steps`]), and never on `anchors` alone: one of
+/// `examples` must fit `cfg.max_len`. `log` sees a line per step.
+/// Training that gives up on non-finite gradients, or ends with a
+/// non-finite loss or adapter weight, or whose adapter has a non-finite
+/// loss on the first [`CHECKED_EXAMPLES`] examples it was trained on,
+/// diverged: the report says why.
 pub fn train_adapter(
     model: &Transformer,
     examples: Vec<Example>,
+    anchors: Vec<Example>,
     cfg: &AdapterTraining,
     seed: u64,
     mut log: impl FnMut(&str),
@@ -193,16 +198,22 @@ pub fn train_adapter(
     if model.num_trainable_parameters() == 0 {
         bail!(Config, "the LoRA targets {:?} name no projection of the model", cfg.targets);
     }
-    let mut data = SftDataset::from_examples(examples);
-    let skipped = data.retain_max_len(cfg.max_len.min(model.config().max_seq_len + 1));
-    if data.examples().is_empty() {
+    // Each list loses its examples that are too long; anchor replies never
+    // train alone, so `examples` must keep one. One dataset of both follows.
+    let [mut data, mut anchors] = [examples, anchors].map(SftDataset::from_examples);
+    let limit = cfg.max_len.min(model.config().max_seq_len + 1);
+    let skipped = data.retain_max_len(limit);
+    let own = data.examples().len();
+    if own == 0 {
         bail!(Config, "no example to train on ({skipped} longer than {} tokens)", cfg.max_len);
     }
+    let skipped = skipped + anchors.retain_max_len(limit);
+    let data = SftDataset::from_examples([data.examples(), anchors.examples()].concat());
     data.check_vocab(model.config().vocab_size)?;
     MemoryBudget::detect().check(footprint(model, model.num_trainable_parameters(), data.max_len()), "adapter training")?;
 
     let examples = data.examples().len();
-    let (tokens, steps) = (data.num_supervised(), cfg.steps(examples));
+    let (tokens, steps) = (data.num_supervised(), cfg.steps(own, examples - own));
     let optimizer =
         AdamW::for_model(model.trainable_parameters(), AdamWConfig { lr: cfg.lr, weight_decay: cfg.weight_decay, ..AdamWConfig::DEFAULT });
     let scheduler = CosineWithWarmup { max_lr: cfg.lr, min_lr: cfg.min_lr, warmup_steps: cfg.warmup_steps(steps), total_steps: steps };
@@ -259,7 +270,7 @@ mod tests {
     #[test]
     fn small_sets_get_more_epochs_and_short_runs_a_short_warmup() {
         let cfg = AdapterTraining::default();
-        assert_eq!((cfg.steps(100), cfg.steps(150), cfg.steps(161), cfg.steps(0)), (25, 19, 21, 0));
+        assert_eq!((cfg.steps(100, 0), cfg.steps(150, 0), cfg.steps(161, 0), cfg.steps(0, 0)), (25, 19, 21, 0));
         assert_eq!((cfg.warmup_steps(1), cfg.warmup_steps(25), cfg.warmup_steps(100)), (0, 6, 10));
         assert_eq!(cfg.lora().targets.len(), 7);
         assert_eq!((cfg.lora().rank, cfg.lora().scale()), (16, 2.0));
@@ -273,6 +284,36 @@ mod tests {
         assert!(err(AdapterTraining { weight_decay: f32::NAN, ..cfg }).contains("train.weight_decay"));
     }
 
+    /// Anchor replies are trained on as often as the round's examples,
+    /// which alone decide how often.
+    #[test]
+    fn steps_leave_anchor_replies_out_of_the_epoch_count() {
+        let cfg = AdapterTraining { small_examples: 60, small_epochs: 4, epochs: 2, grad_accum: 4, ..AdapterTraining::default() };
+        // 4 passes over 65, then 2.
+        assert_eq!((cfg.steps(59, 6), cfg.steps(60, 6), cfg.steps(59, 0), cfg.steps(60, 0)), (65, 33, 59, 30));
+        // Anchors alone would train: the round's own count is checked first.
+        assert_eq!(cfg.steps(0, 6), 6);
+    }
+
+    /// Anchor replies never train alone: a round none of whose own
+    /// examples fits `train.max_len` is refused, whatever anchors it has.
+    #[test]
+    fn anchor_replies_alone_are_not_trained_on() {
+        let mut c = TransformerConfig::new(17, 16, 2, 4, 2, 32);
+        c.intermediate_size = 24;
+        let cfg = AdapterTraining { max_len: 6, grad_accum: 1, ..AdapterTraining::default() };
+        c.lora = Some(cfg.lora());
+        let model = Transformer::new(c).unwrap();
+        let (long, short) = (Example::new(&[1, 2, 3, 4, 5], &[6, 7, 8]), Example::new(&[1, 2], &[3, 4]));
+        for anchors in [vec![], vec![short.clone()]] {
+            let err = train_adapter(&model, vec![long.clone()], anchors, &cfg, 1, |_| {}).unwrap_err().to_string();
+            assert!(err.contains("no example to train on (1 longer than 6 tokens)"), "{err}");
+        }
+        // With one of its own that fits, a round trains on it and the anchor.
+        let report = train_adapter(&model, vec![long, short.clone()], vec![short], &cfg, 1, |_| {}).unwrap();
+        assert_eq!((report.examples, report.skipped, report.steps), (2, 1, cfg.steps(1, 1)), "{report:?}");
+    }
+
     /// Training that blows up is reported as diverged, with no loss that
     /// is not finite: whether it ends early on non-finite gradients or not.
     #[test]
@@ -283,7 +324,7 @@ mod tests {
             let cfg = AdapterTraining { lr: 1e30, grad_clip: 0.0, grad_accum: 1, small_epochs: steps, ..AdapterTraining::default() };
             c.lora = Some(cfg.lora());
             let model = Transformer::new(c).unwrap();
-            train_adapter(&model, vec![Example::new(&[1, 2, 3], &[4, 5])], &cfg, 1, |_| {}).unwrap()
+            train_adapter(&model, vec![Example::new(&[1, 2, 3], &[4, 5])], vec![], &cfg, 1, |_| {}).unwrap()
         };
         // The update of a single step makes the adapter blow up, though
         // the loss of that step and every weight are finite.

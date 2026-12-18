@@ -72,6 +72,7 @@ impl ImproveConfig {
                 )
             }),
             ensure((0.0..1.0).contains(&self.replay.fraction), || "replay.fraction must be in [0, 1)".into()),
+            ensure((0.0..1.0).contains(&self.replay.distil), || "replay.distil must be in [0, 1)".into()),
             share("curriculum.low", c.low, 0.0, 1.0, false),
             share("curriculum.high", c.high, 0.0, 1.0, false),
             ensure(c.low <= c.high, || "curriculum.low must not exceed curriculum.high".into()),

@@ -93,7 +93,8 @@ pub struct Sample {
 }
 
 /// Up to `n` of the replies `round` trained on (its own examples, not
-/// those it replayed), chosen at random (the same each time).
+/// those it replayed nor the anchor replies), chosen at random (the same
+/// each time).
 pub fn trained_samples(dir: &RunDir, round: usize, n: usize) -> Result<Vec<Sample>> {
     let rd = dir.round(round);
     let records: Vec<TrainRecord> = read_lines(&rd.file(files::TRAIN))?;
@@ -101,7 +102,7 @@ pub fn trained_samples(dir: &RunDir, round: usize, n: usize) -> Result<Vec<Sampl
     let tasks: HashMap<u64, &TaskRollouts> = rollouts.iter().map(|t| (t.task.id, t)).collect();
     let mut trained: Vec<Sample> = records
         .iter()
-        .filter(|r| !r.replay)
+        .filter(|r| !r.replay && !r.anchor)
         .filter_map(|r| {
             let t = tasks.get(&r.task)?;
             let s = t.samples.iter().find(|s| s.tokens == r.completion_ids)?;

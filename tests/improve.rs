@@ -36,11 +36,17 @@ fn an_honest_run_improves_and_an_interrupted_round_resumes_exactly() {
     let best = summary.best.unwrap_or_else(|| panic!("no round accepted: {:?}", rounds.iter().map(|r| &r.reasons).collect::<Vec<_>>()));
     let first = &rounds[0];
     assert!(first.examples > 0 && first.replayed == 0 && first.incumbent.is_none());
+    // Base replies to the 16 distil anchors make at most a tenth of the mix.
+    assert!(first.distilled > 0 && first.distilled <= 16 && 9 * first.distilled <= first.examples + first.replayed, "{first:?}");
     let gate = first.gate.as_ref().unwrap();
     assert_eq!(gate.accept, gate.checks.iter().all(|c| c.passed));
     // The adapter moved the model on the 16 guard anchors, which the gate weighed.
     let drift = first.anchors.expect("the gate measured the anchors");
-    eprintln!("round 1 on the anchors: KL {:.5}, entropy {:.5}, base entropy {:.5}", drift.kl, drift.entropy, drift.base_entropy);
+    let (kl, entropy, base_entropy) = (drift.kl, drift.entropy, drift.base_entropy);
+    eprintln!(
+        "round 1, {} examples and {} anchor replies: KL {kl:.5}, entropy {entropy:.5}, base's {base_entropy:.5}",
+        first.examples, first.distilled
+    );
     assert!(drift.is_finite() && drift.kl > 0.0 && drift.prompts == 16 && drift.tokens > 16, "{drift:?}");
     assert!(["kl", "entropy"].iter().all(|n| gate.checks.iter().any(|c| c.name == *n && c.detail.contains("nats per token"))));
     if first.accepted {
@@ -93,6 +99,8 @@ fn an_honest_run_improves_and_an_interrupted_round_resumes_exactly() {
     }
     let (was, is) = (&rounds[1], &again.rounds[0]);
     assert_eq!((&is.gate, &is.confirm, is.accepted), (&was.gate, &was.confirm, was.accepted));
+    // The same anchor replies distilled, and the same drift, to the last bit.
+    assert_eq!((is.distilled, is.anchors), (was.distilled, was.anchors));
     assert_eq!(Ledger::open(copy.clone()).unwrap().best(), summary.best);
 
     // Interrupted after its last phase, before its ledger line, round 2
@@ -234,7 +242,8 @@ fn shuffled_rewards_are_rejected() {
     let checks = &round.gate.as_ref().unwrap().checks;
     assert!(["kl", "entropy"].iter().all(|n| checks.iter().any(|c| c.name == *n && c.passed && c.detail == "no anchors")), "{checks:?}");
     let ledger = std::fs::read_to_string(run.join(files::ROUNDS)).unwrap();
-    assert!(round.anchors.is_none() && !ledger.contains("\"anchors\":"), "{ledger}");
+    assert!(round.anchors.is_none() && round.distilled == 0, "{round:?}");
+    assert!(!ledger.contains("\"anchors\":") && !ledger.contains("\"distilled\":"), "{ledger}");
 }
 
 /// A round continues with the settings it started with: one they fail
@@ -331,6 +340,10 @@ fn a_killed_run_resumes_from_the_command_line() {
     let status = trit_ok(1, &["improve", "status", run, "--samples", "2"]);
     assert!(status.contains("verdict") && status.contains("Best:"), "{status}");
     assert!(status.contains("round-001 (") && status.contains("was trained on replies such as:"), "{status}");
+    // Its examples: new + replayed + anchor replies.
+    let round = Ledger::open(RunDir::new(run)).unwrap().rounds()[0].clone();
+    let examples = format!(" {}+{}+{} ", round.examples, round.replayed, round.distilled);
+    assert!(round.distilled > 0 && status.lines().any(|l| l.starts_with("1 ") && l.contains(&examples)), "{status}");
     let json = dir.file("final.json");
     let out = trit_ok(1, &["improve", "eval", run, "--set", "final", "--adapter", "round-001", "--json", json.to_str().unwrap()]);
     assert!(out.contains("final set, 50 tasks") && out.contains("greedy pass@1"), "{out}");
