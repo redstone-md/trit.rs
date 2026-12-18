@@ -6,6 +6,7 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
+use super::anchors::{AnchorStats, Anchors};
 use super::baseline::BaseEval;
 use super::config::{ImproveConfig, RoundSampling};
 use super::curriculum::{Curriculum, LevelQuota, LevelStats};
@@ -92,6 +93,11 @@ pub struct GateReport {
     /// Perplexity of the guard text, if one is set and it is finite (the
     /// decision's perplexity check fails when it is not).
     pub perplexity: Option<f64>,
+    /// The candidate against the base model on the guard anchors, if there
+    /// are any and every number is finite (the decision's kl and entropy
+    /// checks fail when one is not).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchors: Option<AnchorStats>,
     /// The verdict.
     pub decision: Decision,
     /// Wall-clock time.
@@ -259,23 +265,32 @@ impl SelfTrainer {
         Ok(report)
     }
 
-    /// The candidate's greedy results on the gate set, its perplexity, and the verdict.
-    pub(super) fn gate(&self, rd: &RoundDir, plan: &RoundPlan, base: &BaseEval) -> Result<GateReport> {
+    /// The candidate's greedy results on the gate set, its perplexity, its
+    /// divergence from the base model on the guard `anchors`, and the verdict.
+    pub(super) fn gate(&mut self, rd: &RoundDir, plan: &RoundPlan, base: &BaseEval, anchors: Option<&Anchors>) -> Result<GateReport> {
         let t0 = Instant::now();
         let tasks = TaskSets::new(self.policies.specs(), self.cfg.seed, &self.cfg.sets).split(Split::Gate)?;
         let best = match plan.incumbent {
             Some(b) => self.dir.round(b).read::<GateReport>(files::GATE)?.candidate,
             None => base.gate.clone(),
         };
-        let model = self.policies.load(Some(&rd.file(files::ADAPTER)))?;
+        let mut model = self.policies.load(Some(&rd.file(files::ADAPTER)))?;
         let candidate = self.policies.scorecard(&model, &tasks, plan.settings.sampling.max_new_tokens)?;
         let perplexity = self.policies.perplexity(&model);
         let pair = base.perplexity.zip(perplexity).map(|(base, candidate)| Perplexities { base, candidate });
-        // A non-finite one fails the perplexity check, which says so; files hold finite numbers only.
+        let drift = anchors.map(|a| a.divergence(&mut model)).transpose()?;
+        if let Some(d) = drift.filter(|d| d.prompts > 0) {
+            self.say(&format!(
+                "  anchors: KL {:.4} nats per token, entropy {:.3} against the base's {:.3}",
+                d.kl, d.entropy, d.base_entropy
+            ));
+        }
+        // A non-finite number fails its check, which says so; files hold finite numbers only.
         let perplexity = perplexity.filter(|p| p.is_finite());
-        let guards = GuardStats { base_mean_tokens: base.gate.mean_tokens(), perplexity: pair };
+        let guards = GuardStats { base_mean_tokens: base.gate.mean_tokens(), perplexity: pair, anchors: drift };
         let decision = Gate::new(plan.settings.gate.clone()).decide(&best, &candidate, &guards)?;
-        let report = GateReport { candidate, perplexity, decision, secs: t0.elapsed().as_secs_f64() };
+        let anchors = drift.filter(|d| d.prompts > 0 && d.is_finite());
+        let report = GateReport { candidate, perplexity, anchors, decision, secs: t0.elapsed().as_secs_f64() };
         rd.write(files::GATE, &report)?;
         Ok(report)
     }

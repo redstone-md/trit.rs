@@ -1,9 +1,11 @@
 //! The guards of the gate: what a candidate must not harm besides the
 //! tasks it gains on (the guard text's perplexity, well-formed and
-//! truncated replies, their length).
+//! truncated replies, their length, and how far it drifts from the base
+//! model on the anchors).
 
 use serde::{Deserialize, Serialize};
 
+use super::anchors::AnchorStats;
 use super::gate::{check, Check, GateConfig};
 use super::scorecard::Scorecard;
 use crate::Result;
@@ -24,18 +26,34 @@ pub struct GuardStats {
     pub base_mean_tokens: f64,
     /// Perplexities of the guard text, if one is set.
     pub perplexity: Option<Perplexities>,
+    /// The candidate against the base model on the guard anchors (none for
+    /// a run without anchors; `prompts == 0` without guard anchors).
+    #[serde(default)]
+    pub anchors: Option<AnchorStats>,
 }
 
 impl GuardStats {
     /// The guard checks of a candidate against the incumbent (`best`), in
-    /// order: perplexity, well-formed, truncated, length.
+    /// order: perplexity, well-formed, truncated, length, kl, entropy.
     pub(super) fn checks(&self, best: &Scorecard, cand: &Scorecard, c: &GateConfig) -> Result<Vec<Check>> {
         Ok(vec![
             self.perplexity_check(c),
             well_formed_check(best, cand, c)?,
             share_check("truncated", -cand.truncation_rate(), -best.truncation_rate(), -c.truncation_tolerance),
             self.length_check(cand, c),
+            self.anchor_check("kl", |a| kl_check(a, c)),
+            self.anchor_check("entropy", |a| entropy_check(a, c)),
         ])
+    }
+
+    /// Check `name` of the guard anchors' statistics, which passes without them.
+    fn anchor_check(&self, name: &str, of: impl Fn(&AnchorStats) -> (bool, String)) -> Check {
+        let (ok, detail) = match self.anchors {
+            None => (true, "no anchors".into()),
+            Some(a) if a.prompts == 0 => (true, "no guard anchors".into()),
+            Some(a) => of(&a),
+        };
+        check(name, ok, detail)
     }
 
     /// The guard text's perplexity must not rise by more than the tolerance.
@@ -54,6 +72,30 @@ impl GuardStats {
         let mean = cand.mean_tokens();
         check("length", mean <= limit, format!("{mean:.1} tokens per reply (limit {limit:.1}: {}x the base)", c.length_ratio))
     }
+}
+
+/// The candidate's mean KL from the base model must be at most the limit.
+fn kl_check(a: &AnchorStats, c: &GateConfig) -> (bool, String) {
+    let detail = format!(
+        "{:.4} nats per token from the base on {} tokens of {} anchors (limit {}; worst: anchor {}, {:.4})",
+        a.kl, a.tokens, a.prompts, c.kl_limit, a.worst_line, a.worst_kl
+    );
+    (a.kl.is_finite() && a.kl <= c.kl_limit, detail)
+}
+
+/// The candidate's mean entropy must keep the ratio of the base model's,
+/// or fall at most the slack below it, whichever asks less.
+fn entropy_check(a: &AnchorStats, c: &GateConfig) -> (bool, String) {
+    let b = a.base_entropy;
+    let need = (c.entropy_ratio * b).min(b - c.entropy_slack);
+    let detail = format!(
+        "{:.3} nats per token against the base's {b:.3} ({:.2}x; need {}x, or at most {} below)",
+        a.entropy,
+        a.entropy / b,
+        c.entropy_ratio,
+        c.entropy_slack
+    );
+    (a.entropy.is_finite() && a.entropy >= need - 1e-12, detail)
 }
 
 /// The candidate's share `cand` of replies must not fall below the
@@ -115,6 +157,38 @@ mod tests {
         assert_eq!(failed(&sloppy, &guards()), ["well-formed"]);
         let d = gate.decide(&best, &cand, &GuardStats { perplexity: None, ..guards() }).unwrap();
         assert!(d.accept && d.checks[1].detail == "no guard text");
+    }
+
+    #[test]
+    fn guards_reject_drift_and_collapse_from_the_base() {
+        let gate = Gate::default();
+        let best = card(0, "a", &pattern(100, |i| i < 40));
+        let cand = card(0, "a", &pattern(100, |i| i < 60));
+        let decide = |anchors: Option<AnchorStats>| gate.decide(&best, &cand, &GuardStats { anchors, ..guards() }).unwrap();
+        let failed = |a: AnchorStats| decide(Some(a)).checks.into_iter().filter(|c| !c.passed).map(|c| c.name).collect::<Vec<_>>();
+        let stats = guards().anchors.unwrap();
+        let d = decide(Some(stats));
+        assert!(d.accept, "{:?}", d.reasons());
+        let names: Vec<&str> = d.checks.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["gain", "perplexity", "well-formed", "truncated", "length", "kl", "entropy"]);
+        let kl = "0.0500 nats per token from the base on 5000 tokens of 64 anchors (limit 0.1; worst: anchor 17, 0.0800)";
+        assert_eq!(d.checks[5].detail, kl);
+        assert_eq!(d.checks[6].detail, "1.000 nats per token against the base's 1.500 (0.67x; need 0.5x, or at most 0.05 below)");
+        assert_eq!(failed(AnchorStats { kl: 0.2, ..stats }), ["kl"]);
+        // 0.47x of the base's entropy.
+        assert_eq!(failed(AnchorStats { entropy: 0.7, ..stats }), ["entropy"]);
+        assert!(failed(AnchorStats { kl: 0.1, entropy: 0.75, ..stats }).is_empty(), "the limits pass");
+        // A base with little entropy may lose the slack: here at most min(0.04, 0.03).
+        assert!(failed(AnchorStats { base_entropy: 0.04, entropy: 0.0, ..stats }).is_empty());
+        assert_eq!(failed(AnchorStats { base_entropy: 0.08, entropy: 0.02, ..stats }), ["entropy"]);
+        assert!(failed(AnchorStats { base_entropy: 0.08, entropy: 0.03, ..stats }).is_empty());
+        let nan = decide(Some(AnchorStats { kl: f64::NAN, ..stats }));
+        assert!(!nan.accept && nan.checks[5].detail.starts_with("NaN nats per token"), "{:?}", nan.reasons());
+        assert_eq!(failed(AnchorStats { entropy: f64::NAN, ..stats }), ["entropy"]);
+        for (anchors, detail) in [(None, "no anchors"), (Some(AnchorStats::default()), "no guard anchors")] {
+            let d = decide(anchors);
+            assert!(d.accept && d.checks[5].detail == detail && d.checks[6].detail == detail, "{:?}", d.checks);
+        }
     }
 
     #[test]

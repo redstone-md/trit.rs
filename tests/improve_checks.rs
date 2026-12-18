@@ -7,11 +7,12 @@
 mod common;
 
 use common::cli::{failure, trit, trit_ok};
+use common::improve::as_before_anchors;
 use common::models::{export_random, qwen_like_tokenizer};
 use trit::improve::ledger::files;
 use trit::improve::{
-    derive_seed, name_hash, AnchorConfig, AnchorReply, AnchorRole, AnchorSet, Anchors, ImproveConfig, Purpose, RunActivity, RunDir,
-    SelfTrainer, SetSizes, Split, TaskSets,
+    derive_seed, name_hash, AnchorConfig, AnchorReply, AnchorRole, AnchorSet, Anchors, GateConfig, ImproveConfig, Purpose, RunActivity,
+    RunDir, SelfTrainer, SetSizes, Split, TaskSets,
 };
 use trit::inference::ChatTemplate;
 use trit::io::{export_trit, load_model, ExportOptions, LoadOptions};
@@ -216,30 +217,20 @@ fn builtin_anchors_are_used_unless_turned_off() {
     assert!(status.contains("Anchors: none"), "{status}");
 }
 
-/// A run initialised before anchors existed (no `anchors` section in its
-/// config.json, nor among the settings base_eval.json stores) opens as a
-/// run without them.
+/// A run initialised before anchors existed (no `anchors` section or guard
+/// settings on them in its config.json, nor among the settings
+/// base_eval.json stores) opens as a run without them.
 #[test]
 fn a_run_initialised_before_anchors_opens_without_them() {
     let dir = workspace("improve-before-anchors");
     let trainer = init(&dir, config(&dir, &["anchors.builtin=false"]));
     assert!(!trainer.dir().file(files::ANCHORS).exists());
-    let edit = |name: &str, edit: &dyn Fn(&mut serde_json::Value)| {
-        let path = trainer.dir().file(name);
-        let mut json: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        edit(&mut json);
-        std::fs::write(&path, json.to_string()).unwrap();
-    };
-    edit(files::CONFIG, &|c| {
-        c.as_object_mut().unwrap().remove("anchors").unwrap();
-    });
-    edit(files::BASE_EVAL, &|b| {
-        b["settings"].as_object_mut().unwrap().remove("anchors").unwrap();
-    });
+    as_before_anchors(trainer.dir().root());
     let opened = SelfTrainer::open(trainer.dir().root()).unwrap();
     let base = opened.base_eval().unwrap();
     assert!(opened.anchors(&base).unwrap().is_none() && base.anchors.is_none());
     assert_eq!(opened.config().anchors, AnchorConfig::none());
+    assert_eq!(opened.config().gate, GateConfig::default());
     let run = trainer.dir().root().to_str().unwrap();
     let (failed, err) = failure(trit(1, &["improve", "run", run, "--set", "anchors.builtin=true"]));
     assert!(failed && err.contains("'anchors.builtin' is fixed"), "{err}");

@@ -171,10 +171,10 @@ fn print_calibration(base: &BaseEval, cfg: &ImproveConfig, specs: &[TaskSpec]) {
 fn anchors_line(base: &BaseEval, cfg: &ImproveConfig) -> String {
     match &base.anchors {
         Some(a) => format!(
-            "Anchors: {} held out for the guards, {} to distil; base replies of {:.1} tokens on average, {} cut at {}",
+            "Anchors: {} held out for the KL and entropy guards, {} to distil; base replies of {:.1} tokens on average, {} cut at {}",
             a.guard, a.distil, a.mean_tokens, a.truncated, cfg.anchors.reply_tokens
         ),
-        None => "Anchors: none".into(),
+        None => "Anchors: none (no KL or entropy guard)".into(),
     }
 }
 
@@ -185,8 +185,8 @@ fn print_rounds(rounds: &[RoundRecord], base: &BaseEval, specs: &[TaskSpec]) {
         return;
     }
     println!(
-        "{:<5} {:<9} {:<16} {:>W$} {:>8} {:>13} {:>W$} {:>9} {:>9} {:>W$} {:>W$}  verdict",
-        "round", "policy", "levels", "sampled", "examples", "loss", "gate Δ", "gain/loss", "p", "ppl Δ", "conf Δ"
+        "{:<5} {:<9} {:<16} {:>W$} {:>8} {:>13} {:>W$} {:>9} {:>9} {:>W$} {:>W$} {:>W$}  verdict",
+        "round", "policy", "levels", "sampled", "examples", "loss", "gate Δ", "gain/loss", "p", "ppl Δ", "KL", "conf Δ"
     );
     for r in rounds {
         let levels: Vec<String> = r.levels.iter().map(|l| level_label(specs, &l.family, l.level)).collect();
@@ -195,7 +195,7 @@ fn print_rounds(rounds: &[RoundRecord], base: &BaseEval, specs: &[TaskSpec]) {
         let gate = r.gate.as_ref().map(|d| &d.paired);
         let ppl = r.perplexity.zip(base.perplexity).map(|(c, b)| c / b - 1.0);
         println!(
-            "{:<5} {:<9} {:<16}{} {:>8} {loss:>13} {} {:>9} {:>9} {} {}  {}",
+            "{:<5} {:<9} {:<16}{} {:>8} {loss:>13} {} {:>9} {:>9} {} {:>W$} {}  {}",
             r.round,
             policy_name(r.incumbent),
             levels.join(","),
@@ -205,13 +205,15 @@ fn print_rounds(rounds: &[RoundRecord], base: &BaseEval, specs: &[TaskSpec]) {
             gate.map_or("-".into(), |p| format!("{}/{}", p.n01, p.n10)),
             gate.map_or("-".into(), |p| p_value(p.p_better)),
             points(ppl),
+            r.anchors.map_or("-".into(), |a| format!("{:.3}", a.kl)),
             points(r.confirm.as_ref().map(|c| c.paired.delta)),
             verdict(r)
         );
     }
     println!(
         "Sampled: verified share of the samples in %; examples: new + replayed; gate and confirm Δ in percentage points; \
-         ppl Δ: change of the guard text's perplexity from the base model's, in %."
+         ppl Δ: change of the guard text's perplexity from the base model's, in %; KL: the candidate's divergence from the base \
+         model on the anchors' replies, in nats per token."
     );
 }
 

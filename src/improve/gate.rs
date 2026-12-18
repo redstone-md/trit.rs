@@ -30,6 +30,15 @@ pub struct GateConfig {
     pub truncation_tolerance: f64,
     /// Largest mean reply length, as a multiple of the base model's.
     pub length_ratio: f64,
+    /// Largest mean KL(base ‖ candidate) per token on the guard anchors'
+    /// base replies, in nats.
+    pub kl_limit: f64,
+    /// Least mean entropy of the candidate's next-token distributions on
+    /// those replies, as a multiple of the base model's…
+    pub entropy_ratio: f64,
+    /// …unless it is at most this many nats per token below the base's
+    /// (for bases with little entropy to lose).
+    pub entropy_slack: f64,
     /// With several families: least change of each family's pass@1.
     pub family_min_delta: f64,
     /// With several families: a family's drop is significant when its
@@ -49,6 +58,9 @@ impl Default for GateConfig {
             well_formed_tolerance: 0.0,
             truncation_tolerance: 0.02,
             length_ratio: 1.5,
+            kl_limit: 0.1,
+            entropy_ratio: 0.5,
+            entropy_slack: 0.05,
             family_min_delta: -0.02,
             family_alpha: 0.10,
             confirm: true,
@@ -60,7 +72,7 @@ impl GateConfig {
     /// Fails on thresholds out of their range: a percentage typed for a
     /// share would turn a check off.
     pub fn validate(&self) -> Result<()> {
-        let length = self.length_ratio;
+        let (length, kl, slack) = (self.length_ratio, self.kl_limit, self.entropy_slack);
         [
             share("gate.min_delta", self.min_delta, 0.0, 1.0, false),
             share("gate.alpha", self.alpha, 0.0, 1.0, true),
@@ -71,6 +83,11 @@ impl GateConfig {
             share("gate.family_min_delta", self.family_min_delta, -1.0, 0.0, false),
             share("gate.family_alpha", self.family_alpha, 0.0, 1.0, true),
             ensure(length > 0.0 && length.is_finite(), || format!("gate.length_ratio must be a positive number, not {length}")),
+            ensure(kl > 0.0 && kl.is_finite(), || format!("gate.kl_limit must be a positive number of nats per token, not {kl}")),
+            share("gate.entropy_ratio", self.entropy_ratio, 0.0, 1.0, false),
+            ensure(slack >= 0.0 && slack.is_finite(), || {
+                format!("gate.entropy_slack must be a finite number of nats of at least 0, not {slack}")
+            }),
         ]
         .into_iter()
         .collect()
@@ -195,6 +212,7 @@ pub(super) fn check(name: &str, passed: bool, detail: String) -> Check {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::improve::anchors::AnchorStats;
     use crate::improve::guards::Perplexities;
     use crate::improve::scorecard::tests::outcome;
 
@@ -210,7 +228,8 @@ pub(crate) mod tests {
 
     /// Guard statistics every candidate of these tests passes.
     pub(crate) fn guards() -> GuardStats {
-        GuardStats { base_mean_tokens: 5.0, perplexity: Some(Perplexities { base: 10.0, candidate: 10.2 }) }
+        let anchors = AnchorStats { prompts: 64, tokens: 5000, kl: 0.05, worst_kl: 0.08, worst_line: 17, base_entropy: 1.5, entropy: 1.0 };
+        GuardStats { base_mean_tokens: 5.0, perplexity: Some(Perplexities { base: 10.0, candidate: 10.2 }), anchors: Some(anchors) }
     }
 
     #[test]

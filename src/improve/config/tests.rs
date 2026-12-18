@@ -107,11 +107,18 @@ fn gate_settings_are_bounded() {
         ("anchors.guard_share=1.5", "anchors.guard_share must be in [0, 1], not 1.5"),
         ("anchors.guard_share=-0.1", "anchors.guard_share must be in [0, 1], not -0.1"),
         ("anchors.reply_tokens=0", "anchors.reply_tokens must be from 1 to 1048576, not 0"),
+        ("gate.kl_limit=0", "gate.kl_limit must be a positive number of nats per token, not 0"),
+        ("gate.kl_limit=-1", "gate.kl_limit must be a positive number of nats per token, not -1"),
+        ("gate.entropy_ratio=50", "gate.entropy_ratio must be in [0, 1], not 50"),
+        ("gate.entropy_slack=-1", "gate.entropy_slack must be a finite number of nats of at least 0, not -1"),
     ] {
         assert!(err(&mut c, assignment).contains(message), "{assignment}: {}", err(&mut c, assignment));
     }
     c.apply(&["guard_share=0".into(), "reply_tokens=64".into()], true).unwrap();
     assert_eq!((c.anchors.guard_share, c.anchors.reply_tokens), (0.0, 64));
+    // A guard is relaxed with a large limit.
+    c.apply(&["kl_limit=1e9".into(), "entropy_ratio=0".into(), "entropy_slack=0".into()], false).unwrap();
+    assert_eq!((c.gate.kl_limit, c.gate.entropy_ratio, c.gate.entropy_slack), (1e9, 0.0, 0.0));
 }
 
 /// The anchors are sampled at init: none of their settings changes later.
@@ -122,6 +129,9 @@ fn anchor_settings_are_fixed_at_init() {
     assert!(err(&mut c, "anchors.builtin=false", false).contains("'anchors.builtin' is fixed"));
     assert!(err(&mut c, "reply_tokens=64", false).contains("'anchors.reply_tokens' is fixed"));
     assert!(err(&mut c, r#"anchors={"builtin":true}"#, false).contains("'anchors' is fixed"));
+    // The guards' limits are not: rounds may change them.
+    c.apply(&["kl_limit=0.3".into(), "entropy_slack=0.1".into()], false).unwrap();
+    assert_eq!((c.gate.kl_limit, c.gate.entropy_slack), (0.3, 0.1));
     // `path` names the guard text and the anchors alike: the full key is needed.
     assert!(err(&mut c, "path=g.txt", true).contains("ambiguous setting 'path': anchors.path, guard.path"));
     c.apply(&["anchors.path=a.txt".into(), "builtin=false".into()], true).unwrap();

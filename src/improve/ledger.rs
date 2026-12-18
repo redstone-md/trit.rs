@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use super::anchors::AnchorStats;
 use super::curriculum::LevelStats;
 use super::gate::{Confirmation, Decision};
 use super::learn::TrainReport;
@@ -80,6 +81,9 @@ pub struct RoundRecord {
     pub gate: Option<Decision>,
     /// The candidate's perplexity of the guard text, if one is set.
     pub perplexity: Option<f64>,
+    /// The candidate against the base model on the guard anchors, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchors: Option<AnchorStats>,
     /// The decision on the confirm set, if the gate set was passed.
     pub confirm: Option<Confirmation>,
     /// The adapter became the incumbent.
@@ -342,6 +346,7 @@ mod tests {
             train: None,
             gate: Some(Decision { accept: accepted, paired: Paired::default(), families: Vec::new(), checks: Vec::new() }),
             perplexity: None,
+            anchors: None,
             confirm: None,
             accepted,
             reasons: Vec::new(),

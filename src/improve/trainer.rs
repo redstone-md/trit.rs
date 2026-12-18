@@ -223,6 +223,7 @@ impl SelfTrainer {
         if !self.cfg.anchors.is_none() && base.anchors.is_none() {
             bail!(Format, "{}: no anchor replies", self.dir.file(files::BASE_EVAL).display());
         }
+        let anchors = self.anchors(&base)?;
         TaskSets::new(self.policies.specs(), self.cfg.seed, &self.cfg.sets).check(self.cfg.schedule.rounds)?;
         if !self.policies.specs().iter().any(|s| base.allows(s.family.name(), &self.cfg.go)) {
             bail!(Config, "no family qualifies for improvement on the base model (see base_eval.json, or set go.enforce=false)");
@@ -235,7 +236,7 @@ impl SelfTrainer {
                 Ok(r) => r,
                 Err(stopped) => break stopped,
             };
-            let record = self.round(r, &ledger, &base)?;
+            let record = self.round(r, &ledger, &base, anchors.as_ref())?;
             let verdict = if record.accepted { "accepted".to_string() } else { format!("rejected: {}", record.reasons.join("; ")) };
             self.say(&format!("round {r} {verdict}"));
             ledger.append(record.clone())?;
@@ -274,7 +275,7 @@ impl SelfTrainer {
     }
 
     /// Run (or continue) round `r`, phase by phase.
-    fn round(&mut self, r: usize, ledger: &Ledger, base: &BaseEval) -> Result<RoundRecord> {
+    fn round(&mut self, r: usize, ledger: &Ledger, base: &BaseEval, anchors: Option<&Anchors>) -> Result<RoundRecord> {
         let t0 = Instant::now();
         let rd = self.dir.round(r);
         let plan = match rd.has(files::PLAN) {
@@ -308,6 +309,7 @@ impl SelfTrainer {
             train: None,
             gate: None,
             perplexity: None,
+            anchors: None,
             confirm: None,
             accepted: false,
             reasons: Vec::new(),
@@ -338,10 +340,10 @@ impl SelfTrainer {
         self.say(&format!("round {r}: gate"));
         let gate: GateReport = match rd.has(files::GATE) {
             true => rd.read(files::GATE)?,
-            false => self.gate(&rd, &plan, base)?,
+            false => self.gate(&rd, &plan, base, anchors)?,
         };
         record.reasons = gate.decision.reasons();
-        record.perplexity = gate.perplexity;
+        (record.perplexity, record.anchors) = (gate.perplexity, gate.anchors);
         let passed = gate.decision.accept;
         record.gate = Some(gate.decision);
         if passed && plan.settings.gate.confirm {

@@ -14,11 +14,15 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use common::adapters::adapted;
 use common::cli::{failure, trit, trit_ok};
-use common::improve::{base, config, copy_dir, one_thread, read, run, workspace, FAMILY, SETTINGS};
+use common::improve::{as_before_anchors, base, config, copy_dir, init, one_thread, read, rounds, run, workspace, FAMILY, SETTINGS};
 use common::models::qwen_like_tokenizer;
 use trit::improve::ledger::files;
-use trit::improve::{trained_samples, EvalSet, ImproveConfig, Ledger, RoundRecord, RunDir, SelfTrainer};
+use trit::improve::{
+    trained_samples, AnchorConfig, EvalSet, Gate, GuardStats, ImproveConfig, Ledger, Perplexities, RoundRecord, RunDir, SelfTrainer,
+    SetSizes,
+};
 use trit::io::{export_trit, ExportOptions};
 use trit::nn::ProjectionKind;
 use trit::prelude::*;
@@ -34,6 +38,11 @@ fn an_honest_run_improves_and_an_interrupted_round_resumes_exactly() {
     assert!(first.examples > 0 && first.replayed == 0 && first.incumbent.is_none());
     let gate = first.gate.as_ref().unwrap();
     assert_eq!(gate.accept, gate.checks.iter().all(|c| c.passed));
+    // The adapter moved the model on the 16 guard anchors, which the gate weighed.
+    let drift = first.anchors.expect("the gate measured the anchors");
+    eprintln!("round 1 on the anchors: KL {:.5}, entropy {:.5}, base entropy {:.5}", drift.kl, drift.entropy, drift.base_entropy);
+    assert!(drift.is_finite() && drift.kl > 0.0 && drift.prompts == 16 && drift.tokens > 16, "{drift:?}");
+    assert!(["kl", "entropy"].iter().all(|n| gate.checks.iter().any(|c| c.name == *n && c.detail.contains("nats per token"))));
     if first.accepted {
         let confirm = first.confirm.as_ref().expect("an accepted round was confirmed");
         assert!(confirm.paired.delta > 0.0);
@@ -162,6 +171,40 @@ fn a_run_finds_its_files_from_anywhere_and_refuses_others() {
     assert!(err.contains("is not empty (it holds rounds.jsonl)"), "{err}");
 }
 
+/// A random adapter with a large `B` drifts far from the base model on the
+/// anchors and forgets the guard text, and the gate says so without a gain
+/// to weigh; with `B = 0` it is the base model itself.
+#[test]
+fn a_random_adapter_is_caught_by_the_kl_and_perplexity_guards() {
+    let dir = workspace("improve-random-adapter");
+    let mut cfg = config(&dir, &[]);
+    cfg.sets = SetSizes { gate: 10, test: 0, confirm: 10 };
+    let trainer = init(&dir, cfg);
+    let base = trainer.base_eval().unwrap();
+    let (anchors, base_ppl) = (trainer.anchors(&base).unwrap().unwrap(), base.perplexity.unwrap());
+    let gate = Gate::new(trainer.config().gate.clone());
+    let judge = |b_std: f32| {
+        one_thread(|| {
+            let mut model = adapted(&dir.file("base.trit"), b_std);
+            let drift = anchors.divergence(&mut model).unwrap();
+            let candidate = trainer.policies().perplexity(&model).unwrap();
+            let perplexity = Some(Perplexities { base: base_ppl, candidate });
+            let guards = GuardStats { base_mean_tokens: base.gate.mean_tokens(), perplexity, anchors: Some(drift) };
+            let decision = gate.decide(&base.gate, &base.gate, &guards).unwrap();
+            let failed: Vec<String> = decision.checks.iter().filter(|c| !c.passed).map(|c| c.name.clone()).collect();
+            (drift, candidate, failed, decision.reasons())
+        })
+    };
+    let (fresh, ppl, failed, _) = judge(0.0);
+    assert_eq!((fresh.kl, fresh.entropy, ppl), (0.0, fresh.base_entropy, base_ppl), "{fresh:?}");
+    assert_eq!(failed, ["gain"]);
+    let (random, _, failed, reasons) = judge(1.0);
+    assert!(random.kl > trainer.config().gate.kl_limit, "{random:?}");
+    assert!(failed.contains(&"kl".into()) && failed.contains(&"perplexity".into()), "{failed:?}");
+    assert!(["kl: ", "perplexity: "].iter().all(|r| reasons.iter().any(|reason| reason.starts_with(r))), "{reasons:?}");
+    assert!(judge(0.01).0.kl < random.kl);
+}
+
 #[test]
 fn training_on_wrong_answers_is_rejected() {
     let dir = workspace("improve-inverted");
@@ -175,13 +218,23 @@ fn training_on_wrong_answers_is_rejected() {
     assert!(trained.len() == round.examples && trained.iter().all(|s| !s.passed), "{trained:?}");
 }
 
+/// Shuffled rewards are rejected, here in a run initialised before anchors
+/// existed, which runs as a run without them.
 #[test]
 fn shuffled_rewards_are_rejected() {
     let dir = workspace("improve-shuffled");
-    let (_, summary) = run(&dir, &["select.reward=shuffled", "schedule.rounds=1"]);
+    let mut cfg = config(&dir, &["select.reward=shuffled", "schedule.rounds=1"]);
+    cfg.anchors = AnchorConfig::none();
+    let run = init(&dir, cfg).dir().root().to_path_buf();
+    as_before_anchors(&run);
+    let (_, summary) = rounds(SelfTrainer::open(&run).unwrap());
     let round = &summary.rounds[0];
     assert!(!round.accepted && summary.best.is_none(), "{round:?}");
     assert!(round.reasons.iter().any(|r| r.starts_with("gain")), "{:?}", round.reasons);
+    let checks = &round.gate.as_ref().unwrap().checks;
+    assert!(["kl", "entropy"].iter().all(|n| checks.iter().any(|c| c.name == *n && c.passed && c.detail == "no anchors")), "{checks:?}");
+    let ledger = std::fs::read_to_string(run.join(files::ROUNDS)).unwrap();
+    assert!(round.anchors.is_none() && !ledger.contains("\"anchors\":"), "{ledger}");
 }
 
 /// A round continues with the settings it started with: one they fail

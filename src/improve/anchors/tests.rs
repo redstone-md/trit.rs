@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
+use super::divergence::position;
 use super::*;
 use crate::improve::config::SetSizes;
 use crate::improve::curriculum::LevelQuota;
@@ -195,4 +196,72 @@ fn anchor_fingerprints_follow_ids_roles_and_cuts() {
     assert!(warning.starts_with("warning: 1 of 2 anchor replies were cut at 128 tokens (anchors.reply_tokens)"), "{warning}");
     let five = Anchors::new(vec![first.clone(), first.clone(), first.clone(), first, second]);
     assert_eq!(five.summary(0.0).cut_warning(128), None);
+}
+
+#[test]
+fn position_statistics_match_closed_forms() {
+    let close = |got: [f64; 3], want: [f64; 3], tol: f64| {
+        assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() < tol), "{got:?} against {want:?}");
+    };
+    let third = 3.0f32.ln();
+    // p_base = (1/2, 1/2), p_cand = (3/4, 1/4).
+    let h_cand = -(0.75 * 0.75f64.ln() + 0.25 * 0.25f64.ln());
+    close(position(&[0.0, 0.0], &[third, 0.0]), [0.5 * (4.0f64 / 3.0).ln(), 2.0f64.ln(), h_cand], 1e-7);
+    // Exact logits: closed forms in e².
+    let e2 = 2.0f64.exp();
+    let exact = position(&[0.0, 0.0], &[2.0, 0.0]);
+    close(exact, [(e2 + 1.0).ln() - 1.0 - 2.0f64.ln(), 2.0f64.ln(), (e2 + 1.0).ln() - 2.0 * e2 / (e2 + 1.0)], 1e-12);
+    let row = [0.3, -1.2, 2.5, 0.0];
+    let same = position(&row, &row);
+    assert_eq!(same[0], 0.0);
+    assert_eq!(same[1], same[2]);
+    // Shifts cancel: exactly for exact sums, within f32 rounding otherwise.
+    assert_eq!(position(&[1024.0, 1024.0], &[1026.0, 1024.0]).map(f64::to_bits), exact.map(f64::to_bits));
+    close(position(&[1000.0, 1000.0], &[1000.0 + third, 1000.0]), position(&[0.0, 0.0], &[third, 0.0]), 1e-5);
+    let far = position(&[1e4, -1e4, 0.0], &[-1e4, 1e4, 0.0]);
+    assert!(far.iter().all(|v| v.is_finite()) && far[0] > 1e4, "{far:?}");
+}
+
+#[test]
+fn divergence_is_zero_without_a_change_and_grows_with_b() {
+    use crate::models::{Transformer, TransformerConfig};
+    use crate::nn::{LoraConfig, Module};
+    use crate::tensor::Tensor;
+    crate::rng::manual_seed(31);
+    let reply = |id: u64, role, prompt_ids: Vec<u32>, reply_ids: Vec<u32>| AnchorReply {
+        id,
+        role,
+        prompt: String::new(),
+        prompt_ids,
+        seed: 0,
+        reply: String::new(),
+        reply_ids,
+        truncated: false,
+    };
+    let anchors = Anchors::new(vec![
+        reply(1, AnchorRole::Guard, vec![1, 2, 3], vec![4, 5, 6, 7]),
+        reply(2, AnchorRole::Distil, vec![9, 8], vec![7, 6, 5, 4, 3, 2]),
+        reply(3, AnchorRole::Guard, vec![10, 11], vec![12, 13]),
+    ]);
+    let cfg = TransformerConfig::new(64, 32, 1, 4, 2, 64);
+    let stats = anchors.divergence(&mut Transformer::new(cfg.clone()).unwrap()).unwrap();
+    assert_eq!((stats.prompts, stats.tokens, stats.kl, stats.worst_kl), (2, 6, 0.0, 0.0), "a model without adapters");
+    assert!(stats.entropy == stats.base_entropy && stats.entropy > 0.0 && stats.is_finite(), "{stats:?}");
+    let lora = LoraConfig { rank: 2, alpha: 4.0, targets: Vec::new(), layers: None };
+    let mut model = Transformer::new(TransformerConfig { lora: Some(lora), ..cfg }).unwrap();
+    let zero = anchors.divergence(&mut model).unwrap();
+    assert_eq!((zero.prompts, zero.tokens, zero.kl, zero.worst_kl), (2, 6, 0.0, 0.0), "B = 0");
+    assert_eq!(zero.entropy, zero.base_entropy);
+    for (_, t) in model.named_parameters().into_iter().filter(|(n, _)| n.ends_with("lora_b")) {
+        t.copy_(&Tensor::randn(t.dims().to_vec())).unwrap();
+    }
+    let moved = anchors.divergence(&mut model).unwrap();
+    assert!(moved.kl > 0.0 && moved.is_finite() && moved.worst_kl >= moved.kl, "{moved:?}");
+    assert!([1, 3].contains(&moved.worst_line), "a guard anchor's line: {moved:?}");
+    assert_eq!(moved.base_entropy, zero.base_entropy, "the base is the model with its adapters off");
+    let distil = Anchors::new(anchors.replies().iter().filter(|r| r.role == AnchorRole::Distil).cloned().collect());
+    assert_eq!(distil.divergence(&mut model).unwrap(), AnchorStats::default());
+    let beyond = Anchors::new(vec![reply(4, AnchorRole::Distil, vec![1], vec![2]), reply(5, AnchorRole::Guard, vec![1], vec![2, 64])]);
+    let err = beyond.divergence(&mut model).unwrap_err().to_string();
+    assert!(err.contains("anchors.jsonl line 2: token 64 is beyond the model's vocabulary of 64"), "{err}");
 }

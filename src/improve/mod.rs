@@ -60,7 +60,7 @@ mod throughput;
 mod trainer;
 mod verify;
 
-pub use anchors::{Anchor, AnchorBase, AnchorConfig, AnchorReply, AnchorRole, AnchorSet, Anchors, BUILTIN as BUILTIN_ANCHORS};
+pub use anchors::{Anchor, AnchorBase, AnchorConfig, AnchorReply, AnchorRole, AnchorSet, AnchorStats, Anchors, BUILTIN as BUILTIN_ANCHORS};
 pub use baseline::{BaseEval, FamilyGo};
 pub use config::{split_assignments, GoCriteria, GuardText, ImproveConfig, RoundSampling, Schedule, SetSizes};
 pub use curriculum::{Curriculum, CurriculumConfig, LevelQuota, LevelStats};

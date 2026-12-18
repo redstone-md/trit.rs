@@ -3,6 +3,7 @@
 //! what the KL and entropy guards compare candidates on and what rounds
 //! distil (see `docs/improve-anchors.md`).
 
+mod divergence;
 mod replies;
 #[cfg(test)]
 mod tests;
@@ -12,6 +13,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+pub use divergence::AnchorStats;
 pub use replies::{AnchorBase, AnchorReply, Anchors};
 
 use super::config::ImproveConfig;

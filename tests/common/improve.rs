@@ -18,7 +18,8 @@ use std::sync::OnceLock;
 
 use super::models::qwen_like_tokenizer;
 use trit::data::{DataLoader, Example, SftDataset, SftEncoder};
-use trit::improve::{derive_seed, families::Repeat, ImproveConfig, SelfTrainer, TaskFamily};
+use trit::improve::ledger::files;
+use trit::improve::{derive_seed, families::Repeat, ImproveConfig, SelfTrainer, Summary, TaskFamily};
 use trit::inference::{ChatMessage, ChatTemplate, Role, Thinking};
 use trit::io::{export_trit, ExportOptions};
 use trit::nn::ProjectionKind;
@@ -42,7 +43,10 @@ const BASE_SEEDS: std::ops::RangeInclusive<u64> = 2..=25;
 /// perplexity of the guard text past the gate's limit), over 4 passes when
 /// a round has fewer than 60 examples; one reply per task, so that shuffled
 /// rewards train on replies as sampled (keeping two distinct ones would
-/// favour the rarer, right, ones). A gain must reach 5 points.
+/// favour the rarer, right, ones). A gain must reach 5 points. The gate
+/// keeps its KL limit of 0.1: the honest run's first round measured a KL
+/// of 0.034 nats per token from the base on the guard anchors, and an
+/// entropy of 0.027 against the base's 0.039 (within the slack).
 pub const SETTINGS: &[&str] = &[
     "sampling.tasks=128",
     "sampling.max_new_tokens=8",
@@ -190,14 +194,38 @@ pub fn config(dir: &TempDir, extra: &[&str]) -> ImproveConfig {
     cfg
 }
 
+/// Start a run of `cfg` in `dir/run`.
+pub fn init(dir: &TempDir, cfg: ImproveConfig) -> SelfTrainer {
+    one_thread(|| SelfTrainer::init(dir.file("run"), cfg, |_| {}).unwrap())
+}
+
+/// Run the rounds of `trainer`.
+pub fn rounds(mut trainer: SelfTrainer) -> (SelfTrainer, Summary) {
+    let summary = one_thread(|| trainer.run(false).unwrap());
+    (trainer, summary)
+}
+
 /// Start a run in `dir/run` and run it.
-pub fn run(dir: &TempDir, extra: &[&str]) -> (SelfTrainer, trit::improve::Summary) {
-    let cfg = config(dir, extra);
-    one_thread(|| {
-        let mut trainer = SelfTrainer::init(dir.file("run"), cfg, |_| {}).unwrap();
-        let summary = trainer.run(false).unwrap();
-        (trainer, summary)
-    })
+pub fn run(dir: &TempDir, extra: &[&str]) -> (SelfTrainer, Summary) {
+    rounds(init(dir, config(dir, extra)))
+}
+
+/// Make the run at `run` one initialised before anchors and the guards on
+/// them existed: their settings removed from its config.json and from the
+/// fixed settings its base_eval.json stores.
+pub fn as_before_anchors(run: &Path) {
+    let edit = |name: &str, keys: &[&[&str]]| {
+        let path = run.join(name);
+        let mut json: serde_json::Value = serde_json::from_slice(&read(&path)).unwrap();
+        for key in keys {
+            let (last, parents) = key.split_last().unwrap();
+            let parent = parents.iter().fold(&mut json, |node, p| &mut node[*p]);
+            parent.as_object_mut().unwrap().remove(*last).unwrap_or_else(|| panic!("{name} has no {key:?}"));
+        }
+        std::fs::write(&path, json.to_string()).unwrap();
+    };
+    edit(files::CONFIG, &[&["anchors"], &["gate", "kl_limit"], &["gate", "entropy_ratio"], &["gate", "entropy_slack"]]);
+    edit(files::BASE_EVAL, &[&["settings", "anchors"]]);
 }
 
 /// Copy the files of `from` into `to`, leaving out links (`best`, which a
