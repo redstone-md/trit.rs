@@ -5,7 +5,7 @@ use std::sync::Arc;
 use super::quantized::blockwise;
 use super::tiles::Planar2Tiles;
 use super::{dot_i8, isa, Isa, QuantizedRows};
-use crate::kernels::par::{for_each_output, for_each_output_run, rows_per_task, RowRuns};
+use crate::kernels::par::{for_each_output, for_each_output_run, RowRuns};
 use crate::kernels::{buffers, pool};
 use crate::quant::{PackedTernary, TernaryLayout, PLANAR_BLOCK};
 
@@ -83,16 +83,16 @@ pub(super) fn matmul_i8_grouped_with(isa: Isa, pairs: &[(&QuantizedRows, &Packed
     let mut outs: Vec<Vec<f32>> = pairs.iter().map(|(x, w)| buffers::output(x.tokens() * w.rows())).collect();
     let runs: Vec<RowRuns> = outs.iter_mut().zip(pairs).map(|(y, (x, w))| RowRuns::new(y, w.rows(), x.tokens())).collect();
     let mut tasks = Vec::new();
-    for (p, (x, w)) in pairs.iter().enumerate() {
+    for (p, (run, (x, w))) in runs.iter().zip(pairs).enumerate() {
         if x.tokens() == 0 {
             continue;
         }
-        let per_task = rows_per_task(w.rows(), w.cols(), x.tokens());
-        tasks.extend((0..w.rows()).step_by(per_task).map(|first| (p, first, per_task.min(w.rows() - first))));
+        let split = run.tasks(w.cols());
+        tasks.extend((0..split.count()).map(|k| (p, split.get(k))));
     }
     let tiles: Vec<Planar2Tiles> = pairs.iter().map(|&(x, w)| Planar2Tiles::new(x, w)).collect();
     pool::run(tasks.len(), |i| {
-        let (p, first, n) = tasks[i];
+        let (p, (first, n)) = tasks[i];
         // SAFETY: task `i` alone writes these rows of pair `p`.
         unsafe { runs[p].fill(first, n, |out| tiles[p].outputs(isa, first, out)) };
     });

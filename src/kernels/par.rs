@@ -6,6 +6,7 @@ use std::cell::Cell;
 use std::marker::PhantomData;
 
 use super::{buffers, pool};
+use crate::dtype::F32_BYTES;
 
 /// Element count above which element-wise loops run in parallel.
 pub const PAR_ELEMS: usize = 1 << 15;
@@ -71,12 +72,24 @@ const TASK_MACS: usize = 1 << 17;
 /// Tasks per thread kept at least, so that dynamic claiming still balances
 /// uneven progress (and wide batches, whose rows are costly, keep small tasks).
 const TASKS_PER_THREAD: usize = 8;
+/// Bytes per cache line. A task of a batch writes a run of its rows in every
+/// token's output row: whole lines (16 `f32`), or tasks on other threads
+/// write the rest of a line at the same time (and fault in the same fresh
+/// pages), once per token.
+const LINE_BYTES: usize = 64;
+const LINE_ROWS: usize = LINE_BYTES / F32_BYTES;
 
-/// Rows of a `rows × cols` matrix applied to `tokens` inputs handled per task.
-pub(crate) fn rows_per_task(rows: usize, cols: usize, tokens: usize) -> usize {
+/// Rows of a `rows × cols` matrix applied to `tokens` inputs handled per
+/// task: whole cache lines of output for a batch.
+fn rows_per_task(rows: usize, cols: usize, tokens: usize) -> usize {
     let macs_per_row = (cols * tokens).max(1);
     let balanced = rows.div_ceil(rayon::current_num_threads() * TASKS_PER_THREAD);
-    TASK_MACS.div_ceil(macs_per_row).min(balanced).max(MIN_TASK_MACS.div_ceil(macs_per_row)).max(MIN_ROWS_PER_TASK)
+    let n = TASK_MACS.div_ceil(macs_per_row).min(balanced).max(MIN_TASK_MACS.div_ceil(macs_per_row)).max(MIN_ROWS_PER_TASK);
+    if tokens > 1 {
+        n.next_multiple_of(LINE_ROWS)
+    } else {
+        n
+    }
 }
 
 /// Evaluate `f(state, j, out_column)` for every row `j` of a `rows × cols`
@@ -112,13 +125,38 @@ pub fn for_each_output_run<S>(
     if rows == 0 || tokens == 0 {
         return;
     }
-    let per_task = rows_per_task(rows, cols, tokens);
     let out = RowRuns::new(y, rows, tokens);
-    pool::run(rows.div_ceil(per_task), |k| {
-        let first = k * per_task;
-        // SAFETY: task `k` alone writes rows `first..first + per_task`.
-        unsafe { out.fill(first, per_task.min(rows - first), |block| f(&mut init(), first, block)) }
+    let tasks = out.tasks(cols);
+    pool::run(tasks.count(), |k| {
+        let (first, n) = tasks.get(k);
+        // SAFETY: task `k` alone writes rows `first..first + n`.
+        unsafe { out.fill(first, n, |block| f(&mut init(), first, block)) }
     });
+}
+
+/// How the rows of a [`RowRuns`] output split into parallel tasks:
+/// `per_task` rows each, but the first, which also takes the `lead` rows
+/// before the first cache-line boundary of the output rows.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RowTasks {
+    rows: usize,
+    per_task: usize,
+    lead: usize,
+}
+
+impl RowTasks {
+    pub(crate) fn count(&self) -> usize {
+        match self.rows {
+            0 => 0,
+            rows => rows.saturating_sub(self.lead).div_ceil(self.per_task).max(1),
+        }
+    }
+
+    /// The rows `(first, n)` of task `k < count()`.
+    pub(crate) fn get(&self, k: usize) -> (usize, usize) {
+        let start = |k: usize| if k == 0 { 0 } else { (self.lead + k * self.per_task).min(self.rows) };
+        (start(k), start(k + 1) - start(k))
+    }
 }
 
 /// A `[tokens, rows]` output that parallel tasks fill by disjoint runs of
@@ -139,6 +177,19 @@ impl<'a> RowRuns<'a> {
     pub(crate) fn new(y: &'a mut [f32], rows: usize, tokens: usize) -> Self {
         assert_eq!(y.len(), rows * tokens, "output buffer has wrong size");
         Self { ptr: y.as_mut_ptr(), rows, tokens, _out: PhantomData }
+    }
+
+    /// The tasks filling this output, for rows of `cols` inputs. When every
+    /// token's output row is whole cache lines, a batch's task boundaries fall
+    /// on line boundaries.
+    pub(crate) fn tasks(&self, cols: usize) -> RowTasks {
+        let per_task = rows_per_task(self.rows, cols, self.tokens);
+        let lead = if self.tokens > 1 && self.rows.is_multiple_of(LINE_ROWS) {
+            (LINE_BYTES - self.ptr.addr() % LINE_BYTES) % LINE_BYTES / F32_BYTES
+        } else {
+            0
+        };
+        RowTasks { rows: self.rows, per_task, lead }
     }
 
     /// Rows `first..first + n`, computed by `f` into `[n, tokens]` columns
@@ -186,6 +237,36 @@ mod tests {
         for threads in [1, 2, 3, 4] {
             let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
             assert_eq!(pool.install(|| par_sum_by(&values, |x| x)).to_bits(), in_order.to_bits(), "{threads} threads");
+        }
+    }
+
+    /// The tasks of a batch cover every row once and write whole cache lines
+    /// of every token's output row, whatever the alignment of the output;
+    /// single tokens keep runs of `rows_per_task` rows from the first.
+    #[test]
+    fn batch_tasks_cover_whole_cache_lines() {
+        for (rows, tokens) in [(2048, 1), (40, 1), (2048, 2), (2048, 128), (6144, 256), (1024, 7), (40, 3), (24, 5), (17, 4)] {
+            let mut y = vec![0.0f32; (rows + LINE_ROWS) * tokens];
+            for skew in 0..LINE_ROWS {
+                let at = y[skew..].as_ptr().addr();
+                let tasks = RowRuns::new(&mut y[skew..skew + rows * tokens], rows, tokens).tasks(2048);
+                let per_task = rows_per_task(rows, 2048, tokens);
+                let mut next = 0;
+                for k in 0..tasks.count() {
+                    let (first, n) = tasks.get(k);
+                    assert_eq!(first, next, "{rows}×{tokens}, skew {skew}: task {k}");
+                    assert!(n > 0);
+                    next = first + n;
+                    if k > 0 && tokens > 1 && rows % LINE_ROWS == 0 {
+                        assert_eq!((at + first * F32_BYTES) % LINE_BYTES, 0, "{rows}×{tokens}, skew {skew}: task {k}");
+                    }
+                    if tokens == 1 {
+                        assert_eq!(first, k * per_task);
+                    }
+                }
+                assert_eq!(next, rows, "{rows}×{tokens}, skew {skew}");
+                assert!(tokens == 1 || per_task.is_multiple_of(LINE_ROWS));
+            }
         }
     }
 
