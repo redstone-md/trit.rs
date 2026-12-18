@@ -55,7 +55,7 @@ src/
 | Модуль | Содержимое |
 |---|---|
 | `tensor` | `Tensor` (Arc-хэндл, непрерывный row-major), движок autograd, `no_grad`, broadcasting, `gradcheck` |
-| `kernels` | `gemm` и блочный тайловый f32 GEMM `tiled` (операнды `PanelSource`), целочисленные ядра `planar2`/`ternary`/`q8`, тернарный backward `dx += dy · W`, `attention`, 16-битные ядра (`half`), `low_rank` (поправки LoRA `y += scale · (x Aᵀ) Bᵀ` при инференсе, разложенные по потокам), spin-пул `pool`, помощники `softmax`/`vector`/`par` |
+| `kernels` | `gemm` и блочный тайловый f32 GEMM `tiled` (операнды `PanelSource`), целочисленные ядра `planar2`/`ternary`/`q8`, тернарный backward `dx += dy · W`, `attention`, 16-битные ядра (`half`), `low_rank` (поправки LoRA `y += scale · (x Aᵀ) Bᵀ` при инференсе, разложенные по потокам), spin-пул `pool`, `buffers` (буферы активаций, переиспользуемые слоями одного прохода), помощники `softmax`/`vector`/`par` |
 | `quant` | absmean/absmax-квантизация (одна реализация для обучения и инференса), `PackedTernary`, `HalfMatrix`, `Q8Matrix` |
 | `nn` | `Module` (параметры, буферы, дети, `state_dict`, заморозка, выключатель адаптеров), `Projection`, слои, LoRA, RoPE, `ParamBuilder`, `functional` |
 | `models` | `TransformerConfig` (пресеты nano…large), `Transformer` (с `fingerprint()` для кэшей на диске и `base_fingerprint()` — отпечатком значений, с которыми вычисляет база под LoRA-адаптерами, для файлов адаптеров; `with_adapters_off` даёт базовую модель на месте, бит в бит), варианты внимания, MoE, MLA, DeltaNet/KDA, визуальные башни, `KvCache` с контрольными точками, снимками `CacheState` и строками, ответвлёнными от одного промпта (`fork_rows`, `retain_rows`) |

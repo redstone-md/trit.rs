@@ -55,7 +55,7 @@ Main types per module:
 | Module | Contents |
 |---|---|
 | `tensor` | `Tensor` (Arc handle, contiguous row-major), the autograd engine, `no_grad`, broadcasting, `gradcheck` |
-| `kernels` | `gemm` and the cache-blocked `tiled` f32 GEMM (`PanelSource` operands), `planar2`/`ternary`/`q8` integer kernels, the ternary backward `dx += dy · W`, `attention`, 16-bit (`half`) kernels, `low_rank` (the LoRA updates `y += scale · (x Aᵀ) Bᵀ` of inference, spread over the threads), the spin `pool`, `softmax`/`vector`/`par` helpers |
+| `kernels` | `gemm` and the cache-blocked `tiled` f32 GEMM (`PanelSource` operands), `planar2`/`ternary`/`q8` integer kernels, the ternary backward `dx += dy · W`, `attention`, 16-bit (`half`) kernels, `low_rank` (the LoRA updates `y += scale · (x Aᵀ) Bᵀ` of inference, spread over the threads), the spin `pool`, `buffers` (activation buffers recycled across the layers of a forward pass), `softmax`/`vector`/`par` helpers |
 | `quant` | absmean/absmax quantization (one implementation for training and inference), `PackedTernary`, `HalfMatrix`, `Q8Matrix` |
 | `nn` | `Module` (parameters, buffers, children, `state_dict`, freezing, an adapter switch), `Projection`, layers, LoRA, RoPE, `ParamBuilder`, `functional` |
 | `models` | `TransformerConfig` (presets nano…large), `Transformer` (with a `fingerprint()` for on-disk caches and a `base_fingerprint()` of the values the base under its LoRA adapters computes with, for adapter files; `with_adapters_off` runs the base model in place, bit for bit), attention variants, MoE, MLA, DeltaNet/KDA, vision towers, `KvCache` with checkpoints, `CacheState` snapshots and rows forked from one prompt (`fork_rows`, `retain_rows`) |
