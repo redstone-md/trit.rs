@@ -132,13 +132,15 @@ On 4 vCPUs, `init` with the built-in list sampled the 160 replies in 3¾ minutes
 52 tokens long on average, 10 of them (6%) cut at 128. Measuring a candidate on the 64 guard
 anchors (3,323 reply tokens) takes 75 seconds, at every gate and in `eval --set final`.
 
-The adapter of the [real run](improve-run.md), which passed every guard of its round and was
-rejected for its gain alone, drifted 0.00076 nats per token from the base (0.011 on its worst
-anchor), and kept an entropy of 0.815 nats per token against the base's 0.828 (0.98 of it):
-far within both limits, which therefore stay at 0.1 and 0.5. (That adapter was trained before
-distillation existed.) In the end-to-end tests, the first round of a tiny model improving
-3-digit copies, distilling 8 anchor replies beside 72 examples of its own, drifts 0.041 nats per
-token from its base on its 1- and 2-digit anchors.
+The adapter of the first [real run](improve-run.md), which passed every guard of its round and
+was rejected for its gain alone, drifted 0.00076 nats per token from the base (0.011 on its
+worst anchor), and kept an entropy of 0.815 nats per token against the base's 0.828 (0.98 of
+it): far within both limits, which therefore stay at 0.1 and 0.5. (That adapter was trained
+before distillation existed; the re-made run's, with 4 anchor replies distilled, drifted
+0.00057 nats per token, 0.0078 on its worst anchor, with an entropy of 0.820.) In the
+end-to-end tests, the first round of a tiny model improving 3-digit copies, distilling 8 anchor
+replies beside 72 examples of its own, drifts 0.041 nats per token from its base on its 1- and
+2-digit anchors.
 
 ## Costs
 

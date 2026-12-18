@@ -32,6 +32,7 @@ The figures against llama.cpp are provisional ([BENCHMARKS.md](BENCHMARKS.md)).
 - **[Prefill][p-decode]** ahead on 1 thread (32.6 vs 29.5 tok/s), on par on 2, ~10% behind on 4.
 - **[Attention over an f16/bf16 KV cache][p-kernels]** widens each row once per query-head group.
 - **[Samples of one prompt][p-kernels]** decode as the rows of one batch.
+- **[A task's replies in `trit improve` and `trit eval-tasks`][p-improve]** decode as rows, 1.7× as fast.
 - **[Block-scaled ternary products][p-kernels]** run the register-resident kernel once per tile.
 - **[LoRA adapters at inference][p-kernels]** run in a parallel low-rank kernel.
 - **[Streaming `.trit` export][p-conversion]**: conversion no longer holds the whole output file.
@@ -79,6 +80,7 @@ The figures against llama.cpp are provisional ([BENCHMARKS.md](BENCHMARKS.md)).
 [a-tooling]: docs/changelog/0.3-added.md#benchmarks-licenses-and-ci
 [p-decode]: docs/changelog/0.3-performance.md#decode-and-prefill
 [p-kernels]: docs/changelog/0.3-performance.md#inference-kernels
+[p-improve]: docs/changelog/0.3-performance.md#self-improvement
 [p-conversion]: docs/changelog/0.3-performance.md#conversion
 [p-finetune]: docs/changelog/0.3-performance.md#fine-tuning
 [f-untrusted]: docs/changelog/0.3-fixed.md#untrusted-files

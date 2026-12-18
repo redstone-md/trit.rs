@@ -356,9 +356,9 @@ out as the template does.
 
 ## A real run
 
-[A real run](improve-run.md) on Ternary-Bonsai-1.7B shows `trit improve` at work: the base
-evaluation, one round from sampling to the gate, `status` and an evaluation on the confirm
-set, with their output and times.
+[A real run](improve-run.md) on Ternary-Bonsai-1.7B shows `trit improve` at work: the
+anchors and the base evaluation, one round from sampling to the gate, `status` and an
+evaluation on the confirm set, with their output, speeds and times.
 
 ## Limits
 
@@ -385,21 +385,27 @@ set, with their output and times.
   dozen [anchor prompts](improve-anchors.md), and the other guards the task families of the
   run: an adapter can still lose skills that none of them measures.
 - **Cost.** A round samples, trains and evaluates the model several times over: the small
-  round of the [real run](improve-run.md) took 13 minutes on a 1.7B model and 4 vCPUs, and
+  round of the [real run](improve-run.md) took 10½ minutes on a 1.7B model and 4 vCPUs, and
   the default sizes several times as long. The replies to a task (its samples, and its
   greedy reply where there is one) share one prefill and decode together, as the rows of one
-  batch; the gate and confirm answer greedily, a reply per task. The cost follows the length
-  of the replies. Those of `countdown` are long: with the same model at levels 2 to 4 and
-  `sampling.max_new_tokens=768`, greedy replies averaged 330 tokens and samples 430 (almost
-  a third of them cut), so a task with its 4 samples generates about 2,050 tokens, three
-  times as many as one of `arith`. On the 4 threads of that machine (38 tokens/s) such a
-  task takes about a minute, and a base evaluation of the default 300 gate tasks about 4½
-  hours, against an hour and a half for `arith`; on 2 threads of a shared machine (15
-  tokens/s) it takes two and a half times as long. `extract` replies are short (25 to 75
-  tokens) but its prompts long (80 to 250 tokens, 230 to 440 at `call` levels with the
-  tool): a task takes about 8 seconds on the 4 threads, a fifth of it prefill (20 seconds on
-  the 2 shared ones). While exploring, a smaller gate set (`--gate-n 100`) cuts the base
-  evaluation and the gate by two thirds, and `--confirm-n` and `sampling.tasks` the rest.
+  batch; the gate and confirm answer greedily, a reply per task. On that machine rows decoded
+  a task's greedy reply and 4 samples 1.69 times as fast as the same build did one after
+  another (`arith:3x2`); against the first real run, made one after another by an earlier
+  build, sampling took 226.8 s instead of 426.9 s and the base evaluation 367.6 s instead of
+  669.9 s ([measured](changelog/0.3-performance.md#self-improvement)). The cost
+  follows the length of the replies. Those of `countdown` are long: with the same model at
+  levels 2 to 4 and `sampling.max_new_tokens=768`, greedy replies averaged 330 tokens and
+  samples 430 (almost a third of them cut), so a task with its 4 samples generates about
+  2,050 tokens, three times as many as one of `arith`. One after another, on the 4 threads
+  of that machine (38 tokens/s), such a task took about a minute; rows made `countdown:4`
+  1.69 times as fast, so a base evaluation of the default 300 gate tasks takes about 2 hours
+  40 minutes, against three quarters of an hour for `arith`, and on 2 threads of a shared
+  machine two and a half times as long. `extract` replies are short (25 to 75 tokens) but
+  its prompts long (80 to 250 tokens, 230 to 440 at `call` levels with the tool): one after
+  another a task took about 8 seconds on the 4 threads, a fifth of it prefill (20 seconds on
+  the 2 shared ones), and rows made `extract:call3` 1.43 times as fast: about 5½ and 14
+  seconds. While exploring, a smaller gate set (`--gate-n 100`) cuts the base evaluation and
+  the gate by two thirds, and `--confirm-n` and `sampling.tasks` the rest.
 - **Reproducibility.** Tasks, samples and the choices of training derive from `--seed`, so a
   rerun asks the same questions and samples with the same seeds. The end-to-end tests train
   on one thread, where a round resumed after an interruption writes the same files as one
