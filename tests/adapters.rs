@@ -2,9 +2,9 @@
 //! computes bit for bit what the adapted model exported as one `.trit` file
 //! does, an adapter whose `B` is zero changes nothing, adapters of other
 //! bases are refused and those trained without a vision tower apply with
-//! it. `trit finetune --adapter-out` writes the adapter alone, `--adapter`
-//! applies it in the inference commands and trains it further, also after
-//! `--resume`.
+//! it, and switched off they leave the base. `trit finetune --adapter-out`
+//! writes the adapter alone, `--adapter` applies it in the inference
+//! commands and trains it further, also after `--resume`.
 
 mod common;
 
@@ -44,6 +44,23 @@ fn adapter_with_zero_b_is_the_base_bit_for_bit() {
     let with_adapter = load(&base, Some(&adapter)).unwrap();
     assert!(with_adapter.num_parameters() > load(&base, None).unwrap().num_parameters());
     assert_eq!(outputs(&with_adapter), outputs(&load(&base, None).unwrap()));
+}
+
+/// Switched off, the adapters of a file applied to a Bonsai-like base
+/// (packed weights, block-scaled int8 activations, f16 factors) leave the
+/// base's own outputs and cache key; switched on again, the adapted ones.
+#[test]
+fn adapters_switched_off_are_the_base_bit_for_bit() {
+    let dir = TempDir::new("adapter-switch");
+    let base = base(&dir, "base.trit", 17);
+    let adapter = adapter_file(&dir, &base, 0.05, DType::F16);
+    let mut model = load(&base, Some(&adapter)).unwrap();
+    let plain = load(&base, None).unwrap();
+    let (adapted, fingerprint) = (outputs(&model), model.fingerprint());
+    assert_ne!(adapted.0, outputs(&plain).0, "the adapter changes the model");
+    let off = model.with_adapters_off(|m| (outputs(m), m.fingerprint()));
+    assert_eq!(off, (outputs(&plain), plain.fingerprint()));
+    assert_eq!((outputs(&model), model.fingerprint()), (adapted, fingerprint));
 }
 
 #[test]

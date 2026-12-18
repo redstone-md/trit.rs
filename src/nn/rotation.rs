@@ -139,6 +139,12 @@ impl Module for RotatedProjection {
     fn on_mode_change(&self, training: bool) {
         self.inner.on_mode_change(training)
     }
+
+    /// The walk reaches the wrapped projection only through this hook:
+    /// its children are those of the wrapped projection.
+    fn on_adapter_switch(&self, enabled: bool) {
+        self.inner.on_adapter_switch(enabled)
+    }
 }
 
 impl Forward for RotatedProjection {

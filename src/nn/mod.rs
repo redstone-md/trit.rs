@@ -161,6 +161,11 @@ pub trait Module: Send + Sync {
     /// Hook for layers whose behaviour depends on train/eval mode.
     fn on_mode_change(&self, _training: bool) {}
 
+    /// Hook for modules that hold adapters ([`LoRA`]): turn their update on
+    /// or off. Called by the crate's adapter switch only
+    /// ([`Transformer::with_adapters_off`](crate::models::Transformer::with_adapters_off)).
+    fn on_adapter_switch(&self, _enabled: bool) {}
+
     // ── provided ───────────────────────────────────────────────────────
 
     /// All parameters of the tree with fully-qualified names.
@@ -359,6 +364,23 @@ impl<T: Module + ?Sized> Module for Box<T> {
 
     fn on_mode_change(&self, training: bool) {
         (**self).on_mode_change(training)
+    }
+
+    fn on_adapter_switch(&self, enabled: bool) {
+        (**self).on_adapter_switch(enabled)
+    }
+}
+
+/// Turn every adapter of the tree under `module` on or off: off, it
+/// computes exactly what its base does. Not for use while another thread
+/// runs a forward pass on it; [`Transformer::with_adapters_off`] is the
+/// one caller outside tests, on the whole model.
+///
+/// [`Transformer::with_adapters_off`]: crate::models::Transformer::with_adapters_off
+pub(crate) fn switch_adapters(module: &dyn Module, enabled: bool) {
+    module.on_adapter_switch(enabled);
+    for (_, child) in module.children() {
+        switch_adapters(child, enabled);
     }
 }
 

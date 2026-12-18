@@ -1,5 +1,6 @@
 use super::*;
-use crate::nn::{project_all, BitLinear, RotatedProjection, Rotation};
+use crate::nn::{project_all, switch_adapters, BitLinear, RotatedProjection, Rotation};
+use crate::tensor::no_grad;
 
 #[test]
 fn fresh_adapter_is_identity_and_trains() {
@@ -52,6 +53,61 @@ fn adapted_siblings_fuse_their_bases_exactly() {
     let (gate, up) = (rotate(adapt(packed(24))), rotate(adapt(packed(24))));
     let [g, u] = project_all(&x, [&gate, &up]);
     assert_eq!((bits(&g), bits(&u)), (bits(&gate.forward(&x)), bits(&up.forward(&x))));
+}
+
+/// Switched off, an adapter is its base in every hook: its output, the
+/// fused pass of packed siblings and that of rotated ones; switched on
+/// again, it is the adapter it was.
+#[test]
+fn switched_off_adapters_compute_their_base_exactly() {
+    crate::rng::manual_seed(8);
+    let packed = |out: usize| -> Box<dyn Projection> { Box::new(BitLinear::new(32, out, true).pack().unwrap()) };
+    let adapt = |base: Box<dyn Projection>| {
+        let lora = LoRA::new(base, 4, 8.0);
+        let b = &lora.named_parameters()[1].1;
+        b.copy_(&Tensor::randn(b.dims().to_vec())).unwrap();
+        lora
+    };
+    let x = Tensor::randn([3, 32]);
+    let (q, k, v) = (adapt(packed(16)), packed(8), adapt(packed(8)));
+    let on = no_grad(|| project_all(&x, [&q, &*k, &v]).map(|y| bits(&y)));
+    assert_ne!(on[0], bits(&q.base().forward(&x)), "the adapter changes its base");
+    for lora in [&q, &v] {
+        switch_adapters(lora, false);
+        assert!(!lora.is_enabled() && lora.low_rank().is_none());
+        let (own, base) = (lora.packed_int8().unwrap(), lora.base().packed_int8().unwrap());
+        assert!(Arc::ptr_eq(own.0, base.0) && own.1 == base.1, "fused as its base");
+        assert_eq!(bits(&lora.forward(&x)), bits(&lora.base().forward(&x)));
+    }
+    let off = no_grad(|| project_all(&x, [&q, &*k, &v]).map(|y| bits(&y)));
+    let bases = no_grad(|| project_all(&x, [q.base(), &*k, v.base()]).map(|y| bits(&y)));
+    assert_eq!(off, bases);
+
+    // Rotated: the walk reaches the adapters through the rotation.
+    let signs = Tensor::from_vec((0..32).map(|i| if i % 3 == 0 { -1.0 } else { 1.0 }).collect(), [32]);
+    let rotation = || Rotation::new(8, signs.clone()).unwrap();
+    // The same packed bases, bare and adapted.
+    let seeded = |seed: u64| {
+        crate::rng::manual_seed(seed);
+        packed(24)
+    };
+    let bare = [9, 10].map(|seed| RotatedProjection::new(rotation(), seeded(seed)));
+    let base_out = no_grad(|| project_all(&x, [&bare[0], &bare[1]]).map(|y| bits(&y)));
+    let rotate = |p: LoRA| RotatedProjection::new(rotation(), Box::new(p));
+    let (gate, up) = (rotate(adapt(seeded(9))), rotate(adapt(seeded(10))));
+    let adapted = no_grad(|| project_all(&x, [&gate, &up]).map(|y| bits(&y)));
+    assert_ne!(adapted, base_out);
+    switch_adapters(&gate, false);
+    switch_adapters(&up, false);
+    assert_eq!(no_grad(|| project_all(&x, [&gate, &up]).map(|y| bits(&y))), base_out);
+    assert_eq!(bits(&gate.forward(&x)), base_out[0]);
+
+    // Back on, they are the adapters they were.
+    for p in [&q as &dyn Module, &v, &gate, &up] {
+        switch_adapters(p, true);
+    }
+    assert_eq!(no_grad(|| project_all(&x, [&q, &*k, &v]).map(|y| bits(&y))), on);
+    assert_eq!(no_grad(|| project_all(&x, [&gate, &up]).map(|y| bits(&y))), adapted);
 }
 
 #[test]

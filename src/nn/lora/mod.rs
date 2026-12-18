@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 use std::fmt;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLockReadGuard};
 
 use serde::{Deserialize, Serialize};
@@ -10,10 +11,10 @@ use serde::{Deserialize, Serialize};
 use super::builder::{Init, InitBuilder, Matrix, ParamBuilder};
 use super::functional as F;
 use super::names::{LORA_A, LORA_B};
-use super::{join_path, Buffer, Forward, Module, Param, Projection};
+use super::{join_path, Buffer, Forward, Module, Param, Projection, Rotation};
 use crate::kernels::low_rank::{self, Rows};
 use crate::models::names::LAYERS;
-use crate::quant::HalfMatrix;
+use crate::quant::{ActQuant, HalfMatrix, PackedTernary};
 use crate::tensor::{will_record, Tensor};
 use crate::{bail, Result, TritError};
 
@@ -348,9 +349,15 @@ impl LowRank {
 ///
 /// `B` starts at zero, so a freshly adapted model reproduces the base exactly.
 /// The base keeps its parameter names (the adapter is transparent in paths).
+/// Switched off, it is its base in every respect, fused kernels included
+/// (see [`Transformer::with_adapters_off`]).
+///
+/// [`Transformer::with_adapters_off`]: crate::models::Transformer::with_adapters_off
 pub struct LoRA {
     base: Box<dyn Projection>,
     update: LowRank,
+    /// The update applies (on unless switched off).
+    enabled: AtomicBool,
 }
 
 impl LoRA {
@@ -366,17 +373,29 @@ impl LoRA {
         let (a_path, b_path) = (join_path(path, LORA_A), join_path(path, LORA_B));
         let a = Factor::new(builder.adapter(&a_path, [cfg.rank, inp], Init::KaimingUniform { fan_in: inp })?, &a_path)?;
         let b = Factor::new(builder.adapter(&b_path, [out, cfg.rank], Init::Zeros)?, &b_path)?;
-        Ok(Self { base, update: LowRank::new(a, b, cfg.scale()) })
+        Ok(Self::of(base, LowRank::new(a, b, cfg.scale())))
     }
 
     pub fn from_parts(base: Box<dyn Projection>, lora_a: Tensor, lora_b: Tensor, scale: f32) -> Self {
         assert_eq!(lora_a.size(1), base.in_features(), "lora_a must be [rank, in]");
         assert_eq!(lora_b.size(0), base.out_features(), "lora_b must be [out, rank]");
-        Self { base, update: LowRank::new(Factor::Tensor(lora_a), Factor::Tensor(lora_b), scale) }
+        Self::of(base, LowRank::new(Factor::Tensor(lora_a), Factor::Tensor(lora_b), scale))
+    }
+
+    /// `base` adapted by `update`, switched on.
+    fn of(base: Box<dyn Projection>, update: LowRank) -> Self {
+        Self { base, update, enabled: AtomicBool::new(true) }
     }
 
     pub fn base(&self) -> &dyn Projection {
         self.base.as_ref()
+    }
+
+    /// Whether the update applies.
+    pub fn is_enabled(&self) -> bool {
+        // The flag is set on the thread that then runs the forward pass, and
+        // rayon's hand-off orders it for the tasks that pass spawns.
+        self.enabled.load(Ordering::Relaxed)
     }
 }
 
@@ -392,11 +411,20 @@ impl Module for LoRA {
     fn children(&self) -> Vec<(String, &dyn Module)> {
         vec![(String::new(), self.base.as_ref() as &dyn Module)]
     }
+
+    fn on_adapter_switch(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::Relaxed);
+    }
 }
 
 impl Forward for LoRA {
     fn forward(&self, x: &Tensor) -> Tensor {
-        self.update.add_to(x, &self.base.forward(x))
+        let y = self.base.forward(x);
+        if self.is_enabled() {
+            self.update.add_to(x, &y)
+        } else {
+            y
+        }
     }
 }
 
@@ -409,8 +437,26 @@ impl Projection for LoRA {
         self.base.out_features()
     }
 
+    // Switched off, the projection is its base in every hook, so that
+    // `project_all` fuses it as it fuses the base.
+    fn packed_int8(&self) -> Option<(&Arc<PackedTernary>, ActQuant)> {
+        if self.is_enabled() {
+            None
+        } else {
+            self.base.packed_int8()
+        }
+    }
+
+    fn rotation(&self) -> Option<(&Rotation, &dyn Projection)> {
+        if self.is_enabled() {
+            None
+        } else {
+            self.base.rotation()
+        }
+    }
+
     fn low_rank(&self) -> Option<(&dyn Projection, &LowRank)> {
-        Some((self.base.as_ref(), &self.update))
+        self.is_enabled().then(|| (self.base.as_ref(), &self.update))
     }
 }
 

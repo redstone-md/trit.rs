@@ -28,7 +28,10 @@ use crate::dtype::DType;
 use crate::nn::functional as F;
 use crate::nn::join_path;
 use crate::nn::names::WEIGHT;
-use crate::nn::{Embedding, Forward, Init, InitBuilder, Module, ModuleList, ParamBuilder, Positions, Projection, RMSNorm, RotaryEmbedding};
+use crate::nn::{
+    switch_adapters, Embedding, Forward, Init, InitBuilder, LoraConfig, Module, ModuleList, ParamBuilder, Positions, Projection, RMSNorm,
+    RotaryEmbedding,
+};
 use crate::tensor::Tensor;
 use crate::Result;
 
@@ -108,6 +111,9 @@ pub struct Transformer {
     mtp: Option<MtpHead>,
     /// Per-layer inputs (Gemma 4 E2B/E4B).
     per_layer: Option<PerLayerEmbeddings>,
+    /// Whether the LoRA adapters apply: they do, but inside
+    /// [`Transformer::with_adapters_off`], the one place that sets it.
+    adapters_enabled: bool,
 }
 
 impl Transformer {
@@ -162,6 +168,7 @@ impl Transformer {
             mtp,
             per_layer,
             config,
+            adapters_enabled: true,
         })
     }
 
@@ -176,6 +183,32 @@ impl Transformer {
 
     pub fn config(&self) -> &TransformerConfig {
         &self.config
+    }
+
+    /// Whether the LoRA adapters apply (they do, but inside
+    /// [`Transformer::with_adapters_off`]).
+    pub fn adapters_enabled(&self) -> bool {
+        self.adapters_enabled
+    }
+
+    /// Run `f` on the base model under the LoRA adapters, which are switched
+    /// off meanwhile and on again afterwards, also when `f` panics. Switched
+    /// off, the model computes bit for bit what its base without adapters
+    /// does, and has its [`Transformer::fingerprint`]. Taking `&mut self`,
+    /// no generator, cache or other thread can use the model meanwhile.
+    pub fn with_adapters_off<T>(&mut self, f: impl FnOnce(&Self) -> T) -> T {
+        /// Switches the adapters back on when dropped.
+        struct On<'a>(&'a mut Transformer);
+        impl Drop for On<'_> {
+            fn drop(&mut self) {
+                self.0.adapters_enabled = true;
+                switch_adapters(&*self.0, true);
+            }
+        }
+        self.adapters_enabled = false;
+        switch_adapters(self, false);
+        let on = On(self);
+        f(on.0)
     }
 
     /// The vision tower, if the model has one.
@@ -305,16 +338,22 @@ impl Transformer {
     /// the same fingerprint compute the same cache. Cheap even for a model
     /// mapped from disk, it tells apart different checkpoints and
     /// quantizations of one architecture (caches saved to disk are only
-    /// loaded into the model that wrote them). See also
-    /// [`Self::base_fingerprint`].
+    /// loaded into the model that wrote them). With its adapters switched
+    /// off ([`Self::with_adapters_off`]) a model has the fingerprint of its
+    /// base without them. See also [`Self::base_fingerprint`].
     pub fn fingerprint(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         /// Elements hashed at each end and in the middle of a weight.
         const SAMPLE: usize = 64;
         let windows = |len: usize| [0, len / 2, len.saturating_sub(SAMPLE)].map(|at| at..(at + SAMPLE).min(len));
+        let counts = |name: &str| self.adapters_enabled || !LoraConfig::is_adapter_param(name);
+        let config = match self.adapters_enabled {
+            true => serde_json::to_string(&self.config),
+            false => serde_json::to_string(&TransformerConfig { lora: None, ..self.config.clone() }),
+        };
         let mut h = crate::storage::Fnv64::default();
-        serde_json::to_string(&self.config).expect("configs serialize").hash(&mut h);
-        for (name, buffer) in self.named_buffers() {
+        config.expect("configs serialize").hash(&mut h);
+        for (name, buffer) in self.named_buffers().into_iter().filter(|(name, _)| counts(name)) {
             for data in buffer.data() {
                 (&name, data.len()).hash(&mut h);
                 for w in windows(data.len()) {
@@ -322,7 +361,7 @@ impl Transformer {
                 }
             }
         }
-        for (name, tensor) in self.named_parameters() {
+        for (name, tensor) in self.named_parameters().into_iter().filter(|(name, _)| counts(name)) {
             let data = tensor.data();
             (&name, data.len()).hash(&mut h);
             for w in windows(data.len()) {

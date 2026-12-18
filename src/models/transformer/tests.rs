@@ -298,6 +298,51 @@ fn base_fingerprint_leaves_out_adapters_and_optional_parts() {
     assert_eq!(text.base_fingerprint(), vlm.base_fingerprint());
 }
 
+/// Inside `with_adapters_off` an adapted model computes what its base
+/// without adapters does and shares its cache key; after it (also when the
+/// closure panics) it is the adapted model again.
+#[test]
+fn adapters_switch_off_across_the_model_and_its_cache_key() {
+    use crate::io::{Checkpoint, SourceBuilder};
+    crate::rng::manual_seed(23);
+    let dir = crate::testing::TempDir::new("adapter-switch");
+    let path = dir.file("base.safetensors");
+    let plain = Transformer::new(tiny()).unwrap();
+    Checkpoint::save(&path, &plain, None, 0, None).unwrap();
+    let lora = LoraConfig { rank: 2, alpha: 4.0, targets: Vec::new(), layers: None };
+    let config = TransformerConfig { lora: Some(lora), ..tiny() };
+    let mut model =
+        Transformer::build(config, &mut SourceBuilder::new(&Checkpoint::open(&path).unwrap()).init_missing_adapters(true)).unwrap();
+    for (_, t) in model.named_parameters().into_iter().filter(|(n, _)| n.ends_with("lora_b")) {
+        t.copy_(&Tensor::randn(t.dims().to_vec())).unwrap();
+    }
+    let ids = [1u32, 5, 9, 3, 7, 2];
+    // Logits of one pass and of decoding through a cache, as bit patterns.
+    let outputs = |m: &Transformer| {
+        no_grad(|| {
+            let mut cache = m.new_cache(1, ids.len(), DType::F32).unwrap();
+            let decoded: Vec<u32> =
+                ids.iter().flat_map(|&id| m.forward(&Tokens::single(&[id]), Some(&mut cache)).to_vec()).map(f32::to_bits).collect();
+            (m.forward(&Tokens::single(&ids), None).to_vec().iter().map(|v| v.to_bits()).collect::<Vec<_>>(), decoded)
+        })
+    };
+    let (adapted, fingerprint) = (outputs(&model), model.fingerprint());
+    assert_ne!(adapted.0, outputs(&plain).0, "the adapters change the model");
+    assert_ne!(fingerprint, plain.fingerprint());
+    let off = model.with_adapters_off(|m| {
+        assert!(!m.adapters_enabled());
+        (outputs(m), m.fingerprint())
+    });
+    assert_eq!(off, (outputs(&plain), plain.fingerprint()));
+    assert!(model.adapters_enabled());
+    assert_eq!((outputs(&model), model.fingerprint()), (adapted.clone(), fingerprint));
+    // Back on also when the closure panics.
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| model.with_adapters_off(|_| panic!("in the closure"))));
+    assert!(panicked.is_err());
+    assert!(model.adapters_enabled());
+    assert_eq!((outputs(&model), model.fingerprint()), (adapted, fingerprint));
+}
+
 #[test]
 fn base_fingerprint_follows_the_values_the_weights_compute_with() {
     use crate::dtype::DType;
