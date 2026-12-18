@@ -5,11 +5,11 @@
 Converting a regular bf16/fp16 model to ternary weights degrades it; the conversion path
 is most meaningful for checkpoints that were trained ternary. This page covers the ones
 trit has been run on: the PrismML Bonsai family (Qwen3 and Qwen3.5/3.6 based) and the
-Maple-Preview mixture of experts. Speeds marked *measured* were taken on an x86 host
-shared with other jobs; Raspberry Pi 5 figures are *estimates* (memory bandwidth divided
-by the bytes of weights read per token), not measurements. How conversion works in general:
-[Converting models](conversion.md); every supported family: [Supported
-architectures](architectures.md).
+Maple-Preview mixture of experts. Speeds marked *measured* were taken with 4 threads on
+shared x86 hosts, with the build and on the date each table gives; Raspberry Pi 5 figures
+are *estimates* (memory bandwidth divided by the bytes of weights read per token), not
+measurements. How conversion works in general: [Converting models](conversion.md); every
+supported family: [Supported architectures](architectures.md).
 
 ## Ternary Qwen3 (PrismML Bonsai)
 
@@ -28,8 +28,20 @@ trit chat -m bonsai-8b.trit --no-think
 
 | Model | `.trit` | Memory in use | x86, 4 threads (measured) | Raspberry Pi 5 (estimate) |
 |---|---|---|---|---|
-| Ternary-Bonsai-1.7B | 440 MB | ~0.5 GB | 17 tok/s | ~15–20 tok/s |
-| Ternary-Bonsai-8B | 2.03 GiB | ~2.3 GB | 6 tok/s | ~4–5 tok/s |
+| Ternary-Bonsai-1.7B | 440 MB | ~0.5 GB | 34–39 tok/s decode (`cb6ac3d`, 2026-12-18) | ~15–20 tok/s |
+| Ternary-Bonsai-8B | 2.03 GiB | ~2.3 GB | 6 tok/s (build of 2026-11-25) | ~4–5 tok/s |
+
+The 1.7B range is that of the 4-thread decode medians measured on 18 December 2026 with
+the release build of `cb6ac3d` on a 4-vCPU KVM Xeon @ 2.10 GHz that ran nothing else but
+whose host is shared with other tenants: 38.77 and 39.05 tok/s in the two runs of
+[BENCHMARKS.md](../BENCHMARKS.md#results) (on the GGUF, interleaved with llama.cpp), and
+34.1 to 38.7 tok/s in bursts of a few runs of
+`trit bench -m bonsai.trit -t 4 --no-kernels --prompt-tokens 128 --gen-tokens 128` over
+the next hour, on a `.trit` converted from that GGUF. The spread comes from the shared
+host, not the file: run alternately, the `.trit` and the GGUF decoded at the same speed.
+Prompt processing of 128 tokens moved as much, with medians of 93 to 126 tok/s. The 8B
+figure was measured with the build of 25 November 2026 (it came with commit `9e7ae21`) and
+has not been re-measured since.
 
 The Pi estimate is memory bandwidth (~11.8 GB/s while decoding) divided by the bytes of
 weights read per token. Activations are quantised to int8 with a scale per 128 values (as
@@ -53,8 +65,11 @@ trit serve -m bonsai-25-27b.trit --no-think
 
 | Model | `.trit` | x86, 4 threads (measured) | Raspberry Pi 5 (estimate) |
 |---|---|---|---|
-| Ternary-Bonsai-27B | 6.66 GiB | 1.25 tok/s, prompt 3.9 tok/s | ~1.2–1.5 tok/s (needs an 8–16 GB Pi) |
-| Ternary-Bonsai-2.5-27B | 6.71 GiB | 1.56 tok/s, prompt 4.1 tok/s | ~1.2–1.5 tok/s (needs an 8–16 GB Pi) |
+| Ternary-Bonsai-27B | 6.66 GiB | 1.25 tok/s, prompt 3.9 tok/s (build of 2026-11-25) | ~1.2–1.5 tok/s (needs an 8–16 GB Pi) |
+| Ternary-Bonsai-2.5-27B | 6.71 GiB | 1.56 tok/s, prompt 4.1 tok/s (build of 2026-11-26) | ~1.2–1.5 tok/s (needs an 8–16 GB Pi) |
+
+Both were measured with the builds of 25 and 26 November 2026 (the figures came with
+commits `f746db1` and `88d1b27`) and have not been re-measured since.
 
 A recurrent state cannot be rewound to an arbitrary position, so the generator snapshots
 it at message boundaries (before `<|im_start|>`): at the end of the system prompt and
