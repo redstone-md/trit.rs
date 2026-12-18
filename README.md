@@ -57,16 +57,16 @@ convert them from HuggingFace or GGUF and run them on an ordinary CPU: no BLAS, 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/speed-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="docs/assets/speed-light.svg">
-  <img alt="trit against llama.cpp on the same Ternary-Bonsai-1.7B TQ2_0 GGUF on a shared 4-vCPU Xeon VM, median of 10 runs in tokens per second: decode of 128 tokens 13.76 against 8.01 on 1 thread (1.72 times, fastest runs 1.71) and 38.77 against 23.69 on 4 threads (1.64 times, fastest runs 1.63); prefill of 128 tokens 40.92 against 29.32 on 1 thread (1.40 times, fastest runs 1.39) and 126.39 against 107.53 on 4 threads (1.18 times, within the run's noise); perplexity 33.475 against 33.471 on 5,100 WikiText-2 tokens." src="docs/assets/speed-light.svg">
+  <img alt="trit against llama.cpp on the same Ternary-Bonsai-1.7B TQ2_0 GGUF on a shared 4-vCPU Xeon VM, median of 10 runs in tokens per second: decode of 128 tokens 13.76 against 8.01 on 1 thread (1.72 times, fastest runs 1.71) and 38.77 against 23.69 on 4 threads (1.64 times, fastest runs 1.63); prefill of 128 tokens 43.84 against 30.51 on 1 thread (1.44 times, fastest runs 1.60) and 138.29 against 113.56 on 4 threads (1.22 times, fastest runs 1.09); perplexity 33.475 against 33.471 on 5,100 WikiText-2 tokens." src="docs/assets/speed-light.svg">
 </picture>
 
 <sub>Measured on a shared cloud VM, 4 vCPUs of an Intel Xeon @ 2.10 GHz under KVM, with
 nothing else running. trit ÷ llama.cpp, median of 10 interleaved runs (fastest runs in
 brackets): decode 1.72× (1.71×) on 1 thread, 1.61× (1.58×) on 2 and 1.64× (1.63×) on 4;
-prefill 1.40× (1.39×), 1.12× (1.12×) and 1.18× (1.23×). Other tenants of the host make
-single runs vary by 11–56%, so the 2- and 4-thread prefill leads are within the noise: one
-pair in ten went to llama.cpp at each, while every decode pair went to trit, partly because
-it packs the output head to 2 bits too. Method, every run and how to reproduce it:
+prefill, measured again after the prefill work of `d3f5a53`, 1.44× (1.60×), 1.33× (1.31×)
+and 1.22× (1.09×). Other tenants of the host make single runs vary by 8–56%, yet every
+pair of runs went to trit, prefill and decode alike, decode partly because trit packs the
+output head to 2 bits too. Method, every run and how to reproduce it:
 [BENCHMARKS.md](BENCHMARKS.md).</sub>
 
 ## Quick start

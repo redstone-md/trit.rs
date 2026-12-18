@@ -154,7 +154,9 @@ perplexity check, the second 10 runs and no perplexity. Their reports, environme
 sample with its load average, and summaries are committed in
 [`docs/bench/2026-12-18-quiet-r10/`](docs/bench/2026-12-18-quiet-r10/) and
 [`docs/bench/2026-12-18-quiet-r5/`](docs/bench/2026-12-18-quiet-r5/);
-`compare.sh --summarize DIR` recomputes a table from a `samples.csv`.
+`compare.sh --summarize DIR` recomputes a table from a `samples.csv`. Prefill was measured
+again that evening, after the changes of `d3f5a53`: see
+[Prefill after the thread-scaling work](#prefill-after-the-thread-scaling-work).
 
 **Setup.** Intel Xeon @ 2.10 GHz (AVX2, AVX-VNNI, AVX-512 VNNI, AMX), 4 vCPUs under KVM
 without cpufreq, 15.7 GiB, Linux 6.18 (Ubuntu 24.04): a cloud VM on a host shared with
@@ -224,6 +226,7 @@ How to read these runs:
   single pairs went either way: in the 10-run, one pair in ten favoured llama.cpp at each
   (0.94×), and the 5-run table's 4-thread median ratio was only 1.03×. The 1-thread lead
   is clear; the multi-thread lead holds on the median but is small next to the noise.
+  After the prefill changes of `d3f5a53` every pair went to trit (below).
 * **The spreads, 10–56% over the two runs, are far above the few percent this page asks
   of a quiet machine.** Nothing else ran on the VM and it had no steal time, so the noise
   comes from outside it: the vCPUs share physical cores, caches and memory bandwidth with
@@ -243,3 +246,75 @@ on the same kind of VM while compilers and test suites kept its load average at 
 there the 2- and 4-thread rows (llama.cpp's decode fell to 0.1 tok/s on 4 threads)
 measured how each engine's spinning threads coped with losing their CPUs, not their
 kernels.
+
+### Prefill after the thread-scaling work
+
+Two more 10-run comparisons in the evening of 18 December 2026, one after the other on the
+same idle machine, with the defaults above (128-token prefill and decode, threads 1, 2
+and 4, no pinning): at 20:26 UTC trit built from `d3f5a53`, which reuses activation
+buffers across the layers of a forward pass and gives batch matmul tasks whole 64-byte
+cache lines of output ([changelog](docs/changelog/0.3-performance.md#decode-and-prefill));
+at 20:43 UTC, for reference, the very binary of the runs above (sha256 `02d68b96…`).
+The load average was 0.3 at the start of the first run, 2.3 at the start of the second
+(the first run's tail, so `compare.sh` warned of it) and 0.6–2.6 with the samples. The raw
+files are in [`docs/bench/2026-12-18-prefill-r10/`](docs/bench/2026-12-18-prefill-r10/) and
+[`docs/bench/2026-12-18-prefill-base-r10/`](docs/bench/2026-12-18-prefill-base-r10/).
+The first `env.md` gives the source commit as unknown because the binary was passed with
+`--trit` from outside the checkout; its sha256 `ed18bf11…` is that of
+`cargo build --release` at `d3f5a53`.
+
+```bash
+scripts/bench/compare.sh --llama ../llama.cpp --model models/Ternary-Bonsai-1.7B-TQ2_0.gguf \
+    -r 10 --trit target/release/trit     # d3f5a53, then the cb6ac3d binary the same way
+```
+
+`d3f5a53`, 10 runs per engine and thread count (tok/s; spread as above):
+
+| threads | test | trit best | trit median | llama.cpp best | llama.cpp median | trit/llama best | trit/llama median | spread trit / llama | runs |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | pp128 | 50.96 | 43.84 | 31.87 | 30.51 | **1.60×** | 1.44× | 27% / 8% | 10 / 10 |
+| 1 | tg128 | 16.08 | 15.21 | 8.31 | 7.99 | **1.94×** | 1.90× | 18% / 9% | 10 / 10 |
+| 2 | pp128 | 82.65 | 79.28 | 63.06 | 59.48 | **1.31×** | 1.33× | 25% / 15% | 10 / 10 |
+| 2 | tg128 | 24.52 | 23.46 | 14.64 | 13.77 | **1.67×** | 1.70× | 9% / 9% | 10 / 10 |
+| 4 | pp128 | 141.90 | 138.29 | 130.50 | 113.56 | **1.09×** | 1.22× | 18% / 34% | 10 / 10 |
+| 4 | tg128 | 41.49 | 39.55 | 25.74 | 24.44 | **1.61×** | 1.62× | 18% / 24% | 10 / 10 |
+
+Paired ratios trit / llama.cpp, median [lowest, highest] over the repetitions. trit was
+faster in every pair of both evening runs:
+
+| test | threads | `d3f5a53` | `cb6ac3d` binary, evening | `cb6ac3d`, morning (above) |
+|---|---:|---|---|---|
+| pp128 | 1 | 1.46× [1.28, 1.63] | 1.32× [1.21, 1.45] | 1.39× [1.11, 1.67] |
+| pp128 | 2 | 1.34× [1.15, 1.45] | 1.10× [1.04, 1.17] | 1.17× [0.94, 1.48] |
+| pp128 | 4 | 1.20× [1.09, 1.38] | 1.14× [1.02, 1.20] | 1.14× [0.94, 1.52] |
+| tg128 | 1 | 1.92× [1.71, 2.05] | 1.89× [1.76, 2.11] | 1.71× [1.61, 1.78] |
+| tg128 | 2 | 1.68× [1.65, 1.81] | 1.62× [1.56, 1.70] | 1.60× [1.52, 1.74] |
+| tg128 | 4 | 1.62× [1.40, 1.91] | 1.58× [1.44, 1.74] | 1.59× [1.42, 1.72] |
+
+**trit against trit.** Right after, the two binaries ran alternately (ABBA, a cold process
+per run: `trit bench --no-kernels` with 128 prompt and 128 generated tokens, and with 512
+and 1) for 6 rounds; every sample is in `trit-ab.csv` of the first directory (label A:
+the `cb6ac3d` binary, B: `d3f5a53`). Paired median `d3f5a53` / `cb6ac3d` [lowest,
+highest] and the rounds `d3f5a53` won:
+
+| test | 1 thread | 2 threads | 4 threads |
+|---|---|---|---|
+| prefill 128 | 1.05× [1.02, 1.19], 6 of 6 | 1.02× [0.96, 1.07], 4 of 6 | 1.14× [1.05, 1.18], 6 of 6 |
+| prefill 512 | 1.11× [1.01, 1.19], 6 of 6 | 1.13× [1.11, 1.20], 6 of 6 | 1.20× [1.16, 1.29], 6 of 6 |
+| decode 128 | 0.99× [0.95, 1.01], 2 of 6 | 0.99× [0.97, 1.07], 3 of 6 | 1.01× [0.97, 1.03], 4 of 6 |
+
+* **Prefill got faster, most on 4 threads and on long prompts**: 1.14× and 1.20× for 128
+  and 512 tokens, in every round of the alternated runs. The two `compare.sh` runs do not
+  measure the change: they ran one after the other, not alternated, so the host's drift
+  between them counts as much as the build. On 4 threads trit's prefill medians in them
+  were 138.29 and 138.24 tok/s, where the alternated runs give 1.14×; on 2 threads the
+  `cb6ac3d` binary's median was 68.25 tok/s in its run and 78.70 in the alternated runs
+  right after it. In each of them every pair of runs went to trit.
+* **The thread-scaling gap narrowed but did not close.** In the interleaved runs trit's
+  prefill grew ×3.15 from 1 to 4 threads at 128 tokens (×2.90 before) and ×3.24 at 512
+  (×2.94); llama.cpp's grew ×3.7 per repetition in both comparisons. The comparisons
+  alone do not resolve the change: trit's ×3.13 there with `d3f5a53` and ×3.27 with the
+  older binary lie within the repetitions' range (2.6–3.6).
+* **Decode did not change** (0.99–1.01× against the older binary). Its ratios to
+  llama.cpp, 1.58–1.92× in the evening against 1.59–1.71× in the morning, moved with the
+  host: the same binary gave both.

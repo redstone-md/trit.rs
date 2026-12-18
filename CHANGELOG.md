@@ -29,7 +29,8 @@ and older are in [docs/changelog/0.2.md](docs/changelog/0.2.md). The format foll
 The figures against llama.cpp are medians of 10 runs on a shared 4-vCPU Xeon VM ([BENCHMARKS.md](BENCHMARKS.md)).
 
 - **[Decode][p-decode]** of Bonsai-1.7B TQ2_0: 13.76 vs 8.01 tok/s on 1 thread (1.72×), 38.77 vs 23.69 on 4 (1.64×).
-- **[Prefill][p-decode]** ahead on 1 thread (40.92 vs 29.32 tok/s, 1.40×); on 2 (1.12×) and 4 (1.18×) within the noise.
+- **[Prefill][p-decode]** ahead in every pair of runs: 43.84 vs 30.51 tok/s on 1 thread (1.44×), 1.33× on 2, 1.22× on 4.
+- **[Prefill on several threads][p-decode]** up to 1.20× as fast: buffers reused across layers, whole-cache-line matmul tasks.
 - **[Attention over an f16/bf16 KV cache][p-kernels]** widens each row once per query-head group.
 - **[Samples of one prompt][p-kernels]** decode as the rows of one batch.
 - **[A task's replies in `trit improve` and `trit eval-tasks`][p-improve]** decode as rows, 1.7× as fast.

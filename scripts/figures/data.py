@@ -7,11 +7,14 @@ figures are drawn from these values only.
 MIB = 1024 * 1024
 
 # --- Speed: trit vs llama.cpp --------------------------------------------------
-# BENCHMARKS.md, "Results": the 10-run table (docs/bench/2026-12-18-quiet-r10),
-# Ternary-Bonsai-1.7B TQ2_0 GGUF loaded by both engines, tok/s. The figure shows
-# 1 thread (the kernels alone) and 4 (every vCPU of the machine); the 2-thread
-# rows lie between them and are in the note under it in both READMEs. Set
-# PROVISIONAL for a run that is not to be quoted yet: it draws a warning badge.
+# BENCHMARKS.md, "Results", Ternary-Bonsai-1.7B TQ2_0 GGUF loaded by both
+# engines, tok/s: decode from the 10-run table of cb6ac3d
+# (docs/bench/2026-12-18-quiet-r10), prefill from the 10-run table of d3f5a53
+# ("Prefill after the thread-scaling work", docs/bench/2026-12-18-prefill-r10),
+# whose changes left decode as it was. The figure shows 1 thread (the kernels
+# alone) and 4 (every vCPU of the machine); the 2-thread rows lie between them
+# and are in the note under it in both READMEs. Set PROVISIONAL for a run that
+# is not to be quoted yet: it draws a warning badge.
 SPEED_SOURCE = "BENCHMARKS.md"
 PROVISIONAL = False
 SPEED_RUNS = 10
@@ -19,14 +22,13 @@ SPEED_MACHINE = {"cpu": "Xeon", "ghz": 2.1, "vcpus": 4}
 SPEED = [
     # (test, tokens, [(threads, (trit best, trit median), (llama.cpp best,
     # llama.cpp median), the ratio beyond the run's noise), ...]). Every pair of
-    # decode runs favoured trit, and so did every 1-thread prefill pair. The
-    # 4-thread prefill lead is within the noise ("How to read these runs"): one
-    # pair in ten went to llama.cpp, the spreads are 41% and 26%, and the 5-run of
-    # the same day gave 1.03x on the medians.
+    # runs favoured trit, decode and prefill alike (prefill pairs 1.09-1.38x on 4
+    # threads). On 4 threads the fastest runs give only 1.09x: llama.cpp's
+    # fastest prefill lay 15% above its median (spread 34%).
     ("decode", 128, [(1, (14.74, 13.76), (8.63, 8.01), True),
                      (4, (40.86, 38.77), (25.07, 23.69), True)]),
-    ("prefill", 128, [(1, (47.31, 40.92), (33.99, 29.32), True),
-                      (4, (143.27, 126.39), (116.31, 107.53), False)]),
+    ("prefill", 128, [(1, (50.96, 43.84), (31.87, 30.51), True),
+                      (4, (141.90, 138.29), (130.50, 113.56), True)]),
 ]
 # Perplexity on the first 20 windows of WikiText-2 `wiki.test.raw` (255 scored
 # tokens each, 5100 in all), from the 5-run report of the same section
