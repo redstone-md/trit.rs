@@ -26,7 +26,8 @@ impl ImproveConfig {
     /// Most anchor prompts of a run, built-in ones included (checked by
     /// [`AnchorSet::of`](crate::improve::AnchorSet::of) once they are read).
     /// At the bound, on Bonsai-1.7B and 4 vCPUs, init answers them in about
-    /// 40 minutes and every gate measures its 40% in about 25.
+    /// 25 minutes and every gate measures its 40% in about 8 (measured on the
+    /// 160 built-in ones, replies of 52 tokens on average).
     pub const MAX_ANCHORS: usize = 1024;
 
     /// Fails on settings a run cannot use.

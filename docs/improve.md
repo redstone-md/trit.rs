@@ -23,9 +23,10 @@ goes through these steps, each of which leaves a file behind:
 
 ```
 init      base model ── gate set, greedy + 4 samples ──► base_eval.json (go / no-go per family)
+          base model ── anchor prompts, sampled ──► anchors.jsonl
 
 round r   incumbent ── samples tasks the curriculum picks ──► rollouts.jsonl
-          verifier ── keeps right replies, + replay of accepted rounds ──► train.jsonl
+          verifier ── keeps right replies, + replay, + base replies to anchors ──► train.jsonl
           frozen base + a fresh LoRA adapter ── trained on them ──► adapter.safetensors
           candidate vs incumbent on the gate set: McNemar test + guards ──► gate.json
           candidate vs incumbent on a fresh confirm set ──► confirm.json
@@ -41,7 +42,8 @@ round r   incumbent ── samples tasks the curriculum picks ──► rollouts
    distinct right replies per task are kept, chosen at random, as the token ids that were
    generated; a task every sample solved gives one, a task no sample solved none. Examples
    of earlier accepted rounds are mixed in, at most `replay.fraction` (30%) of the mix,
-   those of levels the incumbent now does worse on first.
+   those of levels the incumbent now does worse on first, then base replies to anchor
+   prompts, at most `replay.distil` (10%) of it ([Anchors](improve-anchors.md)).
 3. **Train.** A fresh adapter (rank 16, alpha 32, on the attention and MLP projections of
    every layer) is trained on the frozen base model, learning only the replies: AdamW at
    3·10⁻⁴ falling to 3·10⁻⁵ on a cosine, 8 examples per step, 1 pass over the examples (2
@@ -150,6 +152,9 @@ the same gate tasks, greedily, task by task:
 - **Perplexity.** With `--guard-text`, the perplexity of that general text must stay within
   `gate.perplexity_tolerance` (3%) of the base model's: a guard against forgetting what the
   tasks do not exercise. Without it there is no such guard.
+- **KL and entropy.** On the base's replies to held-out anchor prompts, the candidate may drift
+  from it by at most `gate.kl_limit` (0.1 nats per token) and lose at most half its entropy or
+  `gate.entropy_slack` (0.05 nats), whichever is more ([Anchors](improve-anchors.md)).
 - **Families.** With several families, none may lose more than 2 points
   (`gate.family_min_delta`, in whole tasks) or drop significantly (`p(worse)` at most
   `gate.family_alpha`, 0.10).
@@ -173,7 +178,8 @@ the gate set, greedily and with `sampling.samples` (4) samples per task, into
 when one of its levels has greedy pass@1 of at most 85% and pass@4 at least 10 points higher
 (`go.max_greedy`, `go.min_gap`; with more samples, pass@4 is estimated from all of them):
 the headroom the loop can turn into greedy gains. Without such a family, `run` refuses to
-start, unless `--set go.enforce=false`.
+start, unless `--set go.enforce=false`. Before the gate set, `init` samples the base model's
+replies to the anchor prompts and prints how many it holds out (`Anchors:`).
 
 | Option | Default | |
 |---|---|---|
@@ -182,6 +188,7 @@ start, unless `--set go.enforce=false`.
 | `-o`, `--out` | | the run directory |
 | `--gate-n`, `--test-n`, `--confirm-n` | 300, 500, 200 | sizes of the sets, per family |
 | `--guard-text FILE` | none | general text for the perplexity guard (its first `guard.tokens`, 16384, in windows of `guard.seq_len`, 512) |
+| `--anchors FILE` | the built-in 160 | anchor prompts, one per line, in place of the built-in ones; `none` for none ([Anchors](improve-anchors.md)) |
 | `--seed` | 0 | every task set, sample and adapter derives from it |
 | `--tokenizer` | the model's | a tokenizer JSON, or a model whose tokenizer to use |
 | `--template` | `auto` | the prompt layout, as in `trit eval-tasks` |
@@ -229,11 +236,11 @@ Compares an adapter of the run (`--adapter`: `best`, the default, which exists o
 is accepted, or a round, `round-002` or `2`) with the base model, both greedily, on a task
 set: `gate` (biased upwards, as every round was judged on it), `confirm` (the fresh set,
 which no round trained or was judged on) or `final` (the sealed test set, the default, with
-`sampling.samples` (4) samples per task as well, so it also reports pass@k and maj@k). It
-prints both models' metrics, the difference of greedy pass@1 with a 95% bootstrap interval,
-the tasks gained and lost and both one-sided McNemar p-values. `final` is saved in the run
-as `final.json` (for `best`) or `final-round-00k.json`; `--json` writes any of them
-elsewhere too.
+`sampling.samples` (4) samples per task as well, so it also reports pass@k and maj@k, and
+the adapter's KL from the base model on the anchors). It prints both models' metrics, the
+difference of greedy pass@1 with a 95% bootstrap interval, the tasks gained and lost and
+both one-sided McNemar p-values. `final` is saved in the run as `final.json` (for `best`)
+or `final-round-00k.json`; `--json` writes any of them elsewhere too.
 
 ### Settings
 
@@ -245,13 +252,14 @@ are JSON, or text (`--set train.layers=14..`).
 |---|---|
 | `sampling` | `tasks` 192, `samples` 4, `temperature` 0.7, `top_k` 0, `top_p` 0.95, `min_p` 0.05, `max_new_tokens` 384 |
 | `select` | `per_task` 2, `prefer_short` false, `reward` `verified` |
-| `replay` | `fraction` 0.3, `limit` 20000 examples |
+| `replay` | `fraction` 0.3, `limit` 20000 examples, `distil` 0.1 |
 | `train` | `rank` 16, `alpha` 32, `targets` q/k/v/o and gate/up/down projections, `layers` all, `lr` 3e-4, `min_lr` 3e-5, `warmup` 10 steps (at most a quarter of them), `weight_decay` 0, `grad_clip` 1, `grad_accum` 8, `epochs` 1, `small_epochs` 2 below `small_examples` 150, `max_len` 2048 |
-| `gate` | `min_delta` 0.02, `alpha` 0.05, `perplexity_tolerance` 0.03, `well_formed_alpha` 0.05, `well_formed_tolerance` 0, `truncation_tolerance` 0.02, `length_ratio` 1.5, `family_min_delta` -0.02, `family_alpha` 0.10, `confirm` true |
+| `gate` | `min_delta` 0.02, `alpha` 0.05, `perplexity_tolerance` 0.03, `well_formed_alpha` 0.05, `well_formed_tolerance` 0, `truncation_tolerance` 0.02, `length_ratio` 1.5, `family_min_delta` -0.02, `family_alpha` 0.10, `confirm` true, `kl_limit` 0.1, `entropy_ratio` 0.5, `entropy_slack` 0.05 |
 | `curriculum` | `low` 0.2, `high` 0.8, `decay` 0.5 |
 | `schedule` | `rounds` 3, `patience` 2 |
 | `go` | `enforce` true, `max_greedy` 0.85, `min_gap` 0.10 |
 | `sets`, `guard` | the set sizes; the guard text's `path`, `tokens` 16384, `seq_len` 512 |
+| `anchors` | `builtin` true, `path` none, `reply_tokens` 128, `guard_share` 0.4 |
 
 Shares are fractions (`gate.min_delta=0.05` is 5 points), and values out of range are
 refused with the setting's name. `select.reward` also takes `shuffled` and `inverted`,
@@ -261,13 +269,13 @@ sampling and training time; go still reads pass@4.
 
 **Fixed at `init`**: the settings that define the task sets and the base evaluation, against
 which every round is judged: the model, the tokenizer, the families, the seed, the layout,
-the set sizes, the guard text (the `guard` section) and the reply budget
-(`sampling.max_new_tokens`: a longer budget would be a gain the adapter did not make).
-`--set` refuses to change them, a `config.json` edited by hand to change them is refused,
-naming the setting, and so is a run whose model, tokenizer (with its chat template) or guard
-text changed on disk since `init` (their fingerprints are kept in `base_eval.json`), or whose
-task families generate or verify differently since then (each family's version is kept
-there too). To change any of them, start a new run.
+the set sizes, the guard text (the `guard` section), the anchor prompts (`anchors`) and the
+reply budget (`sampling.max_new_tokens`: a longer budget would be a gain the adapter did not
+make). `--set` refuses to change them, a `config.json` edited by hand to change them is
+refused, naming the setting, and so is a run whose model, tokenizer (with its chat template),
+guard text or anchor replies changed on disk since `init` (their fingerprints are kept in
+`base_eval.json`), or whose task families generate or verify differently since then (each
+family's version is kept there too). To change any of them, start a new run.
 
 ## Files of a run
 
@@ -275,6 +283,7 @@ there too). To change any of them, start a new run.
 runs/arith/
   config.json          the settings
   base_eval.json       the base model on the gate set: calibration, fingerprints
+  anchors.jsonl        the base model's replies to the anchor prompts
   rounds.jsonl         one line per finished round: samples, training, gate, verdict
   best                 the last accepted round: a link on Unix, elsewhere a copy of its adapter
   final.json           `eval --set final` of the best adapter
@@ -372,8 +381,9 @@ set, with their output and times.
   in the end, the sealed test set check. Report `eval --set final`, not the gate's numbers.
 - **The gate set's bias.** The gate set's numbers of an accepted adapter are biased upwards;
   the confirm and test sets are not.
-- **Narrow guards.** The perplexity guard watches one text, and the other guards the task
-  families of the run: an adapter can still lose skills that none of them measures.
+- **Narrow guards.** The perplexity guard watches one text, the KL and entropy guards a few
+  dozen [anchor prompts](improve-anchors.md), and the other guards the task families of the
+  run: an adapter can still lose skills that none of them measures.
 - **Cost.** A round samples, trains and evaluates the model several times over: the small
   round of the [real run](improve-run.md) took 13 minutes on a 1.7B model and 4 vCPUs, and
   the default sizes several times as long. Sampling and the evaluations share one prefill

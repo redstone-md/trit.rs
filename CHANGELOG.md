@@ -16,7 +16,7 @@ and older are in [docs/changelog/0.2.md](docs/changelog/0.2.md). The format foll
 - **[FP8 safetensors import][a-formats]** and the DeepSeek tokenizer chain.
 - **[Optional GPU backend][a-gpu]** (`--features gpu`, wgpu) for the W2A8 projections.
 - **[`trit eval-tasks`][a-eval]**: accuracy on checked arithmetic, countdown, field extraction and tool calls.
-- **[`trit improve`][a-improve]**: self-improvement on machine-checked tasks behind a statistical gate.
+- **[`trit improve`][a-improve]**: self-improvement on machine-checked tasks behind a statistical gate and guards against drifting from the base.
 - **[`trit finetune`][a-finetune]**: `--sft`, `--lora-layers`, `--targets all` and `--resume`.
 - **[LoRA adapter files][a-adapters]**: `finetune --adapter-out` writes one, `--adapter` applies it.
 - **[Several choices and log-probabilities in `trit serve`][a-server]**; `TRIT_CORS_ORIGIN`.
