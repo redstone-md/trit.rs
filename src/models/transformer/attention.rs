@@ -200,7 +200,7 @@ impl Attention {
             shape.scale = scale;
         }
         shape.kv_batch_stride = cache.batch_stride();
-        let mut out = vec![0.0; q.numel()];
+        let mut out = crate::kernels::buffers::output(q.numel());
         cache.attend(&shape, &q.data(), &mut out);
         Tensor::from_vec(out, q.shape().clone())
     }

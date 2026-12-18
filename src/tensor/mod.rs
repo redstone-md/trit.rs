@@ -11,7 +11,7 @@ mod shape;
 
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 pub use autograd::{gradcheck, is_grad_enabled, no_grad, set_grad_enabled, will_record, Backward, Ctx, NoGradGuard};
 pub use shape::Shape;
@@ -21,6 +21,7 @@ pub(crate) use ops::softmax_rows;
 pub(crate) use shape::BroadcastMap;
 pub use shape::DimSplit;
 
+use crate::kernels::buffers;
 use crate::rng;
 use crate::{bail, Result};
 
@@ -39,6 +40,20 @@ struct Inner {
     grad: RwLock<Option<Vec<f32>>>,
     requires_grad: AtomicBool,
     node: Option<Node>,
+}
+
+impl Drop for Inner {
+    /// Inside a [`Recycling`] scope, storage no other tensor shares is kept
+    /// for the next activation of the pass.
+    ///
+    /// [`Recycling`]: crate::kernels::buffers::Recycling
+    fn drop(&mut self) {
+        if buffers::recycling() {
+            if let Some(lock) = Arc::get_mut(&mut self.storage) {
+                buffers::recycle(std::mem::take(lock.get_mut().unwrap_or_else(PoisonError::into_inner)));
+            }
+        }
+    }
 }
 
 /// Reference-counted handle to tensor data and its autograd metadata.

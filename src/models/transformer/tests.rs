@@ -37,6 +37,29 @@ fn tiny_hybrid(kind: LinearKind) -> TransformerConfig {
 
 const KINDS: [LinearKind; 2] = [LinearKind::GatedDeltaNet, LinearKind::Kda];
 
+/// The layers of a pass reuse each other's activation buffers (NaN in
+/// tests when recycled): a pass computes bit for bit what it does with new ones.
+#[test]
+fn recycled_buffers_leave_every_pass_unchanged() {
+    for cfg in [tiny(), tiny_moe(), tiny_hybrid(LinearKind::GatedDeltaNet)] {
+        crate::rng::manual_seed(31);
+        let m = Transformer::new(cfg).unwrap();
+        let ids = [1u32, 5, 9, 3, 7, 2, 11, 4];
+        let passes = || {
+            no_grad(|| {
+                let mut cache = m.new_cache(1, 16, DType::F16).unwrap();
+                let mut logits = m.forward(&Tokens::single(&ids[..6]), Some(&mut cache)).to_vec();
+                logits.extend(m.forward(&Tokens::single(&ids[6..]), Some(&mut cache)).to_vec());
+                logits.extend(m.forward(&Tokens::single(&ids), None).to_vec());
+                logits
+            })
+        };
+        let fresh = crate::kernels::buffers::unrecycled(passes);
+        assert!(fresh.iter().all(|v| v.is_finite()));
+        assert_eq!(passes().iter().map(|v| v.to_bits()).collect::<Vec<_>>(), fresh.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+    }
+}
+
 #[test]
 fn hybrid_cache_matches_full_forward_and_rewinds_to_checkpoints() {
     for kind in KINDS {

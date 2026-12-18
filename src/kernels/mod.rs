@@ -6,6 +6,7 @@
 //! them directly to avoid any graph bookkeeping.
 
 pub mod attention;
+pub mod buffers;
 pub mod gemm;
 pub mod half;
 pub mod low_rank;

@@ -59,7 +59,7 @@ impl Backward for RmsNormBackward {
 pub fn rms_norm(x: &Tensor, weight: &Tensor, eps: f32) -> Tensor {
     let (rows, h) = rows_of(x);
     assert_eq!(weight.numel(), h, "rms_norm: weight size");
-    let mut out = vec![0.0; x.numel()];
+    let mut out = crate::kernels::buffers::output(x.numel());
     let mut inv_rms = vec![0.0; rows];
     {
         let (xd, wd) = (x.data(), weight.data());

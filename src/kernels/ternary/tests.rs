@@ -31,6 +31,28 @@ fn grouped_kernel_handles_different_token_counts() {
     }
 }
 
+/// Products written into recycled buffers (NaN in tests) are those written
+/// into new ones, for a group of matrices and for a single one.
+#[test]
+fn products_overwrite_recycled_outputs() {
+    use crate::kernels::buffers;
+    use std::sync::Arc;
+    let ws = [random_matrix(40, 300, 71), random_matrix(24, 300, 72)];
+    for tokens in [1, 5] {
+        let x = QuantizedRows::quantize(&randn_vec(tokens * 300, 73), 300);
+        for layout in [TernaryLayout::Planar2, TernaryLayout::OneHot3] {
+            let ws: Vec<Arc<PackedTernary>> = ws.iter().map(|w| Arc::new(w.to_layout(layout))).collect();
+            let products = || [matmul_i8_routed(&[(&x, &ws[0]), (&x, &ws[1])]), matmul_i8_routed(&[(&x, &ws[1])])];
+            let fresh = buffers::unrecycled(products);
+            let _scope = buffers::Recycling::enter();
+            for w in ws.iter().chain(&ws) {
+                buffers::recycle(vec![0.0; tokens * w.rows()]);
+            }
+            assert_eq!(products(), fresh, "{layout:?}, {tokens} tokens");
+        }
+    }
+}
+
 #[test]
 fn fused_kernel_matches_separate_kernels() {
     let ws = [random_matrix(5, 300, 31), random_matrix(9, 300, 32), random_matrix(2, 300, 33)];

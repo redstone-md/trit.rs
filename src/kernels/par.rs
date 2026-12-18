@@ -5,7 +5,7 @@ use rayon::prelude::*;
 use std::cell::Cell;
 use std::marker::PhantomData;
 
-use super::pool;
+use super::{buffers, pool};
 
 /// Element count above which element-wise loops run in parallel.
 pub const PAR_ELEMS: usize = 1 << 15;
@@ -23,7 +23,7 @@ pub fn par_map(src: &[f32], f: impl Fn(f32) -> f32 + Sync) -> Vec<f32> {
     if src.len() < PAR_ELEMS {
         return src.iter().map(|&x| f(x)).collect();
     }
-    let mut out = vec![0.0; src.len()];
+    let mut out = buffers::output(src.len());
     let chunk = map_chunk(src.len());
     pool::for_each_chunk(&mut out, chunk, |k, out| {
         out.iter_mut().zip(&src[k * chunk..]).for_each(|(y, &x)| *y = f(x));
@@ -37,7 +37,7 @@ pub fn par_zip_map(a: &[f32], b: &[f32], f: impl Fn(f32, f32) -> f32 + Sync) -> 
     if len < PAR_ELEMS {
         return a.iter().zip(b).map(|(&x, &y)| f(x, y)).collect();
     }
-    let mut out = vec![0.0; len];
+    let mut out = buffers::output(len);
     let chunk = map_chunk(len);
     pool::for_each_chunk(&mut out, chunk, |k, out| {
         out.iter_mut().zip(&a[k * chunk..]).zip(&b[k * chunk..]).for_each(|((y, &x), &z)| *y = f(x, z));
@@ -187,5 +187,19 @@ mod tests {
             let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
             assert_eq!(pool.install(|| par_sum_by(&values, |x| x)).to_bits(), in_order.to_bits(), "{threads} threads");
         }
+    }
+
+    /// Maps into recycled buffers (NaN in tests) give what maps into new ones do.
+    #[test]
+    fn maps_overwrite_recycled_outputs() {
+        let a: Vec<f32> = (0..PAR_ELEMS + 5).map(|i| i as f32 * 0.25 - 100.0).collect();
+        let b: Vec<f32> = a.iter().map(|x| x.sin()).collect();
+        let maps = || (par_map(&a, |x| x * 2.0 + 1.0), par_zip_map(&a, &b, |x, y| x * y));
+        let fresh = buffers::unrecycled(maps);
+        let _scope = buffers::Recycling::enter();
+        for _ in 0..2 {
+            buffers::recycle(vec![0.0; a.len()]);
+        }
+        assert_eq!(maps(), fresh);
     }
 }

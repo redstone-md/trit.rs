@@ -6,6 +6,7 @@ use super::mlp::{FeedForward, Mlp};
 use super::names::*;
 use super::per_layer::LayerInput;
 use super::Ropes;
+use crate::kernels::buffers::Recycling;
 use crate::models::config::LayerAttention;
 use crate::models::deltanet::DeltaRule;
 use crate::models::kv_cache::{AttentionKv, KvCache, SharedKv};
@@ -169,7 +170,8 @@ impl Module for Block {
 }
 
 /// Run `x` through `layers` (and their caches) with the per-layer inputs
-/// `per_layer`, recording the new positions in `cache`.
+/// `per_layer`, recording the new positions in `cache`. The layers reuse the
+/// storage of each other's activations (see [`Recycling`]).
 pub(in crate::models) fn forward_blocks(
     layers: &ModuleList<Block>,
     mut x: Tensor,
@@ -178,6 +180,7 @@ pub(in crate::models) fn forward_blocks(
     mut cache: Option<&mut KvCache>,
     per_layer: Option<&Tensor>,
 ) -> Tensor {
+    let _buffers = Recycling::enter();
     let seq = x.size(1);
     let mut pass = Pass { per_layer, ..Pass::default() };
     for layer in layers.iter() {

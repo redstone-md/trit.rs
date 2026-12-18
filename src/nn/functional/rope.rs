@@ -107,7 +107,8 @@ impl Backward for RopeBackward {
 pub fn rope(x: &Tensor, tables: &Arc<RopeTables>, start: usize) -> Tensor {
     assert_eq!(x.ndim(), 4, "rope expects [B, T, H, D]");
     let (seq, heads, head_dim) = (x.size(1), x.size(2), x.size(3));
-    let mut out = x.to_vec();
+    let mut out = crate::kernels::buffers::output(x.numel());
+    out.copy_from_slice(&x.data());
     tables.rotate(&mut out, seq, heads, head_dim, start, false);
     let op = RopeBackward { tables: tables.clone(), seq, heads, head_dim, start };
     Tensor::from_op(out, x.shape().clone(), op, vec![x.clone()])

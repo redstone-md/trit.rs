@@ -6,7 +6,7 @@ use super::quantized::blockwise;
 use super::tiles::Planar2Tiles;
 use super::{dot_i8, isa, Isa, QuantizedRows};
 use crate::kernels::par::{for_each_output, for_each_output_run, rows_per_task, RowRuns};
-use crate::kernels::pool;
+use crate::kernels::{buffers, pool};
 use crate::quant::{PackedTernary, TernaryLayout, PLANAR_BLOCK};
 
 /// Output `j` of a decoded (`OneHot3`) row for every token.
@@ -71,7 +71,7 @@ pub fn matmul_i8_grouped(pairs: &[(&QuantizedRows, &PackedTernary)]) -> Vec<Vec<
 /// [`matmul_i8_grouped`] with the `Planar2` tiles of a given instruction set.
 pub(super) fn matmul_i8_grouped_with(isa: Isa, pairs: &[(&QuantizedRows, &PackedTernary)]) -> Vec<Vec<f32>> {
     let separate = |&(x, w): &(&QuantizedRows, &PackedTernary)| {
-        let mut y = vec![0.0; x.tokens() * w.rows()];
+        let mut y = buffers::output(x.tokens() * w.rows());
         matmul_i8_with(isa, x, w, &mut y);
         y
     };
@@ -80,7 +80,7 @@ pub(super) fn matmul_i8_grouped_with(isa: Isa, pairs: &[(&QuantizedRows, &Packed
     }
     assert!(pairs.iter().all(|(x, w)| x.width == w.cols()), "activation width mismatch");
     // Every task owns a run of rows of one pair.
-    let mut outs: Vec<Vec<f32>> = pairs.iter().map(|(x, w)| vec![0.0; x.tokens() * w.rows()]).collect();
+    let mut outs: Vec<Vec<f32>> = pairs.iter().map(|(x, w)| buffers::output(x.tokens() * w.rows())).collect();
     let runs: Vec<RowRuns> = outs.iter_mut().zip(pairs).map(|(y, (x, w))| RowRuns::new(y, w.rows(), x.tokens())).collect();
     let mut tasks = Vec::new();
     for (p, (x, w)) in pairs.iter().enumerate() {
@@ -111,7 +111,7 @@ pub fn matmul_i8_routed(pairs: &[(&QuantizedRows, &Arc<PackedTernary>)]) -> Vec<
         pairs.iter().zip(&offloaded).filter(|(_, y)| y.is_none()).map(|(&(x, w), _)| (x, w.as_ref())).collect();
     let mut cpu = match rest[..] {
         [(x, w)] => {
-            let mut y = vec![0.0; x.tokens() * w.rows()];
+            let mut y = buffers::output(x.tokens() * w.rows());
             matmul_i8(x, w, &mut y);
             vec![y]
         }
