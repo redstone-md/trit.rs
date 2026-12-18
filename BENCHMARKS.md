@@ -147,63 +147,99 @@ Remaining differences, documented rather than hidden:
 
 ## Results
 
-> **Provisional.** Measured on a shared 4-vCPU VM while other jobs (compilers, test
-> suites, an inference server) kept the load average at 15–28, four to seven times the
-> core count, with a spike above 1000. Under that oversubscription the multi-threaded
-> rows measure how each engine's thread pool copes with losing its CPUs, not its
-> kernels, and every spread is far above the few percent of a quiet machine. The table
-> shows the format of the report and will be replaced by a run on a quiet machine.
+Two runs on 18 December 2026, one after the other on the same otherwise idle machine, both
+with the defaults of the commands at the top of this page: 128-token prefill and decode,
+threads 1, 2 and 4, no pinning. The first had 5 runs per engine and thread count and the
+perplexity check, the second 10 runs and no perplexity. Their reports, environments, every
+sample with its load average, and summaries are committed in
+[`docs/bench/2026-12-18-quiet-r10/`](docs/bench/2026-12-18-quiet-r10/) and
+[`docs/bench/2026-12-18-quiet-r5/`](docs/bench/2026-12-18-quiet-r5/);
+`compare.sh --summarize DIR` recomputes a table from a `samples.csv`.
 
-**Setup.** Intel Xeon @ 2.10 GHz (AVX2, AVX-VNNI, AVX-512 VNNI, AMX), 4 vCPUs under
-KVM without cpufreq, 15.7 GiB, Linux 6.18 (Ubuntu 24.04). trit 0.3.0 built from
-`dbb3250` (`cargo build --release`); llama.cpp `d264076` (GCC 13.3, Release,
+**Setup.** Intel Xeon @ 2.10 GHz (AVX2, AVX-VNNI, AVX-512 VNNI, AMX), 4 vCPUs under KVM
+without cpufreq, 15.7 GiB, Linux 6.18 (Ubuntu 24.04): a cloud VM on a host shared with
+other tenants. Before the start `vmstat` showed it idle with no steal time, and nothing
+else ran during the runs: the one-minute load average, 0.6 at the start of the first run,
+2.0 at the start of the second (the first run's tail, 30 s after it ended, so `compare.sh`
+warned of it) and 0.9–2.5 with the samples, is the benchmark's own threads. trit 0.3.0
+built from `cb6ac3d` (`cargo build --release`); llama.cpp `d264076` (GCC 13.3, Release,
 `GGML_NATIVE=ON`, OpenMP); the TQ2_0 GGUF above (sha256 `45c53aea…5bd9`) for both.
-Prefill and decode were shortened from the defaults to 64 and 32 tokens so that the
-run could finish: on this machine a single 4-thread llama.cpp decode of 128 tokens took
-more than ten minutes.
 
 ```bash
+# 12:23 UTC: 5 runs and the perplexity check
 scripts/bench/compare.sh --llama ../llama.cpp --model models/Ternary-Bonsai-1.7B-TQ2_0.gguf \
-    -r 5 -t "1 2 4" -p 64 -n 32 --ppl models/wiki.test.raw --ppl-chunks 10
+    --ppl models/wiki.test.raw --ppl-chunks 20
+# 12:35 UTC: 10 runs, the table below
+scripts/bench/compare.sh --llama ../llama.cpp --model models/Ternary-Bonsai-1.7B-TQ2_0.gguf -r 10
 ```
 
-Speed (tok/s; ratio above 1: trit is faster; spread = (best − worst) / median):
+Speed, 10 runs per engine and thread count (tok/s; ratio above 1: trit is faster;
+spread = (best − worst) / median):
 
 | threads | test | trit best | trit median | llama.cpp best | llama.cpp median | trit/llama best | trit/llama median | spread trit / llama | runs |
 |---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| 1 | pp64 | 34.82 | 25.36 | 24.39 | 19.61 | **1.43×** | 1.29× | 59% / 47% | 5 / 5 |
-| 1 | tg32 | 11.47 | 9.00 | 7.04 | 5.83 | **1.63×** | 1.54× | 32% / 35% | 5 / 5 |
-| 2 | pp64 | 28.98 | 23.43 | 15.89 | 11.42 | **1.82×** | 2.05× | 58% / 78% | 5 / 5 |
-| 2 | tg32 | 10.22 | 9.29 | 1.48 | 1.29 | **6.91×** | 7.20× | 55% / 65% | 5 / 5 |
-| 4 | pp64 | 24.99 | 17.70 | 7.36 | 5.66 | **3.40×** | 3.13× | 52% / 78% | 5 / 5 |
-| 4 | tg32 | 8.58 | 6.44 | 0.10 | 0.08 | **85.80×** | 80.50× | 51% / 38% | 5 / 5 |
+| 1 | pp128 | 47.31 | 40.92 | 33.99 | 29.32 | **1.39×** | 1.40× | 35% / 23% | 10 / 10 |
+| 1 | tg128 | 14.74 | 13.76 | 8.63 | 8.01 | **1.71×** | 1.72× | 14% / 13% | 10 / 10 |
+| 2 | pp128 | 72.03 | 62.09 | 64.48 | 55.27 | **1.12×** | 1.12× | 36% / 56% | 10 / 10 |
+| 2 | tg128 | 23.39 | 22.51 | 14.85 | 14.02 | **1.58×** | 1.61× | 11% / 13% | 10 / 10 |
+| 4 | pp128 | 143.27 | 126.39 | 116.31 | 107.53 | **1.23×** | 1.18× | 41% / 26% | 10 / 10 |
+| 4 | tg128 | 40.86 | 38.77 | 25.07 | 23.69 | **1.63×** | 1.64× | 19% / 11% | 10 / 10 |
 
-Perplexity on the first 10 windows of WikiText-2 `wiki.test.raw` (255 scored tokens
-each, contexts 1–255, no BOS), 4 threads:
+The 5-run table, in its [report](docs/bench/2026-12-18-quiet-r5/report.md), has median
+ratios of 1.41×, 1.17× and 1.03× for prefill on 1, 2 and 4 threads (best 1.39×, 1.10×,
+1.18×) and 1.77×, 1.68× and 1.59× for decode (best 1.78×, 1.64×, 1.66×).
+
+**Paired ratios.** Every repetition runs the two engines back to back, so the ratio
+trit / llama.cpp of the two runs of one repetition compares runs made under the same
+conditions. Median [lowest, highest] over the repetitions, and in how many of them trit
+was faster:
+
+| test | threads | 10 runs | trit faster | 5 runs | trit faster |
+|---|---:|---|---:|---|---:|
+| pp128 | 1 | 1.39× [1.11, 1.67] | 10 of 10 | 1.33× [1.25, 1.50] | 5 of 5 |
+| pp128 | 2 | 1.17× [0.94, 1.48] | 9 of 10 | 1.17× [1.08, 1.23] | 5 of 5 |
+| pp128 | 4 | 1.14× [0.94, 1.52] | 9 of 10 | 1.11× [1.03, 1.40] | 5 of 5 |
+| tg128 | 1 | 1.71× [1.61, 1.78] | 10 of 10 | 1.76× [1.70, 1.85] | 5 of 5 |
+| tg128 | 2 | 1.60× [1.52, 1.74] | 10 of 10 | 1.63× [1.53, 1.80] | 5 of 5 |
+| tg128 | 4 | 1.59× [1.42, 1.72] | 10 of 10 | 1.64× [1.59, 1.69] | 5 of 5 |
+
+Perplexity on the first 20 windows of WikiText-2 `wiki.test.raw` (255 scored tokens
+each, contexts 1–255, no BOS), 4 threads, from the 5-run report:
 
 | engine | command | scored tokens | perplexity |
 |---|---|---:|---:|
-| trit | `perplexity --seq-len 255 --batch-size 1 --max-batches 10` | 2550 | 29.845 |
-| llama.cpp | `llama-perplexity -c 129 -b 129 --ppl-stride 255 --chunks 10` (context 256) | 2550 | 29.865 |
+| trit | `perplexity --seq-len 255 --batch-size 1 --max-batches 20` | 5100 | 33.475 |
+| llama.cpp | `llama-perplexity -c 129 -b 129 --ppl-stride 255 --chunks 20` (context 256) | 5100 | 33.4712 |
 
-How to read this run:
+How to read these runs:
 
-* **Only the 1-thread rows compare the engines**, and even they have spreads of 30–60%.
-  There trit decodes 1.63× (best) / 1.54× (median) faster than llama.cpp, which matches
-  the changelog's figure (13.3 vs 8.2 tok/s, 1.62×, on a 2.30 GHz Xeon, measured with
-  earlier ad-hoc scripts that let llama.cpp decode from an empty context), and prefills
-  1.43× / 1.29× faster, more than the changelog's 1.10× (32.6 vs 29.5 tok/s at 128
-  tokens); with this much noise the prefill difference is not established.
-* **The 2- and 4-thread rows are not a kernel comparison** and must not be quoted as
-  speed-ups. llama.cpp's best decode falls from 7.0 tok/s on one thread to 1.5 on two and
-  0.1 on four, which no kernel does: its OpenMP threads wait for each other at every
-  operation, and on an oversubscribed machine the thread they wait for is usually not
-  running. trit's pool degrades far less under the same contention (best decode 11.5,
-  10.2 and 8.6 tok/s on 1, 2 and 4 threads), which is a real property, but a different
-  one from the speed of its kernels.
-* **Perplexity agrees to 0.07%** (29.845 against 29.865 over the same 2550 tokens), so
-  repacking the Q6_K token table to 2 bits and trit's activation quantisation cost no
+* **Decode: trit is 1.6–1.8× as fast as llama.cpp at every thread count** and was faster
+  in every one of the 45 pairs of runs (30 in the 10-run, 15 in the 5-run; pair ratios
+  1.42–1.85×): median ratio 1.72×, 1.61× and 1.64× on 1, 2 and 4 threads in the 10-run,
+  best 1.71×, 1.58× and 1.63× (the 5-run's are above). Part of this lead is the 2-bit
+  output head rather than faster kernels (see [What is measured](#what-is-measured)):
+  trit's head reads about a third of the bytes of llama.cpp's Q6_K head per decoded token.
+* **Prefill: trit is ahead on the median at every thread count**, 1.40× on one thread and
+  1.12× and 1.18× on two and four (best 1.39×, 1.12× and 1.23×), but on 2 and 4 threads
+  single pairs went either way: in the 10-run, one pair in ten favoured llama.cpp at each
+  (0.94×), and the 5-run table's 4-thread median ratio was only 1.03×. The 1-thread lead
+  is clear; the multi-thread lead holds on the median but is small next to the noise.
+* **The spreads, 10–56% over the two runs, are far above the few percent this page asks
+  of a quiet machine.** Nothing else ran on the VM and it had no steal time, so the noise
+  comes from outside it: the vCPUs share physical cores, caches and memory bandwidth with
+  other tenants of the host, which steal time does not show and which cannot be quieted
+  from inside. The noise mostly hits both runs of a pair together (in every row the two
+  engines' speeds rise and fall together over the repetitions, correlation 0.4–0.97), so a
+  ratio within a pair varies less than a ratio between runs made at different times; this
+  is what the ABBA pairing absorbs. The two runs agree to within 0.07 on every decode ratio
+  and within 0.06 on the paired prefill medians. A dedicated or bare-metal host would
+  tighten all of these figures.
+* **Perplexity agrees to 0.01%** (33.475 against 33.4712 over the same 5100 tokens), so
+  packing the Q6_K token table to 2 bits and trit's activation quantisation cost no
   measurable accuracy on this text.
 
-The numbers to quote come from a quiet machine with the defaults (128-token prefill and
-decode, 5 runs, 20 perplexity windows), i.e. the three commands at the top of this page.
+These runs replace a provisional one (trit `dbb3250`, 64-token prefill, 32-token decode)
+on the same kind of VM while compilers and test suites kept its load average at 15–28:
+there the 2- and 4-thread rows (llama.cpp's decode fell to 0.1 tok/s on 4 threads)
+measured how each engine's spinning threads coped with losing their CPUs, not their
+kernels.
