@@ -21,17 +21,18 @@ TEXT = {
                "lora": ("LoRA adapter", "rank 16 on every projection")},
         smaller="smaller than f16",
         size_desc="On-disk size of Ternary-Bonsai-1.7B in MiB: {rows}. The .trit file is {x}× smaller than f16.",
-        speed_title="trit vs llama.cpp on one thread",
-        speed_sub="tokens per second · Ternary-Bonsai-1.7B TQ2_0 · {cpu} {ghz} GHz, {vcpus} vCPUs",
-        tests={"decode": "Decode", "prefill": "Prefill"}, tokens="{n} tokens",
+        speed_title="trit vs llama.cpp",
+        speed_sub="tokens per second · Ternary-Bonsai-1.7B TQ2_0 · shared VM, {cpu} {ghz} GHz, {vcpus} vCPUs",
+        tests={"decode": "Decode", "prefill": "Prefill"}, tokens=("{n} token", "{n} tokens"),
+        threads=("{n} thread", "{n} threads"),
         ratio="trit ÷ llama.cpp", fastest="fastest runs {x}×", noise="within the noise",
         median="median of {runs} runs", best="fastest run",
         quality=("Quality: ", "perplexity {trit} (trit) vs {llama} (llama.cpp), {pct}% apart"),
         provisional="Provisional",
-        speed_desc=("Tokens per second on one thread, the same GGUF file in both engines, median of {runs} "
-                    "runs (fastest in brackets): {rows}. "
-                    "Perplexity on WikiText-2: trit {trit}, llama.cpp {llama}."),
-        speed_row="{test} ({n} tokens) trit {tm} ({tb}), llama.cpp {lm} ({lb}), {x}× faster",
+        speed_desc=("Tokens per second, the same GGUF file in both engines, median of {runs} runs "
+                    "(fastest in brackets): {rows}. "
+                    "Perplexity on {tokens} WikiText-2 tokens: trit {trit}, llama.cpp {llama}."),
+        speed_row="{test} ({n}) on {threads}: trit {tm} ({tb}), llama.cpp {lm} ({lb}), {x}× faster",
         speed_noise=", within the run's noise",
         speed_prov=" Provisional: a noisy shared VM, see BENCHMARKS.md.",
     ),
@@ -44,17 +45,18 @@ TEXT = {
                "lora": ("LoRA-адаптер", "ранг 16 на всех проекциях")},
         smaller="меньше, чем f16",
         size_desc="Размер Ternary-Bonsai-1.7B на диске в MiB: {rows}. Файл .trit в {x} раза меньше, чем f16.",
-        speed_title="trit против llama.cpp в один поток",
-        speed_sub="токенов в секунду · Ternary-Bonsai-1.7B TQ2_0 · {cpu} {ghz} ГГц, {vcpus} vCPU",
-        tests={"decode": "Декодирование", "prefill": "Prefill"}, tokens="{n} токена",
+        speed_title="trit против llama.cpp",
+        speed_sub="токенов в секунду · Ternary-Bonsai-1.7B TQ2_0 · общая ВМ, {cpu} {ghz} ГГц, {vcpus} vCPU",
+        tests={"decode": "Декодирование", "prefill": "Prefill"}, tokens=("{n} токен", "{n} токена", "{n} токенов"),
+        threads=("{n} поток", "{n} потока", "{n} потоков"),
         ratio="trit ÷ llama.cpp", fastest="по лучшим {x}×", noise="в пределах шума",
         median="медиана {runs} прогонов", best="лучший прогон",
         quality=("Качество: ", "перплексия {trit} (trit) и {llama} (llama.cpp), разница {pct}%"),
         provisional="Предварительно",
-        speed_desc=("Токенов в секунду в один поток, один и тот же GGUF в обоих движках, медиана {runs} "
-                    "прогонов (лучший в скобках): {rows}. "
-                    "Перплексия на WikiText-2: trit {trit}, llama.cpp {llama}."),
-        speed_row="{test} ({n} токена) trit {tm} ({tb}), llama.cpp {lm} ({lb}), быстрее в {x} раза",
+        speed_desc=("Токенов в секунду, один и тот же GGUF в обоих движках, медиана {runs} прогонов "
+                    "(лучший в скобках): {rows}. "
+                    "Перплексия на {tokens} токенах WikiText-2: trit {trit}, llama.cpp {llama}."),
+        speed_row="{test} ({n}) в {threads}: trit {tm} ({tb}), llama.cpp {lm} ({lb}), быстрее в {x} раза",
         speed_noise=", в пределах шума прогона",
         speed_prov=" Предварительно: шумная общая ВМ, см. BENCHMARKS.md.",
     ),
@@ -104,61 +106,76 @@ def size_chart(t, lang="en"):
     return svg.render()
 
 
+def plural(n, forms):
+    """`n` in the form of `forms` that goes with it: (one, many) in English, (one, few, many) in Russian."""
+    if len(forms) == 2:
+        return forms[n != 1].format(n=n)
+    d, h = n % 10, n % 100
+    return forms[0 if d == 1 and h != 11 else 1 if 2 <= d <= 4 and not 12 <= h <= 14 else 2].format(n=n)
+
+
 def speed_chart(t, lang="en"):
     tx, runs, ppl = TEXT[lang], data.SPEED_RUNS, data.PERPLEXITY
-    groups = data.SPEED
-    best_all = max(max(tb, lb) for _, _, (tb, _), (lb, _), _ in groups)
-    step = next(s for s in (5, 10, 20, 50, 100, 200, 500) if best_all / s < 5)
-    axis_max = step * int(best_all / step + 1)
     f2 = lambda v: fmt(v, 2, lang)
-    rows = "; ".join(tx["speed_row"].format(test=tx["tests"][test].lower(), n=n, tm=f2(tm), tb=f2(tb), lm=f2(lm),
+    rows = "; ".join(tx["speed_row"].format(test=tx["tests"][test].lower(), n=plural(n, tx["tokens"]),
+                                            threads=plural(k, tx["threads"]), tm=f2(tm), tb=f2(tb), lm=f2(lm),
                                             lb=f2(lb), x=f2(tm / lm)) + ("" if real else tx["speed_noise"])
-                     for test, n, (tb, tm), (lb, lm), real in groups)
-    desc = tx["speed_desc"].format(runs=runs, rows=rows, trit=fmt(ppl["trit"], 3, lang),
-                                   llama=fmt(ppl["llama.cpp"], 3, lang))
+                     for test, n, pairs in data.SPEED for k, (tb, tm), (lb, lm), real in pairs)
+    desc = tx["speed_desc"].format(runs=runs, rows=rows, tokens=fmt(ppl["tokens"], 0, lang),
+                                   trit=fmt(ppl["trit"], 3, lang), llama=fmt(ppl["llama.cpp"], 3, lang))
     desc += tx["speed_prov"] if data.PROVISIONAL else ""
-    h = 396
+
+    # One block per test with its own axis (prefill runs several times faster than
+    # decode), one pair of bars per thread count in it.
+    x0, x1, rx = 188, 610, 646
+    top, bh, gap, pair_h, below = 90, 26, 6, 74, 28
+    block_h = [16 + (len(pairs) - 1) * pair_h + 2 * bh + gap + below + 46 for _, _, pairs in data.SPEED]
+    ky = top + sum(block_h) - 46 + 38
+    h = ky + 50
     svg = Svg(t, W, h, tx["speed_title"], desc)
     m = data.SPEED_MACHINE
     header(svg, tx["speed_title"], tx["speed_sub"].format(cpu=m["cpu"], ghz=fmt(m["ghz"], 1, lang),
                                                           vcpus=m["vcpus"]))
     if data.PROVISIONAL:
         badge(svg, W - 1, 2, tx["provisional"])
-
-    x0, x1, rx = 96, 610, 646
-    top, bh, gap, group_h = 90, 26, 6, 108
-    scale = (x1 - x0) / axis_max
-    plot_bottom = top + group_h * len(groups) - 20
     svg.text(rx, top, tx["ratio"], 16, fill=t.ink2, fit=W - rx)
-    for g, (test, n, trit, llama, real) in enumerate(groups):
-        gy = top + g * group_h
-        svg.text(0, gy, [(tx["tests"][test], {"font-weight": 700, "fill": t.ink, "font-size": 18}),
-                         ("  " + tx["tokens"].format(n=n), {})], 16, fill=t.ink2, fit=rx - 20)
+
+    by = top
+    for (test, n, pairs), bk in zip(data.SPEED, block_h):
+        best_all = max(max(tb, lb) for _, (tb, _), (lb, _), _ in pairs)
+        step = next(s for s in (5, 10, 20, 50, 100, 200, 500) if best_all / s < 5)
+        axis_max = step * int(best_all / step + 1)
+        scale = (x1 - x0) / axis_max
+        bottom = by + 16 + (len(pairs) - 1) * pair_h + 2 * bh + gap
+        svg.text(0, by, [(tx["tests"][test], {"font-weight": 700, "fill": t.ink, "font-size": 18}),
+                         ("  " + plural(n, tx["tokens"]), {})], 16, fill=t.ink2, fit=rx - 20)
         for v in range(0, axis_max + 1, step):
             x = x0 + v * scale
-            svg.line(x, gy + 10, x, gy + 22 + 2 * bh + gap, t.hair if v == 0 else t.grid, 1)
-        for k, (engine, (best, median), fill, ink) in enumerate(
-                (("trit", trit, t.pos, t.on_fill), ("llama.cpp", llama, t.ctx, t.ink))):
-            y = gy + 16 + k * (bh + gap)
-            svg.text(x0 - 12, y + bh / 2 + 6, engine, 16, fill=t.ink if k == 0 else t.ink2, anchor="end",
-                     weight=600 if k == 0 else None)
-            w = median * scale
-            svg.bar(x0, y, w, bh, fill)
-            bx = x0 + best * scale
-            svg.rect(bx - 1.5, y - 4, 3, bh + 8, t.ink2, rx=1.5)
-            value_label(svg, x0, y, w, bh, f2(median), ink, max(x0 + w, bx))
-        tm, lm, tb, lb = trit[1], llama[1], trit[0], llama[0]
-        if real:
-            svg.text(rx, gy + 46, f"{f2(tm / lm)}×", 28, weight=700)
-            svg.text(rx, gy + 70, tx["fastest"].format(x=f2(tb / lb)), 16, fill=t.ink2, fit=W - rx)
-        else:
-            svg.text(rx, gy + 44, f"{f2(tm / lm)}×", 22, weight=600, fill=t.ink2)
-            svg.text(rx, gy + 68, tx["noise"], 16, fill=t.ink2, fit=W - rx)
-    for v in range(0, axis_max + 1, step):
-        svg.text(x0 + v * scale, plot_bottom + 22, str(v), 16, fill=t.ink2, anchor="middle")
+            svg.line(x, by + 10, x, bottom + 6, t.hair if v == 0 else t.grid, 1)
+            svg.text(x, bottom + below, fmt(v, 0, lang), 16, fill=t.ink2, anchor="middle")
+        for j, (k, trit, llama, real) in enumerate(pairs):
+            py = by + 16 + j * pair_h
+            svg.text(0, py + bh + gap / 2 + 6, plural(k, tx["threads"]), 16, fill=t.ink2, fit=x0 - 100)
+            for e, (engine, (best, median), fill, ink) in enumerate(
+                    (("trit", trit, t.pos, t.on_fill), ("llama.cpp", llama, t.ctx, t.ink))):
+                y = py + e * (bh + gap)
+                svg.text(x0 - 12, y + bh / 2 + 6, engine, 16, fill=t.ink if e == 0 else t.ink2, anchor="end",
+                         weight=600 if e == 0 else None)
+                w = median * scale
+                svg.bar(x0, y, w, bh, fill)
+                bx = x0 + best * scale
+                svg.rect(bx - 1.5, y - 4, 3, bh + 8, t.ink2, rx=1.5)
+                value_label(svg, x0, y, w, bh, f2(median), ink, max(x0 + w, bx))
+            tm, lm, tb, lb = trit[1], llama[1], trit[0], llama[0]
+            if real:
+                svg.text(rx, py + 30, f"{f2(tm / lm)}×", 28, weight=700)
+                svg.text(rx, py + 54, tx["fastest"].format(x=f2(tb / lb)), 16, fill=t.ink2, fit=W - rx)
+            else:
+                svg.text(rx, py + 28, f"{f2(tm / lm)}×", 22, weight=600, fill=t.ink2)
+                svg.text(rx, py + 52, tx["noise"], 16, fill=t.ink2, fit=W - rx)
+        by += bk
 
     # Key and the quality check, on one left edge.
-    ky = plot_bottom + 60
     svg.rect(0, ky - 13, 22, 6, t.pos, rx=1.5)
     svg.rect(0, ky - 6, 22, 6, t.ctx, rx=1.5)
     label = tx["median"].format(runs=runs)

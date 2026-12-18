@@ -1,55 +1,80 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="830" height="396" viewBox="0 0 830 396" role="img" aria-labelledby="title desc">
-<title id="title">trit против llama.cpp в один поток</title>
-<desc id="desc">Токенов в секунду в один поток, один и тот же GGUF в обоих движках, медиана 5 прогонов (лучший в скобках): декодирование (32 токена) trit 9,00 (11,47), llama.cpp 5,83 (7,04), быстрее в 1,54 раза; prefill (64 токена) trit 25,36 (34,82), llama.cpp 19,61 (24,39), быстрее в 1,29 раза, в пределах шума прогона. Перплексия на WikiText-2: trit 29,845, llama.cpp 29,865. Предварительно: шумная общая ВМ, см. BENCHMARKS.md.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" width="830" height="576" viewBox="0 0 830 576" role="img" aria-labelledby="title desc">
+<title id="title">trit против llama.cpp</title>
+<desc id="desc">Токенов в секунду, один и тот же GGUF в обоих движках, медиана 10 прогонов (лучший в скобках): декодирование (128 токенов) в 1 поток: trit 13,76 (14,74), llama.cpp 8,01 (8,63), быстрее в 1,72 раза; декодирование (128 токенов) в 4 потока: trit 38,77 (40,86), llama.cpp 23,69 (25,07), быстрее в 1,64 раза; prefill (128 токенов) в 1 поток: trit 40,92 (47,31), llama.cpp 29,32 (33,99), быстрее в 1,40 раза; prefill (128 токенов) в 4 потока: trit 126,39 (143,27), llama.cpp 107,53 (116,31), быстрее в 1,18 раза, в пределах шума прогона. Перплексия на 5100 токенах WikiText-2: trit 33,475, llama.cpp 33,471.</desc>
 <style>text{font-family:-apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif}.m{font-family:ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace}</style>
-<text x="0" y="22" font-size="20" font-weight="700" fill="#e6edf3">trit против llama.cpp в один поток</text>
-<text x="0" y="50" font-size="16" fill="#a1aab5">токенов в секунду · Ternary-Bonsai-1.7B TQ2_0 · Xeon 2,1 ГГц, 4 vCPU</text>
-<rect x="621.16" y="2" width="207.84" height="32" rx="16" fill="#151b23" stroke="#3d444d" stroke-width="1"/>
-<path d="M642.16 9L651.66 26H632.66Z" fill="#fbb315" stroke="#fbb315" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-<text x="642.16" y="24.5" font-size="12" font-weight="800" text-anchor="middle" fill="#0b0b0b">!</text>
-<text x="659.16" y="24" font-size="16" font-weight="600" fill="#e6edf3">Предварительно</text>
+<text x="0" y="22" font-size="20" font-weight="700" fill="#e6edf3">trit против llama.cpp</text>
+<text x="0" y="50" font-size="16" fill="#a1aab5">токенов в секунду · Ternary-Bonsai-1.7B TQ2_0 · общая ВМ, Xeon 2,1 ГГц, 4 vCPU</text>
 <text x="646" y="90" font-size="16" fill="#a1aab5">trit ÷ llama.cpp</text>
-<text x="0" y="90" font-size="16" fill="#a1aab5"><tspan font-weight="700" fill="#e6edf3" font-size="18">Декодирование</tspan>  32 токена</text>
-<line x1="96" y1="100" x2="96" y2="170" stroke="#3d444d" stroke-width="1"/>
-<line x1="224.5" y1="100" x2="224.5" y2="170" stroke="#262c36" stroke-width="1"/>
-<line x1="353" y1="100" x2="353" y2="170" stroke="#262c36" stroke-width="1"/>
-<line x1="481.5" y1="100" x2="481.5" y2="170" stroke="#262c36" stroke-width="1"/>
-<line x1="610" y1="100" x2="610" y2="170" stroke="#262c36" stroke-width="1"/>
-<text x="84" y="125" font-size="16" font-weight="600" text-anchor="end" fill="#e6edf3">trit</text>
-<path d="M96 106H207.65A4 4 0 0 1 211.65 110V128A4 4 0 0 1 207.65 132H96Z" fill="#0f766e"/>
-<rect x="241.89" y="102" width="3" height="34" rx="1.5" fill="#a1aab5"/>
-<text x="202.65" y="125" font-size="17" font-weight="600" text-anchor="end" fill="#ffffff">9,00</text>
-<text x="84" y="157" font-size="16" text-anchor="end" fill="#a1aab5">llama.cpp</text>
-<path d="M96 138H166.92A4 4 0 0 1 170.92 142V160A4 4 0 0 1 166.92 164H96Z" fill="#5c636d"/>
-<rect x="184.96" y="134" width="3" height="34" rx="1.5" fill="#a1aab5"/>
-<text x="161.92" y="157" font-size="17" font-weight="600" text-anchor="end" fill="#e6edf3">5,83</text>
-<text x="646" y="136" font-size="28" font-weight="700" fill="#e6edf3">1,54×</text>
-<text x="646" y="160" font-size="16" fill="#a1aab5">по лучшим 1,63×</text>
-<text x="0" y="198" font-size="16" fill="#a1aab5"><tspan font-weight="700" fill="#e6edf3" font-size="18">Prefill</tspan>  64 токена</text>
-<line x1="96" y1="208" x2="96" y2="278" stroke="#3d444d" stroke-width="1"/>
-<line x1="224.5" y1="208" x2="224.5" y2="278" stroke="#262c36" stroke-width="1"/>
-<line x1="353" y1="208" x2="353" y2="278" stroke="#262c36" stroke-width="1"/>
-<line x1="481.5" y1="208" x2="481.5" y2="278" stroke="#262c36" stroke-width="1"/>
-<line x1="610" y1="208" x2="610" y2="278" stroke="#262c36" stroke-width="1"/>
-<text x="84" y="233" font-size="16" font-weight="600" text-anchor="end" fill="#e6edf3">trit</text>
-<path d="M96 214H417.88A4 4 0 0 1 421.88 218V236A4 4 0 0 1 417.88 240H96Z" fill="#0f766e"/>
-<rect x="541.94" y="210" width="3" height="34" rx="1.5" fill="#a1aab5"/>
-<text x="412.88" y="233" font-size="17" font-weight="600" text-anchor="end" fill="#ffffff">25,36</text>
-<text x="84" y="265" font-size="16" text-anchor="end" fill="#a1aab5">llama.cpp</text>
-<path d="M96 246H343.99A4 4 0 0 1 347.99 250V268A4 4 0 0 1 343.99 272H96Z" fill="#5c636d"/>
-<rect x="407.91" y="242" width="3" height="34" rx="1.5" fill="#a1aab5"/>
-<text x="338.99" y="265" font-size="17" font-weight="600" text-anchor="end" fill="#e6edf3">19,61</text>
-<text x="646" y="242" font-size="22" font-weight="600" fill="#a1aab5">1,29×</text>
-<text x="646" y="266" font-size="16" fill="#a1aab5">в пределах шума</text>
-<text x="96" y="308" font-size="16" text-anchor="middle" fill="#a1aab5">0</text>
-<text x="224.5" y="308" font-size="16" text-anchor="middle" fill="#a1aab5">10</text>
-<text x="353" y="308" font-size="16" text-anchor="middle" fill="#a1aab5">20</text>
-<text x="481.5" y="308" font-size="16" text-anchor="middle" fill="#a1aab5">30</text>
-<text x="610" y="308" font-size="16" text-anchor="middle" fill="#a1aab5">40</text>
-<rect x="0" y="333" width="22" height="6" rx="1.5" fill="#0f766e"/>
-<rect x="0" y="340" width="22" height="6" rx="1.5" fill="#5c636d"/>
-<text x="30" y="346" font-size="16" fill="#a1aab5">медиана 5 прогонов</text>
-<rect x="226.52" y="331" width="3" height="19" rx="1.5" fill="#a1aab5"/>
-<text x="237.52" y="346" font-size="16" fill="#a1aab5">лучший прогон</text>
-<text x="0" y="388" font-size="16" fill="#a1aab5"><tspan font-weight="600" fill="#e6edf3">Качество: </tspan>перплексия 29,845 (trit) и 29,865 (llama.cpp), разница 0,07%</text>
+<text x="0" y="90" font-size="16" fill="#a1aab5"><tspan font-weight="700" fill="#e6edf3" font-size="18">Декодирование</tspan>  128 токенов</text>
+<line x1="188" y1="100" x2="188" y2="244" stroke="#3d444d" stroke-width="1"/>
+<text x="188" y="266" font-size="16" text-anchor="middle" fill="#a1aab5">0</text>
+<line x1="272.4" y1="100" x2="272.4" y2="244" stroke="#262c36" stroke-width="1"/>
+<text x="272.4" y="266" font-size="16" text-anchor="middle" fill="#a1aab5">10</text>
+<line x1="356.8" y1="100" x2="356.8" y2="244" stroke="#262c36" stroke-width="1"/>
+<text x="356.8" y="266" font-size="16" text-anchor="middle" fill="#a1aab5">20</text>
+<line x1="441.2" y1="100" x2="441.2" y2="244" stroke="#262c36" stroke-width="1"/>
+<text x="441.2" y="266" font-size="16" text-anchor="middle" fill="#a1aab5">30</text>
+<line x1="525.6" y1="100" x2="525.6" y2="244" stroke="#262c36" stroke-width="1"/>
+<text x="525.6" y="266" font-size="16" text-anchor="middle" fill="#a1aab5">40</text>
+<line x1="610" y1="100" x2="610" y2="244" stroke="#262c36" stroke-width="1"/>
+<text x="610" y="266" font-size="16" text-anchor="middle" fill="#a1aab5">50</text>
+<text x="0" y="141" font-size="16" fill="#a1aab5">1 поток</text>
+<text x="176" y="125" font-size="16" font-weight="600" text-anchor="end" fill="#e6edf3">trit</text>
+<path d="M188 106H300.13A4 4 0 0 1 304.13 110V128A4 4 0 0 1 300.13 132H188Z" fill="#0f766e"/>
+<rect x="310.91" y="102" width="3" height="34" rx="1.5" fill="#a1aab5"/>
+<text x="295.13" y="125" font-size="17" font-weight="600" text-anchor="end" fill="#ffffff">13,76</text>
+<text x="176" y="157" font-size="16" text-anchor="end" fill="#a1aab5">llama.cpp</text>
+<path d="M188 138H251.6A4 4 0 0 1 255.6 142V160A4 4 0 0 1 251.6 164H188Z" fill="#5c636d"/>
+<rect x="259.34" y="134" width="3" height="34" rx="1.5" fill="#a1aab5"/>
+<text x="246.6" y="157" font-size="17" font-weight="600" text-anchor="end" fill="#e6edf3">8,01</text>
+<text x="646" y="136" font-size="28" font-weight="700" fill="#e6edf3">1,72×</text>
+<text x="646" y="160" font-size="16" fill="#a1aab5">по лучшим 1,71×</text>
+<text x="0" y="215" font-size="16" fill="#a1aab5">4 потока</text>
+<text x="176" y="199" font-size="16" font-weight="600" text-anchor="end" fill="#e6edf3">trit</text>
+<path d="M188 180H511.22A4 4 0 0 1 515.22 184V202A4 4 0 0 1 511.22 206H188Z" fill="#0f766e"/>
+<rect x="531.36" y="176" width="3" height="34" rx="1.5" fill="#a1aab5"/>
+<text x="506.22" y="199" font-size="17" font-weight="600" text-anchor="end" fill="#ffffff">38,77</text>
+<text x="176" y="231" font-size="16" text-anchor="end" fill="#a1aab5">llama.cpp</text>
+<path d="M188 212H383.94A4 4 0 0 1 387.94 216V234A4 4 0 0 1 383.94 238H188Z" fill="#5c636d"/>
+<rect x="398.09" y="208" width="3" height="34" rx="1.5" fill="#a1aab5"/>
+<text x="378.94" y="231" font-size="17" font-weight="600" text-anchor="end" fill="#e6edf3">23,69</text>
+<text x="646" y="210" font-size="28" font-weight="700" fill="#e6edf3">1,64×</text>
+<text x="646" y="234" font-size="16" fill="#a1aab5">по лучшим 1,63×</text>
+<text x="0" y="312" font-size="16" fill="#a1aab5"><tspan font-weight="700" fill="#e6edf3" font-size="18">Prefill</tspan>  128 токенов</text>
+<line x1="188" y1="322" x2="188" y2="466" stroke="#3d444d" stroke-width="1"/>
+<text x="188" y="488" font-size="16" text-anchor="middle" fill="#a1aab5">0</text>
+<line x1="328.67" y1="322" x2="328.67" y2="466" stroke="#262c36" stroke-width="1"/>
+<text x="328.67" y="488" font-size="16" text-anchor="middle" fill="#a1aab5">50</text>
+<line x1="469.33" y1="322" x2="469.33" y2="466" stroke="#262c36" stroke-width="1"/>
+<text x="469.33" y="488" font-size="16" text-anchor="middle" fill="#a1aab5">100</text>
+<line x1="610" y1="322" x2="610" y2="466" stroke="#262c36" stroke-width="1"/>
+<text x="610" y="488" font-size="16" text-anchor="middle" fill="#a1aab5">150</text>
+<text x="0" y="363" font-size="16" fill="#a1aab5">1 поток</text>
+<text x="176" y="347" font-size="16" font-weight="600" text-anchor="end" fill="#e6edf3">trit</text>
+<path d="M188 328H299.12A4 4 0 0 1 303.12 332V350A4 4 0 0 1 299.12 354H188Z" fill="#0f766e"/>
+<rect x="319.6" y="324" width="3" height="34" rx="1.5" fill="#a1aab5"/>
+<text x="294.12" y="347" font-size="17" font-weight="600" text-anchor="end" fill="#ffffff">40,92</text>
+<text x="176" y="379" font-size="16" text-anchor="end" fill="#a1aab5">llama.cpp</text>
+<path d="M188 360H266.49A4 4 0 0 1 270.49 364V382A4 4 0 0 1 266.49 386H188Z" fill="#5c636d"/>
+<rect x="282.13" y="356" width="3" height="34" rx="1.5" fill="#a1aab5"/>
+<text x="261.49" y="379" font-size="17" font-weight="600" text-anchor="end" fill="#e6edf3">29,32</text>
+<text x="646" y="358" font-size="28" font-weight="700" fill="#e6edf3">1,40×</text>
+<text x="646" y="382" font-size="16" fill="#a1aab5">по лучшим 1,39×</text>
+<text x="0" y="437" font-size="16" fill="#a1aab5">4 потока</text>
+<text x="176" y="421" font-size="16" font-weight="600" text-anchor="end" fill="#e6edf3">trit</text>
+<path d="M188 402H539.58A4 4 0 0 1 543.58 406V424A4 4 0 0 1 539.58 428H188Z" fill="#0f766e"/>
+<rect x="589.57" y="398" width="3" height="34" rx="1.5" fill="#a1aab5"/>
+<text x="534.58" y="421" font-size="17" font-weight="600" text-anchor="end" fill="#ffffff">126,39</text>
+<text x="176" y="453" font-size="16" text-anchor="end" fill="#a1aab5">llama.cpp</text>
+<path d="M188 434H486.52A4 4 0 0 1 490.52 438V456A4 4 0 0 1 486.52 460H188Z" fill="#5c636d"/>
+<rect x="513.72" y="430" width="3" height="34" rx="1.5" fill="#a1aab5"/>
+<text x="481.52" y="453" font-size="17" font-weight="600" text-anchor="end" fill="#e6edf3">107,53</text>
+<text x="646" y="430" font-size="22" font-weight="600" fill="#a1aab5">1,18×</text>
+<text x="646" y="454" font-size="16" fill="#a1aab5">в пределах шума</text>
+<rect x="0" y="513" width="22" height="6" rx="1.5" fill="#0f766e"/>
+<rect x="0" y="520" width="22" height="6" rx="1.5" fill="#5c636d"/>
+<text x="30" y="526" font-size="16" fill="#a1aab5">медиана 10 прогонов</text>
+<rect x="236.75" y="511" width="3" height="19" rx="1.5" fill="#a1aab5"/>
+<text x="247.75" y="526" font-size="16" fill="#a1aab5">лучший прогон</text>
+<text x="0" y="568" font-size="16" fill="#a1aab5"><tspan font-weight="600" fill="#e6edf3">Качество: </tspan>перплексия 33,475 (trit) и 33,471 (llama.cpp), разница 0,01%</text>
 </svg>

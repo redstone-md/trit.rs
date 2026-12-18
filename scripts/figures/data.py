@@ -7,24 +7,31 @@ figures are drawn from these values only.
 MIB = 1024 * 1024
 
 # --- Speed: trit vs llama.cpp --------------------------------------------------
-# BENCHMARKS.md, "Results": the 1-thread rows, the only ones that compare the
-# engines on that run. Ternary-Bonsai-1.7B TQ2_0 GGUF loaded by both engines,
-# 5 runs each, tok/s. The run is provisional (a noisy shared VM); replace this
-# block with a quiet-machine run and set PROVISIONAL to False.
+# BENCHMARKS.md, "Results": the 10-run table (docs/bench/2026-12-18-quiet-r10),
+# Ternary-Bonsai-1.7B TQ2_0 GGUF loaded by both engines, tok/s. The figure shows
+# 1 thread (the kernels alone) and 4 (every vCPU of the machine); the 2-thread
+# rows lie between them and are in the note under it in both READMEs. Set
+# PROVISIONAL for a run that is not to be quoted yet: it draws a warning badge.
 SPEED_SOURCE = "BENCHMARKS.md"
-PROVISIONAL = True
-SPEED_RUNS = 5
+PROVISIONAL = False
+SPEED_RUNS = 10
 SPEED_MACHINE = {"cpu": "Xeon", "ghz": 2.1, "vcpus": 4}
 SPEED = [
-    # (test, tokens, (trit best, trit median), (llama.cpp best, llama.cpp median), the
-    # ratio beyond the run's noise). BENCHMARKS.md: "with this much noise the
-    # prefill difference is not established".
-    ("decode", 32, (11.47, 9.00), (7.04, 5.83), True),
-    ("prefill", 64, (34.82, 25.36), (24.39, 19.61), False),
+    # (test, tokens, [(threads, (trit best, trit median), (llama.cpp best,
+    # llama.cpp median), the ratio beyond the run's noise), ...]). Every pair of
+    # decode runs favoured trit, and so did every 1-thread prefill pair. The
+    # 4-thread prefill lead is within the noise ("How to read these runs"): one
+    # pair in ten went to llama.cpp, the spreads are 41% and 26%, and the 5-run of
+    # the same day gave 1.03x on the medians.
+    ("decode", 128, [(1, (14.74, 13.76), (8.63, 8.01), True),
+                     (4, (40.86, 38.77), (25.07, 23.69), True)]),
+    ("prefill", 128, [(1, (47.31, 40.92), (33.99, 29.32), True),
+                      (4, (143.27, 126.39), (116.31, 107.53), False)]),
 ]
-# Perplexity on the first 10 windows of WikiText-2 `wiki.test.raw` (255 scored
-# tokens each, 2550 in all), from the same section.
-PERPLEXITY = {"trit": 29.845, "llama.cpp": 29.865, "tokens": 2550}
+# Perplexity on the first 20 windows of WikiText-2 `wiki.test.raw` (255 scored
+# tokens each, 5100 in all), from the 5-run report of the same section
+# (docs/bench/2026-12-18-quiet-r5).
+PERPLEXITY = {"trit": 33.475, "llama.cpp": 33.4712, "tokens": 5100}
 
 # --- Size on disk: Ternary-Bonsai-1.7B ---------------------------------------
 # Parameters: `trit info` on the GGUF prints 1720.03 M; the exact count of the
