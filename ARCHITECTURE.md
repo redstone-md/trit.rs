@@ -275,8 +275,13 @@ semantics, fixture naming) precisely because reference and implementation share 
 
 ## Threading
 
-Short decode-loop projections run on a custom spin thread pool (wake latency dominates
-at these sizes); data-parallel work like conversion and prefill batches uses rayon. The
+Inference, decode and prefill alike, runs its parallel loops on a custom spin thread pool
+(`kernels::pool`; wake latency dominates the short loops of decoding): matmul tasks,
+element-wise maps, norms, RoPE, activation quantisation and attention that keeps no
+probabilities. Rayon covers conversion, training (the dense f32 `gemm`, backward passes,
+attention that keeps its probabilities), optimizers and MLA's absorbed-query and
+value-expansion loops; pool loops fall back to rayon while another thread holds the pool,
+and inside a differently sized rayon `ThreadPool::install` they run on that pool. The
 server reads every connection on its own thread (at most 64 at once) and generates on one
 thread, one request at a time.
 
@@ -307,7 +312,7 @@ thread, one request at a time.
 | Crate | Purpose |
 |---|---|
 | `memmap2` | memory-mapped `.trit`, GGUF, safetensors and token datasets |
-| `rayon` | data parallelism (conversion, prefill batches, element-wise ops, optimizers) |
+| `rayon` | data parallelism (conversion, training, optimizers) |
 | `rand` | initialization, sampling, shuffling |
 | `serde`, `serde_json` | configs, format headers, tokenizers, the server's JSON |
 | `clap` | the CLI |
