@@ -1,5 +1,6 @@
 //! Answering tasks: a greedy reply and `K` seeded samples from one prefill,
-//! decoded together as the rows of one batch or one after another.
+//! decoded together as the rows of one batch (or, with `TRIT_ROWS=off`, one
+//! after another).
 
 use serde::{Deserialize, Serialize};
 
@@ -168,7 +169,7 @@ impl<'m> RolloutSampler<'m> {
     /// the memory available when first needed (`true`), or one after another
     /// (`false`). The replies are the same either way, bit for bit; only the
     /// time and the memory taken differ. By default, as the `TRIT_ROWS`
-    /// environment variable says (`on` or `off`), else one after another.
+    /// environment variable says (`on` or `off`), else together.
     /// Models whose samples cannot be rows ([`Generator::batches_samples`])
     /// decode them one after another regardless.
     pub fn with_rows(mut self, on: bool) -> Self {

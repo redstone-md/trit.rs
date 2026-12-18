@@ -386,20 +386,24 @@ set, with their output and times.
   run: an adapter can still lose skills that none of them measures.
 - **Cost.** A round samples, trains and evaluates the model several times over: the small
   round of the [real run](improve-run.md) took 13 minutes on a 1.7B model and 4 vCPUs, and
-  the default sizes several times as long. Sampling and the evaluations share one prefill
-  between the samples of a task, then decode its replies one after another, so the cost
-  follows the length of the replies. Those of `countdown` are long: with the same model at
-  levels 2 to 4 and `sampling.max_new_tokens=768`, greedy replies averaged 330 tokens and
-  samples 430 (almost a third of them cut), so a task with its 4 samples generates about
-  2,050 tokens, three times as many as one of `arith`. On the 4 threads of that machine (38
-  tokens/s) such a task takes about a minute, and a base evaluation of the default 300 gate
-  tasks about 4½ hours, against an hour and a half for `arith`; on 2 threads of a shared
-  machine (15 tokens/s) it takes two and a half times as long. `extract` replies are short
-  (25 to 75 tokens) but its prompts long (80 to 250 tokens, 230 to 440 at `call` levels with
-  the tool): a task takes about 8 seconds on the 4 threads, a fifth of it prefill (20 seconds
-  on the 2 shared ones). While exploring, a smaller gate set (`--gate-n 100`) cuts the base
+  the default sizes several times as long. The replies to a task (its samples, and its
+  greedy reply where there is one) share one prefill and decode together, as the rows of one
+  batch; the gate and confirm answer greedily, a reply per task. The cost follows the length
+  of the replies. Those of `countdown` are long: with the same model at levels 2 to 4 and
+  `sampling.max_new_tokens=768`, greedy replies averaged 330 tokens and samples 430 (almost
+  a third of them cut), so a task with its 4 samples generates about 2,050 tokens, three
+  times as many as one of `arith`. On the 4 threads of that machine (38 tokens/s) such a
+  task takes about a minute, and a base evaluation of the default 300 gate tasks about 4½
+  hours, against an hour and a half for `arith`; on 2 threads of a shared machine (15
+  tokens/s) it takes two and a half times as long. `extract` replies are short (25 to 75
+  tokens) but its prompts long (80 to 250 tokens, 230 to 440 at `call` levels with the
+  tool): a task takes about 8 seconds on the 4 threads, a fifth of it prefill (20 seconds on
+  the 2 shared ones). While exploring, a smaller gate set (`--gate-n 100`) cuts the base
   evaluation and the gate by two thirds, and `--confirm-n` and `sampling.tasks` the rest.
 - **Reproducibility.** Tasks, samples and the choices of training derive from `--seed`, so a
   rerun asks the same questions and samples with the same seeds. The end-to-end tests train
   on one thread, where a round resumed after an interruption writes the same files as one
-  that was not interrupted, bit for bit; on several threads that is not checked.
+  that was not interrupted, bit for bit; on several threads that is not checked. Whether a
+  task's replies decode together or one after another changes none of them; `TRIT_ROWS=off`
+  decodes them one after another, as earlier versions did, and leaves every file of a run
+  the same.

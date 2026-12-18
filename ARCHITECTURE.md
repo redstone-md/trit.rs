@@ -63,9 +63,9 @@ Main types per module:
 | `data` | `Dataset`, `DataLoader` (shuffling, epochs, a `DataPosition` to resume from), `Batch`, `TokenDataset` (mmap), `SftRecord`/`SftEncoder`/`SftDataset` and `Example` (prompt targets are `IGNORE_TARGET`) |
 | `tokenizer` | `AnyTokenizer`: `BpeTokenizer` (byte-level, trainable), `CharTokenizer`, `HfBpeTokenizer` (`tokenizer.json`); `StreamDecoder` |
 | `io` | `TensorSource` implementations (`TritFile`, `HfModel`, `GgufModel`, `Checkpoint`, `Adapter`, safetensors), `SourceBuilder`, `export_trit`, `load_model`, `load_adapter`/`save_adapter` (LoRA adapters stored apart from their base) |
-| `inference` | `Generator` (persistent KV cache, chunked prefill, several samples of one prompt decoded in lockstep: `sample_n`, `sample_n_text`; token log-probabilities: `TokenLogprob`), `Sampler` and `SamplingConfig`, speculative decoding, constrained decoding, chat templates (`ChatTemplate`, `Thinking`, and `Layout`, the layout picked before the tokenizer is known), `PromptCache`, the server |
+| `inference` | `Generator` (persistent KV cache, chunked prefill, several samples of one prompt decoded in lockstep: `sample_n`, `sample_n_text`, `sample_each_text` with a sampling per row; token log-probabilities: `TokenLogprob`), `Sampler` and `SamplingConfig`, speculative decoding, constrained decoding, chat templates (`ChatTemplate`, `Thinking`, and `Layout`, the layout picked before the tokenizer is known), `PromptCache`, the server |
 | `train` | `Trainer` over any samples a `Batch` collates (gradient accumulation, clipping, LR schedules, evaluation, save events; it fails after `MAX_NONFINITE_STEPS` non-finite steps in a row) |
-| `improve` | `TaskFamily` (`families::Arith`, `families::Countdown`, `families::Extract`, `families::Repeat`), `TaskSpec`, `RolloutSampler` (a greedy reply and `K` seeded samples from one prefill), the strict `Answer:` verifier, exact arithmetic expressions (`countdown`), JSON objects and tool calls checked field by field (`extract`), `Metrics` (pass@1, pass@k, maj@k), `Evaluation`; self-improvement: `SelfTrainer` (the rounds of a run: sample, select, train a fresh adapter, gate, confirm), `ImproveConfig`, `TaskSets` (disjoint task sets), `Policies` (the base model and its adapters), `BaseEval`, `Gate` (exact McNemar test and guards), `Anchors` (the base model's replies to anchor prompts: the KL and entropy guards, distillation), `ReplayBuffer`, `Curriculum`, `Ledger` and `RunDir` (the run directory, `RunLock`) |
+| `improve` | `TaskFamily` (`families::Arith`, `families::Countdown`, `families::Extract`, `families::Repeat`), `TaskSpec`, `RolloutSampler` (a greedy reply and `K` seeded samples from one prefill, decoded together as rows), the strict `Answer:` verifier, exact arithmetic expressions (`countdown`), JSON objects and tool calls checked field by field (`extract`), `Metrics` (pass@1, pass@k, maj@k), `Evaluation`; self-improvement: `SelfTrainer` (the rounds of a run: sample, select, train a fresh adapter, gate, confirm), `ImproveConfig`, `TaskSets` (disjoint task sets), `Policies` (the base model and its adapters), `BaseEval`, `Gate` (exact McNemar test and guards), `Anchors` (the base model's replies to anchor prompts: the KL and entropy guards, distillation), `ReplayBuffer`, `Curriculum`, `Ledger` and `RunDir` (the run directory, `RunLock`) |
 | `memory` | `MemoryBudget` (RAM detection, pre-flight checks), `TrainingFootprint` (peak memory of a training step) |
 | `storage` | `ByteStorage` (owned or mmap), `MappedFile`, `write_atomic`, `crc32`, `Fnv64` (stable file-name hash) |
 
@@ -189,8 +189,13 @@ sum by batch, so every row draws exactly the tokens that decoding it alone with 
 draws (`tests/parallel_sampling.rs`). A row leaves the batch as soon as its sample ends:
 `retain_rows` moves the last rows into the places of ended ones, since decoding a batch is
 bound by the arithmetic of the int8 kernels, not by streaming the weights, and a kept row
-costs nearly a whole token. Recurrent layers, whose states cannot be forked, and speculative
-decoding, whose guesses follow one sequence, decode the samples one after another instead.
+costs nearly a whole token. `Generator::sample_each_text` gives each row a sampling of its
+own, so `trit improve` decodes a task's greedy reply and its seeded samples together, in
+groups of at most 16 rows whose caches fit in half the memory available; rows without a
+constraint draw their next tokens in parallel on the kernel threads, each with its own
+sampler and random generator, then pass them on in row order. Recurrent layers, whose states
+cannot be forked, and speculative decoding, whose guesses follow one sequence, decode the
+samples one after another instead.
 
 **MoE** routing supports softmax and the aux-loss-free sigmoid scheme (correction bias
 affects selection only), routed scaling, shared experts, dense-first layers and

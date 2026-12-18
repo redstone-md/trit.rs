@@ -63,9 +63,9 @@ src/
 | `data` | `Dataset`, `DataLoader` (перемешивание, эпохи, `DataPosition` для возобновления), `Batch`, `TokenDataset` (mmap), `SftRecord`/`SftEncoder`/`SftDataset` и `Example` (цели промпта — `IGNORE_TARGET`) |
 | `tokenizer` | `AnyTokenizer`: `BpeTokenizer` (byte-level, обучаемый), `CharTokenizer`, `HfBpeTokenizer` (`tokenizer.json`); `StreamDecoder` |
 | `io` | реализации `TensorSource` (`TritFile`, `HfModel`, `GgufModel`, `Checkpoint`, `Adapter`, safetensors), `SourceBuilder`, `export_trit`, `load_model`, `load_adapter`/`save_adapter` (LoRA-адаптеры, хранимые отдельно от базы) |
-| `inference` | `Generator` (постоянный KV-кэш, чанковый prefill, несколько сэмплов одного промпта, декодируемых в ногу: `sample_n`, `sample_n_text`; логарифмы вероятностей токенов: `TokenLogprob`), `Sampler` и `SamplingConfig`, спекулятивное декодирование, ограниченное декодирование, шаблоны чата (`ChatTemplate`, `Thinking` и `Layout`, раскладка, выбранная до того, как известен токенизатор), `PromptCache`, сервер |
+| `inference` | `Generator` (постоянный KV-кэш, чанковый prefill, несколько сэмплов одного промпта, декодируемых в ногу: `sample_n`, `sample_n_text`, `sample_each_text` со своим сэмплированием для каждой строки; логарифмы вероятностей токенов: `TokenLogprob`), `Sampler` и `SamplingConfig`, спекулятивное декодирование, ограниченное декодирование, шаблоны чата (`ChatTemplate`, `Thinking` и `Layout`, раскладка, выбранная до того, как известен токенизатор), `PromptCache`, сервер |
 | `train` | `Trainer` для любых примеров, которые собирает `Batch` (накопление градиентов, обрезка, расписания LR, оценка, события сохранения; завершается ошибкой после `MAX_NONFINITE_STEPS` шагов подряд с неконечной нормой градиента) |
-| `improve` | `TaskFamily` (`families::Arith`, `families::Countdown`, `families::Extract`, `families::Repeat`), `TaskSpec`, `RolloutSampler` (жадный ответ и `K` сэмплов с seed из одного prefill), строгая проверка строки `Answer:`, точные арифметические выражения (`countdown`), JSON-объекты и вызовы инструментов с проверкой каждого поля (`extract`), `Metrics` (pass@1, pass@k, maj@k), `Evaluation`; самоулучшение: `SelfTrainer` (раунды запуска: сэмплы, отбор, обучение свежего адаптера, гейт, подтверждение), `ImproveConfig`, `TaskSets` (непересекающиеся наборы задач), `Policies` (базовая модель и её адаптеры), `BaseEval`, `Gate` (точный тест Макнемара и защиты), `Anchors` (ответы базовой модели на якорные промпты: защиты KL и энтропии, дистилляция), `ReplayBuffer`, `Curriculum`, `Ledger` и `RunDir` (каталог запуска, `RunLock`) |
+| `improve` | `TaskFamily` (`families::Arith`, `families::Countdown`, `families::Extract`, `families::Repeat`), `TaskSpec`, `RolloutSampler` (жадный ответ и `K` сэмплов с seed из одного prefill, декодируемые вместе как строки), строгая проверка строки `Answer:`, точные арифметические выражения (`countdown`), JSON-объекты и вызовы инструментов с проверкой каждого поля (`extract`), `Metrics` (pass@1, pass@k, maj@k), `Evaluation`; самоулучшение: `SelfTrainer` (раунды запуска: сэмплы, отбор, обучение свежего адаптера, гейт, подтверждение), `ImproveConfig`, `TaskSets` (непересекающиеся наборы задач), `Policies` (базовая модель и её адаптеры), `BaseEval`, `Gate` (точный тест Макнемара и защиты), `Anchors` (ответы базовой модели на якорные промпты: защиты KL и энтропии, дистилляция), `ReplayBuffer`, `Curriculum`, `Ledger` и `RunDir` (каталог запуска, `RunLock`) |
 | `memory` | `MemoryBudget` (определение RAM, проверки перед запуском), `TrainingFootprint` (пиковая память шага обучения) |
 | `storage` | `ByteStorage` (собственное или mmap), `MappedFile`, `write_atomic`, `crc32`, `Fnv64` (стабильный хэш имён файлов) |
 
@@ -190,9 +190,13 @@ prefill: `KvCache::fork_rows` копирует обработанный пром
 в одиночку с её seed (`tests/parallel_sampling.rs`). Строка покидает батч, как только её
 сэмпл заканчивается: `retain_rows` переносит последние строки на места закончившихся,
 поскольку декодирование батча упирается в арифметику int8-ядер, а не в чтение весов, и
-оставленная строка стоит почти целого токена. Рекуррентные слои, чьи состояния нельзя
-ответвить, и спекулятивное декодирование, чьи догадки следуют одной последовательности,
-декодируют сэмплы один за другим.
+оставленная строка стоит почти целого токена. `Generator::sample_each_text` даёт каждой
+строке своё сэмплирование, поэтому `trit improve` декодирует жадный ответ задачи и её сэмплы
+с seed вместе, группами не больше 16 строк, кэши которых помещаются в половину доступной
+памяти; строки без ограничений выбирают следующие токены параллельно на потоках ядер, каждая
+своим сэмплером и генератором случайных чисел, а затем передают их дальше в порядке строк.
+Рекуррентные слои, чьи состояния нельзя ответвить, и спекулятивное декодирование, чьи
+догадки следуют одной последовательности, декодируют сэмплы один за другим.
 
 **Маршрутизация MoE** поддерживает softmax и sigmoid-схему без вспомогательной потери
 (поправочное смещение влияет только на выбор), routed scaling, общих экспертов, плотные первые

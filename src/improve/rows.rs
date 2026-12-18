@@ -15,11 +15,13 @@ pub(super) struct Rows {
 
 impl Rows {
     /// Most replies decoded together. Beyond a batch of about 8 rows the
-    /// int8 kernels are bound by arithmetic, so more rows add memory, not
-    /// speed.
+    /// int8 kernels are bound by arithmetic, so more rows add memory and
+    /// little speed (16 rows of Ternary-Bonsai-1.7B decode 5 to 14% faster
+    /// than 8 on 4 threads); default runs decode at most 5, a greedy reply
+    /// and 4 samples.
     pub const MAX: usize = 16;
     /// Whether rows are on when `TRIT_ROWS` does not say.
-    const BY_DEFAULT: bool = false;
+    const BY_DEFAULT: bool = true;
 
     /// As the `TRIT_ROWS` environment variable says (`on` or `1`: together;
     /// `off` or `0`: one after another), else [`Rows::BY_DEFAULT`]. It is
