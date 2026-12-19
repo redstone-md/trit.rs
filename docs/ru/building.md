@@ -16,6 +16,28 @@ cargo build --release
 Бинарник: `target/release/trit` (пакет называется `tritlm`; бинарник и библиотека —
 `trit`). Тесты: `cargo test`. Нужен Rust 1.91 или новее.
 
+## Готовые бинарники
+
+`scripts/install.sh` ставит бинарник последнего релиза на GitHub или собирает его из исходников,
+если для системы релизного нет ([Бесплатные вычисления](free-compute.md#установка)). Релизы
+собирает [`.github/workflows/release.yml`](../../.github/workflows/release.yml): тег `vX.Y.Z`,
+равный версии в `Cargo.toml`, собирает архивы для Linux x86-64 и AArch64, macOS x86-64 и
+Apple silicon и Windows x86-64 и публикует их вместе с файлом `SHA256SUMS`; при ручном запуске
+workflow только собирает их, если не задан вход `publish`, и никогда не добавляет бинарники
+в релиз, тег которого стоит на другом коммите.
+
+Линуксовые бинарники слинкованы с glibc 2.28 через
+[cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild) и работают на Debian 10,
+Ubuntu 18.10, RHEL 8 и новее. На ВМ с 4 vCPU из бенчмарков такая сборка обрабатывала промпт
+и генерировала Ternary-Bonsai-1.7B так же быстро, как сборка с glibc самой машины, и с тем же
+жадным выводом; статическая сборка с musl генерировала вдвое медленнее, поэтому её не
+публикуют. Та же сборка вручную:
+
+```bash
+pip install ziglang cargo-zigbuild
+cargo zigbuild --release --target x86_64-unknown-linux-gnu.2.28   # или aarch64-unknown-linux-gnu.2.28
+```
+
 ## SIMD-ядра
 
 SIMD-ядра выбираются во время выполнения: AVX2+FMA(+F16C) на x86-64 (тернарное int8-ядро

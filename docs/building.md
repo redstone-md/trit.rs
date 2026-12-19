@@ -16,6 +16,28 @@ cargo build --release
 Binary: `target/release/trit` (the package is named `tritlm`; the binary and the library
 are called `trit`). Tests: `cargo test`. Requires Rust 1.91 or newer.
 
+## Prebuilt binaries
+
+`scripts/install.sh` installs the binary of the latest GitHub release, or builds one from
+source when there is none for the system ([Free compute](free-compute.md#install)). The
+releases come from [`.github/workflows/release.yml`](../.github/workflows/release.yml): pushing
+a tag `vX.Y.Z` equal to the version in `Cargo.toml` builds x86-64 and AArch64 Linux,
+x86-64 and Apple silicon macOS and x86-64 Windows archives and publishes them with a
+`SHA256SUMS` file. Run by hand, the workflow only builds them unless its `publish` input is
+set, and it never adds binaries to a release whose tag is on another commit.
+
+The Linux binaries are linked against glibc 2.28 with
+[cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild), so that they run on Debian 10,
+Ubuntu 18.10, RHEL 8 and newer. On the 4-vCPU benchmark VM such a build prefilled and decoded
+Ternary-Bonsai-1.7B as fast as one linked against the machine's glibc, with the same greedy
+output; a static musl build decoded at half the speed, so none is published. The same build
+by hand:
+
+```bash
+pip install ziglang cargo-zigbuild
+cargo zigbuild --release --target x86_64-unknown-linux-gnu.2.28   # or aarch64-unknown-linux-gnu.2.28
+```
+
 ## SIMD kernels
 
 SIMD kernels are picked at runtime: AVX2+FMA(+F16C) on x86-64 (the ternary int8 kernel uses

@@ -23,6 +23,7 @@ and older are in [docs/changelog/0.2.md](docs/changelog/0.2.md). The format foll
 - **[Command line][a-cli]**: a model as `--tokenizer`, `trit bench --train` and `--samples`.
 - **[Library][a-library]**: `inference::ChatSession`, `Generator::sample_n` and more.
 - **[`scripts/bench`][a-tooling]** against llama.cpp, license texts, CI on Linux, macOS and Windows.
+- **[Free compute][a-free]**: an installer, release binaries, a Kaggle/Colab notebook, a Codespaces dev container.
 
 ### Performance
 
@@ -56,6 +57,7 @@ The figures against llama.cpp are medians of 10 runs on a shared 4-vCPU Xeon VM 
 - **[GPU products from several threads][f-gpu]** on one device.
 - **[Library bounds checks][f-library]** and `Tokenizer::token_id`.
 - **[Windows and macOS][f-platforms]**: the real RAM in memory checks, Windows paths, macOS pipes.
+- **[Memory checks in containers][f-containers]** keep within the cgroup's memory limit.
 
 ### Changed
 
@@ -79,6 +81,7 @@ The figures against llama.cpp are medians of 10 runs on a shared 4-vCPU Xeon VM 
 [a-cli]: docs/changelog/0.3-added.md#command-line
 [a-library]: docs/changelog/0.3-added.md#library
 [a-tooling]: docs/changelog/0.3-added.md#benchmarks-licenses-and-ci
+[a-free]: docs/changelog/0.3-added.md#free-compute-and-releases
 [p-decode]: docs/changelog/0.3-performance.md#decode-and-prefill
 [p-kernels]: docs/changelog/0.3-performance.md#inference-kernels
 [p-improve]: docs/changelog/0.3-performance.md#self-improvement
@@ -92,6 +95,7 @@ The figures against llama.cpp are medians of 10 runs on a shared 4-vCPU Xeon VM 
 [f-gpu]: docs/changelog/0.3-fixed.md#gpu
 [f-library]: docs/changelog/0.3-fixed.md#library
 [f-platforms]: docs/changelog/0.3-fixed.md#windows-and-macos
+[f-containers]: docs/changelog/0.3-fixed.md#containers
 [c-packaging]: docs/changelog/0.3-changed.md#packaging-and-source
 [c-cli]: docs/changelog/0.3-changed.md#command-line
 [c-training]: docs/changelog/0.3-changed.md#training

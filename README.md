@@ -100,6 +100,11 @@ curl localhost:8080/v1/chat/completions \
 A GGUF file also runs as it is (`trit chat -m model.gguf` converts it at load). Every command:
 [Command line](docs/cli.md); bigger ternary models, up to 27B: [Ternary models](docs/models.md).
 
+Without a clone, `curl -fsSL https://raw.githubusercontent.com/redstone-md/trit.rs/main/scripts/install.sh | sh`
+installs a prebuilt binary (or builds one). No machine at hand? The
+[quickstart notebook](notebooks/quickstart.ipynb) runs on the free CPU of Kaggle or Colab
+([Free compute](docs/free-compute.md)): [![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/redstone-md/trit.rs/blob/main/notebooks/quickstart.ipynb) [![Open in Kaggle](https://kaggle.com/static/images/open-in-kaggle.svg)](https://kaggle.com/kernels/welcome?src=https://github.com/redstone-md/trit.rs/blob/main/notebooks/quickstart.ipynb)
+
 <details>
 <summary><b>Train a model from scratch instead</b></summary>
 
@@ -217,6 +222,7 @@ A whole language model, trained, exported to `.trit` and sampled, is
 | Page | Contents |
 |---|---|
 | [Command line](docs/cli.md) | every command, from data to a served model |
+| [Free compute](docs/free-compute.md) | Kaggle, Colab, Codespaces, Oracle Cloud: the installer, what fits, long runs |
 | [Building](docs/building.md) | release build, SIMD kernels and `TRIT_ISA`, GPU feature, Raspberry Pi cross-build, NEON under QEMU |
 | [Converting models](docs/conversion.md) | HuggingFace and GGUF to `.trit`, storage options, tokenizers |
 | [Supported architectures](docs/architectures.md) | Gemma 4, GLM, DeepSeek MLA/DSA, Qwen3/3.5, Kimi Linear; MoE, FP8, limitations |

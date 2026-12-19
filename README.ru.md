@@ -102,6 +102,11 @@ curl localhost:8080/v1/chat/completions \
 GGUF-файл запускается и как есть (`trit chat -m model.gguf` конвертирует его при загрузке). Все
 команды: [Командная строка](docs/ru/cli.md); модели крупнее, до 27B: [Тернарные модели](docs/ru/models.md).
 
+Без клонирования: `curl -fsSL https://raw.githubusercontent.com/redstone-md/trit.rs/main/scripts/install.sh | sh`
+ставит готовый бинарник (или собирает его). Нет своей машины? [Ноутбук быстрого
+старта](notebooks/quickstart.ipynb) работает на бесплатном CPU Kaggle или Colab
+([Бесплатные вычисления](docs/ru/free-compute.md)): [![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/redstone-md/trit.rs/blob/main/notebooks/quickstart.ipynb) [![Open in Kaggle](https://kaggle.com/static/images/open-in-kaggle.svg)](https://kaggle.com/kernels/welcome?src=https://github.com/redstone-md/trit.rs/blob/main/notebooks/quickstart.ipynb)
+
 <details>
 <summary><b>Или обучите модель с нуля</b></summary>
 
@@ -219,6 +224,7 @@ fn main() {
 | Страница | Содержание |
 |---|---|
 | [Командная строка](docs/ru/cli.md) | все команды — от данных до запущенного сервера |
+| [Бесплатные вычисления](docs/ru/free-compute.md) | Kaggle, Colab, Codespaces, Oracle Cloud: установщик, что помещается, долгие запуски |
 | [Сборка](docs/ru/building.md) | релизная сборка, SIMD-ядра и `TRIT_ISA`, GPU, кросс-сборка для Raspberry Pi, NEON под QEMU |
 | [Конвертация моделей](docs/ru/conversion.md) | HuggingFace и GGUF в `.trit`, параметры хранения, токенизаторы |
 | [Поддерживаемые архитектуры](docs/ru/architectures.md) | Gemma 4, GLM, DeepSeek MLA/DSA, Qwen3/3.5, Kimi Linear; MoE, FP8, ограничения |
