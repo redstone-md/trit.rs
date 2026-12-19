@@ -1,0 +1,115 @@
+name: Release
+
+# Prebuilt `trit` binaries, the ones scripts/install.sh downloads. A tag
+# `vX.Y.Z` (the version in Cargo.toml) builds them and publishes a GitHub
+# release; run by hand, the workflow only builds them (artifacts of the run),
+# unless `publish` is set.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the release v<version in Cargo.toml> (created at this commit if the tag does not exist)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linked against glibc 2.28 by zig: the binaries run on Debian 10,
+          # Ubuntu 18.10, RHEL 8 and newer (Colab and Kaggle included), and
+          # as fast as ones built against the runner's glibc.
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, glibc: '2.28' }
+          - { os: ubuntu-latest, target: aarch64-unknown-linux-gnu, glibc: '2.28' }
+          - { os: macos-latest, target: aarch64-apple-darwin }
+          - { os: macos-latest, target: x86_64-apple-darwin }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: actions/setup-python@v5
+        if: matrix.glibc
+        with:
+          python-version: '3.12'
+      - name: build (zig, glibc ${{ matrix.glibc }})
+        if: matrix.glibc
+        run: |
+          pip install ziglang==0.17.1 cargo-zigbuild==0.25.1
+          cargo zigbuild --release --locked --target ${{ matrix.target }}.${{ matrix.glibc }}
+      - name: build
+        if: ${{ !matrix.glibc }}
+        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: package
+        shell: bash
+        run: |
+          mkdir -p dist package
+          cp LICENSE-MIT LICENSE-APACHE README.md package/
+          if [[ ${{ matrix.target }} == *windows* ]]; then
+            cp target/${{ matrix.target }}/release/trit.exe package/
+            (cd package && 7z a -tzip ../dist/trit-${{ matrix.target }}.zip trit.exe LICENSE-MIT LICENSE-APACHE README.md)
+          else
+            cp target/${{ matrix.target }}/release/trit package/
+            tar -czf dist/trit-${{ matrix.target }}.tar.gz -C package trit LICENSE-MIT LICENSE-APACHE README.md
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: trit-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: publish
+    needs: build
+    if: github.event_name == 'push' || inputs.publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: tag
+        id: tag
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          tag=v$version
+          if [ "${{ github.event_name }}" = push ] && [ "$GITHUB_REF_NAME" != "$tag" ]; then
+            echo "tag $GITHUB_REF_NAME does not match the version in Cargo.toml ($version)" >&2
+            exit 1
+          fi
+          # Binaries go only into the release of the commit they were built from.
+          at=$(git ls-remote origin "refs/tags/$tag" "refs/tags/$tag^{}" | awk '{ sha = $1 } END { print sha }')
+          if [ -n "$at" ] && [ "$at" != "$(git rev-parse HEAD)" ]; then
+            echo "tag $tag is at $at, not at the commit built here: run this on the tag or bump the version" >&2
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: checksums
+        run: cd dist && sha256sum -- * > SHA256SUMS && cat SHA256SUMS
+      - name: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --target "$GITHUB_SHA" --title "trit $TAG" \
+              --notes "What changed: [CHANGELOG.md](https://github.com/$GITHUB_REPOSITORY/blob/$TAG/CHANGELOG.md). Install: \`curl -fsSL https://raw.githubusercontent.com/$GITHUB_REPOSITORY/main/scripts/install.sh | sh\`; checksums in SHA256SUMS."
+          fi
