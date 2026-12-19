@@ -1,5 +1,7 @@
 //! Memory budgeting and pre-flight checks.
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod cgroup;
 mod os;
 
 use crate::dtype::{DType, F32_BYTES};
@@ -28,8 +30,9 @@ impl MemoryBudget {
         Self::new(gib * GIB)
     }
 
-    /// Query the operating system (`/proc/meminfo` on Linux,
-    /// `GlobalMemoryStatusEx` on Windows, `sysctl` and the Mach VM statistics
+    /// Query the operating system (`/proc/meminfo` on Linux, capped by the
+    /// memory limits of the process's cgroup, as in a container;
+    /// `GlobalMemoryStatusEx` on Windows; `sysctl` and the Mach VM statistics
     /// on macOS), falling back to 8 GiB elsewhere.
     pub fn detect() -> Self {
         os::query().unwrap_or_else(|| Self::from_gib(8))

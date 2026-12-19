@@ -1,10 +1,12 @@
 //! Physical memory as the operating system reports it: `/proc/meminfo` on
-//! Linux, `GlobalMemoryStatusEx` on Windows, `sysctl` and the Mach VM
-//! statistics on macOS. Other systems report nothing.
+//! Linux (within the limits of the process's cgroup), `GlobalMemoryStatusEx`
+//! on Windows, `sysctl` and the Mach VM statistics on macOS. Other systems
+//! report nothing.
 
 use super::MemoryBudget;
 
-/// Total and available RAM.
+/// Total and available RAM, within the memory limits of the process's cgroup
+/// (a container's, for instance).
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn query() -> Option<MemoryBudget> {
     let info = std::fs::read_to_string("/proc/meminfo").ok()?;
@@ -15,7 +17,8 @@ pub fn query() -> Option<MemoryBudget> {
             .and_then(|v| v.parse::<u64>().ok())
             .map(|kb| kb * 1024)
     };
-    Some(MemoryBudget { total: field("MemTotal:")?, available: field("MemAvailable:")? })
+    let machine = MemoryBudget { total: field("MemTotal:")?, available: field("MemAvailable:")? };
+    Some(super::cgroup::CgroupMemory::of_self().map_or(machine, |limits| limits.cap(machine)))
 }
 
 /// Total and available RAM.
