@@ -1,0 +1,15 @@
+{
+  "name": "trit",
+  "image": "mcr.microsoft.com/devcontainers/rust:1-bookworm",
+  "postCreateCommand": "cargo build --release",
+  "remoteEnv": {
+    "PATH": "${containerWorkspaceFolder}/target/release:${containerEnv:PATH}"
+  },
+  "forwardPorts": [8080],
+  "portsAttributes": {
+    "8080": { "label": "trit serve", "onAutoForward": "notify" }
+  },
+  "customizations": {
+    "vscode": { "extensions": ["rust-lang.rust-analyzer"] }
+  }
+}
