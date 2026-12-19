@@ -18,6 +18,10 @@ jobs:
           fetch-depth: 0
       - name: file size limit
         run: scripts/check-rules.sh files
+      - name: shell scripts
+        run: shellcheck $(git ls-files '*.sh')
+      - name: notebooks are valid JSON
+        run: for f in $(git ls-files '*.ipynb'); do python3 -m json.tool "$f" > /dev/null || exit 1; done
       - name: branch name
         if: github.event_name == 'pull_request'
         run: scripts/check-rules.sh branch "${{ github.head_ref }}"
