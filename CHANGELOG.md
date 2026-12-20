@@ -5,7 +5,7 @@ release, each linked to its detailed notes in [docs/changelog](docs/changelog); 
 and older are in [docs/changelog/0.2.md](docs/changelog/0.2.md). The format follows
 [Keep a Changelog](https://keepachangelog.com/).
 
-## [0.3.0] — unreleased
+## [0.3.0] — 2026-12-20
 
 ### Added
 
@@ -102,3 +102,5 @@ The figures against llama.cpp are medians of 10 runs on a shared 4-vCPU Xeon VM 
 [c-server]: docs/changelog/0.3-changed.md#server-and-sampling
 [c-errors]: docs/changelog/0.3-changed.md#errors
 [c-library]: docs/changelog/0.3-changed.md#library-api
+
+[0.3.0]: https://github.com/redstone-md/trit.rs/releases/tag/v0.3.0
