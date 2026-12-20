@@ -23,7 +23,9 @@ fn main() {
 /// macOS sends SIGPIPE to the process, which takes it on the main thread, so
 /// a writer on another thread sees its write fail before the signal ends the
 /// process. Such a writer raises the signal on itself rather than report the
-/// failed print as a panic.
+/// failed print as a panic. If the process is already ending from the first
+/// signal, macOS ignores the second and lets the writer run until it next
+/// calls into the kernel: it waits there, so that nothing is reported.
 #[cfg(unix)]
 fn end_on_closed_pipe() {
     use std::ffi::c_int;
@@ -42,6 +44,9 @@ fn end_on_closed_pipe() {
         if is_closed_stdout(info.payload_as_str()) {
             // SAFETY: SIGPIPE's disposition is SIG_DFL, so this ends the process.
             unsafe { raise(SIGPIPE) };
+            // Still here: the process is ending from the write's SIGPIPE, which
+            // takes this thread in the sleep. Report only if it does not.
+            std::thread::sleep(std::time::Duration::from_secs(1));
         }
         report(info);
     }));
@@ -92,8 +97,15 @@ mod tests {
 
     /// Runs `test` again as the writer, on a stdout pipe that this end closes
     /// once the writer prints "ready", and checks that SIGPIPE ended it with
-    /// nothing reported.
+    /// nothing reported. On macOS the writer's thread races the signal, and a
+    /// race lost shows in about one run in twenty: so it runs several times.
     fn assert_ends_quietly(test: &str) {
+        for _ in 0..8 {
+            assert_writer_ends_quietly(test);
+        }
+    }
+
+    fn assert_writer_ends_quietly(test: &str) {
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", test, "--nocapture", "--test-threads=1"])
             .env(WRITER, "1")
