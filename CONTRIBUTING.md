@@ -27,6 +27,10 @@ documentation carry no tool attribution of any kind: no `Co-Authored-By`, no
 Examples: `feat/vulkan-prefill`, `fix/gguf-overflow`, `perf/avx512-tiles`.
 Any other name is rejected. Work branches are deleted after merge.
 
+Tags are releases only: `vX.Y.Z`, equal to the version in `Cargo.toml`, on a commit of `main`
+or `release/vX.Y`. Pushing one builds and publishes the release binaries
+([Building](docs/building.md#prebuilt-binaries)).
+
 ## 3. Commits
 
 [Conventional Commits](https://www.conventionalcommits.org/):
