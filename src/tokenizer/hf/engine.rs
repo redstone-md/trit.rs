@@ -3,7 +3,7 @@
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 
-use super::{byte_level, check_id, format_err, AddedToken, Pair, Spec};
+use super::{byte_level, check_id, falcon, format_err, AddedToken, Pair, Spec};
 use crate::Result;
 
 /// A part of the input: plain text or an added token.
@@ -95,7 +95,9 @@ impl Core {
         let mut bytes: Vec<Vec<u8>> = spec.vocab.iter().map(|t| t.as_deref().map(byte_level::decode).unwrap_or_default()).collect();
         bytes.resize(size, Vec::new());
         for t in &spec.added_tokens {
-            bytes[t.id as usize] = t.content.as_bytes().to_vec();
+            // The `ByteLevel` decoder maps added tokens too: Falcon3 has its
+            // newline as one, spelled `Ċ`.
+            bytes[t.id as usize] = byte_level::decode(&t.content);
         }
         let raw_added = AddedMatcher::new(spec.added_tokens.iter().filter(|t| !t.normalized));
         let normalized_added = AddedMatcher::new(spec.added_tokens.iter().filter(|t| t.normalized));
@@ -117,12 +119,18 @@ impl Core {
 
     /// Ids of one pre-tokenised piece.
     pub(super) fn encode_piece(&self, piece: &str) -> Vec<u32> {
+        let isolated = |b: &u8| falcon::isolates_byte(self.spec.pre_tokenizer, *b);
+        piece.as_bytes().chunk_by(|a, b| !isolated(a) && !isolated(b)).flat_map(|part| self.encode_bytes(part)).collect()
+    }
+
+    /// Ids of a piece, or of the part of one between isolated bytes.
+    fn encode_bytes(&self, piece: &[u8]) -> Vec<u32> {
         if self.spec.ignore_merges {
-            if let Some(&id) = self.ids.get(&byte_level::encode(piece.as_bytes())) {
+            if let Some(&id) = self.ids.get(&byte_level::encode(piece)) {
                 return vec![id];
             }
         }
-        self.merge(piece.bytes().filter_map(|b| self.byte_ids[b as usize]).collect())
+        self.merge(piece.iter().filter_map(|&b| self.byte_ids[b as usize]).collect())
     }
 
     /// Apply merges one pair at a time, lowest rank first and leftmost among

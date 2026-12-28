@@ -14,6 +14,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::falcon;
 use super::unicode::{is_letter, is_mark};
 
 /// Pre-tokenisation pattern of a supported tokenizer family.
@@ -31,6 +32,11 @@ pub enum Pattern {
     /// DeepSeek: a sequence of isolated splits (newlines, latin letters,
     /// punctuation, trailing whitespace, wide scripts) plus individual digits.
     DeepSeek,
+    /// Falcon3: punctuation split off, GPT-2, individual digits (also those
+    /// that the byte-level alphabet has for parts of characters).
+    Falcon3,
+    /// Falcon-E: punctuation split off, then words that end before a capital.
+    FalconE,
 }
 
 const GPT2_REGEX: &str = r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+";
@@ -161,7 +167,7 @@ fn is_ds_wide(c: char) -> bool {
 /// Suffixes of English contractions, in pattern order.
 const CONTRACTIONS: [&str; 7] = ["s", "t", "re", "ve", "m", "ll", "d"];
 
-fn is_number(c: char) -> bool {
+pub(super) fn is_number(c: char) -> bool {
     c.is_numeric()
 }
 
@@ -169,12 +175,12 @@ fn is_space(c: char) -> bool {
     c.is_whitespace()
 }
 
-fn is_newline(c: char) -> bool {
+pub(super) fn is_newline(c: char) -> bool {
     matches!(c, '\r' | '\n')
 }
 
 /// `[^\s\p{L}\p{N}]`
-fn is_other(c: char) -> bool {
+pub(super) fn is_other(c: char) -> bool {
     !is_space(c) && !is_letter(c) && !is_number(c)
 }
 
@@ -190,16 +196,16 @@ fn is_other_than_mark(c: char) -> bool {
 
 /// Byte length of the longest prefix of `s` of at most `max` characters
 /// that all satisfy `pred`.
-fn run_max(s: &str, max: usize, pred: fn(char) -> bool) -> usize {
+pub(super) fn run_max(s: &str, max: usize, pred: fn(char) -> bool) -> usize {
     s.chars().take(max).take_while(|&c| pred(c)).map(char::len_utf8).sum()
 }
 
 /// Byte length of the longest prefix of `s` whose characters satisfy `pred`.
-fn run(s: &str, pred: fn(char) -> bool) -> usize {
+pub(super) fn run(s: &str, pred: fn(char) -> bool) -> usize {
     run_max(s, usize::MAX, pred)
 }
 
-fn nonzero(n: usize) -> Option<usize> {
+pub(super) fn nonzero(n: usize) -> Option<usize> {
     (n > 0).then_some(n)
 }
 
@@ -225,7 +231,7 @@ fn contraction(s: &str, ignore_case: bool) -> Option<usize> {
 }
 
 /// ` ?X+` for a character class `X`.
-fn space_prefixed(s: &str, pred: fn(char) -> bool) -> Option<usize> {
+pub(super) fn space_prefixed(s: &str, pred: fn(char) -> bool) -> Option<usize> {
     let prefix = usize::from(s.starts_with(' ') && s[1..].starts_with(pred));
     nonzero(run(&s[prefix..], pred)).map(|n| prefix + n)
 }
@@ -247,7 +253,7 @@ fn symbols_then_newlines(s: &str, other: fn(char) -> bool) -> Option<usize> {
 }
 
 /// `\s*[\r\n]+`: whitespace up to and including its last line break.
-fn through_newline(s: &str) -> Option<usize> {
+pub(super) fn through_newline(s: &str) -> Option<usize> {
     s[..run(s, is_space)].rfind(is_newline).map(|i| i + 1)
 }
 
@@ -279,7 +285,11 @@ impl Pattern {
             "gpt2" | "gpt-2" | "phi-2" => Self::Gpt2,
             "qwen2" | "deepseek-r1-qwen" => Self::Qwen2,
             "qwen35" => Self::Qwen35,
-            "llama3" | "llama-v3" | "llama-bpe" | "falcon3" | "dbrx" | "smaug-bpe" => Self::Llama3,
+            "llama3" | "llama-v3" | "llama-bpe" | "dbrx" | "smaug-bpe" => Self::Llama3,
+            // llama.cpp has Llama 3's pattern for `falcon3`; trit follows the
+            // chain of the model's tokenizer.json. `falcon_e` is bitnet.cpp's.
+            "falcon3" => Self::Falcon3,
+            "falcon_e" => Self::FalconE,
             "deepseek-llm" | "deepseek-v3" | "deepseek-v2" => Self::DeepSeek,
             _ => return None,
         })
@@ -289,7 +299,8 @@ impl Pattern {
     fn match_len(self, s: &str) -> usize {
         let m = match self {
             Self::DeepSeek => unreachable!("DeepSeek pieces are precomputed"),
-            Self::Gpt2 => contraction(s, false)
+            Self::FalconE => falcon::falcon_e_match(s),
+            Self::Gpt2 | Self::Falcon3 => contraction(s, false)
                 .or_else(|| space_prefixed(s, is_letter))
                 .or_else(|| space_prefixed(s, is_number))
                 .or_else(|| space_prefixed(s, is_other)),
@@ -320,7 +331,11 @@ impl Pattern {
 
     /// Split `text` into pre-tokens (every match is its own piece).
     pub fn split(self, text: &str) -> Pieces<'_> {
-        let precomputed = if self == Self::DeepSeek { deepseek_pieces(text).into_iter() } else { Vec::new().into_iter() };
+        let precomputed = match self {
+            Self::DeepSeek => Some(deepseek_pieces(text).into_iter()),
+            Self::Falcon3 | Self::FalconE => Some(falcon::pieces(text, |s| self.match_len(s)).into_iter()),
+            _ => None,
+        };
         Pieces { rest: text, pattern: self, precomputed }
     }
 }
@@ -415,15 +430,16 @@ fn deepseek_pieces(text: &str) -> Vec<&str> {
 pub struct Pieces<'a> {
     rest: &'a str,
     pattern: Pattern,
-    precomputed: std::vec::IntoIter<&'a str>,
+    /// The pieces of a chain of splits.
+    precomputed: Option<std::vec::IntoIter<&'a str>>,
 }
 
 impl<'a> Iterator for Pieces<'a> {
     type Item = &'a str;
 
     fn next(&mut self) -> Option<&'a str> {
-        if self.pattern == Pattern::DeepSeek {
-            return self.precomputed.next();
+        if let Some(pieces) = &mut self.precomputed {
+            return pieces.next();
         }
         if self.rest.is_empty() {
             return None;
@@ -453,6 +469,8 @@ mod tests {
         assert_eq!(Pattern::from_gguf_pre("qwen2"), Some(Pattern::Qwen2));
         assert_eq!(Pattern::from_gguf_pre("llama-bpe"), Some(Pattern::Llama3));
         assert_eq!(Pattern::from_gguf_pre("gpt-2"), Some(Pattern::Gpt2));
+        assert_eq!(Pattern::from_gguf_pre("falcon3"), Some(Pattern::Falcon3));
+        assert_eq!(Pattern::from_gguf_pre("falcon_e"), Some(Pattern::FalconE));
         assert_eq!(Pattern::from_gguf_pre("bloom"), None);
         // Qwen keeps a blank line in one piece; GPT-2 splits it.
         assert_eq!(split(Pattern::Qwen2, "a\n\nb"), ["a", "\n\n", "b"]);

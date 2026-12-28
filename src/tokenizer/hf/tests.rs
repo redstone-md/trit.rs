@@ -137,6 +137,18 @@ fn serde_roundtrip_and_load() {
     assert_eq!(loaded.encode(text), t.encode(text));
 }
 
+/// Falcon3 lists its newline, as the vocabulary spells it, among the added
+/// tokens.
+#[test]
+fn added_tokens_spelled_in_bytes_decode_to_them() {
+    let mut json: Value = serde_json::from_str(&fixture(qwen_pre_tokenizer(), true, false)).unwrap();
+    let newline = json!({"id": 10, "content": "Ċ", "special": false, "normalized": false});
+    json["added_tokens"].as_array_mut().unwrap().push(newline);
+    let t = HfBpeTokenizer::from_tokenizer_json(&json.to_string()).unwrap();
+    assert_eq!(t.encode("a\n"), [id(&t, "a"), 10]);
+    assert_eq!(t.decode(&t.encode("a\nb <|im_end|>")), "a\nb <|im_end|>");
+}
+
 /// Compare against ids produced by HuggingFace `tokenizers`:
 /// `TRIT_HF_TOKENIZER=tokenizer.json TRIT_HF_CORPUS=cases.jsonl cargo test --release -- --ignored hf_parity`,
 /// where every line of the corpus is `{"text": ..., "ids": [...]}`.

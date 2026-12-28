@@ -14,6 +14,7 @@
 
 mod byte_level;
 mod engine;
+mod falcon;
 mod parse;
 mod split;
 #[cfg(test)]

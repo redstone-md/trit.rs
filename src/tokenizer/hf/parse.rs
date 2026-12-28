@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use serde::Deserialize;
 use serde_json::Value;
 
+use super::falcon;
 use super::split::Pattern;
 use super::{check_id, format_err, unsupported, AddedToken, Pair, Spec};
 use crate::Result;
@@ -180,14 +181,17 @@ fn is_deepseek_chain(parts: &[Value]) -> bool {
         && parts[6]["type"] == "ByteLevel"
 }
 
-/// `ByteLevel` with its own regex, `Sequence[Split, ByteLevel]` or the DeepSeek chain.
+/// `ByteLevel` with its own regex, `Sequence[Split, ByteLevel]` or the chain
+/// of DeepSeek or a Falcon.
 fn parse_pre_tokenizer(v: &Value) -> Result<Pattern> {
     match v["type"].as_str() {
         Some("ByteLevel") if byte_level_uses_regex(v)? => Ok(Pattern::Gpt2),
         Some("Sequence") => match v["pretokenizers"].as_array().map(Vec::as_slice) {
             Some(parts) if is_deepseek_chain(parts) => Ok(Pattern::DeepSeek),
             Some([split, byte_level]) if !byte_level_uses_regex(byte_level)? => parse_split(split),
-            _ => Err(unsupported(format_args!("pre_tokenizer {v}: expected [Split, ByteLevel]"))),
+            parts => parts
+                .and_then(falcon::from_chain)
+                .ok_or_else(|| unsupported(format_args!("pre_tokenizer {v}: expected [Split, ByteLevel]"))),
         },
         _ => Err(unsupported(format_args!("pre_tokenizer {v}"))),
     }

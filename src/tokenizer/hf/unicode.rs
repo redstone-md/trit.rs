@@ -49,7 +49,6 @@ const ALPHABETIC_NON_LETTERS: [(u32, u32); 241] = [
     (0x1F130, 0x1F149), (0x1F150, 0x1F169), (0x1F170, 0x1F189),
 ];
 
-/// `\p{L}`: general category `L` (`Lu`, `Ll`, `Lt`, `Lm`, `Lo`).
 /// Ranges of the Unicode general category Mark (`\p{M}`: Mn, Mc, Me),
 /// generated from the Unicode 15.1.0 character database.
 const MARKS: [(u32, u32); 310] = [
@@ -365,20 +364,20 @@ const MARKS: [(u32, u32); 310] = [
     (0xE0100, 0xE01EF),
 ];
 
-/// `\p{M}`: a combining mark.
-pub fn is_mark(c: char) -> bool {
-    let u = c as u32;
-    let i = MARKS.partition_point(|&(_, last)| last < u);
-    MARKS.get(i).is_some_and(|&(first, _)| first <= u)
+/// Whether `c` is in one of the sorted, inclusive `ranges`.
+pub fn is_in(ranges: &[(u32, u32)], c: char) -> bool {
+    let i = ranges.partition_point(|&(_, last)| last < c as u32);
+    ranges.get(i).is_some_and(|&(first, _)| first <= c as u32)
 }
 
+/// `\p{M}`: a combining mark.
+pub fn is_mark(c: char) -> bool {
+    is_in(&MARKS, c)
+}
+
+/// `\p{L}`: general category `L` (`Lu`, `Ll`, `Lt`, `Lm`, `Lo`).
 pub fn is_letter(c: char) -> bool {
-    let u = c as u32;
-    let listed = || {
-        let i = ALPHABETIC_NON_LETTERS.partition_point(|&(_, last)| last < u);
-        ALPHABETIC_NON_LETTERS.get(i).is_some_and(|&(first, _)| first <= u)
-    };
-    c.is_alphabetic() && !c.is_numeric() && !listed()
+    c.is_alphabetic() && !c.is_numeric() && !is_in(&ALPHABETIC_NON_LETTERS, c)
 }
 
 #[cfg(test)]
