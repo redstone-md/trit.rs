@@ -224,6 +224,7 @@ pub fn train_adapter(
         eval_every: 0,
         eval_batches: 0,
         save_every: 0,
+        seed: None,
     };
     let mut loader = DataLoader::new(data, 1).shuffle(seed).drop_last(false);
     let mut trainer = Trainer::new(model, Box::new(optimizer), Box::new(scheduler), tc);

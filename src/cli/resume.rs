@@ -21,6 +21,24 @@ impl Resume {
         Ok(Self { path: path.to_path_buf(), state: ckpt.training_state()? })
     }
 
+    /// Fails when the checkpoint is past `steps`, the total of the run; one
+    /// at `steps` leaves nothing to train, which a note says (the run then
+    /// saves and exports the model as it is).
+    pub fn check_steps(&self, steps: u64) -> Result<()> {
+        let (at, path) = (self.state.step, self.path.display());
+        if at > steps {
+            bail!(
+                Config,
+                "{path} is at step {at}, beyond --steps {steps}: --steps is the total of the run, not the steps to add; \
+                 pass more than {at} to train further"
+            );
+        }
+        if at == steps {
+            println!("note: {path} is at step {at}, the --steps of the run in all: nothing to train; pass more than {at} to train further");
+        }
+        Ok(())
+    }
+
     /// Restore the optimiser and the position in the training data, then
     /// free the saved state (the optimiser holds its own copy).
     pub fn restore<D: Dataset>(self, optimizer: &mut dyn Optimizer, train: &mut DataLoader<D>) -> Result<()> {

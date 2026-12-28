@@ -107,7 +107,8 @@ resume:
 ```bash
 cp -r /kaggle/input/<previous output>/. /kaggle/working/
 cd /kaggle/working
-# LoRA fine-tuning: from its last checkpoint (adapters, optimizer, step, data position)
+# LoRA fine-tuning: from its last checkpoint (adapters, optimizer, step, data position) up to
+# 2000 steps in all; run again once there, it only saves and exports
 trit finetune -m model.trit --sft train.jsonl --resume runs/lora/checkpoint.safetensors --steps 2000 -o runs/lora
 # Self-improvement: the run directory holds every finished round
 trit improve run runs/arith --resume

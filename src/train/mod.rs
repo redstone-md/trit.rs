@@ -12,6 +12,7 @@ use crate::data::{Batch, Collate, DataLoader, DataPosition, Dataset};
 use crate::models::Transformer;
 use crate::nn::Module;
 use crate::optim::{clip_grad_norm, grad_norm, LrScheduler, Optimizer};
+use crate::rng::{manual_seed, splitmix64};
 use crate::stats::per_second;
 use crate::tensor::{no_grad, Tensor};
 use crate::{bail, Result};
@@ -43,11 +44,25 @@ pub struct TrainerConfig {
     pub eval_batches: usize,
     /// Emit a save event every N steps (0 = only at the end).
     pub save_every: u64,
+    /// Reseed the random generator of the training thread before every
+    /// step from this seed and the step ([`splitmix64`]), so that the
+    /// dropout masks of a step do not depend on the steps run before it in
+    /// the same process: a resumed run draws those of an uninterrupted one.
+    /// `None` leaves the generator alone.
+    pub seed: Option<u64>,
 }
 
 impl TrainerConfig {
-    pub const DEFAULT: Self =
-        Self { max_steps: 1000, grad_accum: 1, grad_clip: Some(1.0), log_every: 10, eval_every: 0, eval_batches: 8, save_every: 0 };
+    pub const DEFAULT: Self = Self {
+        max_steps: 1000,
+        grad_accum: 1,
+        grad_clip: Some(1.0),
+        log_every: 10,
+        eval_every: 0,
+        eval_batches: 8,
+        save_every: 0,
+        seed: None,
+    };
 }
 
 impl Default for TrainerConfig {
@@ -150,6 +165,9 @@ impl<'m, M: LossModel> Trainer<'m, M> {
     pub fn train_step(&mut self, micro_batches: &[Batch]) -> StepStats {
         let t0 = Instant::now();
         let step = self.optimizer.steps();
+        if let Some(seed) = self.cfg.seed {
+            manual_seed(splitmix64(seed, step + 1));
+        }
         let lr = self.scheduler.lr(step);
         self.optimizer.set_learning_rate(lr);
         self.model.train();

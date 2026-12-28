@@ -127,6 +127,7 @@ fn seeded_loss_curve_of_token_windows_is_unchanged() {
             eval_every: 6,
             eval_batches: 2,
             save_every: 0,
+            seed: None,
         };
         let mut trainer = Trainer::new(&model, Box::new(opt), Box::new(schedule), tc);
         let (mut steps, mut evals) = (Vec::new(), Vec::new());

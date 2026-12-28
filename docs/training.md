@@ -53,6 +53,15 @@ epoch. Development versions of trit shuffled the epochs after the first in anoth
 checkpoint they saved past its first epoch resumes with a warning that its data restarts
 from the beginning.
 
+`--steps` is the total of a run, a resumed one included: the second command above trains
+steps 501 to 1000. A checkpoint already at `--steps` trains nothing (a note says so, and the
+run saves and exports again), one beyond it is refused. Before the first step a run checks
+that the optimizer state, activations and gradients fit in the memory available once the
+model is loaded, together with the weights mapped from a `.trit` or GGUF file, whose pages
+the system counts as available; the frozen embedding table of a packed base gets no
+gradient. The schedule and its defaults: [Training from
+scratch](cli.md#training-from-scratch).
+
 `trit eval-tasks` measures accuracy on generated, machine-checked tasks. `arith` asks for
 the product of two integers at levels `2x1`, `2x2`, `3x2`, `3x3`, `4x3`, `4x4`, `5x4` and
 `5x5` (digits per factor), selected as `arith` (all), `arith:4x3`, `arith:2x2-4x3` or

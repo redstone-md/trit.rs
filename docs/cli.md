@@ -44,6 +44,13 @@ trit train -d data.bin --tokenizer tok.json --preset tiny --seq-len 256 -b 16 --
 trit train -d data.bin --resume runs/tiny/checkpoint.safetensors --steps 4000 -o runs/tiny
 ```
 
+`--steps` is the total of the run: the second command trains steps 2001 to 4000. A
+checkpoint already at `--steps` trains nothing (a note says so, and the checkpoint and
+`model.trit` are saved again), one beyond it is refused. A resumed run keeps the model of its
+checkpoint, so `--preset`, `--config`, `--tokenizer`, `--ctx`, `--dense`, `--no-act-quant` and
+`--dropout` cannot be given with `--resume`. With dropout, the masks of every step are drawn
+from `--seed` and the step, so a resumed run trains exactly as an uninterrupted one.
+
 `--config cfg.json` takes the model configuration from a file instead of `--preset` (such as
 the `config` that `trit info` prints). `--ctx` (1 to 1048576 positions) and `--dropout` (at
 least 0, below 1) are checked as they are parsed, and an invalid configuration, in a

@@ -105,7 +105,8 @@ trit отображает в память 2-битные веса файла `.t
 ```bash
 cp -r /kaggle/input/<прошлый вывод>/. /kaggle/working/
 cd /kaggle/working
-# Дообучение LoRA: с последнего чекпойнта (адаптеры, оптимизатор, шаг, позиция в данных)
+# Дообучение LoRA: с последнего чекпойнта (адаптеры, оптимизатор, шаг, позиция в данных) до
+# 2000 шагов всего; запущенное снова после этого, только сохраняет и экспортирует
 trit finetune -m model.trit --sft train.jsonl --resume runs/lora/checkpoint.safetensors --steps 2000 -o runs/lora
 # Самоулучшение: в папке запуска лежат все завершённые раунды
 trit improve run runs/arith --resume

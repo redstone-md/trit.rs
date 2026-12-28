@@ -36,6 +36,8 @@ const CLI_EVAL_BATCHES: usize = 16;
 
 #[derive(Args, Clone)]
 pub struct OptimArgs {
+    /// Optimiser steps of the whole run: a resumed run continues up to this
+    /// total, it does not add as many.
     #[arg(long, default_value_t = TrainerConfig::DEFAULT.max_steps)]
     pub steps: u64,
     /// Peak learning rate.
@@ -73,27 +75,28 @@ pub struct TrainArgs {
     #[command(flatten)]
     pub optim: OptimArgs,
     /// Size preset.
-    #[arg(long, default_value = "tiny", value_parser = PossibleValuesParser::new(preset_names()))]
+    #[arg(long, default_value = "tiny", value_parser = PossibleValuesParser::new(preset_names()), conflicts_with = "resume")]
     pub preset: String,
     /// Model config JSON (overrides --preset).
-    #[arg(long)]
+    #[arg(long, conflicts_with = "resume")]
     pub config: Option<PathBuf>,
     /// Tokenizer JSON, or a model whose tokenizer to use (embedded into
     /// checkpoints and the exported model).
-    #[arg(long)]
+    #[arg(long, conflicts_with = "resume")]
     pub tokenizer: Option<PathBuf>,
     /// Context length of the model.
-    #[arg(long, value_parser = context_length)]
+    #[arg(long, value_parser = context_length, conflicts_with = "resume")]
     pub ctx: Option<usize>,
     /// Use full-precision projections instead of ternary ones.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "resume")]
     pub dense: bool,
     /// Keep activations in f32 (W1.58A32 instead of W1.58A8).
-    #[arg(long)]
+    #[arg(long, conflicts_with = "resume")]
     pub no_act_quant: bool,
-    #[arg(long, default_value_t = 0.0, value_parser = fraction)]
+    #[arg(long, default_value_t = 0.0, value_parser = fraction, conflicts_with = "resume")]
     pub dropout: f32,
-    /// Resume from a checkpoint.
+    /// Resume from a checkpoint, with its model settings (the flags that
+    /// describe a new model conflict with it) up to --steps in all.
     #[arg(long)]
     pub resume: Option<PathBuf>,
     /// Output directory.

@@ -1,13 +1,15 @@
 //! Training runs: LoRA targets that must exist and trained adapters that
-//! must not be dropped, checkpoints that continue a run at its step and data
-//! position, and adapter-only checkpoints of fine-tunes on packed bases.
+//! must not be dropped, checkpoints that continue a run at its step, data
+//! position and dropout masks up to its total steps, and adapter-only
+//! checkpoints of fine-tunes on packed bases.
 
 mod common;
 
 use std::path::Path;
 
+use common::cli::{failure, trit};
 use common::models::{assert_same_logits, lossless, tiny_config};
-use trit::data::{DataLoader, TokenDataset};
+use trit::data::{write_token_file, DataLoader, TokenDataset};
 use trit::io::{export_trit, load_model, Checkpoint, LoadOptions};
 use trit::nn::{LoraConfig, Module};
 use trit::optim::{AdamW, AdamWConfig, ConstantLr, Optimizer};
@@ -36,7 +38,19 @@ fn run(
     max_steps: u64,
     save: Option<(u64, &Path)>,
 ) -> Vec<(u64, f32)> {
-    let cfg = TrainerConfig { max_steps, log_every: 1, save_every: save.map_or(0, |(at, _)| at), ..Default::default() };
+    run_seeded(model, optimizer, train, max_steps, save, None)
+}
+
+/// [`run`] with the [`TrainerConfig::seed`] `seed`.
+fn run_seeded(
+    model: &Transformer,
+    optimizer: AdamW,
+    train: &mut DataLoader<TokenDataset>,
+    max_steps: u64,
+    save: Option<(u64, &Path)>,
+    seed: Option<u64>,
+) -> Vec<(u64, f32)> {
+    let cfg = TrainerConfig { max_steps, log_every: 1, save_every: save.map_or(0, |(at, _)| at), seed, ..Default::default() };
     let mut trainer = Trainer::new(model, Box::new(optimizer), Box::new(ConstantLr(3e-3)), cfg);
     let mut losses = Vec::new();
     trainer
@@ -79,6 +93,60 @@ fn resumed_run_continues_where_it_stopped() {
         assert_eq!(step, step_full);
         assert!((loss - loss_full).abs() < 1e-4, "step {step}: {loss} vs {loss_full}");
     }
+}
+
+/// With dropout, the masks of a step derive from the seed and the step: two
+/// steps resumed after two are the last two of four, bit for bit.
+#[test]
+fn resumed_run_with_dropout_draws_the_same_masks() {
+    let dir = TempDir::new("resume-dropout");
+    let path = dir.file("c.safetensors");
+    manual_seed(3);
+    let mut cfg = tiny_config(VOCAB);
+    cfg.dropout = 0.3;
+    let model = Transformer::new(cfg).unwrap();
+    let full = run_seeded(&model, adamw(model.named_parameters()), &mut loader(), 4, Some((2, &path)), Some(11));
+
+    // Whatever the generator drew in between.
+    manual_seed(99);
+    let state = Checkpoint::open(&path).unwrap().training_state().unwrap();
+    let resumed = load_model(&path, &LoadOptions { trainable: true, ..Default::default() }).unwrap().model;
+    let mut opt = adamw(resumed.named_parameters());
+    assert!(state.restore_optimizer(&mut opt).unwrap());
+    let mut train = loader();
+    train.seek(&state.data.unwrap()).unwrap();
+    let rest = run_seeded(&resumed, opt, &mut train, 4, None, Some(11));
+    assert_eq!(rest, full[2..]);
+    let weights = |m: &Transformer| m.named_parameters().into_iter().map(|(_, t)| t.to_vec()).collect::<Vec<_>>();
+    assert_eq!(weights(&resumed), weights(&model));
+}
+
+/// `trit train --resume` with `--steps` below, at and one above the step of
+/// its checkpoint: `--steps` is the total of the run.
+#[test]
+fn resumed_cli_run_trains_up_to_its_total_steps() {
+    let dir = TempDir::new("resume-cli");
+    let data = dir.file("tokens.bin");
+    write_token_file(&data, &(0..3000u32).map(|i| (i * 7 + i / 5) % 40).collect::<Vec<_>>()).unwrap();
+    let (data, out) = (data.display().to_string(), dir.file("run").display().to_string());
+    let checkpoint = dir.file("run/checkpoint.safetensors").display().to_string();
+    let train = |steps: &str, resume: bool| {
+        let mut args = vec!["train", "-d", &data, "-o", &out, "--steps", steps, "-b", "2", "--seq-len", "16", "--log-every", "1"];
+        args.extend(if resume { ["--resume", checkpoint.as_str()] } else { ["--preset", "tiny"] });
+        trit(1, &args)
+    };
+    assert!(train("3", false).status.success());
+    let (failed, err) = failure(train("2", true));
+    assert!(failed && err.contains("at step 3, beyond --steps 2") && err.contains("total"), "{err}");
+
+    std::fs::remove_file(dir.file("run/model.trit")).unwrap();
+    let out = train("3", true);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && stdout.contains("nothing to train") && !stdout.contains("step      4"), "{stdout}");
+    assert!(dir.file("run/model.trit").exists(), "the model is exported again");
+
+    let stdout = String::from_utf8_lossy(&train("4", true).stdout).into_owned();
+    assert!(stdout.contains("step      4") && !stdout.contains("step      3"), "{stdout}");
 }
 
 #[test]

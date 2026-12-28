@@ -141,6 +141,9 @@ fn run_training<D: Dataset>(
 where
     Batch: Collate<D::Item, Output = Batch>,
 {
+    if let Some(resume) = &resume {
+        resume.check_steps(o.steps)?;
+    }
     saves.prepare()?;
     let Loaders { mut train, mut val, seq, summary } = loaders;
     let budget = MemoryBudget::detect();
@@ -171,6 +174,9 @@ where
         eval_every: o.eval_every,
         eval_batches: o.eval_batches,
         save_every: o.save_every,
+        // Dropout masks drawn from the step: a resumed run draws those of
+        // an uninterrupted one. Without dropout nothing is drawn.
+        seed: (model.config().dropout > 0.0).then_some(data.seed),
     };
     let has_val = !val.is_empty();
     let mut trainer = Trainer::new(model, Box::new(optimizer), Box::new(scheduler), tc);

@@ -67,3 +67,25 @@ fn chat_template_flags_of_finetune_need_sft_data() {
         assert!(parse(&format!("--sft d.jsonl {flag}")).is_ok(), "{flag}");
     }
 }
+
+/// A resumed run continues the model of its checkpoint: the flags that
+/// describe a new model conflict with --resume (defaults do not count).
+#[test]
+fn model_flags_conflict_with_resume() {
+    let resume = ["train", "-d", "t.bin", "--resume", "c.safetensors"];
+    assert!(Train::try_parse_from(resume).is_ok());
+    let flags: [&[&str]; 7] = [
+        &["--preset", "small"],
+        &["--config", "c.json"],
+        &["--dense"],
+        &["--no-act-quant"],
+        &["--dropout", "0.1"],
+        &["--ctx", "64"],
+        &["--tokenizer", "t.json"],
+    ];
+    for flag in flags {
+        let err = Train::try_parse_from([&resume[..], flag].concat()).err().expect("conflict");
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict, "{flag:?}");
+        assert!(Train::try_parse_from([&resume[..2], &["t.bin"], flag].concat()).is_ok(), "{flag:?}");
+    }
+}

@@ -52,6 +52,10 @@ and older are in [docs/changelog/0.2.md](docs/changelog/0.2.md). The format foll
   count the weights as they are resident, the adapters' own activations too (1.82 GiB), and
   leave out only the weights already in memory of their own (not those mapped from a file,
   whose pages count as available).
+- **Resumed runs**: `--steps` is the total of the run; a checkpoint at it trains nothing with a
+  note, one beyond it is an error (both exited silently). `train --resume` refuses `--preset`,
+  `--config`, `--dense`, `--no-act-quant`, `--dropout`, `--ctx` and `--tokenizer`, which it
+  ignored, and a run with dropout resumes bit for bit (its masks come from the seed and step).
 - **Empty special tokens**: a tokenizer file with `"specials": [""]` made encoding loop until
   memory ran out; such a file is refused when it is read.
 - **Closed pipes on macOS**: a print that met the closed pipe could still report a
