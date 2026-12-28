@@ -23,6 +23,7 @@
 
 pub mod api;
 mod choices;
+mod failure;
 mod front;
 pub mod http;
 pub mod images;
@@ -35,8 +36,9 @@ use serde_json::{json, Value};
 
 use self::api::{CallStyle, ChatDialect, ChatRequest, Dialect, Endpoint, LlamaDialect, Meta, Params, Prompt, TextDialect};
 use self::choices::Choices;
+use self::failure::{Failure, Status};
 use self::front::{Front, Incoming};
-use self::http::{HttpError, Request};
+use self::http::Request;
 use self::images::ImageLimits;
 use crate::inference::tools::{Body, ReplyConstraint, ReplySpec};
 use crate::inference::{
@@ -94,9 +96,6 @@ impl ServerConfig {
 /// Outcome of an endpoint: a JSON body to send, `None` once a stream was written, or a failure.
 type Answer = std::result::Result<Option<Value>, Failure>;
 
-/// Status of a request that was answered.
-type Status = u16;
-
 /// The completion server: owns the generator whose KV cache persists across
 /// requests, and the contexts kept besides.
 pub struct Server<'m> {
@@ -113,32 +112,6 @@ pub struct Server<'m> {
 
 /// Generated text pieces between checks that a non-streaming client is still there.
 const PEER_CHECK_INTERVAL: usize = 16;
-
-/// A failed request: HTTP status, OpenAI error type and message.
-struct Failure(Status, &'static str, String);
-
-impl Failure {
-    fn bad(message: impl Into<String>) -> Self {
-        Self(400, "invalid_request_error", message.into())
-    }
-}
-
-impl From<TritError> for Failure {
-    fn from(e: TritError) -> Self {
-        match e {
-            TritError::Config(m) => Self::bad(m),
-            TritError::Json(e) => Self::bad(format!("invalid JSON: {e}")),
-            e => Self(500, "server_error", e.to_string()),
-        }
-    }
-}
-
-impl From<HttpError> for Failure {
-    fn from(e: HttpError) -> Self {
-        let kind = if e.status >= 500 { "server_error" } else { "invalid_request_error" };
-        Self(e.status, kind, e.message)
-    }
-}
 
 /// A tokenized request ready to run.
 struct Job {
@@ -184,7 +157,7 @@ impl<'m> Server<'m> {
     /// so that requests starting with it find it cached; returns the
     /// prompt's length and how many of its tokens were cached already.
     pub fn warm(&mut self, body: &[u8]) -> Result<(usize, usize)> {
-        let (mut job, _) = self.chat_job(body).map_err(|f| TritError::config(f.2))?;
+        let (mut job, _) = self.chat_job(body).map_err(|f| TritError::config(f.message))?;
         (job.cfg.max_new_tokens, job.n) = (0, 1);
         let prepared = self.prepare(&job)?;
         let done = self.generate(&job, &prepared, |_, _, _| true)?;
@@ -232,7 +205,7 @@ impl<'m> Server<'m> {
             // Once a response has started, a second one would corrupt it;
             // closing the connection mid-response tells the client it failed.
             if !self.streaming {
-                front::send_failure(&stream, &Failure(500, "server_error", "internal error while generating".into()));
+                front::send_failure(&stream, &Failure::new(500, "server_error", "internal error while generating"));
             }
             self.log(format_args!("request failed with an internal error"));
         }
@@ -261,7 +234,7 @@ impl<'m> Server<'m> {
                 if !self.streaming {
                     front::send_failure(out, &f);
                 }
-                f.0
+                f.status
             }
         }
     }
@@ -342,9 +315,10 @@ impl<'m> Server<'m> {
         let what = format!("the reply must be a tool call or JSON value of at least {needed} tokens");
         match job.cfg.max_new_tokens {
             limit if limit < needed => Err(Failure::bad(format!("max_tokens {limit} is too small: {what}"))),
-            _ if room < needed => Err(Failure::bad(format!(
-                "the prompt leaves room for {room} tokens, but {what}; shorten it or restart the server with a larger --ctx"
-            ))),
+            _ if room < needed => {
+                let why = format!(", which leaves room for {room}, and {what}");
+                Err(Failure::too_long(job.ids.len(), self.generator.context_capacity(), &why))
+            }
             _ => Ok(()),
         }
     }
@@ -378,10 +352,7 @@ impl<'m> Server<'m> {
     fn job(&self, ids: Vec<u32>, params: &Params, default_max: usize) -> std::result::Result<Job, Failure> {
         let capacity = self.generator.context_capacity();
         if ids.len() >= capacity {
-            return Err(Failure::bad(format!(
-                "the prompt has {} tokens but the context holds {capacity}; shorten it or restart the server with a larger --ctx",
-                ids.len()
-            )));
+            return Err(Failure::too_long(ids.len(), capacity, ", reply included"));
         }
         let max = params.max_tokens.unwrap_or(default_max);
         let cfg = GenerationConfig {

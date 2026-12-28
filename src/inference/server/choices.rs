@@ -188,7 +188,7 @@ impl Server<'_> {
                 }
                 Err(e) => {
                     let f = Failure::from(e);
-                    events.send(&api::error_body(&f.2, f.1).to_string());
+                    events.send(&f.body().to_string());
                 }
             }
         }
@@ -241,10 +241,11 @@ mod tests {
     #[test]
     fn choices_too_large_for_memory_are_invalid_requests() {
         let e = too_large(TritError::OutOfMemory { requested: 2 << 30, available: 1 << 30, what: "KV cache of the samples".into() });
-        let Failure(status, kind, message) = Failure::from(e);
-        assert_eq!((status, kind), (400, "invalid_request_error"));
+        let failure = Failure::from(e);
+        assert_eq!((failure.status, &failure.body()["error"]["type"]), (400, &Value::from("invalid_request_error")));
+        let message = failure.message;
         assert!(message.contains("KV cache of the samples") && message.contains("'n'") && message.contains("'max_tokens'"), "{message}");
         // Other failures keep their status.
-        assert_eq!(Failure::from(too_large(TritError::format("bad file"))).0, 500);
+        assert_eq!(Failure::from(too_large(TritError::format("bad file"))).status, 500);
     }
 }

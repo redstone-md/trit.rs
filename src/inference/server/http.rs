@@ -252,6 +252,9 @@ fn head(status: u16, headers: &[(&str, &str)]) -> String {
     for (k, v) in headers {
         out.push_str(&format!("{k}: {v}\r\n"));
     }
+    if status == 503 {
+        out.push_str("Retry-After: 1\r\n");
+    }
     out.push_str("\r\n");
     out
 }
@@ -429,6 +432,15 @@ mod tests {
         assert_eq!(parse("POST / HTTP/1.1\r\nContent-Length: 10\r\n\r\nshort").0.unwrap_err().status, 400);
         assert_eq!(parse(&format!("GET / HTTP/1.1\r\nX: {}\r\n\r\n", "a".repeat(MAX_HEAD))).0.unwrap_err().status, 431);
         assert_eq!(parse("GET / HTTP/1.1\r\nno colon\r\n\r\n").0.unwrap_err().status, 400);
+    }
+
+    #[test]
+    fn a_busy_server_says_when_to_retry() {
+        for (status, retry) in [(503, true), (413, false)] {
+            let mut out = Vec::new();
+            write_response(&mut out, status, "application/json", b"{}").unwrap();
+            assert_eq!(String::from_utf8(out).unwrap().contains("\r\nRetry-After: 1\r\n"), retry);
+        }
     }
 
     #[test]

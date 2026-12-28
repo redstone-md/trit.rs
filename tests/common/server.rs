@@ -137,6 +137,7 @@ pub fn start_tools() -> SocketAddr {
     start_tools_with(Guesses::None)
 }
 
+#[derive(Debug)]
 pub struct Reply {
     pub status: u16,
     pub head: String,

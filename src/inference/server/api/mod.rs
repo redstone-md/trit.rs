@@ -177,9 +177,9 @@ pub fn finish_reason(stop: StopReason) -> &'static str {
     }
 }
 
-/// OpenAI error body.
-pub fn error_body(message: &str, kind: &str) -> Value {
-    json!({ "error": { "message": message, "type": kind, "param": null, "code": null } })
+/// OpenAI error body; `code` names errors that clients handle by themselves.
+pub fn error_body(message: &str, kind: &str, code: Option<&str>) -> Value {
+    json!({ "error": { "message": message, "type": kind, "param": null, "code": code } })
 }
 
 #[cfg(test)]

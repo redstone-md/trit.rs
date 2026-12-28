@@ -405,7 +405,7 @@ fn text_and_llama_formats() {
     let mut l = LlamaDialect;
     assert_eq!(l.delta("x", None)[0], json!({ "content": "x", "stop": false }));
     assert_eq!((l.body(&done)["content"].as_str(), l.done_marker()), (Some("abc"), false));
-    assert_eq!(error_body("no", "invalid_request_error")["error"]["type"], "invalid_request_error");
+    assert_eq!(error_body("no", "invalid_request_error", None)["error"]["type"], "invalid_request_error");
 }
 
 #[test]

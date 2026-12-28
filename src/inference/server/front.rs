@@ -5,8 +5,8 @@
 //! errors — is answered right there; generation requests are handed to the
 //! server's thread one at a time.
 
-use std::io::{self, BufReader};
-use std::net::{TcpListener, TcpStream};
+use std::io::{self, BufReader, Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::Arc;
@@ -14,9 +14,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use super::api::{self, Endpoint};
+use super::api::Endpoint;
+use super::failure::{Failure, Status};
 use super::http::{self, Request};
-use super::{Failure, Status};
 
 /// Connections served at once (being read, or waiting for the generator);
 /// more are answered with 503 right away.
@@ -26,6 +26,15 @@ const MAX_CONNECTIONS: usize = 64;
 /// waiting for the generator), where each may have [`http::MAX_BODY`]:
 /// what does not fit waits for the client to retry (503).
 const MAX_BODIES: usize = 2 * http::MAX_BODY;
+
+/// How long, and how much of, the rest of a refused request is waited for
+/// ([`close_gently`]). A body too large to accept (413) is by its nature
+/// larger than [`http::MAX_BODY`], and costs time but no memory here.
+const LINGER_TIME: Duration = Duration::from_secs(2);
+const LINGER_BYTES: usize = 4 * http::MAX_BODY;
+/// How long a client that asked for `100 Continue`, and did not get it, has
+/// to show that it sends its body all the same.
+const LINGER_EXPECT: Duration = Duration::from_millis(200);
 
 /// A share of a resource counted by all connections, given back when dropped.
 pub(super) struct Share {
@@ -91,7 +100,7 @@ impl Front {
             let mut slot = Share::new(&open);
             if !slot.take(1, MAX_CONNECTIONS) {
                 front.log(format_args!("refused a connection: {MAX_CONNECTIONS} are open"));
-                send_failure(&stream, &Failure(503, "server_error", "too many open connections; retry later".into()));
+                send_failure(&stream, &Failure::new(503, "server_error", "too many open connections; retry later"));
                 continue;
             }
             let (front, bodies, generator) = (Arc::clone(&front), Arc::clone(&bodies), generator.clone());
@@ -118,14 +127,19 @@ impl Front {
         let mut request = match http::read_head(&mut reader) {
             Ok(Some(request)) => request,
             Ok(None) => return,
-            Err(e) => return self.refuse(&stream, None, e.into(), since),
+            Err(e) => return self.refuse(&stream, None, e.into(), since, false),
         };
+        // A client that waits for `100 Continue` may send no body without it.
+        let expects = request.header("expect").is_some();
         // Strangers get no memory for their bodies.
         if let Some(f) = self.unauthorized(&request) {
-            return self.refuse(&stream, Some(&request), f, since);
+            return self.refuse(&stream, Some(&request), f, since, expects);
         }
-        if let Err(e) = http::read_body(&mut reader, &mut &stream, &mut request, &mut |n| body_bytes.take(n, MAX_BODIES)) {
-            return self.refuse(&stream, Some(&request), e.into(), since);
+        let mut interim = Interim { out: &stream, sent: false };
+        if let Err(e) = http::read_body(&mut reader, &mut interim, &mut request, &mut |n| body_bytes.take(n, MAX_BODIES)) {
+            // What was read is dropped, and others may have its memory.
+            drop(body_bytes);
+            return self.refuse(&stream, Some(&request), e.into(), since, expects && !interim.sent);
         }
         let _ = stream.set_read_timeout(Some(self.io_timeout));
         match self.answer(&request, &stream) {
@@ -137,20 +151,22 @@ impl Front {
         }
     }
 
-    /// Answer a request (`req`, if its head was read) with failure `f`.
-    fn refuse(&self, out: &TcpStream, req: Option<&Request>, f: Failure, since: Instant) {
+    /// Answer a request (`req`, if its head was read) with failure `f` and
+    /// close the connection; `waits`: the client may send no more of it.
+    fn refuse(&self, out: &TcpStream, req: Option<&Request>, f: Failure, since: Instant, waits: bool) {
         send_failure(out, &f);
         match req {
-            Some(req) => log_request(self.log, req, f.0, since),
-            None => self.log(format_args!("bad request: {} {}", f.0, f.2)),
+            Some(req) => log_request(self.log, req, f.status, since),
+            None => self.log(format_args!("bad request: {} {}", f.status, f.message)),
         }
+        close_gently(out, if waits { LINGER_EXPECT } else { LINGER_TIME });
     }
 
     /// The 401 failure of a request without the API key, if one is required
     /// (but for `/health` and CORS preflights).
     fn unauthorized(&self, req: &Request) -> Option<Failure> {
         let open = req.method == "OPTIONS" || route(&req.path) == "/health" || self.authorized(req);
-        (!open).then(|| Failure(401, "authentication_error", "invalid or missing API key".into()))
+        (!open).then(Failure::unauthorized)
     }
 
     /// Answer `req` unless it is for a generation endpoint, returning the status sent.
@@ -168,9 +184,9 @@ impl Front {
             ("POST", "/completions") => return Err(Endpoint::Text),
             ("POST", "/completion") => return Err(Endpoint::Llama),
             (_, "/health" | "/models" | "/chat/completions" | "/completions" | "/completion") => {
-                Err(Failure(405, "invalid_request_error", format!("{} is not supported on {}", req.method, req.path)))
+                Err(Failure::new(405, "invalid_request_error", format!("{} is not supported on {}", req.method, req.path)))
             }
-            _ => Err(Failure(404, "invalid_request_error", format!("no route for {} {}", req.method, req.path))),
+            _ => Err(Failure::new(404, "invalid_request_error", format!("no route for {} {}", req.method, req.path))),
         };
         Ok(match result {
             Ok(body) => {
@@ -179,7 +195,7 @@ impl Front {
             }
             Err(f) => {
                 send_failure(out, &f);
-                f.0
+                f.status
             }
         })
     }
@@ -217,7 +233,46 @@ pub(super) fn send_json(mut out: &TcpStream, status: Status, body: &Value) {
 }
 
 pub(super) fn send_failure(out: &TcpStream, f: &Failure) {
-    send_json(out, f.0, &api::error_body(&f.2, f.1));
+    send_json(out, f.status, &f.body());
+}
+
+/// Close `stream`, which got a refusal, once the client has read it: closing
+/// a connection with input unread resets it, which may discard the response
+/// before the client sees it. So whatever the client still sends is thrown
+/// away until it closes its side, for a limited time and number of bytes;
+/// one that sends even more may still meet a reset. Nothing arriving for
+/// `patience` at first means that nothing will.
+fn close_gently(mut stream: &TcpStream, patience: Duration) {
+    let start = Instant::now();
+    let mut deadline = start + patience;
+    let _ = stream.shutdown(Shutdown::Write);
+    let (mut left, mut buf) = (LINGER_BYTES, [0u8; 16 << 10]);
+    loop {
+        let time = deadline.saturating_duration_since(Instant::now());
+        if left == 0 || time.is_zero() || stream.set_read_timeout(Some(time)).is_err() {
+            return;
+        }
+        match stream.read(&mut buf) {
+            Ok(n) if n > 0 => (left, deadline) = (left.saturating_sub(n), start + LINGER_TIME),
+            _ => return,
+        }
+    }
+}
+
+/// The interim response to `Expect: 100-continue`, noting whether it was sent.
+struct Interim<'a> {
+    out: &'a TcpStream,
+    sent: bool,
+}
+
+impl Write for Interim<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.sent = true;
+        self.out.write(bytes)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.out.flush()
+    }
 }
 
 /// What a look at a connection shows of its peer.
