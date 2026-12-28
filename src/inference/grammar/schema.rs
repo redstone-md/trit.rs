@@ -4,6 +4,7 @@ use serde_json::Value;
 
 use super::closing::ENDLESS;
 use super::compile::Compiler;
+use super::limits::Limits;
 use super::{NodeId, ANY, MAX_COMPLETION, MAX_STATES};
 use crate::inference::json::Json;
 use crate::{bail, Result};
@@ -52,13 +53,14 @@ pub(super) struct Spec {
     /// Properties must appear in their order (and none may be skipped if required).
     pub(super) ordered: bool,
     pub(super) items: NodeId,
+    pub(super) limits: Limits,
     /// Bytes of the required members, each with its shortest value and a comma.
     pub(super) owed: usize,
 }
 
 impl Spec {
     pub(super) fn of_types(types: u8) -> Self {
-        Self { types, props: Vec::new(), additional: Some(ANY), ordered: false, items: ANY, owed: 0 }
+        Self { types, props: Vec::new(), additional: Some(ANY), ordered: false, items: ANY, limits: Limits::NONE, owed: 0 }
     }
 }
 

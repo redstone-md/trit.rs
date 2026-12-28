@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, BinaryHeap};
 
-use super::lexer::StrState;
+use super::lexer::{StrState, Text};
 use super::schema::{types, Node, Prop, Schema, Spec};
 use super::state::{size_of, Frame, Obj, ObjAt, State};
 use super::{NodeId, MAX_COMPLETION, NEVER};
@@ -17,6 +17,11 @@ pub(super) const ENDLESS: usize = usize::MAX;
 enum Piece<'s> {
     Bytes(&'s [u8]),
     Value(NodeId),
+    /// What was written from `from` on, `times` more, each after a comma.
+    Again {
+        from: usize,
+        times: usize,
+    },
 }
 
 /// How a node uses another one.
@@ -25,6 +30,7 @@ enum Use {
     Alternative,
     /// As a required member.
     Member,
+    Items,
 }
 
 /// How a key is completed, and the object it is in.
@@ -64,6 +70,7 @@ impl Schema {
                 Node::AnyOf(alternatives) => alternatives.iter().for_each(|&a| needs(a, Use::Alternative)),
                 Node::Spec(spec) => {
                     spec.props.iter().filter(|p| p.required).for_each(|p| needs(p.node, Use::Member));
+                    needs(spec.items, Use::Items);
                 }
             }
             found.push(Reverse((self.shortest(id), id)));
@@ -79,6 +86,7 @@ impl Schema {
             for (user, how) in std::mem::take(&mut uses[id - from]) {
                 let cost = match how {
                     Use::Alternative => cost,
+                    Use::Items => self.shortest(user),
                     Use::Member => {
                         lacking[user - from] -= 1;
                         if lacking[user - from] > 0 {
@@ -138,12 +146,14 @@ impl Schema {
 
     /// Bytes of the shortest value of every type (of those `spec` allows).
     fn type_costs(&self, spec: &Spec) -> [(u8, usize); 6] {
+        let items = spec.limits.items.min;
+        let values = if items == 0 { 0 } else { self.costs[spec.items].saturating_mul(items) };
         [
             (types::NULL, 4),
-            (types::INTEGER | types::NUMBER, 1),
+            (types::INTEGER | types::NUMBER, shortest_integer(spec).len()),
             (types::BOOLEAN, 4),
-            (types::STRING, 2),
-            (types::ARRAY, 2),
+            (types::STRING, spec.limits.chars.min.saturating_add(2)),
+            (types::ARRAY, values.saturating_add(items.max(1) + 1)),
             (types::OBJECT, self.owed(spec).max(1).saturating_add(1)),
         ]
     }
@@ -156,11 +166,27 @@ impl Schema {
 
     /// Write the shortest value of `node`.
     fn write_value(&self, node: NodeId, out: &mut Vec<u8>) {
-        let mut todo = vec![Piece::Value(node)];
+        self.write(vec![Piece::Value(node)], out);
+    }
+
+    /// Write `count` times the shortest value of `node`, commas between.
+    fn write_items(&self, node: NodeId, count: usize, out: &mut Vec<u8>) {
+        self.write(items(node, count, out.len()), out);
+    }
+
+    fn write<'s>(&'s self, mut todo: Vec<Piece<'s>>, out: &mut Vec<u8>) {
         while let Some(piece) = todo.pop() {
             let node = match piece {
                 Piece::Bytes(b) => {
                     out.extend_from_slice(b);
+                    continue;
+                }
+                Piece::Again { from, times } => {
+                    let end = out.len();
+                    for _ in 0..times {
+                        out.push(b',');
+                        out.extend_from_within(from..end);
+                    }
                     continue;
                 }
                 Piece::Value(node) => node,
@@ -171,8 +197,15 @@ impl Schema {
                 Node::Spec(spec) => match self.shortest_type(spec).0 {
                     types::NULL => out.extend_from_slice(b"null"),
                     types::BOOLEAN => out.extend_from_slice(b"true"),
-                    types::STRING => out.extend_from_slice(b"\"\""),
-                    types::ARRAY => out.extend_from_slice(b"[]"),
+                    types::STRING => {
+                        out.push(b'"');
+                        Text::new(spec.limits.chars).end(out);
+                    }
+                    types::ARRAY => {
+                        out.push(b'[');
+                        todo.push(Piece::Bytes(b"]"));
+                        todo.extend(items(spec.items, spec.limits.items.min, out.len()));
+                    }
                     types::OBJECT => {
                         out.push(b'{');
                         todo.push(Piece::Bytes(b"}"));
@@ -182,7 +215,7 @@ impl Schema {
                             todo.extend((i > 0).then_some(Piece::Bytes(b",")));
                         }
                     }
-                    _ => out.push(b'0'),
+                    _ => out.extend(shortest_integer(spec).bytes()),
                 },
                 Node::AnyOf(_) => unreachable!("alternatives have no alternatives"),
             }
@@ -205,21 +238,21 @@ impl Schema {
     pub(super) fn frame_size(&self, frame: &Frame) -> usize {
         match frame {
             Frame::Value(node) => self.costs[*node],
-            Frame::Number(n) => n.need().iter().len(),
+            Frame::Number(n) => n.rest().map_or(ENDLESS, |rest| rest.len()),
             Frame::Word { word, pos } => word.len() - pos,
             Frame::Literal { node, pick, pos } => self.literal_rest(*node, *pick, *pos).len(),
-            Frame::Str(s) => {
-                let mut rest = Vec::new();
-                s.end(&mut rest);
-                rest.len() + 1
-            }
+            Frame::Str(text) => text.ending_size(),
             Frame::Object(o) => match o.at {
                 ObjAt::Open => o.owed.max(1),
                 ObjAt::Comma => o.owed + 1,
                 ObjAt::Colon => 1 + self.costs[o.value] + o.owed + 1,
                 ObjAt::Key => 1 + self.key_end(o, StrState::NEW, &[]).size,
             },
-            Frame::Array { .. } => 1,
+            Frame::Array(a) => match a.allowed.min.saturating_sub(a.given) {
+                0 => 1,
+                // A comma before each but the first one.
+                n => n * (self.costs[a.items] + 1) + usize::from(a.given > 0),
+            },
             Frame::Key { .. } => unreachable!("keys end with their object"),
         }
     }
@@ -238,13 +271,10 @@ impl Schema {
         while let Some(frame) = frames.next() {
             match frame {
                 Frame::Value(node) => self.write_value(*node, &mut out),
-                Frame::Number(n) => out.extend(n.need()),
+                Frame::Number(n) => out.extend(n.rest().expect("a number that can end").bytes()),
                 Frame::Word { word, pos } => out.extend_from_slice(&word[*pos..]),
                 Frame::Literal { node, pick, pos } => out.extend_from_slice(self.literal_rest(*node, *pick, *pos)),
-                Frame::Str(s) => {
-                    s.end(&mut out);
-                    out.push(b'"');
-                }
+                Frame::Str(text) => text.end(&mut out),
                 Frame::Key { s, raw } => {
                     let Some(Frame::Object(o)) = frames.next() else { unreachable!("keys belong to objects") };
                     self.end_key(o, *s, raw, &mut out);
@@ -262,7 +292,12 @@ impl Schema {
                         self.end_key(o, StrState::NEW, &[], &mut out);
                     }
                 },
-                Frame::Array { .. } => out.push(b']'),
+                Frame::Array(a) => {
+                    let lacking = a.allowed.min.saturating_sub(a.given);
+                    out.extend((a.given > 0 && lacking > 0).then_some(b','));
+                    self.write_items(a.items, lacking, &mut out);
+                    out.push(b']');
+                }
             }
         }
         out
@@ -325,5 +360,23 @@ impl Schema {
         let free = (0..).find(|n| !taken.contains(n)).expect("numbers do not end");
         key.resize(key.len() + free, b'_');
         key.split_off(raw.len())
+    }
+}
+
+/// The pieces of `count` shortest values of `node`, commas between, when
+/// written at `from`: the value is worked out once.
+fn items<'s>(node: NodeId, count: usize, from: usize) -> Vec<Piece<'s>> {
+    match count {
+        0 => Vec::new(),
+        _ => vec![Piece::Again { from, times: count - 1 }, Piece::Value(node)],
+    }
+}
+
+/// The shortest integer of `spec`.
+fn shortest_integer(spec: &Spec) -> String {
+    match spec.limits.value.filter(|_| spec.types & types::NUMBER == 0) {
+        Some(range) if range.min > 0 => range.min.to_string(),
+        Some(range) if range.max < 0 => range.max.to_string(),
+        _ => "0".into(),
     }
 }

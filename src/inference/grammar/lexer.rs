@@ -1,5 +1,6 @@
 //! Scalar JSON tokens read byte by byte: whitespace, strings and numbers.
 
+use super::limits::Span;
 use super::{MAX_EXPONENT, MAX_NUMBER};
 
 /// Whether `b` is JSON whitespace.
@@ -142,6 +143,52 @@ impl StrState {
     }
 }
 
+/// The text of a string value and the characters it may have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct Text {
+    s: StrState,
+    /// Whole characters so far.
+    chars: usize,
+    allowed: Span<usize>,
+}
+
+impl Text {
+    pub(super) fn new(allowed: Span<usize>) -> Self {
+        Self { s: StrState::NEW, chars: 0, allowed }
+    }
+
+    pub(super) fn step(&mut self, b: u8) -> StrStep {
+        if self.s.clean() && if b == b'"' { self.chars < self.allowed.min } else { self.chars >= self.allowed.max } {
+            return StrStep::Reject;
+        }
+        let read = self.s.step(b);
+        self.chars += usize::from(matches!(read, StrStep::Continue) && self.s.clean());
+        read
+    }
+
+    /// Write the shortest rest of the string, its closing quote included.
+    pub(super) fn end(&self, out: &mut Vec<u8>) {
+        self.s.end(out);
+        out.resize(out.len() + self.lacks(), FILLER);
+        out.push(b'"');
+    }
+
+    /// How many bytes [`Text::end`] writes.
+    pub(super) fn ending_size(&self) -> usize {
+        let mut rest = Vec::new();
+        self.s.end(&mut rest);
+        rest.len() + self.lacks() + 1
+    }
+
+    /// Characters the string needs after the current one.
+    fn lacks(&self) -> usize {
+        self.allowed.min.saturating_sub(self.chars + usize::from(!self.s.clean()))
+    }
+}
+
+/// What strings that must be longer are filled with.
+const FILLER: u8 = b'_';
+
 /// Continuation bytes after a UTF-8 lead byte and the range of the first one.
 fn utf8_lead(b: u8) -> Option<(u8, u8, u8)> {
     match b {
@@ -176,6 +223,11 @@ pub(super) struct Num {
     pub(super) len: u8,
     /// Exponent digits so far.
     pub(super) exp: u8,
+    /// Values an integer may have (`None`: any).
+    range: Option<Span<i128>>,
+    /// Sign and digits so far (of a number with a range).
+    negative: bool,
+    digits: i128,
 }
 
 pub(super) enum NumStep {
@@ -191,8 +243,14 @@ fn endable(at: NumAt) -> bool {
 }
 
 impl Num {
+    /// A number to be started ([`Num::step`] with `first`): an integer
+    /// within `range` or, if not `integer`, any.
+    pub(super) fn new(integer: bool, range: Option<Span<i128>>) -> Self {
+        Self { at: NumAt::Minus, integer, len: 0, exp: 0, range: range.filter(|_| integer), negative: false, digits: 0 }
+    }
+
     pub(super) fn can_end(&self) -> bool {
-        endable(self.at)
+        endable(self.at) && self.range.is_none_or(|r| r.contains(if self.negative { -self.digits } else { self.digits }))
     }
 
     pub(super) fn step(&mut self, b: u8, first: bool) -> NumStep {
@@ -216,6 +274,15 @@ impl Num {
                 self.exp += (at == ExpDigits) as u8;
                 self.at = at;
                 self.len += 1;
+                if self.range.is_some() {
+                    match b {
+                        b'-' => self.negative = true,
+                        _ => self.digits = self.digits * 10 + i128::from(b - b'0'),
+                    }
+                    if self.rest().is_none() {
+                        return NumStep::Reject;
+                    }
+                }
                 NumStep::Continue
             }
             _ if !first && self.can_end() => NumStep::End,
@@ -223,8 +290,26 @@ impl Num {
         }
     }
 
-    /// A byte the number needs before it can end.
-    pub(super) fn need(&self) -> Option<u8> {
-        (!self.can_end()).then_some(b'0')
+    /// The fewest digits after which the number can end, `None` if none do.
+    pub(super) fn rest(&self) -> Option<String> {
+        let Some(range) = self.range else { return Some(if self.can_end() { "" } else { "0" }.into()) };
+        // The magnitudes within the range on this side of zero.
+        let (min, max) = if self.negative { (-range.max, -range.min) } else { (range.min, range.max) };
+        let min = min.max(0);
+        match self.at {
+            NumAt::Minus => (min <= max).then(|| min.to_string()),
+            NumAt::Zero => self.can_end().then(String::new),
+            _ => {
+                // With `n` more digits the number is one of `low..low + many`.
+                let (mut low, mut many, mut n) = (self.digits, 1, 0);
+                while low <= max {
+                    if low + many > min {
+                        return Some(if n == 0 { String::new() } else { format!("{:0n$}", min.max(low) - low) });
+                    }
+                    (low, many, n) = (low * 10, many * 10, n + 1);
+                }
+                None
+            }
+        }
     }
 }

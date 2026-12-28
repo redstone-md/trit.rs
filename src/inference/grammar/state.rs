@@ -6,7 +6,8 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 use super::closing::ENDLESS;
-use super::lexer::{is_ws, Num, NumAt, NumStep, StrState, StrStep};
+use super::lexer::{is_ws, Num, NumStep, StrState, StrStep, Text};
+use super::limits::Span;
 use super::schema::{types, Node, Prop, Schema, Spec};
 use super::{NodeId, ANY, MAX_STATES, MAX_WS};
 
@@ -43,21 +44,27 @@ pub(super) enum ArrAt {
     Comma,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct Arr {
+    pub(super) items: NodeId,
+    pub(super) at: ArrAt,
+    /// Items started, and how many there may be.
+    pub(super) given: usize,
+    pub(super) allowed: Span<usize>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) enum Frame {
     /// A value of this node is expected (after optional whitespace).
     Value(NodeId),
     Object(Obj),
-    Array {
-        items: NodeId,
-        at: ArrAt,
-    },
+    Array(Arr),
     /// A key of the object below: its raw bytes so far.
     Key {
         s: StrState,
         raw: Vec<u8>,
     },
-    Str(StrState),
+    Str(Text),
     Number(Num),
     /// `enum` / `const`: the bytes so far are `literals[pick][..pos]`.
     Literal {
@@ -217,7 +224,7 @@ impl Schema {
     pub(super) fn step(&self, mut st: State, b: u8, out: &mut Successors<'_>) {
         loop {
             let Some(top) = &mut st.top else { return };
-            if is_ws(b) && matches!(top, Frame::Value(_) | Frame::Object(_) | Frame::Array { .. }) {
+            if is_ws(b) && matches!(top, Frame::Value(_) | Frame::Object(_) | Frame::Array(_)) {
                 if st.bump_ws() {
                     out.push(st);
                 }
@@ -293,14 +300,19 @@ impl Schema {
                     }
                     break;
                 }
-                Frame::Array { items, at } => {
-                    let items = *items;
-                    match (*at, b) {
-                        (_, b']') => st.pop(),
-                        (ArrAt::Comma, b',') => st.push(self, Frame::Value(items)),
-                        (ArrAt::Open, _) => {
+                Frame::Array(a) => {
+                    let more = a.given < a.allowed.max;
+                    match (a.at, b) {
+                        (_, b']') if a.given >= a.allowed.min => st.pop(),
+                        (ArrAt::Comma, b',') if more => {
+                            a.given += 1;
+                            let items = a.items;
+                            st.push(self, Frame::Value(items));
+                        }
+                        (ArrAt::Open, _) if more => {
                             // The first item starts with this byte.
-                            *at = ArrAt::Comma;
+                            (a.at, a.given) = (ArrAt::Comma, 1);
+                            let items = a.items;
                             st.push(self, Frame::Value(items));
                             continue;
                         }
@@ -369,10 +381,10 @@ fn start_typed(node: NodeId, spec: &Spec, b: u8) -> Option<Frame> {
             let used = vec![false; spec.props.len()];
             Frame::Object(Obj { node, at: ObjAt::Open, used, extra: Vec::new(), owed: spec.owed, value: ANY })
         }
-        b'[' if is(types::ARRAY) => Frame::Array { items: spec.items, at: ArrAt::Open },
-        b'"' if is(types::STRING) => Frame::Str(StrState::NEW),
+        b'[' if is(types::ARRAY) => Frame::Array(Arr { items: spec.items, at: ArrAt::Open, given: 0, allowed: spec.limits.items }),
+        b'"' if is(types::STRING) => Frame::Str(Text::new(spec.limits.chars)),
         b'-' | b'0'..=b'9' if is(types::NUMBER | types::INTEGER) => {
-            let mut n = Num { at: NumAt::Minus, integer: !is(types::NUMBER), len: 0, exp: 0 };
+            let mut n = Num::new(!is(types::NUMBER), spec.limits.value);
             match n.step(b, true) {
                 NumStep::Continue => Frame::Number(n),
                 _ => return None,

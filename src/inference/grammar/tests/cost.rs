@@ -23,11 +23,28 @@ fn looks(m: &JsonMachine, text: &str) -> (JsonMachine, usize) {
     (m, most)
 }
 
+/// 120 kinds of arrays of at least `min` of `items`, those with the
+/// longest shortest value first.
+fn arrays(items: &Value, min: usize) -> Value {
+    json!({ "anyOf": (0..120).map(|i| json!({ "type": "array", "items": items, "minItems": min - i, "maxItems": min + i })).collect::<Vec<_>>() })
+}
+
 #[test]
 fn nested_alternatives_cost_a_bounded_number_of_steps_per_byte() {
     // Not every pair is tried: those that cannot be among the shortest are
     // not started, and sizes are kept, not found by writing the endings.
     let bound = 1000;
+    let mut two = arrays(&json!({ "$ref": "#/$defs/in" }), 120);
+    two["$defs"] = json!({ "in": arrays(&json!({ "type": "integer" }), 200) });
+    let two = machine(&two);
+    let (m, most) = looks(&two, "[[1,");
+    assert!(most <= bound, "{most}");
+    // The shortest ones are kept, and the next to come is no longer than expected.
+    assert_eq!(m.completion().len(), "0".len() + 79 * ",0".len() + "]]".len());
+    let mut nested = arrays(&json!({ "$ref": "#" }), 120);
+    nested["anyOf"].as_array_mut().unwrap().push(json!({ "type": "integer" }));
+    assert!(looks(&machine(&nested), "[[[[1,1").1 <= bound);
+    // By the keys alone.
     let objects = |value: &Value| {
         let object = |i: usize| {
             let key = |k: usize| format!("{}{k}", "k".repeat(121 - i));
@@ -41,15 +58,32 @@ fn nested_alternatives_cost_a_bounded_number_of_steps_per_byte() {
 }
 
 #[test]
+fn the_shortest_of_too_many_states_are_kept() {
+    // The longest alternatives come first; every byte leaves the shortest.
+    let schema = json!({ "$defs": { "in": arrays(&json!({ "type": "null" }), 300) }, "anyOf": [
+        { "type": "array", "items": { "$ref": "#/$defs/in" }, "minItems": 2 },
+        { "type": "array", "items": { "$ref": "#/$defs/in" }, "minItems": 1 },
+    ] });
+    let mut m = machine(&schema);
+    let whole = m.completion();
+    assert_eq!(whole.len(), 181 * "null,".len() + "[[]]".len() - 1);
+    for at in 0..whole.len() {
+        assert_eq!(m.completion().len(), whole.len() - at);
+        assert!(m.feed(&whole[at..=at]) && m.states.len() <= MAX_STATES);
+    }
+    assert!(m.is_complete());
+}
+
+#[test]
 fn sizes_are_those_of_the_endings() {
     let schema = json!({
         "$defs": { "o": {
             "type": "object",
-            "properties": { "long": { "$ref": "#/$defs/o" }, "é": { "type": "string" }, "_": {}, "n": { "enum": ["ab", "abc", 12] } },
+            "properties": { "long": { "$ref": "#/$defs/o" }, "é": { "type": "string", "minLength": 3 }, "_": {}, "n": { "enum": ["ab", "abc", 12] } },
             "required": ["é", "n"],
         } },
         "type": "object",
-        "properties": { "o": { "$ref": "#/$defs/o" }, "l": { "type": "array", "items": { "type": "integer" } } },
+        "properties": { "o": { "$ref": "#/$defs/o" }, "l": { "type": "array", "items": { "type": "integer", "minimum": 100 }, "minItems": 3 } },
         "required": ["l", "o"],
         "additionalProperties": false,
     });

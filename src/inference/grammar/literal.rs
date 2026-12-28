@@ -84,13 +84,13 @@ impl<'a> Compiler<'a> {
         Ok(Some(valid))
     }
 
-    /// Whether `value` satisfies the type and structure keywords of `schema`.
+    /// Whether `value` satisfies the type, size and structure keywords of `schema`.
     fn fits(&mut self, schema: &Keywords<'a>, value: &'a Json, depth: usize) -> Result<bool> {
         self.spend(1)?;
         if let Json::String(text) | Json::Number(text) = value {
             self.spend_text(text.len())?;
         }
-        if schema.types.is_some_and(|t| t & type_of(value) == 0) {
+        if schema.types.is_some_and(|t| t & type_of(value) == 0) || !schema.limits.hold(value) {
             return Ok(false);
         }
         match value {

@@ -32,6 +32,8 @@ and older are in [docs/changelog/0.2.md](docs/changelog/0.2.md). The format foll
 - **Tokenizers of Falcon3 and Falcon-E**, from `tokenizer.json` and GGUF files. For the GGUF name
   `falcon3` trit follows the model's `tokenizer.json` on purpose, not the Llama 3 pattern that
   llama.cpp uses and trit used before; convert such files again.
+- **Sizes and bounds in JSON schemas**: `minItems`/`maxItems`, `minLength`/`maxLength` and the
+  `minimum`/`maximum` of integers hold in tool arguments and `response_format` replies.
 
 ### Performance
 

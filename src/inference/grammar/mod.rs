@@ -9,14 +9,17 @@
 //!
 //! Supported schema keywords: `type` (also arrays of types), `properties`,
 //! `required`, `additionalProperties`, `items`, `enum`, `const`, `anyOf` /
-//! `oneOf` (as alternatives), `allOf`, `nullable` and local `$ref`s (`#`,
-//! `#/$defs/…`, `#/definitions/…`), recursive ones included. Those given
-//! side by side hold together. Other keywords are ignored.
+//! `oneOf` (as alternatives), `allOf`, `nullable`, local `$ref`s (`#`,
+//! `#/$defs/…`, `#/definitions/…`), recursive ones included, the sizes of
+//! arrays and strings (`minItems`, `maxLength`, …) and the bounds of
+//! integers (`minimum`, `exclusiveMaximum`, …). Those given side by side
+//! hold together. Other keywords are ignored.
 
 mod closing;
 mod compile;
 mod keywords;
 mod lexer;
+mod limits;
 mod literal;
 mod schema;
 mod state;

@@ -11,6 +11,7 @@ use std::rc::Rc;
 use std::sync::LazyLock;
 
 use super::keywords::{Keywords, Members};
+use super::limits::Limits;
 use super::literal::Checks;
 use super::schema::{types, Node, Prop, Schema, Spec};
 use super::{NodeId, ANY};
@@ -259,10 +260,12 @@ impl<'a> Compiler<'a> {
             (false, true) => types::ARRAY,
             _ => types::ALL,
         });
+        let limits = flat.iter().map(|s| s.limits).fold(Limits::NONE, Limits::and);
+        let types = limits.possible(types);
         if types == 0 {
             return Ok(None);
         }
-        let mut spec = Spec::of_types(types);
+        let mut spec = Spec { limits, ..Spec::of_types(types) };
         self.object(flat, &mut spec)?;
         spec.items = self.node(flat.iter().filter_map(|s| s.items).collect())?;
         Ok(Some(spec))

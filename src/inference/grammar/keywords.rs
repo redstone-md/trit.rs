@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use super::limits::Limits;
 use super::schema::types;
 use crate::inference::json::Json;
 use crate::{Result, TritError};
@@ -56,6 +57,7 @@ pub(super) struct Keywords<'a> {
     pub(super) additional: Option<&'a Json>,
     /// (Lists of schemas, one per item, are not enforced.)
     pub(super) items: Option<&'a Json>,
+    pub(super) limits: Limits,
 }
 
 impl<'a> Keywords<'a> {
@@ -75,7 +77,7 @@ impl<'a> Keywords<'a> {
             all_of: schema.array("allOf")?,
             any: ["oneOf", "anyOf"].into_iter().filter_map(|k| schema.array(k).transpose()).collect::<Result<_>>()?,
             nullable: schema.get("nullable") == Some(&Json::Bool(true)),
-            own: object || array || has(&["type", "enum", "const"]),
+            own: object || array || has(&["type", "enum", "const"]) || has(&Limits::KEYWORDS),
             types: (named != 0).then_some(named),
             values: match schema.get("const") {
                 Some(value) => Some(std::slice::from_ref(value)),
@@ -87,6 +89,7 @@ impl<'a> Keywords<'a> {
             required: required.iter().filter_map(Json::as_str).filter(|name| seen.insert(*name)).collect(),
             additional: schema.get("additionalProperties"),
             items: schema.get("items").filter(|i| matches!(i, Json::Object(_) | Json::Bool(_))),
+            limits: Limits::of(schema),
         })
     }
 }
