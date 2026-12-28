@@ -7,8 +7,22 @@ and older are in [docs/changelog/0.2.md](docs/changelog/0.2.md). The format foll
 
 ## [Unreleased]
 
+### Added
+
+- **[Long prompts in `trit serve`][u-disconnects]**: streams carry `: prefill 1280/3686` comments
+  and other replies start within a minute, so waiting clients do not time out.
+- **[Error codes][u-disconnects]**: `context_length_exceeded` with a message LangChain and agents
+  recognise, `invalid_api_key`, `Retry-After` with 503.
+- **Library**: `Generator::set_prefill_hook` watches and cancels the processing of a prompt.
+
 ### Fixed
 
+- **[Gone clients][u-disconnects]**: `trit serve` drops a request whose client left while it was
+  queued or its prompt was processed; it no longer pushes other conversations out of the cache.
+- **Early refusals** (401, 413) of `trit serve` reach a client that is still sending its body
+  instead of a connection reset.
+- **HTTP/1.0 clients** of `trit serve` get streamed replies without chunked encoding, which
+  they do not know.
 - **Closed pipes on macOS**: a print that met the closed pipe could still report a
   "Broken pipe" panic when the process was already ending from the signal; it no longer does.
 
@@ -78,6 +92,7 @@ The figures against llama.cpp are medians of 10 runs on a shared 4-vCPU Xeon VM 
 - **[Configuration errors name their file][c-errors]**, and `trit info` stops at them.
 - **[Library API][c-library]**: `Trainer::fit` returns `Result<()>`, a new `Optimizer::set_steps`.
 
+[u-disconnects]: docs/server.md#disconnects-and-long-prompts
 [a-formats]: docs/changelog/0.3-added.md#model-formats-and-architectures
 [a-gpu]: docs/changelog/0.3-added.md#gpu-backend
 [a-eval]: docs/changelog/0.3-added.md#evaluation

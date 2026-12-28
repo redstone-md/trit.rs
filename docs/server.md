@@ -28,10 +28,8 @@ completion, a non-`assistant` message without `content`, a negative `temperature
 or `min_p` outside 0–1, a `repetition_penalty` that is not above 0). Counts (`max_tokens`,
 `top_k`, `seed`, …) are non-negative integers (`5.0` too); `-1` means the default for
 `seed`, `top_k` and `repeat_last_n`. Generation requests are served one at a time (see
-Network below); a non-streaming generation stops when the client disconnects, but a client
-that only shut down its sending side (as `nc -N` does) still gets the whole reply: the
-connection is checked every 16 generated pieces, and once the half-close is noticed the
-reply is sent in chunked encoding (a shorter one comes as an ordinary response). A chat
+Network below) and end when their client leaves, see
+[Disconnects and long prompts](#disconnects-and-long-prompts). A chat
 request without `max_tokens` generates to the end of the reply (bounded by the context). The
 sampling flags of `trit serve` (`--temp`, `--repeat-penalty`, …) are the defaults, which a
 request can override field by field. The repetition penalty (applied once to each distinct
@@ -60,7 +58,7 @@ indentation in code and lowers the share of accepted `--lookup`/`--draft` guesse
   equals a computation from scratch.
 * **Streaming** — `"stream": true` gives Server-Sent Events (`data: {chunk}` …
   `data: [DONE]`); text pieces never split UTF-8 characters and never contain stop strings
-  or tool-call markup. When the client disconnects, generation stops.
+  or tool-call markup.
 * **Key** — without `--api-key` any `Authorization: Bearer …` key (or none) is accepted; with
   `--api-key KEY` the server requires exactly that key (`Authorization: Bearer KEY` or
   `x-api-key: KEY`) on every route but `/health`.
@@ -86,6 +84,39 @@ indentation in code and lowers the share of accepted `--lookup`/`--draft` guesse
   contexts of its own.
 * `-n` sets the default reply length for `/v1/completions` and `/completion`; a chat request
   without `max_tokens` generates to the end of the turn (bounded by the context).
+
+## Disconnects and long prompts
+
+* **A client that disconnects ends its request**, streamed or not. The connection is checked
+  before the request is started, every 256 prompt tokens at least, after every image and
+  every 16 generated pieces. A request whose client left while it was queued is dropped
+  without touching the prompt cache. When one is dropped while its prompt is processed, what
+  was processed is reused if the same request is sent again (a client that timed out and
+  retries goes on from there); otherwise it is forgotten, not saved in the place of other
+  conversations. The log shows `cancelled` for such requests in place of a status. The prompt
+  pass of an `--mtp` head is not interrupted; it is short.
+* **A client that only shut down its sending side** (as `nc -N` does) still gets the whole
+  reply. It looks like one that left until something is written to it, so its reply starts at
+  once, with comments or white space before the content.
+* **Streams stay alive**: when nothing was sent for 10 s, the server sends a comment that SSE
+  clients skip, `: prefill 1280/3686` (tokens processed and to process, without the cached
+  ones; a `--draft` model then counts its own) or `: generating`.
+* **Replies that are not streamed** start 60 s after the client connected even if they are not
+  ready, in chunked encoding (HTTP/1.0 clients, which do not know it, get the plain bytes up
+  to the end of the connection) with status 200, followed by a space every 10 s: white space
+  before the JSON body, which parsers skip. A failure after that can only be reported in the
+  body, as `{"error": …}` with status 200. The same goes for clients that shut down their
+  sending side.
+* Nothing is sent while a request waits in the queue for its turn, nor during a single pass
+  or image, so on a slow board set the client's timeout generously or to none.
+
+**Error codes.** A prompt that does not fit the context gets 400 with the code
+`context_length_exceeded`, the message `prompt is too long: N tokens, but this model's
+maximum context length is M tokens…` (LangChain and agents that compact their history look
+for these) and llama.cpp's `n_prompt_tokens` and `n_ctx`. A wrong key gets 401 with
+`invalid_api_key`; other errors have `code: null`. A 503 comes with `Retry-After: 1`. A
+request refused before it was read in full (401, 413, …) is answered at once, and the rest
+of it is thrown away for up to 2 s, so that the client can read the answer.
 
 ## Prompt caching (as in OpenAI and Anthropic)
 
@@ -232,9 +263,8 @@ the server appends the shortest valid completion itself, so a call always parses
 reply must be a call (`tool_choice` `"required"` or a function) or JSON (`response_format`)
 and even the shortest one cannot fit `max_tokens` or the context, the request fails at once
 with 400: `max_tokens N is too small: the reply must be a tool call or JSON value of at
-least M tokens`, or, when the context is the limit, `the prompt leaves room for R tokens,
-but the reply must be a tool call or JSON value of at least M tokens; shorten it or restart
-the server with a larger --ctx`.
+least M tokens`, or, when the context is the limit, the error of a prompt that is too long
+(`context_length_exceeded`), whose message tells how much room is left and needed.
 
 | `tool_choice` | Behaviour |
 |---|---|

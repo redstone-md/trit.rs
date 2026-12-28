@@ -78,6 +78,14 @@ cache and processes only new messages and tool results, so keep `trit serve` run
 not change the set of tools between requests. Clients with a short prompt (aider, Continue
 in chat mode) are noticeably more comfortable on a Pi 4.
 
+While it processes a prompt, the server sends streaming clients a comment such as
+`: prefill 1280/3686` every 10 s (or after every pass of 256 tokens, if one takes longer:
+around 50 s for the 9B on a Pi 4), and starts other replies after a minute, so that clients
+which give up on a silent connection (Node's `fetch` after 5 minutes) keep waiting. A client
+with a limit on the whole request still needs a larger one; if it gives up and sends the
+request again, the server goes on from the tokens it had processed. See
+[Disconnects and long prompts](server.md#disconnects-and-long-prompts).
+
 ## Recommendation
 
 * **Pi 4 (8 GB, ~5 GB free):** Ternary-Bonsai-2-4B with `--lookup` and a 16K context
