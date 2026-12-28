@@ -8,7 +8,7 @@ mod common;
 
 use std::path::{Path, PathBuf};
 
-use common::gguf::{kv_f32, kv_str, Crafted};
+use common::gguf::{kv_f32, kv_str, kv_strs, Crafted};
 use common::models::{lossless, packed_bitnet_config, tiny_config, write_hf, write_packed_bitnet};
 use serde_json::{json, Value};
 use trit::dtype::DType;
@@ -234,4 +234,22 @@ fn llama_models_with_packed_weights_divide_by_the_scale() {
     let (a, b) = (load(&packed, LoadOptions::default()), load(&floats, LoadOptions::default()));
     common::models::assert_same_logits(&a, &b, 1e-4);
     assert!(!a.config().sub_norms && a.config().activation == ActivationKind::Silu);
+}
+
+/// The published 2B4T file names no pre-tokenizer; its tokenizer is Llama 3's.
+#[test]
+fn a_b158_file_without_a_pre_tokenizer_splits_as_llama3() {
+    use trit::tokenizer::Tokenizer;
+    let encoded = |arch: &str| {
+        let sizes =
+            [("embedding_length", 8), ("block_count", 1), ("feed_forward_length", 8), ("attention.head_count", 2), ("context_length", 8)];
+        let model = Crafted::arch(arch, &sizes)
+            .kv(|b| kv_strs(b, "tokenizer.ggml.tokens", &["'", "S", "'S"]))
+            .kv(|b| kv_strs(b, "tokenizer.ggml.merges", &["' S"]))
+            .tensor("token_embd.weight", &[8, 3], 0, 0)
+            .open(&format!("pre-{arch}"), 96);
+        model.unwrap().tokenizer().unwrap().expect("a tokenizer").encode("'S")
+    };
+    // Llama 3 takes contractions in capitals, GPT-2 (the default) does not.
+    assert_eq!((encoded("bitnet-b1.58"), encoded("llama")), (vec![2], vec![0, 1]));
 }

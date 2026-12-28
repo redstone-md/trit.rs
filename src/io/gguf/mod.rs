@@ -29,7 +29,7 @@ use crate::{bail, Result};
 pub use dequant::dequantize_row;
 use hadamard::Hadamard;
 use meta::{Cursor, MetaValue};
-use names::QWEN35;
+use names::{BITNET_B158, QWEN35};
 use tensor::{settle_q2_blocks, supported_types, type_name, type_spec, TensorInfo, I2_S};
 
 pub const MAGIC: [u8; 4] = *b"GGUF";
@@ -159,7 +159,9 @@ impl GgufModel {
             .filter(|(i, _)| types.get(*i).is_some_and(|t| *t == 3 || *t == 4))
             .map(|(i, t)| (t.clone(), i as u32))
             .collect();
-        let pre = gmeta("tokenizer.ggml.pre").and_then(MetaValue::as_str).unwrap_or("gpt2");
+        // The published BitNet b1.58 2B4T file does not name its pre-tokenizer: Llama 3's.
+        let unnamed = if self.arch == BITNET_B158 { "llama-bpe" } else { "gpt2" };
+        let pre = gmeta("tokenizer.ggml.pre").and_then(MetaValue::as_str).unwrap_or(unnamed);
         let Some(pattern) = crate::tokenizer::Pattern::from_gguf_pre(pre) else {
             bail!(Config, "GGUF tokenizer pre-tokeniser '{pre}' is not supported; pass --tokenizer");
         };
