@@ -246,7 +246,7 @@ pub fn ternary_group(values: &[f32], levels: &mut [i8]) -> Option<f32> {
     if count == 0 {
         return Some(0.0);
     }
-    (hi - lo <= GROUP_TOLERANCE * lo && hi.is_finite()).then(|| sum / count as f32)
+    (hi - lo <= GROUP_TOLERANCE * lo && hi.is_finite()).then_some(sum / count as f32)
 }
 
 #[cfg(test)]
