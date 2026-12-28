@@ -114,7 +114,7 @@ pub(crate) unsafe fn dots_avx2<const M: usize, W: Lanes>(xs: [&[f32]; M], w: W) 
 /// As for [`dots_avx2`].
 #[target_feature(enable = "avx2,fma,f16c")]
 #[inline]
-unsafe fn finish_dots<const M: usize, W: Lanes>(mut acc: [[__m256; 4]; M], xs: [&[f32]; M], w: W) -> [f32; M] {
+pub(super) unsafe fn finish_dots<const M: usize, W: Lanes>(mut acc: [[__m256; 4]; M], xs: [&[f32]; M], w: W) -> [f32; M] {
     let n = xs[0].len();
     let mut i = n / 32 * 32;
     while i + 8 <= n {

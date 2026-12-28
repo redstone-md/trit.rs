@@ -5,7 +5,7 @@
 //! inner axis means projections never need to be transposed, and the key/value
 //! slices can point straight into a KV cache (via `kv_batch_stride`).
 
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 
 use rayon::prelude::*;
 
@@ -14,10 +14,16 @@ use super::vector::{axpy, dot};
 use super::{half, pool};
 use crate::dtype::{Half, HALF_BYTES};
 
+#[cfg(target_arch = "x86_64")]
+mod blocked;
 #[cfg(test)]
 mod tests;
 #[cfg(target_arch = "x86_64")]
 mod x86;
+
+/// Tiles of query rows and kv heads per thread at least, so that dynamic
+/// claiming balances uneven progress.
+const TILES_PER_THREAD: usize = 2;
 
 /// Geometry of one attention call.
 #[derive(Clone, Copy, Debug)]
@@ -83,6 +89,22 @@ impl AttentionShape {
         start..end
     }
 
+    /// Query rows per tile, one of `sizes` or 1: near-equal tiles of one batch,
+    /// and smaller ones when few kv heads would leave threads without a task.
+    fn rows_per_tile(&self, sizes: RangeInclusive<usize>) -> usize {
+        if sizes.is_empty() || self.q_len <= 1 {
+            return 1;
+        }
+        let threads = rayon::current_num_threads();
+        let tiles = if threads > 1 { (TILES_PER_THREAD * threads).div_ceil(self.kv_heads) } else { 1 };
+        let rows = self.q_len.div_ceil(self.q_len.div_ceil(*sizes.end()).max(tiles));
+        if sizes.contains(&rows) {
+            rows
+        } else {
+            1
+        }
+    }
+
     /// Element offset of the key or value vector of batch `b`, position `j`, kv head `kvh`.
     #[inline]
     fn kv_at(&self, b: usize, j: usize, kvh: usize) -> usize {
@@ -120,6 +142,25 @@ pub struct Task<'a, F> {
     pub scale: f32,
 }
 
+/// Several consecutive query rows of one batch against one kv head: the rows
+/// see nearly the same keys, so a kernel can go through these once for all.
+pub struct Tile<'a, F, V> {
+    /// The query heads of all rows, and every key any of them sees.
+    pub all: Task<'a, F>,
+    /// Query heads per row.
+    pub group: usize,
+    /// The keys of `all` that a row sees. Neither end decreases from one row
+    /// to the next.
+    pub seen: V,
+}
+
+impl<F: Fn(usize) -> usize, V: Fn(usize) -> Range<usize>> Tile<'_, F, V> {
+    /// Number of query rows.
+    pub fn rows(&self) -> usize {
+        self.all.q.len() / (self.group * self.all.d)
+    }
+}
+
 /// Keys or values the forward kernel can read: `f32` or 16-bit storage.
 pub trait KvBuffer: Sync {
     /// `q · row`, where `row` holds `q.len()` elements starting at element `at`.
@@ -134,6 +175,32 @@ pub trait KvBuffer: Sync {
     #[inline]
     fn attend<F: Fn(usize) -> usize>(&self, v: &Self, t: &Task<F>, p: &mut [f32], o: &mut [f32]) {
         attend_rows(self, v, t, p, o)
+    }
+
+    /// How many query rows, of `group` heads of `d` elements each, [`forward`]
+    /// hands to [`Self::attend_tile`] at once: the counts for which that is
+    /// faster than a row at a time.
+    fn tile_rows(&self, _group: usize, _d: usize) -> RangeInclusive<usize> {
+        1..=1
+    }
+
+    /// Run every query row of `t`: outputs into `o` (`t.all.d` per head). An
+    /// override must give exactly the results of [`Self::attend`] on each row,
+    /// bit for bit.
+    fn attend_tile<F: Fn(usize) -> usize, V: Fn(usize) -> Range<usize>>(
+        &self,
+        v: &Self,
+        t: &Tile<F, V>,
+        scratch: &mut Scratch,
+        o: &mut [f32],
+    ) {
+        let Task { q, d, ref at, scale, .. } = t.all;
+        let len = t.group * d;
+        for (r, (q, o)) in q.chunks(len).zip(o.chunks_mut(len)).enumerate() {
+            let keys = (t.seen)(r);
+            let row = Task { q, d, keys: keys.len(), at: |i| at(keys.start + i), scale };
+            self.attend(v, &row, sized(&mut scratch.probs, t.group * keys.len()), o);
+        }
     }
 }
 
@@ -203,6 +270,26 @@ impl KvBuffer for HalfBuffer<'_> {
         }
         attend_rows(self, v, t, p, o)
     }
+
+    #[cfg(target_arch = "x86_64")]
+    fn tile_rows(&self, group: usize, d: usize) -> RangeInclusive<usize> {
+        if half::has_simd() {
+            blocked::tile_rows(group, d, half::has_avx512())
+        } else {
+            1..=1
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn attend_tile<F: Fn(usize) -> usize, V: Fn(usize) -> Range<usize>>(
+        &self,
+        v: &Self,
+        t: &Tile<F, V>,
+        scratch: &mut Scratch,
+        o: &mut [f32],
+    ) {
+        blocked::attend(self, v, t, scratch, o, half::has_avx512())
+    }
 }
 
 /// Compute attention outputs `[B, Tq, Hq, D]`. When `probs` is given the
@@ -230,14 +317,19 @@ pub fn forward<K: KvBuffer + ?Sized>(s: &AttentionShape, q: &[f32], k: &K, v: &K
                 p[keys.end..].fill(0.0);
             });
         }
-        // Inference: one task per query row and kv head, so a single decoded
-        // token still spreads over all threads.
+        // Inference: a task is a tile of query rows and a kv head, or a single
+        // query row and a kv head, so that one decoded token still spreads
+        // over all threads.
         None => {
             let g = s.group();
+            let rows = s.rows_per_tile(k.tile_rows(g, d));
+            if rows > 1 {
+                return forward_tiles(s, q, k, v, out, rows);
+            }
             pool::for_each_chunk(out, g * d, |c, o| {
                 let keys = s.visible_range(c / s.kv_heads % s.q_len);
-                SCRATCH.with_borrow_mut(|p| {
-                    p.resize(g * keys.len(), 0.0);
+                SCRATCH.with_borrow_mut(|scratch| {
+                    let p = sized(&mut scratch.probs, g * keys.len());
                     heads(c * g, keys, o, p);
                 })
             })
@@ -245,9 +337,59 @@ pub fn forward<K: KvBuffer + ?Sized>(s: &AttentionShape, q: &[f32], k: &K, v: &K
     }
 }
 
+/// [`forward`] without probabilities over tiles of `rows` query rows.
+fn forward_tiles<K: KvBuffer + ?Sized>(s: &AttentionShape, q: &[f32], k: &K, v: &K, out: &mut [f32], rows: usize) {
+    let (d, g) = (s.head_dim, s.group());
+    let (len, width) = (g * d, s.q_heads * d);
+    for (b, (q, out)) in q.chunks(s.q_len * width).zip(out.chunks_mut(s.q_len * width)).enumerate() {
+        pool::for_each_tile(out, width, rows, len, |r, kvh, mut tile| {
+            let first = r * rows;
+            let n = rows.min(s.q_len - first);
+            // Both ends of the visible keys grow with the query position.
+            let keys = s.visible_range(first).start..s.visible_range(first + n - 1).end;
+            SCRATCH.with_borrow_mut(|scratch| {
+                // The heads of the tile next to each other.
+                let (mut tq, mut to) = (std::mem::take(&mut scratch.queries), std::mem::take(&mut scratch.outputs));
+                tq.clear();
+                (first..first + n).for_each(|t| tq.extend_from_slice(&q[t * width + kvh * len..][..len]));
+                let o = sized(&mut to, n * len);
+                let all = Task { q: &tq, d, keys: keys.len(), at: |i| s.kv_at(b, keys.start + i, kvh), scale: s.scale };
+                let seen = |r| {
+                    let seen = s.visible_range(first + r);
+                    seen.start - keys.start..seen.end - keys.start
+                };
+                k.attend_tile(v, &Tile { all, group: g, seen }, scratch, o);
+                tile.rows_mut().zip(o.chunks(len)).for_each(|(dst, o)| dst.copy_from_slice(o));
+                (scratch.queries, scratch.outputs) = (tq, to);
+            });
+        });
+    }
+}
+
+/// Per-thread buffers of inference attention, reused from task to task.
+#[derive(Default)]
+pub struct Scratch {
+    /// Probabilities of every query head of the task.
+    probs: Vec<f32>,
+    /// Query heads and outputs of a tile.
+    queries: Vec<f32>,
+    outputs: Vec<f32>,
+    /// A block of keys or values widened to `f32`.
+    #[cfg(target_arch = "x86_64")]
+    wide: blocked::WideRows,
+}
+
 thread_local! {
-    /// Per-thread probability rows for inference attention.
-    static SCRATCH: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+    static SCRATCH: std::cell::RefCell<Scratch> = std::cell::RefCell::default();
+}
+
+/// The first `len` elements of `buf`, grown if it is shorter; they keep
+/// whatever values they had.
+fn sized(buf: &mut Vec<f32>, len: usize) -> &mut [f32] {
+    if buf.len() < len {
+        buf.resize(len, 0.0);
+    }
+    &mut buf[..len]
 }
 
 /// Attention of queries over explicitly selected positions (DeepSeek Sparse
@@ -269,10 +411,7 @@ pub fn forward_indexed<K: KvBuffer + ?Sized>(s: &AttentionShape, q: &[f32], k: &
         let (b, idx) = (r / s.q_len, indices[r]);
         let q = &q[u * g * d..(u + 1) * g * d];
         let t = Task { q, d, keys: idx.len(), at: |i| s.kv_at(b, idx[i] as usize, kvh), scale: s.scale };
-        SCRATCH.with_borrow_mut(|p| {
-            p.resize(g * idx.len(), 0.0);
-            k.attend(v, &t, p, o);
-        });
+        SCRATCH.with_borrow_mut(|scratch| k.attend(v, &t, sized(&mut scratch.probs, g * idx.len()), o));
     });
 }
 

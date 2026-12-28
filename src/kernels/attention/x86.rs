@@ -89,14 +89,15 @@ fn rows<'a, F: Fn(usize) -> usize>(buf: &HalfBuffer<'a>, t: &Task<F>, keys: Rang
 }
 
 /// Start loading the rows `keys` of `buf` into L1.
-#[target_feature(enable = "avx2,fma,f16c")]
 #[inline]
-unsafe fn prefetch<F: Fn(usize) -> usize>(buf: &[u8], t: &Task<F>, keys: Range<usize>) {
+pub(super) fn prefetch<F: Fn(usize) -> usize>(buf: &[u8], t: &Task<F>, keys: Range<usize>) {
     use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
     for i in keys {
         let row = buf.as_ptr().wrapping_add((t.at)(i) * HALF_BYTES);
         for line in (0..t.d * HALF_BYTES).step_by(64) {
-            _mm_prefetch::<_MM_HINT_T0>(row.wrapping_add(line) as *const i8);
+            // SAFETY: a prefetch does not access memory, whatever the address;
+            // SSE is baseline on x86-64.
+            unsafe { _mm_prefetch::<_MM_HINT_T0>(row.wrapping_add(line) as *const i8) };
         }
     }
 }
@@ -176,7 +177,7 @@ unsafe fn sweep<const H: usize, const S: usize, W: Lanes, F>(t: &Task<F>, rows: 
 
 /// Elements `cols` of each of the first `H` heads of `o` (`d` each).
 #[inline]
-fn outputs<const H: usize>(o: &mut [f32], d: usize, cols: Range<usize>) -> [&mut [f32]; H] {
+pub(super) fn outputs<const H: usize>(o: &mut [f32], d: usize, cols: Range<usize>) -> [&mut [f32]; H] {
     let mut heads = o.chunks_exact_mut(d);
     std::array::from_fn(|_| &mut heads.next().expect("too few heads")[cols.clone()])
 }

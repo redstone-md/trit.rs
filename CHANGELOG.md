@@ -24,6 +24,13 @@ and older are in [docs/changelog/0.2.md](docs/changelog/0.2.md). The format foll
 - **Sampling with min-p and no top-k** (the rollouts of `trit improve` and `trit eval-tasks`) sorts only
   the tokens min-p can keep: 4.25 → 0.8 ms per draw from 151,669 logits. In rare cases of ties or a
   cut at the very edge, a seed draws another token than before.
+### Performance
+
+- **Long prompts** on x86-64: attention over an f16/bf16 KV cache takes the queries of a prompt in
+  tiles of up to 16 that widen every key and value once (AVX2, AVX-512), with bit-identical results.
+  Prefill of 4096 tokens takes 1.6× less CPU time (Bonsai-1.7B with AVX-512, 1 thread, shared 4-vCPU
+  Xeon VM). Models with many query heads per KV head gain less and keep the old path where tiles
+  would be slower: on AVX2 from 3 heads of 64, 5 of 128 or 6 of 256 elements on.
 
 ### Fixed
 

@@ -5,6 +5,8 @@
 //! frozen weights and the 16-bit KV cache.
 
 #[cfg(target_arch = "x86_64")]
+mod avx512;
+#[cfg(target_arch = "x86_64")]
 mod x86;
 
 use std::sync::OnceLock;
@@ -17,6 +19,8 @@ use super::par::for_each_output;
 use super::vector;
 use crate::dtype::{Half, HALF_BYTES};
 use crate::quant::HalfMatrix;
+#[cfg(target_arch = "x86_64")]
+pub(crate) use avx512::{axpy_rows_avx512, dots_avx512};
 #[cfg(target_arch = "x86_64")]
 pub(crate) use x86::{axpy_rows_avx2, dots_avx2, HalfRow, Lanes};
 
@@ -35,6 +39,12 @@ pub fn has_simd() -> bool {
         #[allow(unreachable_code)]
         false
     })
+}
+
+/// Whether the kernels over widened rows may use AVX-512 (Foundation).
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn has_avx512() -> bool {
+    has_simd() && std::arch::is_x86_feature_detected!("avx512f")
 }
 
 /// `Σ x[i] · w[i]` over the first `x.len()` elements of `w`.

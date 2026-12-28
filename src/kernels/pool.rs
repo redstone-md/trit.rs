@@ -16,6 +16,7 @@
 //! inside a differently sized `ThreadPool::install` run on that rayon pool.
 
 use std::cell::Cell;
+use std::marker::PhantomData;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, TryLockError};
@@ -248,6 +249,49 @@ pub fn for_each_chunk_pair<T: Send, U: Send>(a: &mut [T], ca: usize, b: &mut [U]
     });
 }
 
+/// Split the rows of `out` (`width` elements each) into tiles of `rows` rows
+/// by `cols` elements and run `f(row, column, tile)` for each in parallel, one
+/// column of tiles after the other; `row` and `column` are the tile's place in
+/// the grid of tiles.
+pub fn for_each_tile<T: Send>(out: &mut [T], width: usize, rows: usize, cols: usize, f: impl Fn(usize, usize, TileMut<T>) + Sync) {
+    if out.is_empty() {
+        return;
+    }
+    assert!(rows > 0 && cols > 0, "empty tiles");
+    assert!(width.is_multiple_of(cols) && out.len().is_multiple_of(width), "tiles must cover whole rows");
+    let height = out.len() / width;
+    let down = height.div_ceil(rows);
+    let base = SendPtr(out.as_mut_ptr());
+    run(down * (width / cols), |i| {
+        let (r, c) = (i % down, i / down);
+        // SAFETY: the tile starts at row `r * rows < height`, column
+        // `c * cols < width`, within `out`.
+        let ptr = unsafe { base.get().add(r * rows * width + c * cols) };
+        f(r, c, TileMut { ptr, rows: rows.min(height - r * rows), cols, stride: width, out: PhantomData });
+    });
+}
+
+/// One tile of [`for_each_tile`]: `rows` runs of `cols` elements, `stride`
+/// apart, that no other tile overlaps.
+pub struct TileMut<'a, T> {
+    ptr: *mut T,
+    rows: usize,
+    cols: usize,
+    stride: usize,
+    out: PhantomData<&'a mut [T]>,
+}
+
+impl<T> TileMut<'_, T> {
+    /// The rows of the tile, `cols` elements each.
+    pub fn rows_mut(&mut self) -> impl Iterator<Item = &mut [T]> {
+        let (ptr, cols, stride) = (self.ptr, self.cols, self.stride);
+        // SAFETY: `for_each_tile` placed `rows` runs of `cols ≤ stride`
+        // elements inside a buffer it borrows exclusively, apart from those of
+        // every other tile; the tile stays borrowed while the runs are in use.
+        (0..self.rows).map(move |r| unsafe { std::slice::from_raw_parts_mut(ptr.add(r * stride), cols) })
+    }
+}
+
 /// Raw pointer that may cross threads (the caller guarantees disjoint access).
 struct SendPtr<T>(*mut T);
 
@@ -287,6 +331,23 @@ mod tests {
             }
         });
         assert!(out.iter().enumerate().all(|(i, &v)| i == v));
+    }
+
+    #[test]
+    fn tiles_are_disjoint_and_complete() {
+        for (height, width, rows, cols) in [(1, 6, 16, 2), (16, 6, 16, 6), (37, 12, 5, 3), (0, 4, 2, 2)] {
+            let mut out = vec![usize::MAX; height * width];
+            for_each_tile(&mut out, width, rows, cols, |r, c, mut tile| {
+                for (i, row) in tile.rows_mut().enumerate() {
+                    assert_eq!(row.len(), cols);
+                    for (j, v) in row.iter_mut().enumerate() {
+                        assert_eq!(*v, usize::MAX);
+                        *v = (r * rows + i) * width + c * cols + j;
+                    }
+                }
+            });
+            assert!(out.iter().enumerate().all(|(i, &v)| i == v), "{height}×{width} in {rows}×{cols}");
+        }
     }
 
     #[test]

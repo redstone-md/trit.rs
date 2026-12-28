@@ -60,6 +60,14 @@ On a long context the cache is read in full for every token and outweighs the te
 weights; 16-bit storage halves both its memory and its traffic. `--cache-type` changes it
 (see [Command line](cli.md#generation-chat-and-perplexity)).
 
+While a prompt is read, many queries go over the same keys and values. On x86-64 with AVX2
+or AVX-512, up to 16 query positions therefore run as one tile per kv head: a block of cache
+rows is widened to f32 once, into 16 KiB that stay in L1, and serves every query of the tile.
+Where many query heads share a kv head, or only a few tokens are read at once, this would save
+too little and each position runs on its own.
+Each query still sums exactly its own keys in key order, so its result is bit for bit that of
+reading the prompt token by token.
+
 ## One model graph
 
 The architecture is described once and assembled through `ParamBuilder`: random
