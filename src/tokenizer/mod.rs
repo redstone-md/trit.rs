@@ -202,14 +202,19 @@ pub struct StopText {
     decoder: StreamDecoder,
     text: String,
     stops: Vec<String>,
-    hold: usize,
     stopped: bool,
+}
+
+/// Length of the longest suffix of `text` that is a proper prefix of `tag`
+/// (it starts and ends at character boundaries of both).
+pub(crate) fn partial_suffix(text: &str, tag: &str) -> usize {
+    let (text, tag) = (text.as_bytes(), tag.as_bytes());
+    (1..tag.len().min(text.len() + 1)).rev().find(|&n| text.ends_with(&tag[..n])).unwrap_or(0)
 }
 
 impl StopText {
     pub fn new(stops: Vec<String>) -> Self {
-        let hold = stops.iter().map(String::len).max().unwrap_or(0);
-        Self { decoder: StreamDecoder::new(), text: String::new(), stops, hold, stopped: false }
+        Self { decoder: StreamDecoder::new(), text: String::new(), stops, stopped: false }
     }
 
     /// Append token bytes; returns `true` once a stop string was found (the
@@ -226,16 +231,19 @@ impl StopText {
         &self.text
     }
 
-    /// End of the text that can no longer be the start of a stop string.
+    /// End of the text that can no longer be part of a stop string: all of
+    /// it but the longest end that some stop string starts with. It never
+    /// moves back, as a later such end starts within the present one or after it.
     fn stable_end(&self) -> usize {
-        self.text.floor_char_boundary(self.text.len().saturating_sub(self.hold))
+        self.text.len() - self.stops.iter().map(|s| partial_suffix(&self.text, s)).max().unwrap_or(0)
     }
 
     fn append(&mut self, piece: &str) -> bool {
         if self.stopped {
             return true;
         }
-        // Earlier text was already searched; a new match can only start here.
+        // Earlier text was already searched; a new match can only start where
+        // the text so far ends in the start of a stop string, or after it.
         let from = self.stable_end();
         self.text.push_str(piece);
         if let Some(pos) = self.stops.iter().filter_map(|s| self.text[from..].find(s.as_str())).min() {
@@ -315,13 +323,46 @@ mod tests {
     fn stop_text_truncates_and_holds_back() {
         let mut st = StopText::new(vec!["\nUser".into()]);
         assert!(!st.push(b"hello\nUs"));
-        assert_eq!(&st.text()[..st.printable()], "hel");
+        assert_eq!(&st.text()[..st.printable()], "hello");
         assert!(st.push(b"er: hi"));
         assert_eq!(st.text(), "hello");
         assert_eq!(st.printable(), 5);
         let mut plain = StopText::new(Vec::new());
         plain.push("é".as_bytes());
         assert_eq!(plain.finish(), "é");
+        // Text that starts no stop string is not delayed, however long they are.
+        let mut st = StopText::new(vec!["<|im_end|>".into(), "x".repeat(85)]);
+        assert!(!st.push(b"hello <|im"));
+        assert_eq!(st.printable(), 6);
+        assert!(!st.push(b"age|> "));
+        assert_eq!(st.printable(), st.text().len());
+    }
+
+    /// Whatever the pieces, the text ends before the first complete stop
+    /// string, and only a possible start of one is held back meanwhile.
+    #[test]
+    fn stop_strings_are_found_at_every_split() {
+        let stops = ["é€\u{1f600}", "€€€!", "aab", "ab ab c"];
+        let texts = ["x é€\u{1f600} y", "€€€€€! z", "é€é€\u{1f600}", "aaaab", "ab ab ab c", "é€ and €€€ and aa"];
+        for text in texts {
+            let bytes = text.as_bytes();
+            // The stop string that is complete first, the longest of those.
+            let end = (0..=text.len()).find_map(|e| stops.iter().filter_map(|s| Some(text.get(..e)?.strip_suffix(s)?.len())).min());
+            let want = &text[..end.unwrap_or(text.len())];
+            for (i, j) in (0..=bytes.len()).flat_map(|i| (i..=bytes.len()).map(move |j| (i, j))) {
+                let mut st = StopText::new(stops.map(String::from).to_vec());
+                let mut shown = 0;
+                for piece in [&bytes[..i], &bytes[i..j], &bytes[j..]] {
+                    st.push(piece);
+                    let held = &st.text()[st.printable()..];
+                    assert!(held.is_empty() || (!st.stopped() && stops.iter().any(|s| s.starts_with(held))), "{text:?} {i} {j}: {held:?}");
+                    assert!(st.printable() >= shown, "{text:?} {i} {j}: printed text was taken back");
+                    shown = st.printable();
+                    assert!(want.starts_with(&st.text()[..shown]), "{text:?} {i} {j}: {:?}", st.text());
+                }
+                assert_eq!(st.finish(), want, "{text:?} split at {i} and {j}");
+            }
+        }
     }
 
     #[test]

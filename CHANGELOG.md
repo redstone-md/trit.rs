@@ -25,6 +25,8 @@ and older are in [docs/changelog/0.2.md](docs/changelog/0.2.md). The format foll
   they do not know.
 - **Closed pipes on macOS**: a print that met the closed pipe could still report a
   "Broken pipe" panic when the process was already ending from the signal; it no longer does.
+- **Streaming with stop strings**: only text that a stop string really starts with is held back, not
+  the length of the longest one, so replies are no longer shown (or sent) 10 bytes late.
 
 ## [0.3.0] — 2026-12-20
 

@@ -13,6 +13,8 @@ pub use session::ChatSession;
 pub(crate) use template::tools_system;
 pub use template::{ChatTemplate, Thinking};
 
+pub(in crate::inference) use crate::tokenizer::partial_suffix;
+
 const IM_START: &str = "<|im_start|>";
 const IM_END: &str = "<|im_end|>";
 pub(crate) const THINK_OPEN: &str = "<think>";
@@ -80,9 +82,4 @@ impl ChatMessage {
     pub fn new(role: Role, content: impl Into<String>) -> Self {
         Self { role, content: content.into(), reasoning: None, tool_calls: Vec::new() }
     }
-}
-
-/// Length of the longest suffix of `text` that is a proper prefix of `tag`.
-pub(in crate::inference) fn partial_suffix(text: &str, tag: &str) -> usize {
-    (1..tag.len().min(text.len() + 1)).rev().find(|&n| text.ends_with(&tag[..n])).unwrap_or(0)
 }
