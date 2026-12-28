@@ -1,98 +1,11 @@
+//! GGUF headers, name mapping and crafted files.
+
+mod common;
+
 use std::io::Write;
 
+use common::gguf::*;
 use trit::io::{GgufModel, ModelFormat, TensorSource};
-
-fn s(out: &mut Vec<u8>, v: &str) {
-    out.extend_from_slice(&(v.len() as u64).to_le_bytes());
-    out.extend_from_slice(v.as_bytes());
-}
-fn kv_u32(out: &mut Vec<u8>, k: &str, v: u32) {
-    s(out, k);
-    out.extend_from_slice(&4u32.to_le_bytes());
-    out.extend_from_slice(&v.to_le_bytes());
-}
-fn kv_str(out: &mut Vec<u8>, k: &str, v: &str) {
-    s(out, k);
-    out.extend_from_slice(&8u32.to_le_bytes());
-    s(out, v);
-}
-
-/// A crafted GGUF file: metadata entries and tensor headers are counted as
-/// they are added, then written with zeroed, aligned tensor data.
-#[derive(Default)]
-struct Crafted {
-    kvs: Vec<u8>,
-    kv_count: u64,
-    infos: Vec<u8>,
-    tensor_count: u64,
-}
-
-impl Crafted {
-    /// `general.architecture` plus `<arch>.<key>` u32 entries.
-    fn arch(arch: &str, keys: &[(&str, u32)]) -> Self {
-        let mut g = Self::default().kv(|b| kv_str(b, "general.architecture", arch));
-        for &(k, v) in keys {
-            g = g.kv(|b| kv_u32(b, &format!("{arch}.{k}"), v));
-        }
-        g
-    }
-
-    /// Metadata of a two-layer llama (hidden 64, 4 heads, 2 KV heads, vocabulary 100).
-    fn llama() -> Self {
-        Self::arch(
-            "llama",
-            &[
-                ("embedding_length", 64),
-                ("block_count", 2),
-                ("feed_forward_length", 192),
-                ("attention.head_count", 4),
-                ("context_length", 2048),
-                ("vocab_size", 100),
-                ("attention.head_count_kv", 2),
-            ],
-        )
-    }
-
-    /// One more metadata entry, written by `write` (key, type and value).
-    fn kv(mut self, write: impl FnOnce(&mut Vec<u8>)) -> Self {
-        write(&mut self.kvs);
-        self.kv_count += 1;
-        self
-    }
-
-    fn tensor(mut self, name: &str, dims: &[u64], ty: u32, offset: u64) -> Self {
-        tensor_header(&mut self.infos, name, dims, ty, offset);
-        self.tensor_count += 1;
-        self
-    }
-
-    /// Write the file with `data_len` zero bytes of tensor data.
-    fn write(&self, path: &std::path::Path, data_len: usize) {
-        let mut b = b"GGUF".to_vec();
-        b.extend_from_slice(&3u32.to_le_bytes());
-        b.extend_from_slice(&self.tensor_count.to_le_bytes());
-        b.extend_from_slice(&self.kv_count.to_le_bytes());
-        b.extend_from_slice(&self.kvs);
-        b.extend_from_slice(&self.infos);
-        b.resize(b.len().div_ceil(32) * 32 + data_len, 0);
-        std::fs::write(path, b).unwrap();
-    }
-
-    /// What `GgufModel::open` makes of the file (`tag` names its directory).
-    fn open(&self, tag: &str, data_len: usize) -> trit::Result<GgufModel> {
-        let dir = temp_dir(tag);
-        let path = dir.join("crafted.gguf");
-        self.write(&path, data_len);
-        let model = GgufModel::open(&path);
-        std::fs::remove_dir_all(dir).ok();
-        model
-    }
-
-    /// The error `GgufModel::open` reports for the file.
-    fn open_error(&self, tag: &str, data_len: usize) -> String {
-        self.open(tag, data_len).err().expect("crafted GGUF must be rejected").to_string()
-    }
-}
 
 /// A two-layer llama GGUF with an f16 embedding table and, optionally, an f32
 /// `blk.0.attn_q.weight` — no bias tensors.
@@ -103,12 +16,6 @@ fn write_minimal_llama(path: &std::path::Path, with_q: bool) {
         g = g.tensor("blk.0.attn_q.weight", &[64, 64], 0, embd_len);
     }
     g.write(path, embd_len as usize + if with_q { 64 * 64 * 4 } else { 0 });
-}
-
-fn temp_dir(tag: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("trit-gguf-{tag}-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
 }
 
 #[test]
@@ -136,22 +43,6 @@ fn missing_bias_does_not_resolve_to_the_weight_matrix() {
     assert_eq!(q.shape().dims(), &[64, 64]);
     assert!(gguf.dense("layers.0.self_attn.q_proj.bias").is_none());
     std::fs::remove_dir_all(dir).ok();
-}
-
-fn kv_f32(out: &mut Vec<u8>, k: &str, v: f32) {
-    s(out, k);
-    out.extend_from_slice(&6u32.to_le_bytes());
-    out.extend_from_slice(&v.to_le_bytes());
-}
-
-fn tensor_header(out: &mut Vec<u8>, name: &str, dims: &[u64], ty: u32, offset: u64) {
-    s(out, name);
-    out.extend_from_slice(&(dims.len() as u32).to_le_bytes());
-    for d in dims {
-        out.extend_from_slice(&d.to_le_bytes());
-    }
-    out.extend_from_slice(&ty.to_le_bytes());
-    out.extend_from_slice(&offset.to_le_bytes());
 }
 
 #[test]
@@ -262,14 +153,6 @@ fn tensors_are_listed() {
         ]
     );
     std::fs::remove_dir_all(dir).ok();
-}
-
-fn kv_strs(out: &mut Vec<u8>, k: &str, items: &[&str]) {
-    s(out, k);
-    out.extend_from_slice(&9u32.to_le_bytes());
-    out.extend_from_slice(&8u32.to_le_bytes());
-    out.extend_from_slice(&(items.len() as u64).to_le_bytes());
-    items.iter().for_each(|v| s(out, v));
 }
 
 #[test]
