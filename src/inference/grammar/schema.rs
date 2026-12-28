@@ -5,7 +5,7 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use super::closing::ENDLESS;
-use super::compile::Compiler;
+use super::compile::{Compiler, Work};
 use super::limits::Limits;
 use super::{NodeId, ANY, FILLER, MAX_COMPLETION, MAX_STATES};
 use crate::inference::json::Json;
@@ -43,6 +43,23 @@ pub(super) struct Prop {
     pub(super) key: Vec<u8>,
     pub(super) node: NodeId,
     pub(super) required: bool,
+}
+
+/// A property of the objects a schema admits.
+#[derive(Debug, Clone)]
+pub(in crate::inference) struct Parameter {
+    pub(in crate::inference) name: String,
+    /// `None`: no value satisfies it.
+    pub(in crate::inference) node: Option<NodeId>,
+    pub(in crate::inference) required: bool,
+}
+
+/// A kind of object that a schema admits.
+#[derive(Debug, Clone)]
+pub(in crate::inference) struct Parameters {
+    pub(in crate::inference) declared: Vec<Parameter>,
+    /// Schema of other properties; `None` forbids them.
+    pub(in crate::inference) additional: Option<NodeId>,
 }
 
 /// Values of given types, with their structure.
@@ -89,8 +106,8 @@ pub struct Schema {
     /// Bytes of the shortest value of every node ([`ENDLESS`]: it has none).
     pub(super) costs: Vec<usize>,
     pub(super) root: NodeId,
-    /// Steps compiling it took so far.
-    pub(super) work: usize,
+    /// What compiling it took so far.
+    pub(super) work: Work,
     /// What completions fill strings with that must be longer.
     pub(super) filler: u8,
 }
@@ -101,7 +118,7 @@ const CALL: usize = r#"{"name":}"#.len();
 impl Schema {
     fn base() -> Self {
         let nodes = vec![Node::Spec(Spec::of_types(types::ALL)), Node::AnyOf(Vec::new())];
-        let mut s = Self { nodes, costs: Vec::new(), root: ANY, work: 0, filler: FILLER };
+        let mut s = Self { nodes, costs: Vec::new(), root: ANY, work: Work::default(), filler: FILLER };
         s.settle(0);
         s
     }
@@ -169,6 +186,42 @@ impl Schema {
         }
     }
 
+    /// What completions fill strings with.
+    pub(in crate::inference) fn filler(&self) -> u8 {
+        self.filler
+    }
+
+    /// Each kind of object that `node` admits.
+    pub(in crate::inference) fn parameters(&self, node: NodeId) -> Result<Vec<Parameters>> {
+        let objects = self.leaves(&node).iter().filter_map(|&leaf| match &self.nodes[leaf] {
+            Node::Spec(s) if s.types & types::OBJECT != 0 => Some(s),
+            _ => None,
+        });
+        let parameter = |p: &Prop| {
+            let name = serde_json::from_slice(&[b"\"", p.key.as_slice(), b"\""].concat())?;
+            Ok(Parameter { name, node: Some(p.node).filter(|&n| self.costs[n] != ENDLESS), required: p.required })
+        };
+        let kind = |s: &Spec| {
+            let declared = s.props.iter().map(parameter).collect::<Result<_>>()?;
+            Ok(Parameters { declared, additional: s.additional })
+        };
+        objects.map(kind).collect()
+    }
+
+    /// The JSON of the values that `enum` and `const` name, if `leaf` (one of
+    /// [`Schema::leaves`]) stands for such.
+    pub(in crate::inference) fn named(&self, leaf: NodeId) -> Option<&[Vec<u8>]> {
+        match &self.nodes[leaf] {
+            Node::Literal(values) => Some(values),
+            _ => None,
+        }
+    }
+
+    /// Whether `leaf`, which names no values, admits strings of `chars` characters.
+    pub(in crate::inference) fn takes_text(&self, leaf: NodeId, chars: usize) -> bool {
+        matches!(&self.nodes[leaf], Node::Spec(s) if s.types & types::STRING != 0 && s.limits.chars.contains(chars))
+    }
+
     pub(super) fn push(&mut self, node: Node) -> NodeId {
         self.nodes.push(node);
         self.nodes.len() - 1
@@ -192,7 +245,7 @@ impl Schema {
     }
 
     /// The nodes a value of `node` may follow: its alternatives, or itself.
-    pub(super) fn leaves<'s>(&'s self, node: &'s NodeId) -> &'s [NodeId] {
+    pub(in crate::inference) fn leaves<'s>(&'s self, node: &'s NodeId) -> &'s [NodeId] {
         match &self.nodes[*node] {
             Node::AnyOf(alternatives) => alternatives,
             _ => std::slice::from_ref(node),

@@ -12,20 +12,24 @@ use serde_json::{json, Value};
 use common::server::{post, qwen_tokenizer, serve_configured, spawn, Guesses, KEY};
 use trit::dtype::DType;
 use trit::inference::server::{Server, ServerConfig};
-use trit::inference::{ChatTemplate, DiskConfig, Generator, PromptCacheConfig, Thinking};
+use trit::inference::{ChatTemplate, DiskConfig, Generator, PromptCacheConfig, Thinking, XmlVariant};
 use trit::prelude::*;
 
 /// A ChatML server for a tiny random hybrid (Gated DeltaNet) model with a
 /// Qwen-like tokenizer, caching prompts as `cache` says, after warming up
 /// with the chat request `warm`.
 fn start_hybrid(cache: PromptCacheConfig, warm: Option<Value>) -> SocketAddr {
+    start_hybrid_as(ChatTemplate::ChatMl { think: Thinking::Unsupported }, cache, warm)
+}
+
+/// [`start_hybrid`] with the chat template `template`.
+fn start_hybrid_as(template: ChatTemplate, cache: PromptCacheConfig, warm: Option<Value>) -> SocketAddr {
     use trit::testing::tiny_hybrid_config;
     spawn(move |listener| {
         let tok = qwen_tokenizer();
         manual_seed(14);
         let model = Transformer::new(tiny_hybrid_config(tok.vocab_size(), 1024)).unwrap();
         let generator = Generator::with_cache(&model, 1024, DType::F32).unwrap();
-        let template = ChatTemplate::ChatMl { think: Thinking::Unsupported };
         let config = ServerConfig { api_key: Some(KEY.into()), cache, ..ServerConfig::new("tiny-hybrid", template) };
         let mut server = Server::new(generator, &tok, config).unwrap();
         if let Some(body) = warm {
@@ -91,6 +95,25 @@ fn interleaved_conversations_keep_their_prompt_cache() {
     // With a single cached context, each request evicts the other conversations.
     let single = run(start_hybrid(memory_cache(0), None));
     assert!(single[1..].iter().all(|&((_, ca), (_, cb))| ca < 8 && cb < 8), "{single:?}");
+}
+
+/// The recurrent state only goes back to saved positions, one of which is
+/// where the reply starts, before anything that thinking changes.
+#[test]
+fn switching_thinking_keeps_the_cache_of_a_hybrid_model() {
+    let xml = ChatTemplate::QwenXml { think: Thinking::Skip, variant: XmlVariant::JsonScalars };
+    let addr = start_hybrid_as(xml, memory_cache(4), None);
+    let turns = ["fix the failing test", "run the linter", "commit it", "push it"];
+    let mut previous = 0;
+    for turn in 0..turns.len() {
+        let thinks = turn % 2 == 1;
+        let mut body = conversation(AGENT_SYSTEM, &turns[..=turn], &vec!["Done.".to_string(); turn]);
+        body["chat_template_kwargs"] = json!({ "enable_thinking": thinks });
+        let (prompt, cached, _) = usage(addr, &body);
+        assert!(turn == 0 || cached == previous, "turn {turn}: {cached} of {previous}");
+        let block = if thinks { "<think>\n" } else { "<think>\n\n</think>\n\n" };
+        previous = prompt - REPLY_HEADER - block.len() as u64;
+    }
 }
 
 #[test]

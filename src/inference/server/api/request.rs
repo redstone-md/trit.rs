@@ -4,10 +4,10 @@
 use serde_json::Value;
 
 use super::super::images::{self, ImageRef};
-use super::CallStyle;
+use super::{field, CallStyle};
 use crate::inference::json::Json;
 use crate::inference::tools::{ResponseFormat, Tool, ToolChoice};
-use crate::inference::{ChatMessage, Role, Schema, ToolCall, IMAGE_PLACEHOLDER};
+use crate::inference::{ChatMessage, Effort, Role, Schema, ThinkingChoice, ToolCall, IMAGE_PLACEHOLDER};
 use crate::{bail, Result, TritError};
 
 /// A parsed chat completion request (besides the [`Params`](super::Params)).
@@ -22,6 +22,8 @@ pub struct ChatRequest {
     /// most one call, reported as `function_call`.
     pub legacy_functions: bool,
     pub response_format: ResponseFormat,
+    /// `chat_template_kwargs.enable_thinking` and `reasoning_effort`.
+    pub thinking: ThinkingChoice,
     /// Images of all messages in order; each is an [`IMAGE_PLACEHOLDER`] in its message's content.
     pub images: Vec<ImageRef>,
 }
@@ -47,6 +49,7 @@ impl ChatRequest {
             parallel_tool_calls: !legacy_functions && body["parallel_tool_calls"].as_bool().unwrap_or(true),
             legacy_functions,
             response_format,
+            thinking: parse_thinking(body)?,
             images,
         })
     }
@@ -69,7 +72,7 @@ impl ChatRequest {
     /// reply is constrained to JSON (as other OpenAI-compatible servers do).
     pub fn add_format_instruction(&mut self) {
         let ResponseFormat::Json { schema } = &self.response_format else { return };
-        if matches!(self.tool_choice, ToolChoice::Required | ToolChoice::Function(_)) {
+        if self.tool_choice.requires_call() {
             return;
         }
         let mut note = "Respond with a JSON object only.".to_string();
@@ -205,19 +208,60 @@ fn parse_tool_choice(body: &Value, tools: &[Tool]) -> Result<ToolChoice> {
             "required" | "any" => ToolChoice::Required,
             other => bail!(Config, "unknown tool_choice '{other}' (expected auto, none, required or a function)"),
         },
+        Value::Object(_) if value["type"] == "allowed_tools" => parse_allowed_tools(value)?,
         Value::Object(_) => {
             let name = value["function"]["name"].as_str().or_else(|| value["name"].as_str());
             ToolChoice::Function(name.ok_or_else(|| TritError::config("tool_choice names no function"))?.to_string())
         }
         _ => bail!(Config, "'tool_choice' must be a string or an object"),
     };
-    match &choice {
-        ToolChoice::Required if tools.is_empty() => bail!(Config, "tool_choice 'required' needs tools"),
-        ToolChoice::Function(name) if !tools.iter().any(|t| &t.name == name) => {
-            bail!(Config, "tool_choice names the function '{name}', which is not among the tools")
-        }
-        _ => Ok(choice),
+    if choice == ToolChoice::Required && tools.is_empty() {
+        bail!(Config, "tool_choice 'required' needs tools");
     }
+    if let Some(name) = choice.names().iter().find(|name| !tools.iter().any(|t| t.name == **name)) {
+        bail!(Config, "tool_choice names the function '{name}', which is not among the tools");
+    }
+    Ok(choice)
+}
+
+/// A `tool_choice` of type `allowed_tools`: its mode and tools in a member
+/// of that name (chat completions), or beside the type (as in the responses API).
+fn parse_allowed_tools(choice: &Value) -> Result<ToolChoice> {
+    let allowed = field(choice, "allowed_tools").unwrap_or(choice);
+    let required = match allowed["mode"].as_str() {
+        Some("auto") => false,
+        Some("required") => true,
+        _ => bail!(Config, "the mode of 'allowed_tools' must be auto or required"),
+    };
+    let tools = allowed["tools"].as_array().filter(|t| !t.is_empty());
+    let tools = tools.ok_or_else(|| TritError::config("'allowed_tools' needs a list of 'tools' that is not empty"))?;
+    let name = |tool: &Value| tool["function"]["name"].as_str().or_else(|| tool["name"].as_str()).map(String::from);
+    let names = tools.iter().map(|t| name(t).ok_or_else(|| TritError::config("a tool of 'allowed_tools' names no function")));
+    Ok(ToolChoice::Allowed { names: names.collect::<Result<_>>()?, required })
+}
+
+/// What a request says about reasoning: `enable_thinking` of
+/// `chat_template_kwargs` goes before `reasoning_effort`, whose value `none`
+/// turns it off and any other one on.
+fn parse_thinking(body: &Value) -> Result<ThinkingChoice> {
+    let effort = match field(body, "reasoning_effort") {
+        None => None,
+        Some(v) => match v.as_str() {
+            Some("none") => Some(None),
+            Some("minimal" | "low") => Some(Some(Effort::Low)),
+            Some("medium") => Some(Some(Effort::Medium)),
+            Some("high" | "xhigh" | "max") => Some(Some(Effort::High)),
+            _ => bail!(Config, "'reasoning_effort' must be none, minimal, low, medium, high, xhigh or max"),
+        },
+    };
+    let enabled = match field(body, "chat_template_kwargs") {
+        None => None,
+        Some(kwargs @ Value::Object(_)) => field(kwargs, "enable_thinking")
+            .map(|v| v.as_bool().ok_or_else(|| TritError::config("'enable_thinking' must be true or false")))
+            .transpose()?,
+        Some(_) => bail!(Config, "'chat_template_kwargs' must be an object"),
+    };
+    Ok(ThinkingChoice { enabled: enabled.or(effort.map(|e| e.is_some())), effort: effort.flatten() })
 }
 
 /// A `response_format`: `text`, `json_object` or `json_schema` (also a

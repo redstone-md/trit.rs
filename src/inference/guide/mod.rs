@@ -87,7 +87,9 @@ impl Guide<'_> {
                 let mut draw = |spelling: &mut Spelling, room: usize| {
                     let mut refused = 0;
                     let drawn = sampler.sample_where(logits, history, |t| {
-                        if refused == MOST_REFUSED || !allows(t) {
+                        // (Not avoided where the completion is spelled with it.)
+                        let breaks_off = || next != Some(t) && constraint.breaks_off(&tokenizer.decode_bytes(&[t]));
+                        if refused == MOST_REFUSED || !allows(t) || breaks_off() {
                             return false;
                         }
                         let closes = closes(spelling, t, room);

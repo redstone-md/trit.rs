@@ -43,10 +43,10 @@ use self::front::{Front, Incoming};
 use self::http::Request;
 use self::images::ImageLimits;
 use crate::inference::guide::Spelling;
-use crate::inference::tools::{Body, ReplyConstraint, ReplySpec};
+use crate::inference::tools::{Body, CallGrammar, ReplyConstraint, ReplySpec};
 use crate::inference::{
     no_vision, ChatTemplate, Constraint, GenerationConfig, Generator, ImageSpan, MultimodalPrompt, PromptCache, PromptCacheConfig,
-    SamplingConfig,
+    ReplyStart, SamplingConfig,
 };
 use crate::tokenizer::Tokenizer;
 use crate::{Result, TritError};
@@ -135,6 +135,15 @@ struct Job {
     constraint: Option<ReplyConstraint>,
     /// Images filling pad tokens of `ids`.
     images: Vec<ImageSpan>,
+}
+
+/// How the replies to a chat request are read and reported.
+struct ReplyForm {
+    start: ReplyStart,
+    calls: CallStyle,
+    /// How the calls allowed are written.
+    grammar: Option<CallGrammar>,
+    include_usage: bool,
 }
 
 fn unix_time() -> u64 {
@@ -270,27 +279,37 @@ impl<'m> Server<'m> {
 
     /// `/v1/chat/completions`. `Ok(None)` means the response was streamed.
     fn chat(&mut self, req: &Request, out: &Client) -> Answer {
-        let (job, (calls, include_usage)) = self.chat_job(&req.body)?;
-        let (meta, splitter) = (self.meta("chatcmpl"), self.config.template.splitter());
-        let dialect = |i| ChatDialect::new(meta.clone(), splitter.clone(), calls, include_usage).with_index(i);
+        let (job, form) = self.chat_job(&req.body)?;
+        let meta = self.meta("chatcmpl");
+        let dialect = |i| {
+            let dialect = ChatDialect::new(meta.clone(), form.start.splitter(), form.calls, form.include_usage);
+            dialect.with_calls(form.grammar.as_ref()).with_index(i)
+        };
         let choices = (0..job.n).map(|i| Box::new(dialect(i)) as Box<dyn Dialect>).collect();
         self.execute(&job, Choices::new(choices), out)
     }
 
-    /// The job of a chat request `raw`, how its reply reports tool calls and
-    /// whether it asks for usage when streaming.
-    fn chat_job(&self, raw: &[u8]) -> std::result::Result<(Job, (CallStyle, bool)), Failure> {
+    /// The job of a chat request `raw`, and how its replies are read.
+    fn chat_job(&self, raw: &[u8]) -> std::result::Result<(Job, ReplyForm), Failure> {
         let body: Value = serde_json::from_slice(raw).map_err(TritError::from)?;
         let params = Params::parse(&body, &self.config.sampling, Endpoint::Chat)?;
         let mut chat = ChatRequest::parse(raw, &body)?;
         chat.add_format_instruction();
         let template = &self.config.template;
+        let start = template.start(self.tokenizer, chat.thinking);
         let mut stops = params.stop.clone();
         stops.extend(template.stop_strings());
-        let spec =
-            ReplySpec::new(&chat.tools, &chat.tool_choice, chat.parallel_tool_calls, &chat.response_format, template.reasoning(), stops)?;
+        let spec = ReplySpec::new(
+            &chat.tools,
+            &chat.tool_choice,
+            chat.parallel_tool_calls,
+            &chat.response_format,
+            template.call_format(),
+            start.reasoning(),
+            stops,
+        )?;
         let prefill = spec.as_ref().map(ReplySpec::prefill).unwrap_or_default();
-        let prompt = template.render_with_tools(&chat.messages, &chat.rendered_tools()) + &prefill;
+        let prompt = template.render_from(&chat.messages, &chat.rendered_tools(), start) + &prefill;
         let vision = self.generator.vision_config();
         let images = match vision {
             Some(v) => images::load(&chat.images, &self.config.images, v)?,
@@ -303,27 +322,28 @@ impl<'m> Server<'m> {
         job.cfg.stop_tokens = template.stop_tokens(self.tokenizer);
         job.cfg.checkpoint_before = template.turn_start(self.tokenizer);
         job.stops.extend(template.stop_strings());
+        let grammar = spec.as_ref().and_then(|s| s.calls.clone());
         let structured = spec.as_ref().is_some_and(|s| !matches!(s.body, Body::Text));
         job.constraint = spec.map(|spec| {
             let mut c = ReplyConstraint::new(spec);
-            c.advance(prefill.as_bytes());
+            c.advance_prefill(&prefill);
+            // Once for all choices, which copy it.
+            c.fill_with(Spelling::new(&job.cfg.sampling).filler(self.tokenizer));
             c
         });
         job.prefill = prefill;
         if structured {
             self.check_room(&job)?;
         }
-        Ok((job, (chat.call_style(), params.include_usage)))
+        Ok((job, ReplyForm { start, calls: chat.call_style(), grammar, include_usage: params.include_usage }))
     }
 
     /// Fail when the reply to `job`, which must be a tool call or JSON value,
     /// cannot be completed and ended within its token limit, so that it never
     /// ends cut off.
     fn check_room(&self, job: &Job) -> std::result::Result<(), Failure> {
-        let Some(mut constraint) = job.constraint.clone() else { return Ok(()) };
         let spelling = Spelling::new(&job.cfg.sampling);
-        constraint.fill_with(spelling.filler(self.tokenizer));
-        let Some(completion) = constraint.completion() else { return Ok(()) };
+        let Some(completion) = job.constraint.as_ref().and_then(Constraint::completion) else { return Ok(()) };
         // The shortest completion, then the end-of-turn token. Bans may leave
         // no way to write that one: another may do, but none in less room.
         let count = |spelling: &Spelling| spelling.whole(self.tokenizer, &completion);

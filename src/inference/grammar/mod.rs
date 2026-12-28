@@ -28,7 +28,9 @@ mod tests;
 
 use std::sync::Arc;
 
+pub(in crate::inference) use compile::Work;
 pub(in crate::inference) use lexer::is_ws;
+pub(in crate::inference) use schema::Parameters;
 pub use schema::Schema;
 use state::{State, Successors};
 
@@ -36,6 +38,14 @@ use state::{State, Successors};
 pub trait Constraint {
     /// Whether text with these bytes may come next.
     fn allows(&self, bytes: &[u8]) -> bool;
+
+    /// Whether a token with these bytes is better avoided where others may
+    /// come next: it leaves a piece of fixed text broken off where models
+    /// never do, and the odd spelling throws off what they write next.
+    fn breaks_off(&self, bytes: &[u8]) -> bool {
+        let _ = bytes;
+        false
+    }
 
     /// Accept the bytes of a generated token (which [`Constraint::allows`] approved).
     fn advance(&mut self, bytes: &[u8]);
@@ -72,16 +82,16 @@ pub trait Constraint {
 }
 
 /// Index of a schema node.
-type NodeId = usize;
+pub(in crate::inference) type NodeId = usize;
 
 /// Node accepting any JSON value.
-const ANY: NodeId = 0;
+pub(in crate::inference) const ANY: NodeId = 0;
 /// Node accepting nothing (schema `false`).
 const NEVER: NodeId = 1;
 
 /// Consecutive whitespace bytes allowed between JSON tokens, so that a weak
 /// model cannot pad forever.
-const MAX_WS: u8 = 24;
+pub(in crate::inference) const MAX_WS: u8 = 24;
 /// Longest accepted number, in bytes.
 const MAX_NUMBER: u8 = 32;
 /// Most exponent digits of a number.
@@ -107,7 +117,23 @@ impl JsonMachine {
     /// Expect one value of `schema` (leading whitespace allowed).
     pub fn new(schema: Arc<Schema>) -> Self {
         let root = schema.root;
-        Self { states: vec![State::expecting(&schema, root)], schema }
+        Self::at(schema, root)
+    }
+
+    /// Expect one value of `node`, a part of `schema`.
+    pub(in crate::inference) fn at(schema: Arc<Schema>, node: NodeId) -> Self {
+        Self { states: vec![State::expecting(&schema, node)], schema }
+    }
+
+    /// Have completions fill strings as `schema` says, which is that of this
+    /// machine but for that.
+    pub(in crate::inference) fn fill_from(&mut self, schema: &Arc<Schema>) {
+        self.schema = schema.clone();
+    }
+
+    /// Ways of reading the text so far.
+    pub(in crate::inference) fn ways(&self) -> usize {
+        self.states.len()
     }
 
     fn successors(&self, bytes: &[u8]) -> Vec<State> {
@@ -153,6 +179,11 @@ impl JsonMachine {
         let ending = self.schema.ending(shortest);
         debug_assert_eq!(ending.len(), shortest.size);
         ending
+    }
+
+    /// How many bytes [`JsonMachine::completion`] writes, without writing them.
+    pub(in crate::inference) fn completion_size(&self) -> usize {
+        self.states.iter().map(|st| st.size).min().expect("a machine has a state")
     }
 
     /// Take [`JsonMachine::completion`] as read.

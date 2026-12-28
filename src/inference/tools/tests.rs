@@ -16,7 +16,7 @@ fn tools() -> Vec<Tool> {
 
 fn constraint(choice: ToolChoice, parallel: bool, format: ResponseFormat, reasoning: bool) -> ReplyConstraint {
     let stops = vec!["<|im_end|>".to_string()];
-    ReplyConstraint::new(ReplySpec::new(&tools(), &choice, parallel, &format, reasoning, stops).unwrap().unwrap())
+    ReplyConstraint::new(ReplySpec::new(&tools(), &choice, parallel, &format, CallFormat::Hermes, reasoning, stops).unwrap().unwrap())
 }
 
 /// Whether `text` is accepted and may end there.
@@ -43,8 +43,9 @@ fn auto_tools_allow_text_and_valid_calls() {
     let single = constraint(ToolChoice::Auto, false, ResponseFormat::Text, false);
     assert!(accepts(&single, CALL) && !single.allows(format!("{CALL}\n<tool_call>").as_bytes()));
     assert!(accepts(&single, &format!("{CALL}\n")) && !single.allows(format!("{CALL}\nMore.").as_bytes()));
-    let none =
-        ReplyConstraint::new(ReplySpec::new(&tools(), &ToolChoice::None, true, &ResponseFormat::Text, false, vec![]).unwrap().unwrap());
+    let none = ReplyConstraint::new(
+        ReplySpec::new(&tools(), &ToolChoice::None, true, &ResponseFormat::Text, CallFormat::Hermes, false, vec![]).unwrap().unwrap(),
+    );
     assert!(accepts(&none, "<tool_ca") && !none.allows(b"<tool_call>"));
 }
 
@@ -54,7 +55,10 @@ fn required_and_named_calls() {
     assert!(!c.can_end() && !c.allows(b"Sure") && c.allows(b"\n<tool"));
     assert!(accepts(&c, &format!("{CALL}\n{CALL}")));
     assert!(!c.allows(format!("{CALL}\nDone").as_bytes()));
-    let spec = ReplySpec::new(&tools(), &ToolChoice::Function("now".into()), true, &ResponseFormat::Text, false, vec![]).unwrap().unwrap();
+    let spec =
+        ReplySpec::new(&tools(), &ToolChoice::Function("now".into()), true, &ResponseFormat::Text, CallFormat::Hermes, false, vec![])
+            .unwrap()
+            .unwrap();
     assert_eq!(spec.prefill(), "<tool_call>\n{\"name\": \"now\", \"arguments\": ");
     let mut named = ReplyConstraint::new(spec);
     named.advance(b"<tool_call>\n{\"name\": \"now\", \"arguments\": ");
@@ -90,7 +94,9 @@ fn completions_are_accepted_unless_they_contain_a_stop_string() {
     let properties = json!({ "name": { "type": "string" }, "n": { "type": "integer" } });
     let schema = json!({ "type": "object", "properties": properties, "required": ["name", "n"] });
     let c = |choice, format, stop: &str| {
-        ReplyConstraint::new(ReplySpec::new(&tools(), &choice, true, &format, false, vec![stop.into()]).unwrap().unwrap())
+        ReplyConstraint::new(
+            ReplySpec::new(&tools(), &choice, true, &format, CallFormat::Hermes, false, vec![stop.into()]).unwrap().unwrap(),
+        )
     };
     let cases = [
         (ToolChoice::None, ResponseFormat::Json { schema: Some(Json::from_value(&schema)) }, "{\"n\": 12,\"name\":\"a", "\"}"),
@@ -122,7 +128,9 @@ fn completions_are_accepted_unless_they_contain_a_stop_string() {
 #[test]
 fn a_stop_string_after_the_json_of_a_call_ends_the_reply() {
     let stopped = |stop: &str, text: &str| {
-        let spec = ReplySpec::new(&tools(), &ToolChoice::Auto, true, &ResponseFormat::Text, false, vec![stop.into()]).unwrap().unwrap();
+        let spec = ReplySpec::new(&tools(), &ToolChoice::Auto, true, &ResponseFormat::Text, CallFormat::Hermes, false, vec![stop.into()])
+            .unwrap()
+            .unwrap();
         let mut c = ReplyConstraint::new(spec);
         let allowed = c.allows(text.as_bytes());
         c.advance(text.as_bytes());
@@ -200,8 +208,9 @@ fn a_call_written_inside_the_reasoning_is_a_call() {
     assert_eq!((r.reasoning.as_str(), r.content.as_str()), ("Weather needed.", ""));
     assert_eq!(calls(&r), [("get_weather", r#"{"city": "Paris"}"#)]);
     // Where calls are not allowed, no call can start there either.
-    let none =
-        ReplyConstraint::new(ReplySpec::new(&tools(), &ToolChoice::None, true, &ResponseFormat::Text, true, vec![]).unwrap().unwrap());
+    let none = ReplyConstraint::new(
+        ReplySpec::new(&tools(), &ToolChoice::None, true, &ResponseFormat::Text, CallFormat::Hermes, true, vec![]).unwrap().unwrap(),
+    );
     assert!(accepts(&none, "Thinking <tool_ca") && !none.allows(b"x<tool_call>"));
 }
 

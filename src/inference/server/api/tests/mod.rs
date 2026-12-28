@@ -10,6 +10,7 @@ use crate::inference::{ChatMessage, ReasoningSplitter, Role, SamplingConfig, IMA
 use crate::Result;
 
 mod choices;
+mod options;
 
 /// The options of a chat completion request `body`.
 fn params(body: Value) -> Result<Params> {

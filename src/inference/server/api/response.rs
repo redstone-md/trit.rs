@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 
 use super::listing::{Listed, StreamedReply, TokenListing};
 use super::logprobs::{chat_logprobs, content_spans, text_logprobs, SpelledToken};
-use crate::inference::tools::{ParsedReply, ReplyCursor, ReplyEvent, ReplyParser};
+use crate::inference::tools::{CallGrammar, ParsedReply, ReplyCursor, ReplyEvent, ReplyParser};
 use crate::inference::{GenerationStats, ReasoningSplitter};
 
 /// Outcome of one choice of a generation request.
@@ -181,6 +181,13 @@ impl ChatDialect {
     /// The dialect of choice `index` (0 unless set).
     pub fn with_index(self, index: usize) -> Self {
         Self { index, ..self }
+    }
+
+    /// The dialect for replies whose calls are written as `grammar` says
+    /// (Hermes unless set).
+    pub fn with_calls(self, grammar: Option<&CallGrammar>) -> Self {
+        let fresh = self.fresh.reading(grammar);
+        Self { parser: fresh.clone(), cursor: fresh.cursor(), fresh, ..self }
     }
 
     fn chunk(&self, delta: Value, finish: Option<&str>) -> Value {

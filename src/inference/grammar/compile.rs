@@ -24,6 +24,31 @@ pub(super) const MAX_NODES: usize = 1 << 14;
 /// schemas of one [`Schema`].
 const MAX_WORK: usize = 1 << 20;
 
+/// Steps taken so far, of which there may be [`MAX_WORK`].
+#[derive(Debug, Clone, Default)]
+pub(in crate::inference) struct Work(usize);
+
+impl Work {
+    /// Of which there may be only `n` steps.
+    pub(in crate::inference) fn at_most(n: usize) -> Self {
+        Self(MAX_WORK.saturating_sub(n))
+    }
+
+    /// Count `n` steps; fails once there were too many.
+    pub(in crate::inference) fn spend(&mut self, n: usize) -> Result<()> {
+        self.0 = self.0.saturating_add(n);
+        if self.0 > MAX_WORK {
+            bail!(Config, "the JSON schema is too complex: its parts are used or combined in too many ways");
+        }
+        Ok(())
+    }
+
+    /// [`Work::spend`] for reading or copying `bytes` bytes.
+    pub(in crate::inference) fn spend_text(&mut self, bytes: usize) -> Result<()> {
+        self.spend(bytes / 16)
+    }
+}
+
 /// What `nullable` adds as an alternative.
 static NULL: LazyLock<Json> = LazyLock::new(|| Json::Object(vec![("type".into(), Json::String("null".into()))]));
 
@@ -123,18 +148,12 @@ impl<'a> Compiler<'a> {
         Ok((root, self.endless))
     }
 
-    /// Count `n` steps; fails once the schema took too many.
     pub(super) fn spend(&mut self, n: usize) -> Result<()> {
-        self.schema.work += n;
-        if self.schema.work > MAX_WORK {
-            bail!(Config, "the JSON schema is too complex: its parts are used or combined in too many ways");
-        }
-        Ok(())
+        self.schema.work.spend(n)
     }
 
-    /// [`Compiler::spend`] for reading or copying `bytes` bytes.
     pub(super) fn spend_text(&mut self, bytes: usize) -> Result<()> {
-        self.spend(bytes / 16)
+        self.schema.work.spend_text(bytes)
     }
 
     fn push(&mut self, node: Node) -> Result<NodeId> {

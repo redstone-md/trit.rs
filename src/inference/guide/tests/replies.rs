@@ -1,25 +1,31 @@
 //! Whole replies under a schema or as tool calls, with and without bans.
 
+mod calls;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::{json, Value};
 
 use super::super::*;
+use crate::inference::chat::{CallFormat, TOOL_CALL_CLOSE, TOOL_CALL_OPEN};
 use crate::inference::json::Json;
 use crate::inference::tools::{ReplyConstraint, ReplySpec, ResponseFormat, Tool, ToolChoice};
 use crate::rng::splitmix64;
 use crate::tokenizer::HfBpeTokenizer;
 
 /// Ids of the merged tokens of [`tokenizer`].
-const MERGED: std::ops::Range<u32> = 1000..1016;
+const MERGED: std::ops::Range<u32> = 1000..1021;
 
-/// The byte-level Qwen-like tokenizer with some merges.
+/// The byte-level Qwen-like tokenizer with some merges and the tags of calls.
 fn tokenizer() -> HfBpeTokenizer {
     let mut v: Value = serde_json::from_str(&crate::testing::qwen_like_tokenizer_json()).unwrap();
-    let merges = "\" }|\" :|\" ,|{ \"|t r|u e|tr ue|a b|ab c|b c|bc d|: \"|} }|\"} }|[ ]|, \"";
+    let merges = "\" }|\" :|\" ,|{ \"|t r|u e|tr ue|a b|ab c|b c|bc d|: \"|} }|\"} }|[ ]|, \"|< f|< p|< /";
     for (id, merge) in MERGED.zip(merges.split('|')) {
         v["model"]["vocab"][merge.replace(' ', "")] = json!(id);
         v["model"]["merges"].as_array_mut().unwrap().push(json!(merge));
+    }
+    for (id, tag) in MERGED.rev().zip([TOOL_CALL_CLOSE, TOOL_CALL_OPEN]) {
+        v["added_tokens"].as_array_mut().unwrap().push(json!({ "id": id, "content": tag, "special": false }));
     }
     HfBpeTokenizer::from_tokenizer_json(&v.to_string()).unwrap()
 }
@@ -145,7 +151,7 @@ fn following(schema: &Value) -> ReplyConstraint {
 fn stopping(schema: &Value, stops: &[&str]) -> ReplyConstraint {
     let format = ResponseFormat::Json { schema: Some(Json::from_value(schema)) };
     let stops = stops.iter().map(|s| s.to_string()).collect();
-    ReplyConstraint::new(ReplySpec::new(&[], &ToolChoice::None, true, &format, false, stops).unwrap().unwrap())
+    ReplyConstraint::new(ReplySpec::new(&[], &ToolChoice::None, true, &format, CallFormat::Hermes, false, stops).unwrap().unwrap())
 }
 
 /// The shortest value of `schema`.
@@ -161,7 +167,7 @@ fn a_ban_on_the_newline_leaves_tool_calls_alone() {
     let call = r#"<tool_call>{"name": "now", "arguments": {"city": "Paris"}}</tool_call>"#;
     let newline = one(&tok, '\n') as u32;
     for choice in [ToolChoice::Auto, ToolChoice::Required] {
-        let spec = ReplySpec::new(&tools, &choice, true, &ResponseFormat::Text, false, vec![]).unwrap().unwrap();
+        let spec = ReplySpec::new(&tools, &choice, true, &ResponseFormat::Text, CallFormat::Hermes, false, vec![]).unwrap().unwrap();
         for bans in [&[][..], &[newline]] {
             let reply = |budget| run(&mut ReplyConstraint::new(spec.clone()), &tok, bans, budget, wants(&tok, call));
             let whole = reply(4000);
@@ -181,12 +187,6 @@ fn note() -> Tool {
     Tool { name: "now".into(), parameters, rendered: String::new() }
 }
 
-/// The reply of a model that wants to write `script`, a call of [`note`], if it likes.
-fn calling(tok: &dyn Tokenizer, bans: &[u32], budget: usize, script: &str) -> Run {
-    let spec = ReplySpec::new(&[note()], &ToolChoice::Auto, true, &ResponseFormat::Text, false, vec![]).unwrap().unwrap();
-    run(&mut ReplyConstraint::new(spec), tok, bans, budget, wants(tok, script))
-}
-
 #[test]
 fn a_ban_on_the_filler_leaves_strings_with_a_least_length_alone() {
     let tok = tokenizer();
@@ -200,21 +200,6 @@ fn a_ban_on_the_filler_leaves_strings_with_a_least_length_alone() {
         let v: Value = serde_json::from_str(&r.text).unwrap_or_else(|e| panic!("{e}: {r:?}"));
         assert!(r.cut && v.as_object().unwrap().values().all(|s| !s.as_str().unwrap().is_empty()), "{r:?}");
     }
-}
-
-#[test]
-fn a_banned_brace_is_written_with_what_follows_it() {
-    let tok = tokenizer();
-    let brace = one(&tok, '{') as u32;
-    // The braces of the call come with the quote after them.
-    let call = r#"<tool_call>{"name": "now", "arguments": {"city": "x"}}</tool_call>"#;
-    for budget in [4000, tok.encode(call).len() + 1] {
-        let r = calling(&tok, &[brace], budget, call);
-        assert_eq!((r.text.as_str(), r.end), (call, End::Stop), "{budget}");
-    }
-    // Without that token no call can be written, nor started.
-    let r = calling(&tok, &[brace, tok.encode("{\"")[0]], 4000, call);
-    assert!(!r.text.contains("<tool_call>"), "{r:?}");
 }
 
 #[test]

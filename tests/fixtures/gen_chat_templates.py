@@ -11,8 +11,6 @@ whose key order matters) and the prompt transformers renders for it.
 import json
 import sys
 
-from transformers import AutoTokenizer
-
 WEATHER = {
     "type": "function",
     "function": {
@@ -124,6 +122,8 @@ CASES = [
 
 
 def main():
+    from transformers import AutoTokenizer
+
     bonsai_dir, maple_template = sys.argv[1], sys.argv[2]
     tok = AutoTokenizer.from_pretrained(bonsai_dir)
     templates = {"bonsai": None, "maple": open(maple_template).read()}
@@ -140,4 +140,5 @@ def main():
             print(json.dumps({"template": name, "request": raw, "expected": text}, ensure_ascii=False))
 
 
-main()
+if __name__ == "__main__":
+    main()

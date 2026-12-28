@@ -2,6 +2,7 @@
 //! and tool calls, and [`ParsedReply`] for whole replies.
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use rand::distributions::Alphanumeric;
 use rand::Rng;
@@ -10,6 +11,8 @@ use serde::de::IgnoredAny;
 use super::super::chat::{partial_suffix, THINK_CLOSE, THINK_OPEN, TOOL_CALL_CLOSE, TOOL_CALL_OPEN};
 use super::super::json::Json;
 use super::super::{ReasoningSplitter, ReplyParts};
+use super::calls::CallGrammar;
+use super::xml::{Read, XmlCalls, XmlReader};
 
 /// A piece of the visible part of a reply.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,7 +34,7 @@ pub enum ReplyEvent {
 }
 
 /// A fresh OpenAI-style tool call id.
-fn call_id() -> String {
+pub(super) fn call_id() -> String {
     let suffix: String = rand::thread_rng().sample_iter(&Alphanumeric).take(24).map(char::from).collect();
     format!("call_{suffix}")
 }
@@ -119,6 +122,9 @@ struct ToolCallSplitter {
     /// Text not yet passed on (a possible partial tag, trailing whitespace, a call).
     pending: String,
     call: Option<OpenCall>,
+    /// Calls are written as XML; the one being read.
+    xml: Option<Arc<XmlCalls>>,
+    xml_call: Option<XmlReader>,
     calls: usize,
     /// Drop leading whitespace (after a call).
     trim_start: bool,
@@ -128,6 +134,19 @@ impl ToolCallSplitter {
     fn push(&mut self, piece: &str, out: &mut Vec<ReplyEvent>) {
         self.pending.push_str(piece);
         loop {
+            if let Some(call) = &mut self.xml_call {
+                self.pending = match call.read(&std::mem::take(&mut self.pending), out) {
+                    Read::More => return,
+                    Read::Closed(rest) => rest,
+                    Read::NoCall { body, rest } => {
+                        self.calls -= 1;
+                        push_text(out, &format!("{TOOL_CALL_OPEN}{body}{TOOL_CALL_CLOSE}"));
+                        rest
+                    }
+                };
+                self.xml_call = None;
+                self.trim_start = true;
+            }
             let Some(call) = &mut self.call else {
                 if self.trim_start {
                     let trimmed = self.pending.trim_start();
@@ -141,7 +160,10 @@ impl ToolCallSplitter {
                 if let Some(pos) = self.pending.find(TOOL_CALL_OPEN) {
                     push_text(out, self.pending[..pos].trim_end());
                     self.pending.drain(..pos + TOOL_CALL_OPEN.len());
-                    self.call = Some(OpenCall { index: self.calls, args: None });
+                    match &self.xml {
+                        Some(xml) => self.xml_call = Some(XmlReader::new(xml.clone(), self.calls)),
+                        None => self.call = Some(OpenCall { index: self.calls, args: None }),
+                    }
                     self.calls += 1;
                     continue;
                 }
@@ -228,6 +250,10 @@ impl ToolCallSplitter {
     }
 
     fn finish(&mut self, out: &mut Vec<ReplyEvent>) {
+        if let Some(call) = self.xml_call.take() {
+            // Cut off before its name, it is dropped.
+            self.calls -= usize::from(!call.named());
+        }
         while self.call.is_some() {
             match call_end(&self.pending) {
                 // Its JSON never ended: what follows the tag is another part of the reply.
@@ -288,6 +314,14 @@ impl ReplyParser {
         Self { reasoning, tools: tools.then(ToolCallSplitter::default) }
     }
 
+    /// This parser for calls written as `calls` says (Hermes unless set).
+    pub fn reading(mut self, calls: Option<&CallGrammar>) -> Self {
+        if let (Some(tools), Some(CallGrammar::Xml(xml))) = (&mut self.tools, calls) {
+            tools.xml = Some(xml.clone());
+        }
+        self
+    }
+
     /// Route a new piece; returns what can be shown now.
     pub fn push(&mut self, piece: &str) -> Vec<ReplyEvent> {
         let parts = self.reasoning.push(piece);
@@ -313,7 +347,7 @@ impl ReplyParser {
             r if r.enabled() => Block::Start,
             _ => Block::Text,
         };
-        ReplyCursor { at: 0, inside }
+        ReplyCursor { at: 0, inside, xml: self.tools.as_ref().and_then(|t| t.xml.clone()) }
     }
 
     fn route(&mut self, parts: ReplyParts, last: bool) -> Vec<ReplyEvent> {
@@ -355,6 +389,8 @@ pub struct ReplyCursor {
     /// End of the text gone through.
     at: usize,
     inside: Block,
+    /// Calls are written as XML.
+    xml: Option<Arc<XmlCalls>>,
 }
 
 impl ReplyCursor {
@@ -389,9 +425,17 @@ impl ReplyCursor {
             }
             // A call ends with its closing tag.
             (Block::Call, _) => {
-                self.skip(text, |rest| match rest.split_once(TOOL_CALL_OPEN).map(|(_, body)| (body, call_end(body)))? {
-                    (body, CallEnd::Closed(end) | CallEnd::Unsure(end)) => Some(&body[end + TOOL_CALL_CLOSE.len()..]),
-                    (_, CallEnd::Open(_)) => None,
+                let xml = self.xml.clone();
+                self.skip(text, |rest| {
+                    let (_, call) = rest.split_once(TOOL_CALL_OPEN)?;
+                    // An argument may hold the closing tag.
+                    if let Some(xml) = xml {
+                        return xml.end_of_call(call).map(|end| &call[end..]);
+                    }
+                    match call_end(call) {
+                        CallEnd::Closed(end) | CallEnd::Unsure(end) => Some(&call[end + TOOL_CALL_CLOSE.len()..]),
+                        CallEnd::Open(_) => None,
+                    }
                 });
             }
             _ => {}
