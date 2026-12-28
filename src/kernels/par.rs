@@ -171,6 +171,7 @@ pub(crate) struct RowRuns<'a> {
 
 // SAFETY: tasks write disjoint rows (see `fill`); `f32` is `Send`.
 unsafe impl Send for RowRuns<'_> {}
+// SAFETY: as for `Send`: a shared `RowRuns` is written only through `fill`.
 unsafe impl Sync for RowRuns<'_> {}
 
 impl<'a> RowRuns<'a> {

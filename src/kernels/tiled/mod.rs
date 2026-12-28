@@ -112,6 +112,7 @@ struct Out {
 
 // SAFETY: every task writes only the elements of its own block (see `matmul`).
 unsafe impl Send for Out {}
+// SAFETY: as for `Send`: a shared `Out` is only written at disjoint elements.
 unsafe impl Sync for Out {}
 
 impl Out {

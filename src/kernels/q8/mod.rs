@@ -157,6 +157,7 @@ mod tests {
                 let reference = dot_scalar(&xd, w.row(j), w.row_scales(j));
                 for (isa, kernel) in kernels {
                     if isa.supported() && super::super::half::has_simd() {
+                        // SAFETY: the CPU supports `isa`, AVX2, FMA and F16C; the row covers `q`.
                         let got = unsafe { kernel(&q, w.row(j), w.row_scales(j)) };
                         assert!((got - reference).abs() <= 1e-4 * (1.0 + reference.abs()), "{isa:?} {inp}: {got} vs {reference}");
                     }

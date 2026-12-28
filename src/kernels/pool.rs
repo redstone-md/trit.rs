@@ -50,6 +50,7 @@ struct Job {
 // SAFETY: `f` points to a `Sync` closure that outlives every call through it
 // (see `Pool::run`); the remaining fields are atomics.
 unsafe impl Send for Job {}
+// SAFETY: as for `Send`; the shared closure is `Sync`.
 unsafe impl Sync for Job {}
 
 impl Job {
@@ -256,7 +257,10 @@ impl<T> SendPtr<T> {
     }
 }
 
+// SAFETY: threads reach only disjoint elements through the pointer (see its
+// users), so sharing it moves each `T: Send` to one thread at a time.
 unsafe impl<T: Send> Send for SendPtr<T> {}
+// SAFETY: as for `Send`; `&SendPtr` gives no access beyond the pointer itself.
 unsafe impl<T: Send> Sync for SendPtr<T> {}
 
 #[cfg(test)]
