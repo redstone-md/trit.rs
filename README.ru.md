@@ -234,7 +234,7 @@ fn main() {
 | [Сборка](docs/ru/building.md) | релизная сборка, SIMD-ядра и `TRIT_ISA`, GPU, кросс-сборка для Raspberry Pi, NEON под QEMU |
 | [Конвертация моделей](docs/ru/conversion.md) | HuggingFace и GGUF в `.trit`, параметры хранения, токенизаторы |
 | [Поддерживаемые архитектуры](docs/ru/architectures.md) | Gemma 4, GLM, DeepSeek MLA/DSA, Qwen3/3.5, Kimi Linear; MoE, FP8, ограничения |
-| [Тернарные модели](docs/ru/models.md) | Bonsai (Qwen3, гибриды Qwen3.5/3.6, 27B), MoE Maple-Preview: конвертация, память, скорости |
+| [Тернарные модели](docs/ru/models.md) | Bonsai (Qwen3, гибриды Qwen3.5/3.6, 27B), MoE Maple-Preview, BitNet b1.58: конвертация, память, скорости |
 | [Дообучение и оценка](docs/ru/training.md) | LoRA на потоке токенов и на размеченных примерах, файлы адаптеров, `eval-tasks` |
 | [Самоулучшение](docs/ru/improve.md) | `trit improve`: проверенные сэмплы, свежий адаптер в каждом раунде, гейт Макнемара, возобновляемые запуски |
 | [Сервер](docs/ru/server.md) | OpenAI-совместимый API, кэш промптов, вызов инструментов, рецепты для клиентов |

@@ -239,7 +239,9 @@ Bonsai model:
 * `crc32` — CRC-32 of the payload; a mismatch rejects the file.
 
 Versions: v3 added `ternary2` and the checksums, v4 block scales, v5 attention layouts and
-mixture-of-experts settings in the config; v2 files simply lack these.
+mixture-of-experts settings in the config, v6 the sub-norms of BitNet models; v2 files simply
+lack these. Only models with sub-norms are written as v6, which older versions of trit refuse:
+they would ignore the norms and compute another model. All others are written as v5.
 
 **Training checkpoints** are safetensors files: latent f32 weights as `model.*`, optimizer
 state as `optim.*`, and metadata `format = trit-checkpoint`, `config`, `step`, `tokenizer`
@@ -262,7 +264,7 @@ refused, and so is a base with another fingerprint.
 per-tensor CRC-32 (IEEE 802.3, the zlib polynomial) is validated once at open. GGUF and
 HuggingFace imports stream row-by-row — a 15.7B model converts without ever being wholly
 resident in RAM. Expert tensors stored fused in GGUF slice at row granularity during
-streaming. The format versions independently of the crate (writes v5, reads v2–v5).
+streaming. The format versions independently of the crate (writes v5, or v6 with sub-norms; reads v2–v6).
 
 ## Verification methodology
 

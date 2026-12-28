@@ -4,8 +4,8 @@
 
 Converting a regular bf16/fp16 model to ternary weights degrades it; the conversion path
 is most meaningful for checkpoints that were trained ternary. This page covers the ones
-trit has been run on: the PrismML Bonsai family (Qwen3 and Qwen3.5/3.6 based) and the
-Maple-Preview mixture of experts. Speeds marked *measured* were taken with 4 threads on
+trit has been run on: the PrismML Bonsai family (Qwen3 and Qwen3.5/3.6 based), the
+Maple-Preview mixture of experts and the BitNet b1.58 family. Speeds marked *measured* were taken with 4 threads on
 shared x86 hosts, with the build and on the date each table gives; Raspberry Pi 5 figures
 are *estimates* (memory bandwidth divided by the bytes of weights read per token), not
 measurements. How conversion works in general: [Converting models](conversion.md); every
@@ -130,6 +130,35 @@ Qwen3-MoE (`Qwen3MoeForCausalLM`) imports the same way but only makes sense for 
 checkpoints: ternarising a regular bf16 model without further training destroys its
 quality. MoE training is not supported (inference only). The routing schemes of other
 families (DeepSeek, GLM): [Supported architectures](architectures.md#mixture-of-experts).
+
+## BitNet b1.58
+
+The official HuggingFace checkpoints convert directly
+([Packed 1.58-bit checkpoints](conversion.md#packed-158-bit-checkpoints)):
+
+```bash
+trit convert path/to/bitnet-b1.58-2B-4T bitnet-2b.trit
+trit generate -m bitnet-2b.trit -p "The capital of France is" -n 24 --temp 0
+```
+
+Mean loss (nats per token) over the first tokens of one English text on 28 December 2026, beside
+an independent NumPy implementation reading the same checkpoint. The figures check the
+computation; a text this short says nothing about quality:
+
+| Checkpoint | Tokens | trit | NumPy |
+|---|---|---|---|
+| BitNet b1.58 2B4T, packed safetensors | 128 | 1.8530 | 1.8552 |
+| Falcon-E-1B-Base, packed safetensors | 128 | 2.2446 | 2.2440 |
+| Falcon3-1B-Instruct-1.58bit, packed safetensors | 128 | 2.7821 | 2.7826 |
+| Llama3-8B-1.58-100B-tokens, packed safetensors | 64 | 1.5990 | 1.5970 |
+| bitnet_b1_58-large, latent safetensors | 129 | 4.4091 | 4.4206 |
+
+The GGUF file of 2B4T (`i2_s`) gives 1.8588 when run directly. Left out of the
+NumPy implementation, the sub-norms raise the loss of 2B4T to 15.8, and SiLU in place of the
+squared ReLU raises it to 4.1: files that trit 0.3.0 or older converted from BitNet models with
+sub-norms lack them and have to be converted again. `bitnet_b1_58-large`
+has a SentencePiece-style tokenizer, which trit does not support: it takes token ids only.
+Speeds were not measured.
 
 ## LoRA adapters on converted models
 

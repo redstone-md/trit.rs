@@ -50,6 +50,23 @@ towers have options of their own (`--vision-dtype`, `--no-vision`: [Images](visi
 `--mtp` adds a separately distributed multi-token prediction head ([Speculative
 decoding](speculative.md)).
 
+### Packed 1.58-bit checkpoints
+
+The official checkpoints of BitNet b1.58 2B4T, Falcon-E, Falcon3-1.58bit and Llama3-8B-1.58
+hold their matrices as four ternary values per byte with one `weight_scale` each
+(`quant_method: bitnet` in `config.json`). They convert without loss: the ternary values are
+kept and the scale is stored as f32. Their two conventions differ: with `linear_class: autobitlinear`
+(2B4T) the scale multiplies the weights, with `bitlinear`, the default (the others), it divides
+them. A matrix packed in a way trit does not know is an error.
+
+### Weights that nothing reads
+
+When a HuggingFace directory or a GGUF file holds decoder weights that trit does not use for
+its architecture, the model is not one that trit computes correctly. Normalisation layers,
+biases and RoPE scaling factors left over this way are an error that names them; other tensors
+give a warning with their names. Parts that are left out on purpose (vision towers,
+multi-token prediction heads, rotary tables) are not reported as such.
+
 ## GGUF → trit
 
 ```bash
@@ -57,7 +74,7 @@ trit convert model.gguf model.trit
 trit info model.gguf
 ```
 
-Streaming import of GGUF v2/v3: llama, mistral, qwen2/qwen3, qwen35, bitnet, glm4, plus the
+Streaming import of GGUF v2/v3: llama, mistral, qwen2/qwen3, qwen35, bitnet, bitnet-b1.58, glm4, plus the
 MLA/MoE families (deepseek2/deepseek32/glm4moe — fused expert tensors are sliced per expert at
 row granularity, split `attn_k_b`/`attn_v_b` are joined back) and Kimi Linear
 (kimi-linear). Dequantizes `f32/f16/bf16`, `q8_0/q8_1`, `q4_0/q4_1`, `q5_0/q5_1`,
@@ -76,7 +93,7 @@ load. Measured: a 15.7B-param MoE GGUF converts in 25 seconds on a 6-core CPU.
 | `pq2_0`, `ptq1_0` | PrismML Ternary-Bonsai, blocks of 128 |
 | `q2_0` | the same models; blocks of 64 weights, or of 128 in older PrismML files under the same type number: the space each tensor takes tells which |
 | `q1_0` | PrismML Bonsai, 1 bit per weight; dequantized, then ternarised with a scale per 128 weights, which keeps ±scale values |
-| `i2_s` | bitnet.cpp (Falcon-E), one scale per matrix |
+| `i2_s` | bitnet.cpp (BitNet b1.58 2B4T, Falcon-E, Falcon3-1.58bit), one scale per matrix; the activations then have one scale per token, as in the HuggingFace checkpoints |
 
 trit has one scale per 128 weights of a row, but `q2_0` blocks of 64 have one each. Such a
 tensor is kept without loss when the two blocks of every 128 weights share their scale (or one
@@ -96,18 +113,25 @@ matrices that newer llama.cpp converters store as one (`attn_qkv_gate`, `ssm_bet
 split again. A multi-token prediction head in the file is skipped with a note, and a separate
 `mmproj` file (the vision tower) cannot be used: convert the HuggingFace or MLX directory for images.
 
-Falcon-E's own tokenizer is not supported yet: its GGUF files load, but text needs token
-ids from elsewhere.
+**BitNet.** `bitnet-b1.58` is the architecture name of 2B4T (squared ReLU); models named
+`bitnet` compute with SiLU, as in llama.cpp. The published 2B4T file does not name its
+pre-tokenizer, so trit takes Llama 3's, which the model's `tokenizer.json` has. Falcon-E,
+Falcon3-1.58bit and Llama3-8B-1.58 files name the architecture `llama`; trit tells them from
+other ternary `llama` files (activations scaled per 128 inputs) by their `i2_s` matrices, so
+such a model stored in another type, such as f16, is not recognised: convert its HuggingFace
+directory.
 
 ## Tokenizers
 
 The model's `tokenizer.json` is embedded in the `.trit` file in a compact form, with its
 chat template; wherever `--tokenizer` is accepted, a HuggingFace `tokenizer.json` or a model
 works too. Only byte-level BPE tokenizers are supported (GPT-2, Qwen2/Qwen3, Llama 3,
-DeepSeek): with other kinds (SentencePiece-style with `byte_fallback`, as in Llama 2 and
+DeepSeek, Falcon3, Falcon-E): with other kinds (SentencePiece-style with `byte_fallback`, as in Llama 2 and
 Mistral) the weights load and the tokenizer is skipped with a warning. Token ids match the
 `tokenizers` library, but post-processors are not applied: put the BOS token that Llama 3
-adds into the prompt yourself.
+adds into the prompt yourself. For GGUF files that name the pre-tokenizer `falcon3`, trit splits
+text as the model's `tokenizer.json` does; llama.cpp uses Llama 3's pattern there, so ids can
+differ from its (contractions, numbers, spaces before punctuation).
 
 ## Quality: an honest warning
 

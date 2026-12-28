@@ -232,7 +232,7 @@ A whole language model, trained, exported to `.trit` and sampled, is
 | [Building](docs/building.md) | release build, SIMD kernels and `TRIT_ISA`, GPU feature, Raspberry Pi cross-build, NEON under QEMU |
 | [Converting models](docs/conversion.md) | HuggingFace and GGUF to `.trit`, storage options, tokenizers |
 | [Supported architectures](docs/architectures.md) | Gemma 4, GLM, DeepSeek MLA/DSA, Qwen3/3.5, Kimi Linear; MoE, FP8, limitations |
-| [Ternary models](docs/models.md) | Bonsai (Qwen3, Qwen3.5/3.6 hybrids, 27B), Maple-Preview MoE: conversion, memory, speeds |
+| [Ternary models](docs/models.md) | Bonsai (Qwen3, Qwen3.5/3.6 hybrids, 27B), Maple-Preview MoE, BitNet b1.58: conversion, memory, speeds |
 | [Fine-tuning and evaluation](docs/training.md) | LoRA on token streams and supervised examples, adapter files, `eval-tasks` |
 | [Self-improvement](docs/improve.md) | `trit improve`: verified samples, a fresh adapter per round, the McNemar gate, resumable runs |
 | [Server](docs/server.md) | OpenAI-compatible API, prompt caching, tool calling, client recipes |

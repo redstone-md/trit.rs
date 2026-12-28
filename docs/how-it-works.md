@@ -77,7 +77,7 @@ transparently.
 
 ## Formats
 
-`.trit` (v5) is `TRIT` + version + a JSON header (config, tokenizer, tensor table) +
+`.trit` (v5, or v6 for BitNet models with sub-norms) is `TRIT` + version + a JSON header (config, tokenizer, tensor table) +
 64-byte-aligned payloads, memory-mapped so that `ternary2` and 16-bit weights are never
 copied. GGUF and safetensors import streaming; every source converts to `.trit`, and
 HuggingFace directories and checkpoints also to a latent training checkpoint (`.trit`

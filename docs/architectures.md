@@ -17,6 +17,7 @@ models](models.md)). How to convert them: [Converting models](conversion.md).
 | **GLM-4.x / DeepSeek-style MoE** | sigmoid routing with selection-only correction bias, `routed_scaling_factor`, shared experts, dense-first layers, q/k/v biases | parity-tested vs NumPy reference |
 | **MLA: GLM-4.7-Flash, GLM-5.x, DeepSeek-V2/V3, Kimi K2/K3** | multi-head latent attention: compressed latent KV cache (576 values/token at GLM-5 geometry vs 16384 expanded), absorbed-form attention (exact by associativity), interleaved RoPE, YaRN mscale, optional q-lora path, group-limited routing (DeepSeek-V3/GLM-5 `n_group`/`topk_group`) | parity-tested vs expanded-form reference; DeepSeek-V2-Lite 15.7B real-checkpoint smoke test (converts to 4.77 GiB `.trit`, generates at 10.8 tok/s on a 6-core CPU) |
 | **DSA: GLM-5.x, DeepSeek-V3.2** | sparse attention indexer over MLA: lightning-indexer scoring (per-query causal ReLU dot products), per-query top-k selection, indexed attention; shared-indexer threading of GLM-5.2/5.3 (layers without indexer weights reuse the preceding full layer's selection) | parity-tested vs NumPy reference incl. cached decode, fixture reproduces the exact GLM-5.2 shared layout |
+| **BitNet b1.58** (2B4T, bitnet_b1_58-large, Falcon-E, Falcon3 and Llama3-8B 1.58-bit) | one ternary scale per matrix, int8 activations with one scale per token; in the BitNet models an RMSNorm before the attention output projection and one before the down projection (sub-norms); squared ReLU in 2B4T; official packed checkpoints ([Packed 1.58-bit checkpoints](conversion.md#packed-158-bit-checkpoints)) | parity-tested vs NumPy reference, incl. cached decode, packed and GGUF files; the real checkpoints: [Ternary models](models.md#bitnet-b158) |
 | **Qwen3 / Qwen3-MoE / Maple** | GQA, qk-norm, softmax routing, sliding-window and NoPE layers | base support |
 | **Qwen3.5/3.6 (Gated DeltaNet)** | linear attention + hybrid layers, MLX packs, Hadamard-rotated weights, text models from GGUF (`qwen35`) | base support |
 | **Kimi Linear** (48B-A3B) | Kimi Delta Attention: delta-rule linear attention with one decay rate per key channel, low-rank decay and output gates, short convolutions, a fixed-size recurrent state; interleaved with MLA layers without positional encoding; DeepSeek-style MoE | parity-tested vs NumPy port of `modeling_kimi.py` and the FLA KDA kernels (incl. cached decode, rewound speculation and a restored prompt cache), HF and GGUF (`kimi-linear`) import |
@@ -40,6 +41,10 @@ feed the same quantisation pipeline, verified byte-for-byte against real GLM-5.3
 checkpoint shards. Other FP8 formats and MXFP4 are not supported.
 
 ## Current limitations
+
+Models with sub-norms combine neither with expert layers nor with MLA or linear attention. An
+activation function other than SiLU, squared ReLU and the tanh approximation of GELU is an
+error that names it.
 
 Gemma 4 26B-A4B (a dense MLP plus routed experts in every layer) and Gemma 4 GGUF files
 are not supported; loading them fails with a clear error. Gemma 4 runs text-only. Kimi

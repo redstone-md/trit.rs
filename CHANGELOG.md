@@ -27,6 +27,11 @@ and older are in [docs/changelog/0.2.md](docs/changelog/0.2.md). The format foll
 - **Qwen3.5 GGUF files** (`qwen35`), folded Hadamard rotations included: Ternary-Bonsai-2-2B `PQ2_0`
   runs, and tensors of the 9B and 2.5-27B files were compared with their MLX packs. The matrices
   that newer llama.cpp converters merge into one tensor are split. Text only.
+- **Packed 1.58-bit HuggingFace checkpoints**: the official safetensors files of BitNet b1.58 2B4T,
+  Falcon-E, Falcon3-1.58bit and Llama3-8B-1.58 convert ([details](docs/conversion.md#packed-158-bit-checkpoints)).
+- **Tokenizers of Falcon3 and Falcon-E**, from `tokenizer.json` and GGUF files. For the GGUF name
+  `falcon3` trit follows the model's `tokenizer.json` on purpose, not the Llama 3 pattern that
+  llama.cpp uses and trit used before; convert such files again.
 
 ### Performance
 
@@ -75,10 +80,23 @@ and older are in [docs/changelog/0.2.md](docs/changelog/0.2.md). The format foll
   whose adapters do not fit in memory before it allocates them.
 - **Empty special tokens**: a tokenizer file with `"specials": [""]` made encoding loop until
   memory ran out; such a file is refused when it is read.
+- **BitNet b1.58 models** computed nonsense: their sub-norms were dropped without a word and the
+  squared ReLU of 2B4T was replaced by SiLU. Both are computed now, from HuggingFace and GGUF files
+  (`bitnet-b1.58`), and [checked on the real checkpoints](docs/models.md#bitnet-b158). Convert
+  again any `.trit` file made from such a model.
+  The new files have format version 6, which trit 0.3.0 and older refuse; other models keep version 5.
+- **`I2_S` GGUF files of `llama` models** (Falcon-E, Falcon3-1.58bit, Llama3-8B-1.58) scale their
+  activations per token, as the HuggingFace checkpoints do, and not per 128 inputs.
+- **Weights that nothing reads** are reported: left-over normalisation layers, biases and RoPE
+  factors are an error, other tensors a warning ([details](docs/conversion.md#weights-that-nothing-reads)).
+- **Unknown activation functions** in `config.json` are an error instead of being taken for SiLU.
+- **GLM-4.5** (`glm4_moe`) from HuggingFace directories weighted its experts by softmax instead of
+  sigmoid scores. Convert again any `.trit` file made from one.
 - **GGUF files of `llama` models** came out scrambled: llama.cpp stores the q and k rows of that
   architecture in another order, which the import now undoes. Convert again any `.trit` file made
-  from such a GGUF file before this change ([details](docs/conversion.md#gguf--trit)). Perplexity of
-  Falcon-E-1B-Instruct on trit's own docs (1,536 tokens): 34.9, against 193.7 without the fix.
+  from such a GGUF file before this change ([details](docs/conversion.md#gguf--trit)). The official
+  GGUF file of Falcon-E-1B-Instruct now has the loss of its HuggingFace checkpoint: 3.807 and 3.806
+  over 1,536 tokens of trit's own docs.
 - **Crafted GGUF headers**: a layer count of 2^40 no longer hangs every command, and an overflowing
   shared-expert size is an error.
 - **NaN or infinite weights** are refused when they are packed to ternary, from
