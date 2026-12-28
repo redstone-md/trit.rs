@@ -38,7 +38,7 @@ convert them from HuggingFace or GGUF and run them on an ordinary CPU: no BLAS, 
 - **2-bit weights, integer arithmetic.** Every projection weight is −1, 0 or +1 with a scale,
   so a 1.7B model is a 439 MiB file and a matrix product becomes integer dot products on int8
   activations ([how it works](#how-it-works)).
-- **An ordinary CPU is enough.** Ternary kernels for AVX2, AVX-VNNI and NEON are picked at
+- **An ordinary CPU is enough.** Ternary kernels for AVX2, VNNI and NEON are picked at
   runtime; the default build has no BLAS, no C code and needs no GPU.
 - **One file, used in place.** A `.trit` file stores the weights in the layout the kernels
   read and is memory-mapped, so they are never copied.

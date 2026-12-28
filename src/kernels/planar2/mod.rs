@@ -28,10 +28,13 @@
 //! subtraction per group and token. NEON then gathers the sums of four blocks
 //! into one vector with pairwise adds (one convert and one multiply-add per
 //! four blocks, as the Cortex-A76 converts on one pipe only); AVX2 converts
-//! the lanes of every block and adds them with a broadcast scale.
+//! the lanes of every block and adds them with a broadcast scale, and AVX-512
+//! does so for two rows of a run at once ([`scaled_rows`]).
 //!
 //! [`TernaryLayout::Planar2`]: crate::quant::TernaryLayout::Planar2
 
+#[cfg(target_arch = "x86_64")]
+mod avx512;
 mod scalar;
 #[cfg(test)]
 mod tests;
@@ -45,7 +48,7 @@ use super::ternary::Isa;
 use crate::quant::{PLANAR_BLOCK, PLANAR_BLOCK_BYTES};
 use scalar::{scaled_scalar, sums_scalar};
 #[cfg(target_arch = "x86_64")]
-use x86::{avx2, vnni};
+use x86::{avx2, evex, vnni};
 
 /// Most tokens per tile: four keep every accumulator of the NEON and AVX2
 /// kernels in registers (larger tiles spill and cost more per token).
@@ -152,6 +155,9 @@ pub fn sums(isa: Isa, row: &[u8], x: &[&[i8]], out: &mut [i32]) {
             #[cfg(target_arch = "x86_64")]
             // SAFETY: `check` found AVX-VNNI; operand lengths were checked.
             Isa::AvxVnni => unsafe { vnni::sums(row, x) },
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: `check` found AVX-512 VNNI; operand lengths were checked.
+            Isa::Avx512Vnni => unsafe { evex::sums(row, x) },
             #[cfg(target_arch = "aarch64")]
             // SAFETY: NEON is baseline; operand lengths were checked.
             Isa::Neon => unsafe { super::neon::mull::sums(row, x) },
@@ -233,6 +239,9 @@ pub fn scaled_tile(isa: Isa, w: TileRows, x: &[ScaledToken], acc: &mut [Partial]
             #[cfg(target_arch = "x86_64")]
             // SAFETY: `check` found AVX-VNNI; operand lengths were checked.
             Isa::AvxVnni => unsafe { vnni::scaled_tile(w, x, acc, acc_stride) },
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: `check` found AVX-512 VNNI; operand lengths were checked.
+            Isa::Avx512Vnni => unsafe { evex::scaled_tile(w, x, acc, acc_stride) },
             #[cfg(target_arch = "aarch64")]
             // SAFETY: NEON is baseline; operand lengths were checked.
             Isa::Neon => w.each(acc, acc_stride, |row, s, acc| unsafe { super::neon::mull::scaled(row, s, x, acc) }),
@@ -263,9 +272,7 @@ pub fn scaled_rows(isa: Isa, rows: &[u8], row_bytes: usize, scales: RowScales, x
     #[cfg(target_arch = "x86_64")]
     {
         let blocks = row_bytes / PLANAR_BLOCK_BYTES;
-        let usable = matches!(isa, Isa::Avx2 | Isa::AvxVnni)
-            && crate::kernels::half::has_simd()
-            && (scales.blocks.is_none() || blocks.is_multiple_of(SCALE_PAD));
+        let usable = isa.avx2() && crate::kernels::half::has_simd() && (scales.blocks.is_none() || blocks.is_multiple_of(SCALE_PAD));
         if !usable {
             return false;
         }
@@ -282,6 +289,7 @@ pub fn scaled_rows(isa: Isa, rows: &[u8], row_bytes: usize, scales: RowScales, x
             // operand lengths were checked above.
             unsafe {
                 match isa {
+                    Isa::Avx512Vnni => avx512::scaled_rows(rows, row_bytes, scales.blocks, scales.tensor, x, out),
                     Isa::AvxVnni => vnni::scaled_rows(rows, row_bytes, scales.blocks, scales.tensor, x, out),
                     _ => avx2::scaled_rows(rows, row_bytes, scales.blocks, scales.tensor, x, out),
                 }

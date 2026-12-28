@@ -1,12 +1,11 @@
-//! AVX2 and AVX-VNNI implementations of the `Planar2` tile kernels.
+//! 256-bit implementations (AVX2, AVX-VNNI, AVX-512 VNNI) of the `Planar2` tile kernels.
 
 use super::{tile_acc, Partial, ScaledToken, TileRows};
 use crate::quant::{PLANAR_BLOCK, PLANAR_BLOCK_BYTES};
 
 /// AVX2 tiles: `vpmaddubsw` multiplies the unsigned codes with the signed
 /// activations (pair sums stay far below `i16` saturation), `vpmaddwd`
-/// widens; with AVX-VNNI `vpdpbusd` does both in one instruction.
-#[cfg(target_arch = "x86_64")]
+/// widens; with VNNI `vpdpbusd` does both in one instruction.
 macro_rules! avx2_tiles {
     ($module:ident, $features:literal, $features_f16c:literal, $block_sum:ident) => {
         pub(super) mod $module {
@@ -16,11 +15,6 @@ macro_rules! avx2_tiles {
 
             /// Blocks sharing one vector of scales.
             const GROUP: usize = 8;
-            /// Distance of the software prefetch in [`scaled_rows`]: two rows
-            /// of a 4096-wide matrix ahead. A thread claims runs of rows that
-            /// are not adjacent in memory, and the hardware prefetchers (weak
-            /// or disabled on many virtual machines) restart on each.
-            const PREFETCH_BYTES: usize = 1024;
 
             /// Per-token `i32` lanes summing to `Σ code · x` of the block at `bytes`.
             #[inline]
@@ -135,16 +129,9 @@ macro_rules! avx2_tiles {
                 let ptrs = x.map(|t| t.x.as_ptr());
                 let tensor_v = _mm256_set1_ps(tensor);
                 let mut combined = [[0.0f32; GROUP]; T];
-                let end = rows.as_ptr_range().end;
                 for (r, outs) in out.chunks_exact_mut(T).enumerate() {
                     let row = rows.as_ptr().add(r * row_bytes);
-                    // Prefetch the weights PREFETCH_BYTES ahead, within the run.
-                    let ahead = row.wrapping_add(PREFETCH_BYTES);
-                    let mut line = 0;
-                    while line < row_bytes && ahead.wrapping_add(line) < end {
-                        _mm_prefetch::<_MM_HINT_T0>(ahead.add(line) as *const i8);
-                        line += 64;
-                    }
+                    prefetch_ahead(rows, r * row_bytes, row_bytes);
                     let mut total = [_mm256_setzero_ps(); T];
                     for first in (0..blocks).step_by(GROUP) {
                         let sw = match raw {
@@ -176,8 +163,23 @@ macro_rules! avx2_tiles {
     };
 }
 
+/// Distance of [`prefetch_ahead`]: two rows of a 4096-wide matrix. A thread
+/// claims runs of rows that are not adjacent in memory, and the hardware
+/// prefetchers (weak or disabled on many virtual machines) restart on each.
+const PREFETCH_BYTES: usize = 1024;
+
+/// Prefetch the weights [`PREFETCH_BYTES`] past the `len` bytes from `at` on,
+/// within the run `rows`.
+#[inline(always)]
+pub(super) fn prefetch_ahead(rows: &[u8], at: usize, len: usize) {
+    let from = at + PREFETCH_BYTES;
+    for line in (from..rows.len().min(from + len)).step_by(64) {
+        // SAFETY: a prefetch does not access memory; SSE is baseline on x86-64.
+        unsafe { std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(rows.as_ptr().wrapping_add(line) as *const i8) };
+    }
+}
+
 /// `i32` lanes of `Σ codes · x` over one block (`vpmaddubsw` + `vpmaddwd`).
-#[cfg(target_arch = "x86_64")]
 #[inline]
 #[target_feature(enable = "avx2")]
 unsafe fn maddubs_block(codes: &[std::arch::x86_64::__m256i; 4], x: &[std::arch::x86_64::__m256i; 4]) -> std::arch::x86_64::__m256i {
@@ -187,22 +189,27 @@ unsafe fn maddubs_block(codes: &[std::arch::x86_64::__m256i; 4], x: &[std::arch:
     _mm256_madd_epi16(_mm256_add_epi16(s01, s23), _mm256_set1_epi16(1))
 }
 
-/// `i32` lanes of `Σ codes · x` over one block (`vpdpbusd`).
-#[cfg(target_arch = "x86_64")]
-#[inline]
-#[target_feature(enable = "avx2,avxvnni")]
-unsafe fn dpbusd_block(codes: &[std::arch::x86_64::__m256i; 4], x: &[std::arch::x86_64::__m256i; 4]) -> std::arch::x86_64::__m256i {
-    use std::arch::x86_64::*;
-    // One accumulation chain: the tiles keep several chains in flight, and
-    // a chain needs no zeroing or merging of partial sums.
-    let mut acc = _mm256_setzero_si256();
-    for (c, x) in codes.iter().zip(x) {
-        acc = _mm256_dpbusd_avx_epi32(acc, *c, *x);
-    }
-    acc
+/// `i32` lanes of `Σ codes · x` over one block (`vpdpbusd`), in the encoding
+/// of either extension.
+macro_rules! dpbusd_block {
+    ($name:ident, $features:literal, $dpbusd:ident) => {
+        #[inline]
+        #[target_feature(enable = $features)]
+        unsafe fn $name(codes: &[std::arch::x86_64::__m256i; 4], x: &[std::arch::x86_64::__m256i; 4]) -> std::arch::x86_64::__m256i {
+            // One accumulation chain: the tiles keep several chains in flight,
+            // and a chain needs no zeroing or merging of partial sums.
+            let mut acc = std::arch::x86_64::_mm256_setzero_si256();
+            for (c, x) in codes.iter().zip(x) {
+                acc = std::arch::x86_64::$dpbusd(acc, *c, *x);
+            }
+            acc
+        }
+    };
 }
 
-#[cfg(target_arch = "x86_64")]
+dpbusd_block!(dpbusd_vex, "avx2,avxvnni", _mm256_dpbusd_avx_epi32);
+dpbusd_block!(dpbusd_evex, "avx512vl,avx512vnni", _mm256_dpbusd_epi32);
+
 avx2_tiles!(avx2, "avx2,fma", "avx2,fma,f16c", maddubs_block);
-#[cfg(target_arch = "x86_64")]
-avx2_tiles!(vnni, "avx2,fma,avxvnni", "avx2,fma,f16c,avxvnni", dpbusd_block);
+avx2_tiles!(vnni, "avx2,fma,avxvnni", "avx2,fma,f16c,avxvnni", dpbusd_vex);
+avx2_tiles!(evex, "avx512vl,avx512vnni", "avx512vl,avx512vnni,f16c", dpbusd_evex);

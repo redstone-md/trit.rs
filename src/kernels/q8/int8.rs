@@ -103,9 +103,16 @@ unsafe fn maddubs(a: __m256i, b: __m256i) -> __m256i {
 
 #[inline]
 #[target_feature(enable = "avx2,avxvnni")]
-unsafe fn dpbusd(a: __m256i, b: __m256i) -> __m256i {
+unsafe fn dpbusd_vex(a: __m256i, b: __m256i) -> __m256i {
     _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), a, b)
 }
 
+#[inline]
+#[target_feature(enable = "avx512vl,avx512vnni")]
+unsafe fn dpbusd_evex(a: __m256i, b: __m256i) -> __m256i {
+    _mm256_dpbusd_epi32(_mm256_setzero_si256(), a, b)
+}
+
 q8_int_kernel!(dot_avx2, "avx2,fma,f16c", maddubs);
-q8_int_kernel!(dot_vnni, "avx2,fma,f16c,avxvnni", dpbusd);
+q8_int_kernel!(dot_vnni, "avx2,fma,f16c,avxvnni", dpbusd_vex);
+q8_int_kernel!(dot_evex, "avx512vl,avx512vnni,f16c", dpbusd_evex);

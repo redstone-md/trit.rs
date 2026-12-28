@@ -263,10 +263,33 @@ fn tokens_of_a_batch_match_single_tokens_exactly() {
     }
 }
 
+/// Every x86 kernel sums the same lanes in the same order, so a model gives
+/// the same logits on any of these CPUs.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn simd_isas_agree_bit_for_bit() {
+    let isas: Vec<Isa> = Isa::available().into_iter().filter(|isa| isa.avx2()).collect();
+    for (rows, cols, block_scales) in [(1, 2048, true), (33, 2048, true), (24, 640, true), (17, 2048, false), (9, 17408, true)] {
+        let w = random_ternary(rows, cols, block_scales, cols as u64);
+        for tokens in [1, 2, 3, 4, 7] {
+            for mode in [ActQuant::Token, ActQuant::Block] {
+                let x = QuantizedRows::quantize_with(&randn_vec(tokens * cols, 5), cols, mode);
+                let outputs = |isa: &Isa| {
+                    let mut y = vec![0.0; tokens * rows];
+                    matmul_i8_with(*isa, &x, &w, &mut y);
+                    y.into_iter().map(f32::to_bits).collect::<Vec<_>>()
+                };
+                let all: Vec<_> = isas.iter().map(outputs).collect();
+                assert!(all.windows(2).all(|y| y[0] == y[1]), "{isas:?}: {tokens}×{cols} → {rows}, {mode:?}, block scales {block_scales}");
+            }
+        }
+    }
+}
+
 #[test]
 fn unsupported_isas_are_refused() {
     #[cfg(target_arch = "x86_64")]
-    let all = [Isa::Scalar, Isa::Avx2, Isa::AvxVnni];
+    let all = [Isa::Scalar, Isa::Avx2, Isa::AvxVnni, Isa::Avx512Vnni];
     #[cfg(target_arch = "aarch64")]
     let all = [Isa::Scalar, Isa::Neon, Isa::NeonDot];
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]

@@ -41,16 +41,18 @@ cargo zigbuild --release --target x86_64-unknown-linux-gnu.2.28   # or aarch64-u
 ## SIMD kernels
 
 SIMD kernels are picked at runtime: AVX2+FMA(+F16C) on x86-64 (the ternary int8 kernel uses
-AVX-VNNI `vpdpbusd` when available: Alder Lake, Sapphire Rapids, Zen 5; the tiled f32 GEMM
-uses AVX-512F when available), NEON on AArch64
+AVX-VNNI `vpdpbusd` when available: Alder Lake, Sapphire Rapids, Zen 5; and AVX-512 VNNI,
+two weight rows per register: Cascade Lake, Ice Lake, Sapphire Rapids, Zen 4 and later; the
+tiled f32 GEMM and the attention over a prompt use AVX-512F when available), NEON on AArch64
 (Raspberry Pi 4/5, Apple silicon, Graviton), using ARMv8.2 `sdot` where present (the
-Cortex-A76 of the Pi 5). `trit bench` prints the selected ISA; `TRIT_ISA` (`scalar`,
-`avx2`, `avxvnni`, `neon`, `neondot`) forces a simpler available one for the ternary and q8
-weight kernels — e.g. to compare them. It covers the integer kernels of both and the
-ternary kernel over f32 activations (with an ISA other than `avx2`/`avxvnni` that one
-decodes each row to f32 first). The input gradient through ternary weights in LoRA
-training follows it only for `scalar` (portable micro-kernel and panel decoding). All other
-kernels (f16/bf16, dense and tiled f32, attention, the q8 dot over f32 activations) ignore it.
+Cortex-A76 of the Pi 5). `trit bench` prints the selected ISA; `TRIT_ISA` (`scalar`, `avx2`,
+`avxvnni`, `avx512vnni`, `neon`, `neondot`) forces a simpler available one for the ternary
+and q8 weight kernels — e.g. to compare them. It covers the integer kernels of both and the
+ternary kernel over f32 activations (with `scalar` or on ARM that one decodes each row to
+f32 first). The x86 ISAs but `scalar` give the same results bit for bit. The input gradient
+through ternary weights in LoRA training follows it only for `scalar` (portable micro-kernel
+and panel decoding). All other kernels (f16/bf16, dense and tiled f32, attention, the q8 dot
+over f32 activations) ignore it.
 
 How the kernels work: [How it works](how-it-works.md) and
 [ARCHITECTURE.md](../ARCHITECTURE.md#packed-ternary-layout-planar2).

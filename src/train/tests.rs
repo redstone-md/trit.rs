@@ -97,8 +97,7 @@ const SEEDED_EVALS: [f32; 2] = [2.401447, 2.2414596];
 fn recording_platform() -> bool {
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     {
-        use crate::kernels::ternary::{isa, Isa};
-        matches!(isa(), Isa::Avx2 | Isa::AvxVnni) && crate::kernels::half::has_simd()
+        crate::kernels::ternary::isa().avx2() && crate::kernels::half::has_simd()
     }
     #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
     {

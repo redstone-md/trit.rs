@@ -28,7 +28,7 @@ the full surface, and [ARCHITECTURE.md](../ARCHITECTURE.md#layers) the main type
 * **models** — transformer inference with ternary projections and KV cache; parameter
   names match HuggingFace checkpoints; vision tower of Qwen3.5 (Ternary-Bonsai 2/2.5)
   with M-RoPE for images in the prompt. The families: [Supported architectures](architectures.md).
-* **kernels** — f32 GEMM, fused 2-bit ternary kernels (AVX2 `maddubs` / AVX-VNNI `vpdpbusd`,
+* **kernels** — f32 GEMM, fused 2-bit ternary kernels (AVX2 `maddubs` / VNNI `vpdpbusd`,
   NEON `sdot` against int8 activations and FMA against f32; tiles of up to 4 tokens —
   speculative verification, prefill — share every unpacked weight block), a cache-blocked
   tiled f32 GEMM (vision encoders, LoRA input gradients decoded straight from the 2-bit

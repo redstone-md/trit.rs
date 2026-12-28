@@ -114,6 +114,7 @@ fn int8_kernel() -> Option<int8::Kernel> {
         return None;
     }
     match isa() {
+        Isa::Avx512Vnni => Some(int8::dot_evex),
         Isa::AvxVnni => Some(int8::dot_vnni),
         Isa::Avx2 => Some(int8::dot_avx2),
         Isa::Scalar => None,
@@ -147,7 +148,8 @@ mod tests {
     #[test]
     fn integer_kernels_are_exact_on_quantised_activations() {
         use super::super::ternary::Isa;
-        let kernels: [(Isa, int8::Kernel); 2] = [(Isa::Avx2, int8::dot_avx2), (Isa::AvxVnni, int8::dot_vnni)];
+        let kernels: [(Isa, int8::Kernel); 3] =
+            [(Isa::Avx2, int8::dot_avx2), (Isa::AvxVnni, int8::dot_vnni), (Isa::Avx512Vnni, int8::dot_evex)];
         for inp in [32, 256, 352, 2048] {
             let w = Q8Matrix::quantize(&randn_vec(3 * inp, 7), 3, inp).unwrap();
             let x = randn_vec(inp, 8);

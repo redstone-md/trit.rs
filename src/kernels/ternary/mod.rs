@@ -47,6 +47,10 @@ pub enum Isa {
     /// Rapids, Zen 5 and later).
     #[cfg(target_arch = "x86_64")]
     AvxVnni,
+    /// AVX2 with the 512-bit `vpdpbusd` of AVX-512 VNNI: two rows per register
+    /// (Cascade Lake, Ice Lake, Sapphire Rapids, Zen 4 and later).
+    #[cfg(target_arch = "x86_64")]
+    Avx512Vnni,
     /// Baseline AArch64 NEON (e.g. Cortex-A72 in the Raspberry Pi 4).
     #[cfg(target_arch = "aarch64")]
     Neon,
@@ -92,6 +96,14 @@ impl Isa {
             if std::arch::is_x86_feature_detected!("avxvnni") {
                 isas.push(Isa::AvxVnni);
             }
+            if std::arch::is_x86_feature_detected!("avx512f")
+                && std::arch::is_x86_feature_detected!("avx512bw")
+                && std::arch::is_x86_feature_detected!("avx512dq")
+                && std::arch::is_x86_feature_detected!("avx512vl")
+                && std::arch::is_x86_feature_detected!("avx512vnni")
+            {
+                isas.push(Isa::Avx512Vnni);
+            }
         }
         #[cfg(target_arch = "aarch64")]
         {
@@ -103,10 +115,10 @@ impl Isa {
         isas
     }
 
-    /// Whether this is one of the AVX2 implementations.
+    /// Whether this is AVX2 or an implementation on top of it.
     #[cfg(target_arch = "x86_64")]
-    fn avx2(self) -> bool {
-        matches!(self, Isa::Avx2 | Isa::AvxVnni)
+    pub(crate) fn avx2(self) -> bool {
+        matches!(self, Isa::Avx2 | Isa::AvxVnni | Isa::Avx512Vnni)
     }
 }
 
@@ -116,7 +128,7 @@ pub fn dot_i8(x: &[i8], w: &[i8]) -> i32 {
     match isa() {
         #[cfg(target_arch = "x86_64")]
         // SAFETY: AVX2 support was verified at runtime by `isa()`.
-        Isa::Avx2 | Isa::AvxVnni => unsafe { dot_i8_avx2(x, w) },
+        Isa::Avx2 | Isa::AvxVnni | Isa::Avx512Vnni => unsafe { dot_i8_avx2(x, w) },
         #[cfg(target_arch = "aarch64")]
         // SAFETY: NEON is part of every AArch64 CPU.
         Isa::Neon | Isa::NeonDot => unsafe { neon::dot_i8(x, w) },
@@ -136,7 +148,7 @@ pub fn dot_planar2_f32(x: &[f32], row: &[u8]) -> f32 {
     match isa() {
         #[cfg(target_arch = "x86_64")]
         // SAFETY: AVX2 and FMA support was verified at runtime by `isa()`.
-        Isa::Avx2 | Isa::AvxVnni => unsafe { dot_planar2_f32_avx2(x, row) },
+        Isa::Avx2 | Isa::AvxVnni | Isa::Avx512Vnni => unsafe { dot_planar2_f32_avx2(x, row) },
         #[cfg(target_arch = "aarch64")]
         Isa::Neon | Isa::NeonDot => dot_planar2_f32_scalar(x, row),
         Isa::Scalar => dot_planar2_f32_scalar(x, row),

@@ -113,7 +113,7 @@ unpack with two shifts and no cross-lane work. The compute identity
 
 turns ternary multiplication into an integer dot of *codes* against int8 activations,
 plus one subtracted row sum. Integer dots are what hardware gives for free:
-`vpdpbusd` (AVX-VNNI), `maddubs`+`madd` (AVX2), `sdot` (NEON). Scales apply per
+`vpdpbusd` (AVX-VNNI, AVX-512 VNNI), `maddubs`+`madd` (AVX2), `sdot` (NEON). Scales apply per
 128-column block (f16 in storage) in the epilogue — multiplication never appears in the
 hot loop.
 

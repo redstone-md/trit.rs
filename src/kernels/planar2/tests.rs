@@ -168,8 +168,10 @@ fn row_runs_equal_the_per_row_path_bit_for_bit() {
     let mut rng = StdRng::seed_from_u64(10);
     let scale = |rng: &mut StdRng| rng.gen_range(0.01..2.0f32);
     for isa in isas() {
-        for (blocks, with_blocks) in [(8, true), (16, true), (24, true), (5, false), (16, false)] {
-            let n = 3;
+        // Even and odd numbers of rows: a kernel may take several at once.
+        for (n, (blocks, with_blocks)) in
+            [1, 2, 3, 4, 7].into_iter().flat_map(|n| [(8, true), (16, true), (24, true), (5, false), (16, false)].map(|b| (n, b)))
+        {
             let rows: Vec<u8> = (0..n).flat_map(|_| random_row(&mut rng, blocks)).collect();
             let raw: Vec<u8> = (0..n * blocks).flat_map(|_| Half::F16.encode(scale(&mut rng)).to_le_bytes()).collect();
             let tensor = scale(&mut rng);
@@ -194,7 +196,7 @@ fn row_runs_equal_the_per_row_path_bit_for_bit() {
                     scaled(isa, &rows[r * row_bytes..(r + 1) * row_bytes], &w_scales, &x, &mut partials);
                     want.extend(partials.iter().map(finish));
                 }
-                assert_eq!(got, want, "{isa:?}, {blocks} blocks (block scales: {with_blocks}), {tokens} tokens");
+                assert_eq!(got, want, "{isa:?}, {n} rows of {blocks} blocks (block scales: {with_blocks}), {tokens} tokens");
             }
         }
     }
