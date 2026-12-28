@@ -14,7 +14,7 @@ trit serve -m bonsai-8b.trit --host 0.0.0.0 --port 8080 --ctx 8192 --no-think
 
 | Эндпоинт | Что делает |
 |---|---|
-| `POST /v1/chat/completions` | чат: `messages` (`system`/`developer`/`user`/`assistant`/`tool`; строка или массив частей `{type: "text", text}` и `{type: "image_url", image_url: {url: "data:image/…;base64,…"}}` — см. [Изображения](vision.md#изображения-через-сервер); сообщения `assistant` могут нести `tool_calls` и `reasoning_content`), `tools`, `tool_choice`, `parallel_tool_calls`, `response_format`, устаревшие `functions`/`function_call`, `max_tokens`/`max_completion_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `repeat_penalty`/`repetition_penalty`, `presence_penalty`, `frequency_penalty`, `repeat_last_n`, `logit_bias`, `stop`, `stream`, `stream_options.include_usage`, `n`, `logprobs`/`top_logprobs` (см. [Несколько вариантов](#несколько-вариантов-и-логарифмы-вероятностей)) |
+| `POST /v1/chat/completions` | чат: `messages` (`system`/`developer`/`user`/`assistant`/`tool`; строка или массив частей `{type: "text", text}` и `{type: "image_url", image_url: {url: "data:image/…;base64,…"}}` — см. [Изображения](vision.md#изображения-через-сервер); сообщения `assistant` могут нести `tool_calls` и `reasoning_content`), `tools`, `tool_choice`, `parallel_tool_calls`, `response_format`, `reasoning_effort` и `chat_template_kwargs.enable_thinking` (см. [Рассуждение для отдельного запроса](#рассуждение-для-отдельного-запроса)), устаревшие `functions`/`function_call`, `max_tokens`/`max_completion_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `repeat_penalty`/`repetition_penalty`, `presence_penalty`, `frequency_penalty`, `repeat_last_n`, `logit_bias`, `stop`, `stream`, `stream_options.include_usage`, `n`, `logprobs`/`top_logprobs` (см. [Несколько вариантов](#несколько-вариантов-и-логарифмы-вероятностей)) |
 | `POST /v1/completions` | продолжение текста (`prompt` — строка или id токенов), те же параметры сэмплирования, `n`, `logprobs` (число) |
 | `POST /completion` | в стиле llama.cpp (`prompt`, `n_predict`, `stream`; один вариант) |
 | `GET /v1/models`, `GET /v1/models/{id}` | id модели — имя файла без расширения; поле `model` в запросах может быть любым |
@@ -54,15 +54,17 @@ trit serve -m bonsai-8b.trit --host 0.0.0.0 --port 8080 --ctx 8192 --no-think
 `/v1/completions` и `/completion`. `null` и пустая строка означают, что поля нет.
 
 * **Шаблон чата** — `--template auto|plain|chatml`: `auto` выбирает ChatML, если в
-  токенизаторе есть `<|im_start|>`/`<|im_end|>` (Qwen), иначе префиксы
-  `--user-prefix`/`--assistant-prefix`. У моделей, в токенизаторе которых есть токен
+  токенизаторе есть `<|im_start|>`/`<|im_end|>` (Qwen), иначе разметку Falcon3 или BitNet
+  2B4T, если модель несёт их шаблон, иначе префиксы `--user-prefix`/`--assistant-prefix` (они
+  же, если хоть один задан). У моделей, в токенизаторе которых есть токен
   `<think>`, ответ по умолчанию начинается с рассуждения (`<think>\n` в конце промпта — так
   устроен шаблон Maple); рассуждение возвращается отдельно в `message.reasoning_content` (как
   в DeepSeek/vLLM), а ответ — в `content`. `--no-think` заранее вставляет пустой блок
   `<think>\n\n</think>\n\n` — так устроен шаблон Ternary-Bonsai, который обучался без
   рассуждений. Собственный Jinja-шаблон модели, который `trit convert` сохраняет в файле
-  `.trit` (из GGUF или HuggingFace), не исполняется, но если он всегда вставляет этот пустой
-  блок, как шаблон Bonsai, то сервер делает так же. Файлы `.trit`, сконвертированные
+  `.trit` (из GGUF или HuggingFace), не исполняется, но распознаётся: если он по умолчанию
+  вставляет этот пустой блок, как шаблон Bonsai, то сервер делает так же, а если trit его не
+  знает, заметка при запуске сообщает, какая разметка используется вместо него. Файлы `.trit`, сконвертированные
   прежними версиями, шаблона не хранят: **запускайте такие Bonsai с `--no-think`** (или
   сконвертируйте заново); при запуске сервер печатает заметку, когда лишь предполагает, что
   ответы начинаются с рассуждения.
@@ -74,7 +76,10 @@ trit serve -m bonsai-8b.trit --host 0.0.0.0 --port 8080 --ctx 8192 --no-think
   равен вычислению с нуля.
 * **Стриминг** — `"stream": true` даёт Server-Sent Events (`data: {chunk}` …
   `data: [DONE]`); куски текста никогда не разрывают UTF-8-символы и никогда не содержат
-  стоп-строк или разметки вызовов инструментов.
+  стоп-строк. С разметкой ChatML ответ завершают токены `<|im_end|>`, `<|im_start|>` и
+  `<|endoftext|>`. Если в запросе есть `tools`, блоки `<tool_call>` изымаются из `content` и
+  приходят как `tool_calls`; теги, которые модель пишет вне такого блока, а в запросе без
+  `tools` — любые, остаются обычным текстом. Могут они встретиться и в строковых аргументах.
 * **Ключ** — без `--api-key` принимается любой ключ `Authorization: Bearer …` (или никакого);
   с `--api-key KEY` сервер требует именно этот ключ (`Authorization: Bearer KEY` или
   `x-api-key: KEY`) на всех маршрутах, кроме `/health`.
@@ -238,6 +243,32 @@ trit serve -m bonsai-25-27b.trit --no-think --cache-dir ~/.cache/trit --cache-wa
 
 Без кэша (как раньше) каждый из запросов A2–B3 пересчитывал бы весь промпт на 3.7–4.3K
 токенов: по 25–28 минут на этой скорости, 11–13 минут на ненагруженной машине.
+
+## Рассуждение для отдельного запроса
+
+Запрос к чату может включить или выключить рассуждение в своём ответе, каким бы ни было
+умолчание сервера: `"chat_template_kwargs": {"enable_thinking": true}` (или `false`), как в
+vLLM и llama.cpp, либо `reasoning_effort`: `"none"` выключает, `"minimal"`, `"low"`,
+`"medium"`, `"high"`, `"xhigh"` и `"max"` включают. Если заданы оба, действует
+`enable_thinking`; на значения другого типа или с другим именем сервер отвечает 400.
+
+Меняется только начало ответа, а не диалог перед ним, поэтому переключение от хода к ходу
+сохраняет кэш промпта. Исключение — Ternary-Bonsai-2.5-27B: пока рассуждение включено, её
+шаблон указывает усилие в самом начале системного промпта (`low` для `"minimal"` и `"low"`,
+ничего для `"medium"`, иначе `xhigh`), так что для неё переключение заново считает весь
+промпт. Остальные модели уровней усилия не различают. Модели без рассуждения и те, чей
+шаблон никогда его не открывает (первые Ternary-Bonsai, на основе Qwen3), оба поля
+игнорируют.
+
+**Что следующий ход считает заново.** Шаблоны Qwen3.5 и Ternary-Bonsai 27B и 2-2B показывают
+блок рассуждения, в том числе пустой, только в ответах после последнего сообщения
+пользователя, и trit следует им. Поэтому новое сообщение пользователя меняет ответы,
+написанные после предыдущего, с инструментами или без: они не берутся из кэша, а один раз
+считаются заново. На 27B, при примерно 4 токенах промпта в секунду, ответ в 500 токенов
+добавляет к следующему ходу около 2 минут. Внутри цикла вызовов инструментов агента блоки
+остаются, а с ними и кэш (при включённом рассуждении — если клиент возвращает
+`reasoning_content`). Ternary-Bonsai-2.5-27B сохраняет блоки всех ответов, и у
+неё этой цены нет.
 
 ## Вызов инструментов (function calling)
 

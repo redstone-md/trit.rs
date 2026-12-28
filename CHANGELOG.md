@@ -34,6 +34,16 @@ and older are in [docs/changelog/0.2.md](docs/changelog/0.2.md). The format foll
   llama.cpp uses and trit used before; convert such files again.
 - **Sizes and bounds in JSON schemas**: `minItems`/`maxItems`, `minLength`/`maxLength` and the
   `minimum`/`maximum` of integers hold in tool arguments and `response_format` replies.
+- **[Tool calls as XML](docs/tool-calling.md)** for Qwen3.5 and Ternary-Bonsai 27B, 2 and 2.5: prompts
+  match their chat templates, and calls are held to the schema and returned as JSON arguments.
+  Stop strings that are part of the format, such as `"\n"` or `"<"`, answer 400 where tools may be called.
+  Following the templates has a cost, with or without tools: the replies since the previous user
+  message [are computed again](docs/server.md#thinking-per-request) on the next turn (not for 2.5).
+- **[Thinking per request](docs/server.md#thinking-per-request)**: `chat_template_kwargs.enable_thinking`
+  and `reasoning_effort` switch the reasoning of one reply; most models keep the cached prompt.
+- **`tool_choice: allowed_tools`** limits the tools that can be called without changing the prompt.
+- **Chat layouts of Falcon3 and BitNet 2B4T**; `trit chat` and `trit serve` print a note when a model
+  carries a chat template they do not know.
 
 ### Performance
 
@@ -121,7 +131,8 @@ and older are in [docs/changelog/0.2.md](docs/changelog/0.2.md). The format foll
   being closed, the least `max_tokens` counts the bans, and a ban does not make every token of a
   long reply cost a new look at all that is left to write.
 - **`</tool_call>` as a stop string** ends the reply after a whole call; its arguments used to end
-  in `</tool_call`.
+  in `</tool_call`. One within `<tool_call>` no longer breaks required and named calls; if the model
+  reasons before them, it answers 400, as does one within `</think>`.
 - **`</tool_call>` in a string argument** no longer ends the call, which came back cut with the rest of it
   in `content`, streamed or not.
 - **More than 128 tools** in a request: all of them can be called. Some could not, and another one was

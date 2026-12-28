@@ -14,7 +14,7 @@ trit serve -m bonsai-8b.trit --host 0.0.0.0 --port 8080 --ctx 8192 --no-think
 
 | Endpoint | What it does |
 |---|---|
-| `POST /v1/chat/completions` | chat: `messages` (`system`/`developer`/`user`/`assistant`/`tool`; a string or an array of `{type: "text", text}` and `{type: "image_url", image_url: {url: "data:image/…;base64,…"}}` parts — see [Images](vision.md#images-through-the-server); `assistant` messages may carry `tool_calls` and `reasoning_content`), `tools`, `tool_choice`, `parallel_tool_calls`, `response_format`, the legacy `functions`/`function_call`, `max_tokens`/`max_completion_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `repeat_penalty`/`repetition_penalty`, `presence_penalty`, `frequency_penalty`, `repeat_last_n`, `logit_bias`, `stop`, `stream`, `stream_options.include_usage`, `n`, `logprobs`/`top_logprobs` (see [Several choices](#several-choices-and-log-probabilities)) |
+| `POST /v1/chat/completions` | chat: `messages` (`system`/`developer`/`user`/`assistant`/`tool`; a string or an array of `{type: "text", text}` and `{type: "image_url", image_url: {url: "data:image/…;base64,…"}}` parts — see [Images](vision.md#images-through-the-server); `assistant` messages may carry `tool_calls` and `reasoning_content`), `tools`, `tool_choice`, `parallel_tool_calls`, `response_format`, `reasoning_effort` and `chat_template_kwargs.enable_thinking` (see [Thinking per request](#thinking-per-request)), the legacy `functions`/`function_call`, `max_tokens`/`max_completion_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `repeat_penalty`/`repetition_penalty`, `presence_penalty`, `frequency_penalty`, `repeat_last_n`, `logit_bias`, `stop`, `stream`, `stream_options.include_usage`, `n`, `logprobs`/`top_logprobs` (see [Several choices](#several-choices-and-log-probabilities)) |
 | `POST /v1/completions` | text continuation (`prompt` is a string or token ids), the same sampling parameters, `n`, `logprobs` (a count) |
 | `POST /completion` | llama.cpp style (`prompt`, `n_predict`, `stream`; one choice) |
 | `GET /v1/models`, `GET /v1/models/{id}` | the model id is the file name without its extension; the `model` field of requests may be anything |
@@ -56,15 +56,17 @@ fields) rather than ignored: `grammar`, `json_schema`, `guided_json`, `guided_re
 empty string count as absent.
 
 * **Chat template** — `--template auto|plain|chatml`: `auto` picks ChatML when the tokenizer
-  has `<|im_start|>`/`<|im_end|>` (Qwen), else the `--user-prefix`/`--assistant-prefix`
-  prefixes. With models whose tokenizer has a `<think>` token the reply starts with
+  has `<|im_start|>`/`<|im_end|>` (Qwen), else the layout of Falcon3 or BitNet 2B4T when the
+  model carries their template, else the `--user-prefix`/`--assistant-prefix` prefixes (these
+  also when one is given). With models whose tokenizer has a `<think>` token the reply starts with
   reasoning by default (`<think>\n` at the end of the prompt — the layout of Maple's
   template); the reasoning is returned separately in `message.reasoning_content` (as in
   DeepSeek/vLLM) and the answer in `content`. `--no-think` pre-fills an empty
   `<think>\n\n</think>\n\n` block — the layout of the Ternary-Bonsai template, which was
   trained without reasoning. The model's own Jinja template, which `trit convert` keeps in
-  the `.trit` file (from GGUF or HuggingFace), is not run, but when it always pre-fills that
-  empty block, as Bonsai's does, so does the server. `.trit` files converted by earlier
+  the `.trit` file (from GGUF or HuggingFace), is not run, but recognised: when it pre-fills
+  that empty block by default, as Bonsai's does, so does the server, and when it is one that
+  trit does not know, a note at startup says which layout is used instead. `.trit` files converted by earlier
   versions keep no template: **run Bonsai ones with `--no-think`** (or convert them again);
   at startup the server prints a note when it guesses that replies start with reasoning.
 * **Prompt cache** — coding assistants resend the whole conversation every turn, and the
@@ -75,8 +77,11 @@ empty string count as absent.
   reported in `usage.prompt_tokens_details.cached_tokens` and `timings.cache_n`; the result
   equals a computation from scratch.
 * **Streaming** — `"stream": true` gives Server-Sent Events (`data: {chunk}` …
-  `data: [DONE]`); text pieces never split UTF-8 characters and never contain stop strings
-  or tool-call markup.
+  `data: [DONE]`); text pieces never split UTF-8 characters and never contain stop strings.
+  With the ChatML layout `<|im_end|>`, `<|im_start|>` and `<|endoftext|>` all end the reply.
+  With `tools` in the request, `<tool_call>` blocks are taken out of `content` and arrive as
+  `tool_calls`; tags that the model writes outside such a block, and all of them in a request
+  without `tools`, are text like any other. String arguments may hold such tags too.
 * **Key** — without `--api-key` any `Authorization: Bearer …` key (or none) is accepted; with
   `--api-key KEY` the server requires exactly that key (`Authorization: Bearer KEY` or
   `x-api-key: KEY`) on every route but `/health`.
@@ -242,6 +247,31 @@ USB SSD on a Pi 5 in 2–3 s. That is still minutes saved against recomputation.
 
 Without the cache (as before) each of the requests A2–B3 would recompute the whole
 3.7–4.3K-token prompt: 25–28 minutes each at this speed, 11–13 minutes on an idle machine.
+
+## Thinking per request
+
+A chat request can switch the reasoning of its reply on or off, whatever the server's
+default: `"chat_template_kwargs": {"enable_thinking": true}` (or `false`), as in vLLM and
+llama.cpp, or `reasoning_effort`: `"none"` is off; `"minimal"`, `"low"`, `"medium"`,
+`"high"`, `"xhigh"` and `"max"` are on. `enable_thinking` wins if both are given; values of
+another type or name answer 400.
+
+Only the start of the reply changes, not the conversation before it, so switching from turn
+to turn keeps the cached prompt. The exception is Ternary-Bonsai-2.5-27B: its template
+states the effort at the very start of the system prompt while reasoning is on (`low` for
+`"minimal"` and `"low"`, nothing for `"medium"`, else `xhigh`), so for it a switch computes
+the whole prompt again. The other models do not tell levels of effort apart. Models without
+reasoning, and those whose template never opens it (the first Ternary-Bonsai, from Qwen3),
+ignore both fields.
+
+**What the next turn computes again.** The templates of Qwen3.5 and Ternary-Bonsai 27B and
+2-2B show the think block, an empty one included, only in replies after the last user
+message, and trit follows them. A new user message therefore changes the replies since the
+one before it, with or without tools: they are not taken from the cache but computed again,
+once. On the 27B, at about 4 prompt tokens/s, a reply of 500 tokens adds about 2 minutes to
+the next turn. Within an agent's loop of tool calls the blocks stay, and so does the cache (with
+thinking on, if the client sends `reasoning_content` back).
+Ternary-Bonsai-2.5-27B keeps the blocks of all replies and does not have this cost.
 
 ## Tool calling (function calling)
 

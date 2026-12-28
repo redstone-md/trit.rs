@@ -77,6 +77,12 @@ trit serve -m bonsai-25-27b.trit --no-think
 | Ternary-Bonsai-27B | 6.66 GiB | 1.25 tok/s, prompt 3.9 tok/s (build of 2026-11-25) | ~1.2–1.5 tok/s (needs an 8–16 GB Pi) |
 | Ternary-Bonsai-2.5-27B | 6.71 GiB | 1.56 tok/s, prompt 4.1 tok/s (build of 2026-11-26) | ~1.2–1.5 tok/s (needs an 8–16 GB Pi) |
 
+These models, Ternary-Bonsai-2-2B and Qwen3.5 are asked for tool calls in the XML form they
+are trained on ([Tool calling](tool-calling.md)), and reasoning can be switched for each
+request, `--no-think` being only the default ([Thinking per
+request](server.md#thinking-per-request)). Both need the chat template in the model file:
+convert again files made by versions that kept none.
+
 Both were measured with the builds of 25 and 26 November 2026 (the figures came with
 commits `f746db1` and `88d1b27`) and have not been re-measured since.
 
