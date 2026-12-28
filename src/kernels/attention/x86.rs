@@ -20,8 +20,8 @@
 use std::ops::Range;
 
 use super::{HalfBuffer, Task};
-use crate::dtype::{Half, HALF_BYTES};
-use crate::kernels::half::{axpy_rows_avx2, axpy_scalar, dots_avx2};
+use crate::dtype::HALF_BYTES;
+use crate::kernels::half::{axpy_rows_avx2, axpy_scalar, dots_avx2, HalfRow, Lanes};
 use crate::kernels::softmax::softmax_inplace;
 
 /// Most key or value rows per block.
@@ -54,34 +54,15 @@ pub(super) unsafe fn attend<F: Fn(usize) -> usize>(k: &HalfBuffer, v: &HalfBuffe
         } else {
             prefetch(v.data, t, 0..n.min(block));
         }
-        let rows = rows(k.data, t, keys.clone());
-        let rows = &rows[..keys.len()];
-        let mut h = 0;
-        while h < heads {
-            if heads - h >= 2 {
-                score::<2, _>(t, h, rows, first, p, k.half == Half::BF16);
-                h += 2;
-            } else {
-                score::<1, _>(t, h, rows, first, p, k.half == Half::BF16);
-                h += 1;
-            }
-        }
+        let rows = rows(k, t, keys.clone());
+        score_heads(t, 0..heads, &rows[..keys.len()], first, p);
     }
     p.chunks_mut(n).for_each(softmax_inplace);
     for first in (0..n).step_by(block) {
         let keys = first..n.min(first + block);
         prefetch(v.data, t, keys.end..n.min(keys.end + block));
-        let rows = rows(v.data, t, keys.clone());
-        let rows = &rows[..keys.len()];
-        let mut h = 0;
-        while h < heads {
-            let (p, o) = (&p[h * n..], &mut o[h * d..]);
-            h += match heads - h {
-                1 => sweep::<1, 8>(rows, p, n, first, o, d, v.half == Half::BF16),
-                2 | 3 => sweep::<2, 4>(rows, p, n, first, o, d, v.half == Half::BF16),
-                _ => sweep::<4, 2>(rows, p, n, first, o, d, v.half == Half::BF16),
-            };
-        }
+        let rows = rows(v, t, keys.clone());
+        sweep_heads(t, 0..heads, &rows[..keys.len()], first, p, o);
     }
     // The elements past the last multiple of 8, as `half::axpy` leaves them.
     let d8 = d / 8 * 8;
@@ -98,11 +79,11 @@ pub(super) unsafe fn attend<F: Fn(usize) -> usize>(k: &HalfBuffer, v: &HalfBuffe
 
 /// The rows `keys` (at most [`MAX_BLOCK`]) of `buf`, `t.d` elements each.
 #[inline]
-fn rows<'a, F: Fn(usize) -> usize>(buf: &'a [u8], t: &Task<F>, keys: Range<usize>) -> [&'a [u8]; MAX_BLOCK] {
-    let mut rows = [&buf[..0]; MAX_BLOCK];
+fn rows<'a, F: Fn(usize) -> usize>(buf: &HalfBuffer<'a>, t: &Task<F>, keys: Range<usize>) -> [HalfRow<'a>; MAX_BLOCK] {
+    let mut rows = [HalfRow { bytes: &buf.data[..0], half: buf.half }; MAX_BLOCK];
     for (row, i) in rows.iter_mut().zip(keys) {
         let at = (t.at)(i) * HALF_BYTES;
-        *row = &buf[at..at + t.d * HALF_BYTES];
+        row.bytes = &buf.data[at..at + t.d * HALF_BYTES];
     }
     rows
 }
@@ -120,42 +101,74 @@ unsafe fn prefetch<F: Fn(usize) -> usize>(buf: &[u8], t: &Task<F>, keys: Range<u
     }
 }
 
-/// Scaled scores of the `M` query heads from `h` on against the key rows
-/// `rows`, the first of them key `first`.
+/// Scaled scores of the query heads `heads` against the key rows `rows`, the
+/// first of them key `first`, into `p` (`t.keys` per head).
+///
+/// # Safety
+///
+/// AVX2, FMA and F16C are available; every row holds `t.d` elements.
 #[target_feature(enable = "avx2,fma,f16c")]
 #[inline]
-unsafe fn score<const M: usize, F: Fn(usize) -> usize>(t: &Task<F>, h: usize, rows: &[&[u8]], first: usize, p: &mut [f32], bf16: bool) {
-    let (d, n) = (t.d, t.keys);
-    let xs: [&[f32]; M] = std::array::from_fn(|j| &t.q[(h + j) * d..(h + j + 1) * d]);
-    for (i, w) in rows.iter().enumerate() {
-        for (j, s) in dots_avx2(xs, w, bf16).into_iter().enumerate() {
-            p[(h + j) * n + first + i] = t.scale * s;
-        }
+pub(super) unsafe fn score_heads<W: Lanes, F>(t: &Task<F>, heads: Range<usize>, rows: &[W], first: usize, p: &mut [f32]) {
+    let mut h = heads.start;
+    while h < heads.end {
+        h += match heads.end - h {
+            1 => score::<1, _, _>(t, h, rows, first, p),
+            _ => score::<2, _, _>(t, h, rows, first, p),
+        };
     }
 }
 
-/// Add the value rows `rows` (from key `first` on), weighted by the
-/// probabilities `p` (`n` per head), into the first `H` heads of `o` (`d`
-/// each), `8·S` elements of each at a time. Returns `H`.
+/// [`score_heads`] of the `M` heads from `h` on. Returns `M`.
 #[target_feature(enable = "avx2,fma,f16c")]
 #[inline]
-unsafe fn sweep<const H: usize, const S: usize>(
-    rows: &[&[u8]],
-    p: &[f32],
-    n: usize,
-    first: usize,
-    o: &mut [f32],
-    d: usize,
-    bf16: bool,
-) -> usize {
+unsafe fn score<const M: usize, W: Lanes, F>(t: &Task<F>, h: usize, rows: &[W], first: usize, p: &mut [f32]) -> usize {
+    let (d, n) = (t.d, t.keys);
+    let xs: [&[f32]; M] = std::array::from_fn(|j| &t.q[(h + j) * d..(h + j + 1) * d]);
+    for (i, &w) in rows.iter().enumerate() {
+        for (j, s) in dots_avx2(xs, w).into_iter().enumerate() {
+            p[(h + j) * n + first + i] = t.scale * s;
+        }
+    }
+    M
+}
+
+/// Add the value rows `rows` (from key `first` on), weighted by the
+/// probabilities `p` (`t.keys` per head), into the outputs `o` (`t.d` per
+/// head) of the heads `heads`, but for the elements past the last multiple of
+/// eight.
+///
+/// # Safety
+///
+/// AVX2, FMA and F16C are available; every row holds `t.d` elements.
+#[target_feature(enable = "avx2,fma,f16c")]
+#[inline]
+pub(super) unsafe fn sweep_heads<W: Lanes, F>(t: &Task<F>, heads: Range<usize>, rows: &[W], first: usize, p: &[f32], o: &mut [f32]) {
+    let mut h = heads.start;
+    while h < heads.end {
+        let (p, o) = (&p[h * t.keys..], &mut o[h * t.d..]);
+        h += match heads.end - h {
+            1 => sweep::<1, 8, _, _>(t, rows, first, p, o),
+            2 | 3 => sweep::<2, 4, _, _>(t, rows, first, p, o),
+            _ => sweep::<4, 2, _, _>(t, rows, first, p, o),
+        };
+    }
+}
+
+/// [`sweep_heads`] of the first `H` heads of `p` and `o`, `8·S` elements of
+/// each at a time. Returns `H`.
+#[target_feature(enable = "avx2,fma,f16c")]
+#[inline]
+unsafe fn sweep<const H: usize, const S: usize, W: Lanes, F>(t: &Task<F>, rows: &[W], first: usize, p: &[f32], o: &mut [f32]) -> usize {
+    let (d, n) = (t.d, t.keys);
     let ps: [&[f32]; H] = std::array::from_fn(|j| &p[j * n + first..j * n + first + rows.len()]);
     let (d8, mut col) = (d / 8 * 8, 0);
     while col + 8 * S <= d8 {
-        axpy_rows_avx2::<H, S>(rows, col, ps, outputs(o, d, col..col + 8 * S), bf16);
+        axpy_rows_avx2::<H, S, _>(rows, col, ps, outputs(o, d, col..col + 8 * S));
         col += 8 * S;
     }
     while col < d8 {
-        axpy_rows_avx2::<H, 1>(rows, col, ps, outputs(o, d, col..col + 8), bf16);
+        axpy_rows_avx2::<H, 1, _>(rows, col, ps, outputs(o, d, col..col + 8));
         col += 8;
     }
     H

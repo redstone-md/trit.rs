@@ -4,6 +4,9 @@
 //! `f32` and never materialised in full precision. The same routines serve
 //! frozen weights and the 16-bit KV cache.
 
+#[cfg(target_arch = "x86_64")]
+mod x86;
+
 use std::sync::OnceLock;
 
 use rayon::prelude::*;
@@ -14,6 +17,8 @@ use super::par::for_each_output;
 use super::vector;
 use crate::dtype::{Half, HALF_BYTES};
 use crate::quant::HalfMatrix;
+#[cfg(target_arch = "x86_64")]
+pub(crate) use x86::{axpy_rows_avx2, dots_avx2, HalfRow, Lanes};
 
 /// Whether the 16-bit kernels have a SIMD implementation on this CPU:
 /// x86-64 with AVX2 + FMA + F16C (detected once), or any little-endian
@@ -39,7 +44,7 @@ pub fn dot(half: Half, x: &[f32], w: &[u8]) -> f32 {
     #[cfg(target_arch = "x86_64")]
     if has_simd() {
         // SAFETY: AVX2, FMA and F16C were verified at runtime; `w` holds `x.len()` elements.
-        return unsafe { dots_avx2([x], w, half == Half::BF16)[0] };
+        return unsafe { dots_avx2([x], HalfRow { bytes: w, half })[0] };
     }
     #[cfg(target_arch = "aarch64")]
     if has_simd() {
@@ -52,10 +57,6 @@ pub fn dot(half: Half, x: &[f32], w: &[u8]) -> f32 {
 
 /// Elements widened per step of the portable path.
 const SCALAR_CHUNK: usize = 64;
-
-/// [`dot_scalar`] of empty operands: an empty float sum is `-0.0`.
-#[cfg(target_arch = "x86_64")]
-const EMPTY_SUM: f32 = -0.0;
 
 /// Widen the first `out.len()` elements of `w`.
 fn widen(half: Half, w: &[u8], out: &mut [f32]) {
@@ -85,7 +86,7 @@ pub fn widen_exact(half: Half, w: &[u8], out: &mut [f32]) {
     #[cfg(target_arch = "x86_64")]
     if has_simd() {
         // SAFETY: as in `dot`.
-        let done = unsafe { widen_avx2(w, out, half == Half::BF16) };
+        let done = unsafe { x86::widen_avx2(HalfRow { bytes: w, half }, out) };
         return widen(half, &w[done * HALF_BYTES..], &mut out[done..]);
     }
     #[cfg(target_arch = "aarch64")]
@@ -116,7 +117,7 @@ fn widen_into<const ACC: bool>(half: Half, a: f32, w: &[u8], y: &mut [f32]) {
     #[cfg(target_arch = "x86_64")]
     if has_simd() {
         // SAFETY: as in `dot`.
-        return unsafe { axpy_avx2::<ACC>(a, w, y, half == Half::BF16) };
+        return unsafe { x86::axpy_avx2::<ACC>(a, HalfRow { bytes: w, half }, y) };
     }
     #[cfg(target_arch = "aarch64")]
     if has_simd() {
@@ -145,148 +146,6 @@ fn widen_into_scalar<const ACC: bool>(half: Half, a: f32, w: &[u8], y: &mut [f32
             yc.iter_mut().for_each(|y| *y *= a);
         }
     }
-}
-
-/// Load 8 little-endian 16-bit floats starting at element `i` as `f32`.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma,f16c")]
-#[inline]
-unsafe fn load8(w: &[u8], i: usize, bf16: bool) -> std::arch::x86_64::__m256 {
-    use std::arch::x86_64::*;
-    let h = _mm_loadu_si128(w.as_ptr().add(2 * i) as *const __m128i);
-    if bf16 {
-        _mm256_castsi256_ps(_mm256_slli_epi32::<16>(_mm256_cvtepu16_epi32(h)))
-    } else {
-        _mm256_cvtph_ps(h)
-    }
-}
-
-/// `Σ x[i] · w[i]` for each of `M` vectors `x` of one length against the
-/// row `w`, widening each element of `w` once for all of them. Every sum is
-/// formed exactly as a lone [`dot`] forms it: four accumulators over 32-element
-/// steps, then 8-element steps into the first, one reduction tree and the
-/// portable tail, so it does not depend on `M` or on the other vectors.
-///
-/// # Safety
-///
-/// AVX2, FMA and F16C are available; every `x` holds `xs[0].len()` elements
-/// and `w` at least as many.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma,f16c")]
-#[inline]
-pub(crate) unsafe fn dots_avx2<const M: usize>(xs: [&[f32]; M], w: &[u8], bf16: bool) -> [f32; M] {
-    use std::arch::x86_64::*;
-    let n = xs[0].len();
-    debug_assert!(xs.iter().all(|x| x.len() == n) && w.len() >= n * HALF_BYTES);
-    let mut acc = [[_mm256_setzero_ps(); 4]; M];
-    let mut i = 0;
-    while i + 32 <= n {
-        for k in 0..4 {
-            let wk = load8(w, i + 8 * k, bf16);
-            for (a, x) in acc.iter_mut().zip(xs) {
-                a[k] = _mm256_fmadd_ps(_mm256_loadu_ps(x.as_ptr().add(i + 8 * k)), wk, a[k]);
-            }
-        }
-        i += 32;
-    }
-    while i + 8 <= n {
-        let wi = load8(w, i, bf16);
-        for (a, x) in acc.iter_mut().zip(xs) {
-            a[0] = _mm256_fmadd_ps(_mm256_loadu_ps(x.as_ptr().add(i)), wi, a[0]);
-        }
-        i += 8;
-    }
-    let half = if bf16 { Half::BF16 } else { Half::F16 };
-    let mut sums = [0.0; M];
-    for ((sum, a), x) in sums.iter_mut().zip(acc).zip(xs) {
-        let v = _mm256_add_ps(_mm256_add_ps(a[0], a[1]), _mm256_add_ps(a[2], a[3]));
-        let s = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
-        let s = _mm_add_ps(s, _mm_movehl_ps(s, s));
-        let s = _mm_add_ss(s, _mm_shuffle_ps::<1>(s, s));
-        // An empty tail sums to -0.0, which leaves every sum unchanged: skip
-        // the call (and the spills around it) when there is none.
-        let tail = if i < n { dot_scalar(half, &x[i..], &w[i * HALF_BYTES..]) } else { EMPTY_SUM };
-        *sum = _mm_cvtss_f32(s) + tail;
-    }
-    sums
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma,f16c")]
-unsafe fn axpy_avx2<const ACC: bool>(a: f32, w: &[u8], y: &mut [f32], bf16: bool) {
-    use std::arch::x86_64::*;
-    let n = y.len();
-    let va = _mm256_set1_ps(a);
-    let mut i = 0;
-    while i + 8 <= n {
-        let p = y.as_mut_ptr().add(i);
-        let base = if ACC { _mm256_loadu_ps(p) } else { _mm256_setzero_ps() };
-        _mm256_storeu_ps(p, _mm256_fmadd_ps(va, load8(w, i, bf16), base));
-        i += 8;
-    }
-    let half = if bf16 { Half::BF16 } else { Half::F16 };
-    widen_into_scalar::<ACC>(half, a, &w[i * HALF_BYTES..], &mut y[i..]);
-}
-
-/// `y_h[i] += Σ_r p_h[r] · w_r[col + i]` for `i < 8·S` and the `H` outputs
-/// `y_h`, over the rows `w_r` in order. Each step is the fused multiply-add of
-/// [`axpy`] (`fma(p, w, y)`), so every output element goes through exactly
-/// the operations of one `axpy` per row, but stays in a register across the
-/// rows instead of being loaded and stored for each, and each row is widened
-/// once for all outputs.
-///
-/// # Safety
-///
-/// AVX2, FMA and F16C are available; every row holds `col + 8·S` elements,
-/// every `p_h` at least `rows.len()` and every `y_h` at least `8·S`.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma,f16c")]
-#[inline]
-pub(crate) unsafe fn axpy_rows_avx2<const H: usize, const S: usize>(
-    rows: &[&[u8]],
-    col: usize,
-    ps: [&[f32]; H],
-    ys: [&mut [f32]; H],
-    bf16: bool,
-) {
-    use std::arch::x86_64::*;
-    debug_assert!(rows.iter().all(|w| w.len() >= (col + 8 * S) * HALF_BYTES));
-    debug_assert!(ps.iter().all(|p| p.len() >= rows.len()) && ys.iter().all(|y| y.len() >= 8 * S));
-    let mut acc = [[_mm256_setzero_ps(); S]; H];
-    for (a, y) in acc.iter_mut().zip(&ys) {
-        for (s, a) in a.iter_mut().enumerate() {
-            *a = _mm256_loadu_ps(y.as_ptr().add(8 * s));
-        }
-    }
-    for (r, w) in rows.iter().enumerate() {
-        let mut wide = [_mm256_setzero_ps(); S];
-        for (s, x) in wide.iter_mut().enumerate() {
-            *x = load8(w, col + 8 * s, bf16);
-        }
-        for (a, p) in acc.iter_mut().zip(ps) {
-            let va = _mm256_set1_ps(*p.get_unchecked(r));
-            for (a, &x) in a.iter_mut().zip(&wide) {
-                *a = _mm256_fmadd_ps(va, x, *a);
-            }
-        }
-    }
-    for (a, y) in acc.iter().zip(ys) {
-        for (s, &a) in a.iter().enumerate() {
-            _mm256_storeu_ps(y.as_mut_ptr().add(8 * s), a);
-        }
-    }
-}
-
-/// [`widen_exact`] over whole groups of eight; returns the elements widened.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma,f16c")]
-unsafe fn widen_avx2(w: &[u8], out: &mut [f32], bf16: bool) -> usize {
-    use std::arch::x86_64::*;
-    let n = out.len() / 8 * 8;
-    for i in (0..n).step_by(8) {
-        _mm256_storeu_ps(out.as_mut_ptr().add(i), load8(w, i, bf16));
-    }
-    n
 }
 
 /// `y[t, j] = Σ_i x[t, i] · W[j, i]`.
@@ -398,20 +257,19 @@ mod tests {
         if !has_simd() {
             return;
         }
-        assert_eq!(dot_scalar(Half::F16, &[], &[]).to_bits(), EMPTY_SUM.to_bits());
+        assert_eq!(dot_scalar(Half::F16, &[], &[]).to_bits(), x86::EMPTY_SUM.to_bits());
         let bits = |x: &[f32]| x.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
         for half in [Half::F16, Half::BF16] {
-            let bf16 = half == Half::BF16;
             for n in [3, 8, 24, 32, 40, 72, 128, 131] {
                 let mut w = vec![0; 3 * n * HALF_BYTES];
                 half.encode_into(&randn_vec(3 * n, n as u64), &mut w);
-                let rows: Vec<&[u8]> = w.chunks(n * HALF_BYTES).collect();
+                let rows: Vec<HalfRow> = w.chunks(n * HALF_BYTES).map(|bytes| HalfRow { bytes, half }).collect();
                 let xs = [randn_vec(n, 1), randn_vec(n, 2), randn_vec(n, 3)];
                 // SAFETY: SIMD checked above; every operand holds `n` elements.
-                let got = unsafe { dots_avx2([&xs[0][..], &xs[1], &xs[2]], rows[0], bf16) };
+                let got = unsafe { dots_avx2([&xs[0][..], &xs[1], &xs[2]], rows[0]) };
                 for (g, x) in got.iter().zip(&xs) {
-                    assert_eq!(g.to_bits(), dot_model(half, x, rows[0]).to_bits(), "{half:?} n={n}");
-                    assert_eq!(g.to_bits(), dot(half, x, rows[0]).to_bits());
+                    assert_eq!(g.to_bits(), dot_model(half, x, rows[0].bytes).to_bits(), "{half:?} n={n}");
+                    assert_eq!(g.to_bits(), dot(half, x, rows[0].bytes).to_bits());
                 }
                 if n < 8 {
                     continue;
@@ -423,12 +281,12 @@ mod tests {
                 let mut got = want.clone();
                 for (y, p) in want.iter_mut().zip(&ps) {
                     for (r, &a) in rows.iter().zip(p) {
-                        axpy(half, a, &r[col * HALF_BYTES..], y);
+                        axpy(half, a, &r.bytes[col * HALF_BYTES..], y);
                     }
                 }
                 let [g0, g1] = &mut got;
                 // SAFETY: rows hold `col + 8` elements, `ps` 3, outputs 8.
-                unsafe { axpy_rows_avx2::<2, 1>(&rows, col, [&ps[0], &ps[1]], [g0, g1], bf16) };
+                unsafe { axpy_rows_avx2::<2, 1, _>(&rows, col, [&ps[0], &ps[1]], [g0, g1]) };
                 assert_eq!(bits(&got.concat()), bits(&want.concat()), "{half:?} n={n}");
             }
         }
