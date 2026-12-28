@@ -65,7 +65,7 @@ fn required_and_named_calls() {
     assert!(think.allows(b"I should call it.</think>\n\n<tool_call>") && !think.allows(b"x</think>\n\nNo."));
     assert_eq!(
         String::from_utf8(think.completion().unwrap()).unwrap(),
-        "</think><tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"\"}}\n</tool_call>"
+        "</think><tool_call>{\"name\":\"now\",\"arguments\":{}}\n</tool_call>"
     );
 }
 
@@ -83,6 +83,37 @@ fn json_replies() {
     // JSON or a tool call.
     let either = constraint(ToolChoice::Auto, true, ResponseFormat::Json { schema: None }, false);
     assert!(accepts(&either, CALL) && accepts(&either, "{}"));
+}
+
+#[test]
+fn completions_are_accepted_and_contain_no_stop_string() {
+    let properties = json!({ "name": { "type": "string" }, "n": { "type": "integer" } });
+    let schema = json!({ "type": "object", "properties": properties, "required": ["name", "n"] });
+    let c = |choice, format, stop: &str| {
+        ReplyConstraint::new(ReplySpec::new(&tools(), &choice, true, &format, false, vec![stop.into()]).unwrap().unwrap())
+    };
+    let cases = [
+        (ToolChoice::None, ResponseFormat::Json { schema: Some(schema) }, "{\"n\": 12,\"name\":\"a", "\"}"),
+        (ToolChoice::Required, ResponseFormat::Text, CALL, "}\n</"),
+    ];
+    for (choice, format, text, stop) in cases {
+        let mut free = c(choice.clone(), format.clone(), "<|im_end|>");
+        let mut stopped = c(choice, format, stop);
+        let mut cut = 0;
+        for b in text.as_bytes().chunks(1) {
+            let rest = String::from_utf8(free.completion().unwrap()).unwrap();
+            assert!(accepts(&free, &rest), "{rest}");
+            // Written out, the stop string would cut the reply before its end.
+            assert_eq!(stopped.completion().is_some(), accepts(&stopped, &rest), "{rest}");
+            cut += usize::from(stopped.completion().is_none());
+            if !stopped.allows(b) {
+                break;
+            }
+            free.advance(b);
+            stopped.advance(b);
+        }
+        assert!(cut > 0, "{stop}");
+    }
 }
 
 fn parse(text: &str, reasoning: bool) -> ParsedReply {

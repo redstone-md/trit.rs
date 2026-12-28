@@ -267,20 +267,28 @@ work too: the reply makes at most one call, returned as `message.function_call`
 `role: "function"` messages are taken as tool results.
 
 **Constrained decoding.** Small models often get JSON wrong, so every sampled token is
-checked by an automaton: once the model has opened `<tool_call>`, only an object
-`{"name": <one of the functions>, "arguments": <an object matching its parameters schema>}`
-and the closing tag are admitted. Supported: `type` (including arrays of types),
-`properties`, `required`, `additionalProperties`, `items`, `enum`, `const`, `anyOf`/`oneOf`,
-a single-member `allOf`, `nullable` and local `$ref`s (`#/$defs/…`); other keywords are
-ignored. Usually the model picks an admissible token anyway (on Bonsai-1.7B decoding runs at
-the same ~14 tok/s with and without the constraint); if not, the token is masked and sampled
-again, and then the most likely candidates are tried in turn. The reply can end only once
-the JSON is complete; if few tokens remain before `max_tokens` or the end of the context,
-the server appends the shortest valid completion itself, so a call always parses. When the
-reply must be a call (`tool_choice` `"required"` or a function) or JSON (`response_format`)
-and even the shortest one cannot fit `max_tokens` or the context, the request fails at once
-with 400: `max_tokens N is too small: the reply must be a tool call or JSON value of at
-least M tokens`, or, when the context is the limit, the error of a prompt that is too long
+checked by an automaton: once the model has opened `<tool_call>`, only an object `{"name":
+<one of the functions>, "arguments": <an object matching its parameters schema>}` and the
+closing tag are admitted. Supported: `type` (including arrays of types), `properties`,
+`required`, `additionalProperties`, `items`, `enum`, `const`, `anyOf`/`oneOf` (both as "any
+of these"), `allOf`, `nullable` and local `$ref`s (`#/$defs/…`), recursive ones included;
+other keywords are ignored. Keywords side by side hold together, also next to `$ref` and
+`anyOf`: types and enums intersect, `properties` and `required` add up, and
+`additionalProperties: false` anywhere forbids other keys (as JSON Schema has it, it also
+forbids optional properties that only another part declares; required ones are kept). A
+schema that cannot be followed answers 400: one no value of at most 64 KiB satisfies (such
+as an object that requires itself, or a `$ref` or `allOf` that leads back to itself; an
+optional part of this kind is just left out), more than 128 alternatives for one value, or
+parts used and combined in too many ways to compile (all tools of a request together).
+Usually the model picks an admissible token anyway (on Bonsai-1.7B decoding runs at the same
+~14 tok/s with and without the constraint); if not, the token is masked and sampled again,
+and then the most likely candidates are tried in turn. The reply can end only once the JSON
+is complete; if few tokens remain before `max_tokens` or the end of the context, the server
+appends the shortest valid completion itself, so a call always parses. When the reply must
+be a call (`tool_choice` `"required"` or a function) or JSON (`response_format`) and even
+the shortest one cannot fit `max_tokens` or the context, the request fails at once with 400:
+`max_tokens N is too small: the reply must be a tool call or JSON value of at least M
+tokens`, or, when the context is the limit, the error of a prompt that is too long
 (`context_length_exceeded`), whose message tells how much room is left and needed.
 
 | `tool_choice` | Behaviour |

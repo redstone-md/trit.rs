@@ -3,16 +3,21 @@
 //!
 //! [`JsonMachine`] reads a JSON document byte by byte and rejects any byte
 //! that cannot lead to a document valid against its [`Schema`], so text it
-//! accepted can always be completed ([`JsonMachine::completion`] finds a
-//! short completion). It never accepts a prefix without a valid continuation,
+//! accepted can always be completed ([`JsonMachine::completion`] finds the
+//! shortest completion). It never accepts a prefix without a valid continuation,
 //! which is what lets a sampler mask tokens without ever getting stuck.
 //!
 //! Supported schema keywords: `type` (also arrays of types), `properties`,
 //! `required`, `additionalProperties`, `items`, `enum`, `const`, `anyOf` /
-//! `oneOf` (as alternatives), `allOf` of one schema, `nullable` and local
-//! `$ref`s (`#`, `#/$defs/…`, `#/definitions/…`). Other keywords are ignored.
+//! `oneOf` (as alternatives), `allOf`, `nullable` and local `$ref`s (`#`,
+//! `#/$defs/…`, `#/definitions/…`), recursive ones included. Those given
+//! side by side hold together. Other keywords are ignored.
 
+mod closing;
+mod compile;
+mod keywords;
 mod lexer;
+mod literal;
 mod schema;
 mod state;
 #[cfg(test)]
@@ -22,7 +27,7 @@ use std::sync::Arc;
 
 pub(in crate::inference) use lexer::is_ws;
 pub use schema::Schema;
-use state::{Frame, State};
+use state::{State, Successors};
 
 /// A rule on the text a model may generate, checked token by token.
 pub trait Constraint {
@@ -69,15 +74,12 @@ const MAX_WS: u8 = 24;
 const MAX_NUMBER: u8 = 32;
 /// Most exponent digits of a number.
 const MAX_EXPONENT: u8 = 2;
-/// Parse states kept alive at once (alternatives of `anyOf`).
-const MAX_STATES: usize = 64;
-/// `$ref` / single-alternative hops followed when a value starts.
-const MAX_HOPS: u8 = 32;
-/// Nesting of schemas compiled at once.
-const MAX_SCHEMA_DEPTH: usize = 64;
+/// Parse states kept alive at once (alternatives of `anyOf`, the tools of a
+/// request: OpenAI allows 128).
+const MAX_STATES: usize = 128;
 
-/// Longest completion [`JsonMachine::completion`] looks for.
-const MAX_COMPLETION: usize = 4096;
+/// Longest completion, in bytes. A value that needs more is never started.
+const MAX_COMPLETION: usize = 1 << 16;
 
 /// Incremental validator of one JSON value against a [`Schema`]: the set
 /// of parse states consistent with the bytes read so far.
@@ -91,23 +93,22 @@ impl JsonMachine {
     /// Expect one value of `schema` (leading whitespace allowed).
     pub fn new(schema: Arc<Schema>) -> Self {
         let root = schema.root;
-        Self { schema, states: vec![State { stack: vec![Frame::Value(root)], ws: 0 }] }
+        Self { states: vec![State::expecting(&schema, root)], schema }
     }
 
     fn successors(&self, bytes: &[u8]) -> Vec<State> {
         let mut states = self.states.clone();
         for &b in bytes {
-            let mut next = Vec::with_capacity(states.len());
+            let mut next = Successors::new(&self.schema);
             for st in states {
                 self.schema.step(st, b, &mut next);
             }
-            dedup(&mut next);
-            next.truncate(MAX_STATES);
-            if next.is_empty() {
-                return next;
+            states = next.states;
+            if states.is_empty() {
+                return states;
             }
-            states = next;
         }
+        states.retain(|st| st.size <= MAX_COMPLETION);
         states
     }
 
@@ -132,35 +133,17 @@ impl JsonMachine {
         self.states.iter().any(|s| s.complete(&self.schema))
     }
 
-    /// A byte that may come next and leads towards the end of the value.
-    pub fn suggest(&self) -> Option<u8> {
-        self.schema.suggest(self.states.first()?)
+    /// The shortest bytes that complete the value from here (empty if complete).
+    pub fn completion(&self) -> Vec<u8> {
+        let shortest = self.states.iter().min_by_key(|st| st.size).expect("a machine has a state");
+        let ending = self.schema.ending(shortest);
+        debug_assert_eq!(ending.len(), shortest.size);
+        ending
     }
 
-    /// Bytes that complete the value from here (empty if complete).
-    pub fn completion(&self) -> Option<Vec<u8>> {
-        let mut m = self.clone();
-        let mut out = Vec::new();
-        while !m.is_complete() {
-            let b = m.suggest().filter(|_| out.len() < MAX_COMPLETION)?;
-            if !m.feed(&[b]) {
-                return None;
-            }
-            out.push(b);
-        }
-        Some(out)
-    }
-}
-
-/// Drop repeated states (alternatives that read the text the same way).
-fn dedup(states: &mut Vec<State>) {
-    let mut i = 1;
-    while i < states.len() {
-        if states[..i].contains(&states[i]) {
-            states.remove(i);
-        } else {
-            i += 1;
-        }
+    /// Take [`JsonMachine::completion`] as read.
+    pub(in crate::inference) fn finish(&mut self) {
+        self.states = vec![State::finished()];
     }
 }
 
@@ -178,12 +161,12 @@ impl Constraint for JsonMachine {
     }
 
     fn completion(&self) -> Option<Vec<u8>> {
-        JsonMachine::completion(self)
+        Some(JsonMachine::completion(self))
     }
 
     fn completion_after(&self, bytes: &[u8]) -> Option<Vec<u8>> {
         let mut m = self.clone();
-        m.feed(bytes).then(|| JsonMachine::completion(&m)).flatten()
+        m.feed(bytes).then(|| JsonMachine::completion(&m))
     }
 
     fn fork(&self) -> Option<Box<dyn Constraint>> {

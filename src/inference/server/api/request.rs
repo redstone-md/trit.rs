@@ -166,6 +166,7 @@ fn parse_tools(body: &Value, ordered: Option<&Json>) -> Result<(Vec<Tool>, bool)
     let items = body[key].as_array().ok_or_else(|| TritError::config(format!("'{key}' must be an array")))?;
     let ordered = ordered.and_then(|o| o.get(key)).and_then(Json::as_array).unwrap_or_default();
     let mut tools: Vec<Tool> = Vec::new();
+    let mut schemas = Schema::any();
     for (i, item) in items.iter().enumerate() {
         let at = |what: &str| TritError::config(format!("{key}[{i}]: {what}"));
         let function = if legacy { item } else { &item["function"] };
@@ -184,7 +185,7 @@ fn parse_tools(body: &Value, ordered: Option<&Json>) -> Result<(Vec<Tool>, bool)
             p @ (Value::Object(_) | Value::Bool(_)) => p.clone(),
             _ => return Err(at("'parameters' must be a JSON schema object")),
         };
-        Schema::compile(&parameters).map_err(|e| at(&format!("invalid 'parameters' schema: {e}")))?;
+        schemas.add(&Json::from_value(&parameters), false).map_err(|e| at(&format!("invalid 'parameters' schema: {e}")))?;
         let tool = ordered.get(i).cloned().unwrap_or(Json::Null);
         let tool =
             if legacy { Json::Object(vec![("type".into(), Json::String("function".into())), ("function".into(), tool)]) } else { tool };

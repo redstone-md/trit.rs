@@ -55,9 +55,6 @@ fn advance_tag(tag: &str, matched: usize, b: u8) -> usize {
     }
 }
 
-/// Longest completion [`ReplyConstraint`] looks for.
-const MAX_COMPLETION: usize = 4096;
-
 /// Token constraint of a chat reply (see the [`tools`](super) module documentation).
 ///
 /// Stop strings may only complete where the reply may end, so that e.g. a
@@ -104,16 +101,20 @@ impl ReplyConstraint {
         if self.ended {
             return true;
         }
-        self.tail.push(b);
-        if self.spec.stops.iter().any(|s| self.tail.ends_with(s.as_bytes())) {
+        if self.stops_at(b) {
             self.ended = self.can_end();
             return self.ended;
         }
-        let keep = self.spec.stops.iter().map(String::len).max().unwrap_or(0);
-        if self.tail.len() > keep {
-            self.tail.drain(..self.tail.len() - keep);
-        }
         self.step(b)
+    }
+
+    /// Whether the byte `b`, read next, is the last one of a stop string.
+    fn stops_at(&mut self, b: u8) -> bool {
+        self.tail.push(b);
+        let stops = self.spec.stops.iter().any(|s| self.tail.ends_with(s.as_bytes()));
+        let keep = self.spec.stops.iter().map(String::len).max().unwrap_or(0);
+        self.tail.drain(..self.tail.len().saturating_sub(keep));
+        stops
     }
 
     fn step(&mut self, b: u8) -> bool {
@@ -207,18 +208,16 @@ impl ReplyConstraint {
         }
     }
 
-    /// A byte that leads towards a point where the reply may end.
-    fn suggest(&self) -> Option<u8> {
+    /// Bytes that complete the current phase, leading towards a point where
+    /// the reply may end; `None` where it may end already.
+    fn closing(&self) -> Option<Vec<u8>> {
         match &self.phase {
-            Phase::Think { matched, .. } => Some(THINK_CLOSE.as_bytes()[*matched]),
-            Phase::Start { .. } => match &self.spec.body {
-                Body::Json(schema) => JsonMachine::new(schema.clone()).suggest(),
-                _ => Some(b'<'),
-            },
-            Phase::Open { pos } => Some(TOOL_CALL_OPEN.as_bytes()[*pos]),
-            Phase::Call(m) if m.is_complete() => Some(b'\n'),
-            Phase::Call(m) | Phase::Json(m) => m.suggest(),
-            Phase::Close { pos, .. } => Some(TOOL_CALL_CLOSE.as_bytes()[*pos]),
+            Phase::Think { matched, .. } => Some(THINK_CLOSE.as_bytes()[*matched..].to_vec()),
+            Phase::Start { .. } => Some(TOOL_CALL_OPEN.into()),
+            Phase::Open { pos } => Some(TOOL_CALL_OPEN.as_bytes()[*pos..].to_vec()),
+            Phase::Call(m) if m.is_complete() => Some(format!("\n{TOOL_CALL_CLOSE}").into()),
+            Phase::Call(m) | Phase::Json(m) => Some(m.completion()),
+            Phase::Close { pos, .. } => Some(TOOL_CALL_CLOSE.as_bytes()[*pos..].to_vec()),
             Phase::Text { .. } | Phase::AfterCall { .. } | Phase::End { .. } => None,
         }
     }
@@ -253,11 +252,25 @@ impl Constraint for ReplyConstraint {
         let mut c = self.clone();
         let mut out = Vec::new();
         while !c.can_end() {
-            let b = c.suggest().filter(|_| out.len() < MAX_COMPLETION)?;
-            if !c.feed_byte(b) {
+            if let (Phase::Start { .. }, Body::Json(schema)) = (&c.phase, &c.spec.body) {
+                c.phase = Phase::Json(JsonMachine::new(schema.clone()));
+            }
+            // Every phase leads to a later one, up to the end of the reply.
+            let bytes = c.closing()?;
+            // The JSON may be long and have many parse states, and this is
+            // asked for every token: its completion is not parsed again. It
+            // may not end before its last byte, so no stop string either.
+            let read = match &mut c.phase {
+                Phase::Call(m) | Phase::Json(m) if !m.is_complete() => {
+                    m.finish();
+                    !bytes.iter().any(|&b| c.stops_at(b))
+                }
+                _ => bytes.iter().all(|&b| c.feed_byte(b)),
+            };
+            if !read {
                 return None;
             }
-            out.push(b);
+            out.extend(bytes);
         }
         Some(out)
     }

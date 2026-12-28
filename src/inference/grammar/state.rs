@@ -1,11 +1,16 @@
 //! Parse states of the JSON validator and the byte-level transitions
 //! between them, driven by a compiled [`Schema`].
 
-use super::lexer::{is_ws, Num, NumAt, NumStep, StrState, StrStep};
-use super::schema::{types, Node, Prop, Schema};
-use super::{NodeId, ANY, MAX_HOPS, MAX_WS};
+use std::collections::{BinaryHeap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::Arc;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+use super::closing::ENDLESS;
+use super::lexer::{is_ws, Num, NumAt, NumStep, StrState, StrStep};
+use super::schema::{types, Node, Prop, Schema, Spec};
+use super::{NodeId, ANY, MAX_STATES, MAX_WS};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum ObjAt {
     /// After `{`: a key or `}`.
     Open,
@@ -17,7 +22,7 @@ pub(super) enum ObjAt {
     Comma,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct Obj {
     pub(super) node: NodeId,
     pub(super) at: ObjAt,
@@ -25,17 +30,20 @@ pub(super) struct Obj {
     pub(super) used: Vec<bool>,
     /// Other keys given (raw), to reject repeats.
     pub(super) extra: Vec<Vec<u8>>,
+    /// Bytes of the required properties not given yet, each with its
+    /// shortest value and a comma.
+    pub(super) owed: usize,
     /// Schema of the value after the current key.
     pub(super) value: NodeId,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum ArrAt {
     Open,
     Comma,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) enum Frame {
     /// A value of this node is expected (after optional whitespace).
     Value(NodeId),
@@ -63,41 +71,114 @@ pub(super) enum Frame {
     },
 }
 
+/// The frames around another one, innermost first. States share them: a byte
+/// can lead to thousands of states, each as deep as the text is nested.
+type Stack = Option<Arc<Open>>;
+
+/// A frame with another one on top of it.
+#[derive(Debug)]
+pub(super) struct Open {
+    pub(super) frame: Frame,
+    pub(super) below: Stack,
+    /// Bytes of the shortest ending of this frame and those below.
+    size: usize,
+    /// Hash of them.
+    print: u64,
+}
+
+impl Drop for Open {
+    /// Without recursion: values nest as deep as the text is long.
+    fn drop(&mut self) {
+        let mut next = self.below.take();
+        while let Some(mut open) = next.and_then(Arc::into_inner) {
+            next = open.below.take();
+        }
+    }
+}
+
+pub(super) fn size_of(stack: &Stack) -> usize {
+    stack.as_ref().map_or(0, |open| open.size)
+}
+
+fn print_of(frame: &Frame, below: &Stack, ws: u8) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    (frame, below.as_ref().map(|open| open.print), ws).hash(&mut hasher);
+    hasher.finish()
+}
+
 /// One way of reading the text so far: the stack of open values.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(super) struct State {
-    pub(super) stack: Vec<Frame>,
+    /// The innermost frame, `None` after the whole value.
+    pub(super) top: Option<Frame>,
+    pub(super) below: Stack,
     /// Whitespace bytes in a row.
-    pub(super) ws: u8,
+    ws: u8,
+    /// Bytes of the shortest ending (set by [`Successors::push`]).
+    pub(super) size: usize,
 }
 
 impl State {
+    /// Before a value of `node`.
+    pub(super) fn expecting(schema: &Schema, node: NodeId) -> Self {
+        Self { top: Some(Frame::Value(node)), below: None, ws: 0, size: schema.costs[node] }
+    }
+
+    /// After the whole value.
+    pub(super) fn finished() -> Self {
+        Self { top: None, below: None, ws: 0, size: 0 }
+    }
+
     /// Count a whitespace byte; `false` beyond the limit.
     fn bump_ws(&mut self) -> bool {
         self.ws += 1;
         self.ws <= MAX_WS
     }
 
+    /// Put `frame` on top.
+    fn push(&mut self, schema: &Schema, frame: Frame) {
+        if let Some(top) = self.top.replace(frame) {
+            let below = self.below.take();
+            let size = schema.frame_size(&top).saturating_add(size_of(&below));
+            let print = print_of(&top, &below, 0);
+            self.below = Some(Arc::new(Open { frame: top, below, size, print }));
+        }
+    }
+
+    /// Take the top frame off.
+    fn pop(&mut self) {
+        let below = self.below.take();
+        self.top = below.as_ref().map(|open| open.frame.clone());
+        self.below = below.and_then(|open| open.below.clone());
+    }
+
+    /// The frames, innermost first.
+    pub(super) fn frames(&self) -> impl Iterator<Item = &Frame> {
+        let below = std::iter::successors(self.below.as_deref(), |open| open.below.as_deref());
+        self.top.iter().chain(below.map(|open| &open.frame))
+    }
+
     /// A whole value was read (a trailing number or literal may still grow).
     pub(super) fn complete(&self, schema: &Schema) -> bool {
-        match self.stack.as_slice() {
-            [] => true,
-            [Frame::Number(n)] => n.can_end(),
-            [Frame::Literal { node, pick, pos }] => schema.literal_done(*node, *pick, *pos),
+        match (&self.top, &self.below) {
+            (None, _) => true,
+            (Some(Frame::Number(n)), None) => n.can_end(),
+            (Some(Frame::Literal { node, pick, pos }), None) => schema.literal_done(*node, *pick, *pos),
             _ => false,
         }
     }
 }
 
 impl Schema {
-    /// Properties of the object `o` that may be given next.
-    fn allowed<'s>(&'s self, o: &'s Obj) -> impl Iterator<Item = (usize, &'s Prop)> + 's {
+    /// Properties of the object `o` that may be given next (never those without a value).
+    pub(super) fn allowed<'s>(&'s self, o: &'s Obj) -> impl Iterator<Item = (usize, &'s Prop)> + 's {
         let spec = self.spec(o.node);
-        let from = if spec.ordered { o.used.iter().rposition(|&u| u).map_or(0, |l| l + 1) } else { 0 };
-        spec.props.iter().enumerate().filter(move |(i, _)| {
-            // In order, properties may be skipped only when optional.
-            !o.used[*i] && (!spec.ordered || (*i >= from && !spec.props[from..*i].iter().any(|p| p.required)))
-        })
+        // In order, properties may be skipped only when optional.
+        let from = if spec.ordered { o.used.iter().rposition(|&u| u).map_or(0, |last| last + 1) } else { 0 };
+        let due = spec.props[from..].iter().position(|p| spec.ordered && p.required);
+        let to = due.map_or(spec.props.len(), |n| from + n + 1);
+        let props = spec.props[from..to].iter().enumerate().map(move |(n, p)| (from + n, p));
+        props.filter(|(i, p)| !o.used[*i] && self.costs[p.node] != ENDLESS)
     }
 
     fn required_done(&self, o: &Obj) -> bool {
@@ -116,28 +197,26 @@ impl Schema {
     /// Record the complete key `raw`; returns the schema of its value.
     fn key_done(&self, o: &mut Obj, raw: Vec<u8>) -> Option<NodeId> {
         let spec = self.spec(o.node);
-        let found = self.allowed(o).find(|(_, p)| p.key == raw).map(|(i, p)| (i, p.node));
-        if let Some((i, node)) = found {
+        let found = self.allowed(o).find(|(_, p)| p.key == raw).map(|(i, _)| i);
+        if let Some(i) = found {
+            let p = &spec.props[i];
             o.used[i] = true;
-            return Some(node);
+            o.owed -= if p.required { self.member_cost(p) } else { 0 };
+            return Some(p.node);
         }
         let additional = spec.additional?;
-        if !self.free_key(o, &raw) {
+        // It must name no property and no other key given before.
+        if spec.props.iter().any(|p| p.key == raw) || o.extra.contains(&raw) {
             return None;
         }
         o.extra.push(raw);
         Some(additional)
     }
 
-    /// Whether `raw` names no property of `o` and no other key given before.
-    fn free_key(&self, o: &Obj, raw: &[u8]) -> bool {
-        !self.spec(o.node).props.iter().any(|p| p.key == raw) && !o.extra.iter().any(|k| k == raw)
-    }
-
     /// Feed byte `b` to `st`, pushing every successor state onto `out`.
-    pub(super) fn step(&self, mut st: State, b: u8, out: &mut Vec<State>) {
+    pub(super) fn step(&self, mut st: State, b: u8, out: &mut Successors<'_>) {
         loop {
-            let Some(top) = st.stack.last_mut() else { return };
+            let Some(top) = &mut st.top else { return };
             if is_ws(b) && matches!(top, Frame::Value(_) | Frame::Object(_) | Frame::Array { .. }) {
                 if st.bump_ws() {
                     out.push(st);
@@ -147,13 +226,12 @@ impl Schema {
             match top {
                 Frame::Value(node) => {
                     let node = *node;
-                    st.stack.pop();
-                    return self.start_value(st, node, b, out, 0);
+                    return self.start_value(&st, node, b, out);
                 }
                 Frame::Number(n) => match n.step(b, false) {
                     NumStep::Continue => break,
                     // The number ended; the byte belongs to the enclosing value.
-                    NumStep::End => drop(st.stack.pop()),
+                    NumStep::End => st.pop(),
                     NumStep::Reject => return,
                 },
                 Frame::Word { word, pos } => {
@@ -162,7 +240,7 @@ impl Schema {
                     }
                     *pos += 1;
                     if *pos == word.len() {
-                        st.stack.pop();
+                        st.pop();
                     }
                     break;
                 }
@@ -174,7 +252,7 @@ impl Schema {
                         let prefix = &cands[i][..*pos];
                         let longer = cands.iter().any(|c| c.len() > *pos && c.starts_with(prefix));
                         if cands[i].len() == *pos && !longer {
-                            st.stack.pop();
+                            st.pop();
                         }
                         break;
                     }
@@ -182,12 +260,12 @@ impl Schema {
                         return;
                     }
                     // A complete literal ends before this byte.
-                    st.stack.pop();
+                    st.pop();
                 }
                 Frame::Str(s) => match s.step(b) {
                     StrStep::Continue => break,
                     StrStep::Close => {
-                        st.stack.pop();
+                        st.pop();
                         break;
                     }
                     StrStep::Reject => return,
@@ -202,13 +280,13 @@ impl Schema {
                     match (o.at, b) {
                         (ObjAt::Open | ObjAt::Key, b'"') if self.can_add_key(o) => {
                             o.at = ObjAt::Colon;
-                            st.stack.push(Frame::Key { s: StrState::NEW, raw: Vec::new() });
+                            st.push(self, Frame::Key { s: StrState::NEW, raw: Vec::new() });
                         }
-                        (ObjAt::Open | ObjAt::Comma, b'}') if self.required_done(o) => drop(st.stack.pop()),
+                        (ObjAt::Open | ObjAt::Comma, b'}') if self.required_done(o) => st.pop(),
                         (ObjAt::Colon, b':') => {
                             o.at = ObjAt::Comma;
                             let value = o.value;
-                            st.stack.push(Frame::Value(value));
+                            st.push(self, Frame::Value(value));
                         }
                         (ObjAt::Comma, b',') if self.can_add_key(o) => o.at = ObjAt::Key,
                         _ => return,
@@ -218,12 +296,12 @@ impl Schema {
                 Frame::Array { items, at } => {
                     let items = *items;
                     match (*at, b) {
-                        (_, b']') => drop(st.stack.pop()),
-                        (ArrAt::Comma, b',') => st.stack.push(Frame::Value(items)),
+                        (_, b']') => st.pop(),
+                        (ArrAt::Comma, b',') => st.push(self, Frame::Value(items)),
                         (ArrAt::Open, _) => {
                             // The first item starts with this byte.
                             *at = ArrAt::Comma;
-                            st.stack.push(Frame::Value(items));
+                            st.push(self, Frame::Value(items));
                             continue;
                         }
                         _ => return,
@@ -238,8 +316,8 @@ impl Schema {
 
     /// Feed `b` to the key on top of `st` (above its object); `false` rejects it.
     fn step_key(&self, st: &mut State, b: u8) -> bool {
-        let (key, rest) = st.stack.split_last_mut().expect("a key frame");
-        let (Frame::Key { s, raw }, Some(Frame::Object(o))) = (key, rest.last_mut()) else { unreachable!("keys belong to objects") };
+        let (Some(Frame::Key { s, raw }), Some(object)) = (&mut st.top, &st.below) else { unreachable!("keys are in objects") };
+        let Frame::Object(o) = &object.frame else { unreachable!("keys belong to objects") };
         match s.step(b) {
             StrStep::Reject => false,
             StrStep::Continue => {
@@ -247,123 +325,116 @@ impl Schema {
                 self.key_viable(o, raw)
             }
             StrStep::Close => {
-                let Some(value) = self.key_done(o, std::mem::take(raw)) else { return false };
-                o.value = value;
-                st.stack.pop();
-                true
+                let raw = std::mem::take(raw);
+                st.pop();
+                let Some(Frame::Object(o)) = &mut st.top else { unreachable!("keys belong to objects") };
+                let value = self.key_done(o, raw);
+                o.value = value.unwrap_or(o.value);
+                value.is_some()
             }
         }
     }
 
-    /// Start a value of `node` with its first byte `b`.
-    fn start_value(&self, mut st: State, node: NodeId, b: u8, out: &mut Vec<State>, hops: u8) {
-        match &self.nodes[node] {
-            Node::AnyOf(alts) => {
-                if hops < MAX_HOPS {
-                    for &alt in alts {
-                        self.start_value(st.clone(), alt, b, out, hops + 1);
+    /// Start the value of `node` that `st` expects with its first byte `b`,
+    /// in every way its alternatives allow.
+    fn start_value(&self, st: &State, node: NodeId, b: u8, out: &mut Successors<'_>) {
+        let with = |frame: Frame| State { top: Some(frame), below: st.below.clone(), ws: 0, size: 0 };
+        for &leaf in self.leaves(&node) {
+            // (The other alternatives have longer values yet.)
+            if !out.takes(size_of(&st.below).saturating_add(self.costs[leaf]).saturating_sub(1)) {
+                break;
+            }
+            match &self.nodes[leaf] {
+                Node::Literal(values) => {
+                    if let Some(pick) = values.iter().position(|v| v.first() == Some(&b)) {
+                        self.step(with(Frame::Literal { node: leaf, pick, pos: 0 }), b, out);
                     }
                 }
-            }
-            Node::Literal(cands) => {
-                if let Some(pick) = cands.iter().position(|c| c.first() == Some(&b)) {
-                    st.stack.push(Frame::Literal { node, pick, pos: 0 });
-                    self.step(st, b, out);
+                Node::Spec(spec) => {
+                    if let Some(frame) = start_typed(leaf, spec, b) {
+                        out.push(with(frame));
+                    }
                 }
-            }
-            Node::Spec(spec) => {
-                let t = spec.types;
-                let frame = match b {
-                    b'{' if t & types::OBJECT != 0 => {
-                        Frame::Object(Obj { node, at: ObjAt::Open, used: vec![false; spec.props.len()], extra: Vec::new(), value: ANY })
-                    }
-                    b'[' if t & types::ARRAY != 0 => Frame::Array { items: spec.items, at: ArrAt::Open },
-                    b'"' if t & types::STRING != 0 => Frame::Str(StrState::NEW),
-                    b'-' | b'0'..=b'9' if t & (types::NUMBER | types::INTEGER) != 0 => {
-                        let mut n = Num { at: NumAt::Minus, integer: t & types::NUMBER == 0, len: 0, exp: 0 };
-                        match n.step(b, true) {
-                            NumStep::Continue => Frame::Number(n),
-                            _ => return,
-                        }
-                    }
-                    b't' if t & types::BOOLEAN != 0 => Frame::Word { word: b"true", pos: 1 },
-                    b'f' if t & types::BOOLEAN != 0 => Frame::Word { word: b"false", pos: 1 },
-                    b'n' if t & types::NULL != 0 => Frame::Word { word: b"null", pos: 1 },
-                    _ => return,
-                };
-                st.stack.push(frame);
-                st.ws = 0;
-                out.push(st);
+                Node::AnyOf(_) => {}
             }
         }
     }
+}
 
-    /// A byte that `st` accepts and that leads towards the end of the value.
-    pub(super) fn suggest(&self, st: &State) -> Option<u8> {
-        for (i, frame) in st.stack.iter().enumerate().rev() {
-            match frame {
-                Frame::Value(node) => return self.suggest_value(*node, 0),
-                Frame::Number(n) => match n.need() {
-                    Some(b) => return Some(b),
-                    None => continue,
-                },
-                Frame::Word { word, pos } => return Some(word[*pos]),
-                Frame::Literal { node, pick, pos } => {
-                    let cands = self.literals(*node);
-                    let prefix = &cands[*pick][..*pos];
-                    let shortest = cands.iter().filter(|c| c.starts_with(prefix)).min_by_key(|c| c.len())?;
-                    if shortest.len() == *pos {
-                        continue;
-                    }
-                    return Some(shortest[*pos]);
-                }
-                Frame::Str(s) => return Some(s.suggest()),
-                Frame::Key { s, raw } => {
-                    let Frame::Object(o) = &st.stack[i - 1] else { unreachable!("keys belong to objects") };
-                    return Some(self.suggest_key(o, s, raw));
-                }
-                Frame::Object(o) => {
-                    let missing = !self.required_done(o);
-                    return Some(match o.at {
-                        ObjAt::Open if missing => b'"',
-                        ObjAt::Comma if missing => b',',
-                        ObjAt::Open | ObjAt::Comma => b'}',
-                        ObjAt::Key => b'"',
-                        ObjAt::Colon => b':',
-                    });
-                }
-                Frame::Array { .. } => return Some(b']'),
+/// The frame of a value of `spec` (the node `node`) starting with `b`, if one may.
+fn start_typed(node: NodeId, spec: &Spec, b: u8) -> Option<Frame> {
+    let is = |mask: u8| spec.types & mask != 0;
+    Some(match b {
+        b'{' if is(types::OBJECT) => {
+            let used = vec![false; spec.props.len()];
+            Frame::Object(Obj { node, at: ObjAt::Open, used, extra: Vec::new(), owed: spec.owed, value: ANY })
+        }
+        b'[' if is(types::ARRAY) => Frame::Array { items: spec.items, at: ArrAt::Open },
+        b'"' if is(types::STRING) => Frame::Str(StrState::NEW),
+        b'-' | b'0'..=b'9' if is(types::NUMBER | types::INTEGER) => {
+            let mut n = Num { at: NumAt::Minus, integer: !is(types::NUMBER), len: 0, exp: 0 };
+            match n.step(b, true) {
+                NumStep::Continue => Frame::Number(n),
+                _ => return None,
             }
         }
-        None
-    }
+        b't' if is(types::BOOLEAN) => Frame::Word { word: b"true", pos: 1 },
+        b'f' if is(types::BOOLEAN) => Frame::Word { word: b"false", pos: 1 },
+        b'n' if is(types::NULL) => Frame::Word { word: b"null", pos: 1 },
+        _ => return None,
+    })
+}
 
-    /// The next byte of the key `raw` (read as `s`) of the object `o`: the
-    /// next byte of the shortest property it may still name (required ones
-    /// first), else of a new free key (`additionalProperties`).
-    fn suggest_key(&self, o: &Obj, s: &StrState, raw: &[u8]) -> u8 {
-        let target = self.allowed(o).map(|(_, p)| p).filter(|p| p.key.starts_with(raw)).min_by_key(|p| (!p.required, p.key.len()));
-        match target {
-            // The property's spelling, even inside a multi-byte character or an escape.
-            Some(p) if p.key.len() > raw.len() => p.key[raw.len()],
-            Some(_) => b'"',
-            None if !s.clean() => s.suggest(),
-            None if self.free_key(o, raw) => b'"',
-            // A free key may not repeat a key given before: make it longer.
-            None => b'_',
+/// The distinct states a byte leads to, at most [`MAX_STATES`] of them:
+/// among more, those that are shortest to complete.
+pub(super) struct Successors<'s> {
+    schema: &'s Schema,
+    pub(super) states: Vec<State>,
+    /// Hashes of the states taken.
+    seen: HashSet<u64>,
+    /// Size of the ending and index of every state, the longest on top.
+    sizes: BinaryHeap<(usize, usize)>,
+    /// States looked at.
+    #[cfg(test)]
+    pub(super) looks: usize,
+}
+
+impl<'s> Successors<'s> {
+    pub(super) fn new(schema: &'s Schema) -> Self {
+        Self {
+            schema,
+            states: Vec::new(),
+            seen: HashSet::new(),
+            sizes: BinaryHeap::new(),
+            #[cfg(test)]
+            looks: 0,
         }
     }
 
-    /// The first byte of a short value of `node`.
-    fn suggest_value(&self, node: NodeId, hops: u8) -> Option<u8> {
-        match &self.nodes[node] {
-            Node::AnyOf(alts) => alts.iter().filter(|_| hops < MAX_HOPS).find_map(|&a| self.suggest_value(a, hops + 1)),
-            Node::Literal(c) => c.iter().min_by_key(|c| c.len()).and_then(|c| c.first().copied()),
-            Node::Spec(s) => {
-                use types::*;
-                let order = [(NULL, b'n'), (INTEGER | NUMBER, b'0'), (BOOLEAN, b'f'), (STRING, b'"'), (ARRAY, b'['), (OBJECT, b'{')];
-                order.iter().find(|(mask, _)| s.types & mask != 0).map(|(_, b)| *b)
-            }
+    /// Whether there is room for a state whose ending has `size` bytes.
+    fn takes(&self, size: usize) -> bool {
+        self.states.len() < MAX_STATES || self.sizes.peek().is_some_and(|(most, _)| size < *most)
+    }
+
+    fn push(&mut self, mut st: State) {
+        #[cfg(test)]
+        {
+            self.looks += 1;
+        }
+        st.size = self.schema.ending_size(&st);
+        if !self.takes(st.size) {
+            return;
+        }
+        let print = st.top.as_ref().map_or(0, |top| print_of(top, &st.below, st.ws));
+        if !self.seen.insert(print) {
+            return;
+        }
+        if self.states.len() < MAX_STATES {
+            self.sizes.push((st.size, self.states.len()));
+            self.states.push(st);
+        } else if let Some(mut longest) = self.sizes.peek_mut() {
+            longest.0 = st.size;
+            self.states[longest.1] = st;
         }
     }
 }

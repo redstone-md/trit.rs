@@ -8,7 +8,7 @@ pub(in crate::inference) fn is_ws(b: u8) -> bool {
 }
 
 /// Progress of a `\u` escape.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum Esc {
     None,
     /// After a backslash.
@@ -27,7 +27,7 @@ pub(super) enum Esc {
 }
 
 /// Position inside a string: escapes and multi-byte UTF-8 characters.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct StrState {
     pub(super) esc: Esc,
     /// Continuation bytes still expected, and the range of the next one.
@@ -113,8 +113,18 @@ impl StrState {
         self.need == 0 && self.esc == Esc::None
     }
 
+    /// Write what the string needs before its closing quote.
+    pub(super) fn end(mut self, out: &mut Vec<u8>) {
+        while !self.clean() {
+            let b = self.suggest();
+            let read = self.step(b);
+            debug_assert!(matches!(read, StrStep::Continue));
+            out.push(b);
+        }
+    }
+
     /// A byte that keeps the string valid and moves towards its end.
-    pub(super) fn suggest(&self) -> u8 {
+    fn suggest(&self) -> u8 {
         if self.need > 0 {
             return self.lo;
         }
@@ -147,7 +157,7 @@ fn utf8_lead(b: u8) -> Option<(u8, u8, u8)> {
 }
 
 /// Position inside a number.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum NumAt {
     Minus,
     Zero,
@@ -159,7 +169,7 @@ pub(super) enum NumAt {
     ExpDigits,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct Num {
     pub(super) at: NumAt,
     pub(super) integer: bool,

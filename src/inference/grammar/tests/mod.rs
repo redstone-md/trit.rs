@@ -1,3 +1,6 @@
+mod combined;
+mod cost;
+
 use super::*;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -81,7 +84,7 @@ fn walk(m0: &JsonMachine, seed: u64, check: impl Fn(&Value)) {
                 check(&parse(&text));
             }
         }
-        let tail = m.completion().unwrap_or_else(|| panic!("no completion after {:?}", String::from_utf8_lossy(&text)));
+        let tail = m.completion();
         text.extend(&tail);
         check(&parse(&text));
     }
@@ -164,7 +167,7 @@ fn schema_keywords() {
     assert!(Schema::compile(&json!({ "$ref": "#/$defs/missing" })).is_err());
     assert!(Schema::compile(&json!(3)).is_err());
     assert!(complete(&machine(&json!({ "type": "custom" })), "[1]"), "unknown types accept anything");
-    assert!(!machine(&json!(false)).accepts(b"1"));
+    assert!(Schema::compile(&json!(false)).is_err(), "no value fits");
 }
 
 #[test]
@@ -183,7 +186,7 @@ fn recursive_refs() {
     assert!(!complete(&m, r#"{"v": 1, "kids": [{"kids": []}]}"#));
     let mut deep = m.clone();
     assert!(deep.feed(br#"{"v": 1, "kids": [{"v": 2, "kids": [{"#));
-    assert_eq!(String::from_utf8(deep.completion().unwrap()).unwrap(), r#""v":0}]}]}"#);
+    assert_eq!(String::from_utf8(deep.completion()).unwrap(), r#""v":0}]}]}"#);
 }
 
 #[test]
@@ -199,8 +202,7 @@ fn completions_spell_any_property_name() {
                 let mut text = [open.as_bytes(), &doc[1..1 + n]].concat();
                 let mut m = m.clone();
                 assert!(m.feed(&text), "{key}: {}", String::from_utf8_lossy(&text));
-                let tail = m.completion().unwrap_or_else(|| panic!("{key}: no completion after {}", String::from_utf8_lossy(&text)));
-                text.extend(tail);
+                text.extend(m.completion());
                 let v: Value = serde_json::from_slice(&text).unwrap();
                 let args = if open.len() > 1 { &v["arguments"] } else { &v };
                 assert_eq!(args.as_object().unwrap().keys().collect::<Vec<_>>(), [key], "{v}");
@@ -215,7 +217,7 @@ fn completions_find_new_free_keys() {
     for text in [r#"{"a":1,"a"#, r#"{"b":1,"b"#, r#"{"b":1,"b_":2,"b"#, r#"{"a":1,"é"#] {
         let mut m = free.clone();
         assert!(m.feed(text.as_bytes()), "{text}");
-        let full = format!("{text}{}", String::from_utf8(m.completion().unwrap()).unwrap());
+        let full = format!("{text}{}", String::from_utf8(m.completion()).unwrap());
         let v: Value = serde_json::from_str(&full).unwrap_or_else(|e| panic!("{e}: {full}"));
         assert!(complete(&free, &full) && v.as_object().unwrap().len() == full.matches(':').count(), "{full}");
     }
@@ -233,8 +235,9 @@ fn tool_call_objects() {
     assert!(!m.accepts(br#"{"name": "other"#));
     let mut started = m.clone();
     assert!(started.feed(br#"{"name": "get_"#));
-    assert_eq!(String::from_utf8(started.completion().unwrap()).unwrap(), r#"weather","arguments":{"city":"","unit":"celsius"}}"#);
-    assert_eq!(String::from_utf8(m.completion().unwrap()).unwrap(), r#"{"name":"get_weather","arguments":{"city":"","unit":"celsius"}}"#);
+    assert_eq!(String::from_utf8(started.completion()).unwrap(), r#"weather","arguments":{"city":"","unit":"celsius"}}"#);
+    // The shortest call, whichever tool comes first.
+    assert_eq!(String::from_utf8(m.completion()).unwrap(), r#"{"name":"now","arguments":{}}"#);
 }
 
 #[test]

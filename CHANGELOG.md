@@ -101,6 +101,12 @@ and older are in [docs/changelog/0.2.md](docs/changelog/0.2.md). The format foll
   shared-expert size is an error.
 - **NaN or infinite weights** are refused when they are packed to ternary, from
   HuggingFace directories, GGUF files and latent models alike, instead of wrecking the scale of their matrix.
+- **Structured output**: a small schema of self-references could exhaust the server's memory;
+  recursive schemas with the `$ref` first gave truncated JSON. The work per schema and per
+  token is bounded now, every reply that was started can be completed, and a schema without a
+  finite value answers 400.
+- **Combined schemas**: keywords beside `$ref`, `anyOf` and `allOf`, and `allOf` with several
+  members, were ignored; they hold together now.
 - **Closed pipes on macOS**: a print that met the closed pipe could still report a
   "Broken pipe" panic when the process was already ending from the signal; it no longer does.
 - **Streaming with stop strings**: only text that a stop string really starts with is held back, not

@@ -4,8 +4,10 @@
 //! Python's `json.dumps(x, ensure_ascii=False)`: keys in the order they were
 //! given, `", "` and `": "` separators, non-ASCII text unescaped and floats
 //! in Python's `repr` form. `serde_json::Value` sorts object keys (its
-//! `preserve_order` feature needs another crate), so the tools of a request
-//! are parsed again into [`Json`], which keeps the order.
+//! `preserve_order` feature needs another crate), so the tools and the response
+//! schema of a request are parsed again into [`Json`], which keeps the order.
+
+use std::collections::HashMap;
 
 use serde_json::Value;
 
@@ -36,6 +38,49 @@ impl Json {
             return Err(p.error("trailing characters"));
         }
         Ok(value)
+    }
+
+    /// `value`, whose objects have their keys in sorted order.
+    pub fn from_value(value: &Value) -> Self {
+        match value {
+            Value::Null => Self::Null,
+            Value::Bool(b) => Self::Bool(*b),
+            Value::Number(n) => Self::Number(n.to_string()),
+            Value::String(s) => Self::String(s.clone()),
+            Value::Array(items) => Self::Array(items.iter().map(Self::from_value).collect()),
+            Value::Object(members) => Self::Object(members.iter().map(|(k, v)| (k.clone(), Self::from_value(v))).collect()),
+        }
+    }
+
+    /// The value a JSON pointer (RFC 6901) leads to, as [`Value::pointer`];
+    /// `member` finds the members of objects, as [`Json::get`] does.
+    pub fn pointer<'a>(&'a self, pointer: &str, mut member: impl FnMut(&'a Json, &str) -> Option<&'a Json>) -> Option<&'a Json> {
+        if pointer.is_empty() {
+            return Some(self);
+        }
+        pointer.strip_prefix('/')?.split('/').try_fold(self, |at, part| match at {
+            Self::Object(_) => member(at, &part.replace("~1", "/").replace("~0", "~")),
+            // An index has no sign and no leading zeros.
+            Self::Array(items) if part == "0" || !part.starts_with(['0', '+']) => items.get(part.parse::<usize>().ok()?),
+            _ => None,
+        })
+    }
+
+    /// Members of an object (none of another value) as a Python dict holds
+    /// them: a repeated key keeps its first position and its last value.
+    pub fn members(&self) -> Vec<(&str, &Json)> {
+        let Self::Object(members) = self else { return Vec::new() };
+        let mut at = HashMap::with_capacity(members.len());
+        let mut out: Vec<(&str, &Json)> = Vec::with_capacity(members.len());
+        for (key, value) in members {
+            let i = *at.entry(key.as_str()).or_insert(out.len());
+            if i == out.len() {
+                out.push((key, value));
+            } else {
+                out[i].1 = value;
+            }
+        }
+        out
     }
 
     /// Member `key` of an object (the last one if it is repeated, as in Python).
@@ -95,9 +140,9 @@ impl Json {
                 }
                 out.push(']');
             }
-            Self::Object(members) => {
+            Self::Object(_) => {
                 out.push('{');
-                for (i, (key, value)) in python_members(members).enumerate() {
+                for (i, (key, value)) in self.members().into_iter().enumerate() {
                     if i > 0 {
                         out.push_str(", ");
                     }
@@ -109,15 +154,6 @@ impl Json {
             }
         }
     }
-}
-
-/// Members as a Python dict holds them: a repeated key keeps its first
-/// position and its last value.
-fn python_members(members: &[(String, Json)]) -> impl Iterator<Item = (&String, &Json)> {
-    members.iter().enumerate().filter_map(move |(i, (k, _))| {
-        let first = members.iter().position(|(other, _)| other == k) == Some(i);
-        first.then(|| (k, &members.iter().rev().find(|(other, _)| other == k).expect("present").1))
-    })
 }
 
 /// A string as Python's `json.dumps(ensure_ascii=False)` escapes it.
@@ -374,60 +410,4 @@ impl Parser<'_> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn keeps_key_order_and_writes_python_style() {
-        let text = r#"{"type":"function","function":{"name":"f","parameters":{"z":1,"a":[true,null,"é\n\"x\u0001"]}}}"#;
-        let v = Json::parse(text).unwrap();
-        assert_eq!(
-            v.python(),
-            r#"{"type": "function", "function": {"name": "f", "parameters": {"z": 1, "a": [true, null, "é\n\"x\u0001"]}}}"#
-        );
-        assert_eq!(v.get("type").and_then(Json::as_str), Some("function"));
-        assert_eq!(v.to_value(), serde_json::from_str::<Value>(text).unwrap());
-        assert_eq!(Json::parse("{}").unwrap().python(), "{}");
-        assert_eq!(Json::parse(" [ ] ").unwrap().python(), "[]");
-        // Python dicts keep the first position and the last value of a repeated key.
-        assert_eq!(Json::parse(r#"{"a":1,"b":2,"a":3}"#).unwrap().python(), r#"{"a": 3, "b": 2}"#);
-    }
-
-    #[test]
-    fn numbers_as_python_prints_them() {
-        let cases = [
-            ("0", "0"),
-            ("-0", "0"),
-            ("123456789012345678901234567890", "123456789012345678901234567890"),
-            ("1.0", "1.0"),
-            ("1.50", "1.5"),
-            ("-0.0", "-0.0"),
-            ("1e2", "100.0"),
-            ("1E-5", "1e-05"),
-            ("0.0001", "0.0001"),
-            ("1e15", "1000000000000000.0"),
-            ("1e16", "1e+16"),
-            ("1.5e300", "1.5e+300"),
-            ("123.456", "123.456"),
-            ("0.1", "0.1"),
-            ("2.5e-7", "2.5e-07"),
-        ];
-        for (raw, python) in cases {
-            assert_eq!(python_number(raw), python, "{raw}");
-        }
-    }
-
-    #[test]
-    fn strings_and_errors() {
-        assert_eq!(Json::parse(r#""\ud83d\ude00 \u00e9 \/""#).unwrap(), Json::String("😀 é /".into()));
-        for bad in ["", "{", "[1,]", "{\"a\" 1}", "01x", "\"\\ud800\"", "\"a\u{1}\"", "1 2", "nul", "-", "1.", "1e"] {
-            assert!(Json::parse(bad).is_err(), "{bad:?}");
-        }
-        // `u32::from_str_radix` takes a sign; a `\u` escape takes four hex digits.
-        for bad in [r#""\u+041""#, r#""\uD83D\u+DE0""#, r#"{"\u+061": 1}"#] {
-            assert!(Json::parse(bad).is_err(), "{bad:?}");
-        }
-        let deep = "[".repeat(200) + &"]".repeat(200);
-        assert!(Json::parse(&deep).is_err());
-    }
-}
+mod tests;
