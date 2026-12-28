@@ -40,10 +40,13 @@ check_tag() {
 
 # $1: full message text, $2: label for diagnostics.
 check_message_text() {
-    local subject
-    subject=$(printf '%s\n' "$1" | grep -v '^#' | head -n1)
+    local text subject
+    # No pipe into a reader that stops early: under pipefail the SIGPIPE of the
+    # writer would end the script, or hide a forbidden line that was found.
+    text=$(sed '/^#/d' <<<"$1")
+    subject=${text%%$'\n'*}
     [[ "$subject" =~ $SUBJECT_RE ]] || err "$2: subject '$subject' is not a Conventional Commit ($TYPES)"
-    if printf '%s\n' "$1" | grep -v '^#' | grep -qiE "$FORBIDDEN_RE"; then
+    if grep -qiE "$FORBIDDEN_RE" <<<"$text"; then
         err "$2: message contains a forbidden attribution line"
     fi
 }
