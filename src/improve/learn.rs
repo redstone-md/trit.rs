@@ -160,13 +160,12 @@ pub fn check_adapter_memory<'e>(
     budget.check(footprint(model, model.num_trainable_parameters().saturating_mul(rank), longest), "adapter training")
 }
 
-/// Bytes of training `trainable` parameters of `model` on examples of at
-/// most `longest` tokens.
+/// Bytes that training `trainable` parameters of `model` on examples of at
+/// most `longest` tokens needs beyond what the loaded `model` has allocated.
 fn footprint(model: &Transformer, trainable: usize, longest: usize) -> u64 {
     // Inputs are every token of an example but the last.
     let shape = TrainingShape { batch: 1, seq: longest.saturating_sub(1) };
-    let latent = model.named_buffers().is_empty();
-    TrainingFootprint::estimate(model.config(), shape, trainable, latent, AdamWConfig::SLOTS.len()).total()
+    TrainingFootprint::for_model(model, shape, trainable, AdamWConfig::SLOTS.len()).beyond_loaded()
 }
 
 /// Examples the trained adapter's loss is measured on, to check the update
@@ -266,6 +265,7 @@ pub fn train_adapter(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dtype::F32_BYTES;
 
     #[test]
     fn small_sets_get_more_epochs_and_short_runs_a_short_warmup() {
@@ -358,6 +358,14 @@ mod tests {
         let examples = [Example::new(&[1, 2, 3], &[4, 5]), Example::new(&[1; 25], &[2])];
         let bytes = |rank: usize| footprint(&one, one.num_trainable_parameters() * rank, 5);
         let budget = MemoryBudget { total: bytes(64), available: bytes(64) };
+        // The estimate of `trit finetune` for the same run.
+        let shape = TrainingShape { batch: 1, seq: 4 };
+        let cli = TrainingFootprint::for_model(&one, shape, one.num_trainable_parameters() * 8, AdamWConfig::SLOTS.len());
+        assert_eq!(bytes(8), cli.beyond_loaded());
+        // It counts the adapters not built yet: made at rank 8, they are loaded.
+        let (eight, n) = (model(8), one.num_trainable_parameters());
+        let built = footprint(&eight, eight.num_trainable_parameters(), 5);
+        assert_eq!(bytes(8), built + (7 * n * F32_BYTES) as u64);
         check_adapter_memory(&one, 64, &examples, &AdapterTraining { max_len: 16, ..cfg.clone() }, &budget).unwrap();
         // The longest example counts, unless it is left out for its length.
         assert!(check_adapter_memory(&one, 64, &examples, &cfg, &budget).is_err());

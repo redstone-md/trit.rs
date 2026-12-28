@@ -46,6 +46,12 @@ and older are in [docs/changelog/0.2.md](docs/changelog/0.2.md). The format foll
   `--adapter`, `--mtp`), also through `./` or a symbolic link, rewrote it in place, so that a
   checkpoint lost its optimizer state for good; it is refused before anything is written. A
   `.trit` converted again keeps its original `source` metadata.
+- **Training memory check**: LoRA on a packed model counted its weights as `f32` and a
+  gradient of the frozen embedding table (Bonsai 1.7B at 1×128: 3.78 GiB estimated, 1.68 GiB
+  peak resident), so small machines refused runs that fit; `train`, `finetune` and `improve`
+  count the weights as they are resident, the adapters' own activations too (1.82 GiB), and
+  leave out only the weights already in memory of their own (not those mapped from a file,
+  whose pages count as available).
 - **Empty special tokens**: a tokenizer file with `"specials": [""]` made encoding loop until
   memory ran out; such a file is refused when it is read.
 - **Closed pipes on macOS**: a print that met the closed pipe could still report a

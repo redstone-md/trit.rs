@@ -58,6 +58,13 @@ typical budgets: [How much can be trained](how-it-works.md#how-much-can-be-train
 trit plan --memory 11GiB -b 1 --seq-len 1024
 ```
 
+`train` and `finetune` check the same formula before the first step: the optimizer state,
+activations and gradients must fit in the memory available once the model is loaded, together
+with weights mapped from a file, whose pages the system counts as available. A packed base
+counts as it is resident, its frozen embedding table gets no gradient, and every adapted
+projection keeps three more outputs (LoRA rank 8 on q/k/v/o_proj of Bonsai 1.7B, batch 1×128:
+1.38 GiB estimated beyond the weights, 1.15 GiB allocated at the peak of a step).
+
 A step whose gradient norm is not finite is skipped, and a run fails after 20 of them in a
 row: see [Trainer gradient skips](operations.md#trainer-gradient-skips). To train from Rust
 instead of the command line, see [Library](library.md).

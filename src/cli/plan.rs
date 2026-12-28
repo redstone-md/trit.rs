@@ -3,7 +3,7 @@
 use clap::Args;
 
 use super::parse::positive;
-use trit::memory::{format_bytes, parse_bytes, MemoryBudget, TrainingFootprint, TrainingShape};
+use trit::memory::{format_bytes, parse_bytes, MemoryBudget, TrainingFootprint, TrainingShape, TrainingWeights};
 use trit::models::TransformerConfig;
 use trit::optim::{AdamWConfig, UpdateRule};
 use trit::{bail, Result};
@@ -55,7 +55,7 @@ impl PlanArgs {
 
     fn footprint(&self, cfg: &TransformerConfig) -> TrainingFootprint {
         let shape = TrainingShape { batch: self.batch_size, seq: self.seq_len };
-        TrainingFootprint::estimate(cfg, shape, cfg.num_params(), true, AdamWConfig::SLOTS.len())
+        TrainingFootprint::estimate(cfg, shape, cfg.num_params(), TrainingWeights::Latent, AdamWConfig::SLOTS.len())
     }
 
     /// Deepest model of width `hidden` that fits `budget` (memory grows with depth).

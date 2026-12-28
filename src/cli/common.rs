@@ -10,7 +10,7 @@ use trit::inference::{
     check_same_vocabulary, ChatTemplate, Drafter, GenerationStats, Generator, MtpDrafter, SamplingConfig, SpeculationConfig, Speculator,
 };
 use trit::io::{load_model, load_with_tokenizer, ExportOptions, LoadOptions, LoadedModel, ModelFormat};
-use trit::memory::format_bytes;
+use trit::memory::{format_bytes, module_bytes};
 use trit::models::{KvCache, Transformer};
 use trit::nn::Module;
 use trit::quant::ActQuant;
@@ -391,12 +391,6 @@ fn describe_mtp(model: &Transformer) -> String {
     )
 }
 
-/// Bytes of the weights of `module` in memory.
-fn module_bytes(module: &dyn Module) -> u64 {
-    let frozen: usize = module.named_buffers().iter().map(|(_, b)| b.bytes()).sum();
-    (frozen + module.named_parameters().iter().map(|(_, t)| t.numel() * F32_BYTES).sum::<usize>()) as u64
-}
-
 /// A line about the vision tower, if the model has one.
 fn describe_vision(model: &Transformer) -> String {
     let Some(v) = model.vision() else { return String::new() };
@@ -419,14 +413,12 @@ fn describe_vision(model: &Transformer) -> String {
 
 /// Weight memory of a loaded inference model, or the packed size a latent one would have.
 fn weight_memory(model: &Transformer) -> String {
-    let buffers = model.named_buffers();
-    if buffers.is_empty() {
+    if model.named_buffers().is_empty() {
         let c = model.config();
         return format!(
             "packed size ≈ {}",
             format_bytes(c.packed_bytes(ExportOptions::DEFAULT_DENSE_DTYPE.float_size().unwrap_or(F32_BYTES)))
         );
     }
-    let dense: usize = model.named_parameters().iter().map(|(_, t)| t.numel() * F32_BYTES).sum();
-    format!("weights in memory {}", format_bytes((buffers.iter().map(|(_, b)| b.bytes()).sum::<usize>() + dense) as u64))
+    format!("weights in memory {}", format_bytes(module_bytes(model)))
 }

@@ -142,13 +142,11 @@ where
     Batch: Collate<D::Item, Output = Batch>,
 {
     saves.prepare()?;
-    let cfg = model.config();
     let Loaders { mut train, mut val, seq, summary } = loaders;
     let budget = MemoryBudget::detect();
     let shape = TrainingShape { batch: data.batch_size, seq };
-    let latent = model.named_buffers().is_empty();
-    let footprint = TrainingFootprint::estimate(cfg, shape, model.num_trainable_parameters(), latent, AdamWConfig::SLOTS.len());
-    budget.check(footprint.total(), "training (weights, optimizer, activations)")?;
+    let footprint = TrainingFootprint::for_model(model, shape, model.num_trainable_parameters(), AdamWConfig::SLOTS.len());
+    budget.check(footprint.beyond_loaded(), "training (optimizer, activations, gradients, weights mapped from the file)")?;
 
     println!("model: {}", describe(model));
     println!(

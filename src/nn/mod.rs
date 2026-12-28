@@ -23,6 +23,7 @@ pub use rope::{Mrope, Positions, RopeScaling, RotaryEmbedding};
 pub use rotation::{RotatedProjection, Rotation, SIGNS};
 
 use crate::quant::{ActQuant, HalfMatrix, PackedTernary, Q8Matrix};
+use crate::storage::ByteStorage;
 use crate::tensor::Tensor;
 use crate::{bail, Result};
 
@@ -101,14 +102,24 @@ impl Buffer {
 
     /// Bytes of storage (packed codes plus block scales, or 16-bit values).
     pub fn bytes(&self) -> usize {
-        self.data().iter().map(|d| d.len()).sum()
+        self.storage().iter().map(|d| d.len()).sum()
+    }
+
+    /// Those of [`Buffer::bytes`] that are pages of a mapped file, not memory
+    /// of their own.
+    pub fn mapped_bytes(&self) -> usize {
+        self.storage().iter().filter(|d| d.is_mapped()).map(|d| d.len()).sum()
     }
 
     /// The stored bytes: packed codes and block scales, 16-bit values, or
     /// 8-bit codes and their scales.
     pub fn data(&self) -> Vec<&[u8]> {
+        self.storage().into_iter().map(|d| &d[..]).collect()
+    }
+
+    fn storage(&self) -> Vec<&ByteStorage> {
         match self {
-            Self::Packed(p) => [Some(p.bytes()), p.block_scales().map(|s| &s[..])].into_iter().flatten().collect(),
+            Self::Packed(p) => [Some(p.storage()), p.block_scales()].into_iter().flatten().collect(),
             Self::Half(h) => vec![h.storage()],
             Self::Q8(q) => vec![q.codes(), q.scales()],
         }
