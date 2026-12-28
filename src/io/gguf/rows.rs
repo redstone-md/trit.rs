@@ -1,7 +1,7 @@
 //! Row access to a stored matrix, in the row order of the model's parameters.
 
-use super::dequant::dequantize_row;
-use super::tensor::TensorInfo;
+use super::dequant::{dequantize_i2_s, dequantize_row, i2_s_scale};
+use super::tensor::{TensorInfo, I2_S};
 use crate::storage::ByteStorage;
 use crate::Result;
 
@@ -42,13 +42,17 @@ pub(super) struct Rows {
     rows: usize,
     cols: usize,
     order: Option<RowOrder>,
+    /// Scale of the whole matrix, for `i2_s`.
+    scale: Option<f32>,
 }
 
 impl Rows {
     /// The rows of `t`, whose data is `bytes`, stored in `order`.
     pub(super) fn new(t: &TensorInfo, bytes: ByteStorage, order: Option<RowOrder>) -> Result<Self> {
         let (rows, cols) = t.matrix_shape()?;
-        Ok(Self { ty: t.ty, row_bytes: t.encoded_row_bytes(cols)?, bytes, rows, cols, order })
+        let row_bytes = t.encoded_row_bytes(cols)?;
+        let scale = (t.ty == I2_S).then(|| i2_s_scale(&bytes, rows * row_bytes)).transpose()?;
+        Ok(Self { ty: t.ty, row_bytes, bytes, rows, cols, order, scale })
     }
 
     pub(super) fn shape(&self) -> (usize, usize) {
@@ -57,9 +61,16 @@ impl Rows {
 
     /// Dequantise row `row` of the parameter into `out`.
     pub(super) fn read(&self, row: usize, out: &mut [f32]) {
-        let r = self.order.map_or(row, |o| o.stored(row));
+        self.read_stored(self.order.map_or(row, |o| o.stored(row)), out);
+    }
+
+    /// Dequantise the row stored at `r` into `out`.
+    fn read_stored(&self, r: usize, out: &mut [f32]) {
         let bytes = &self.bytes[r * self.row_bytes..(r + 1) * self.row_bytes];
-        dequantize_row(self.ty, bytes, out).expect("validated GGUF tensor row");
+        match self.scale {
+            Some(scale) => dequantize_i2_s(bytes, scale, out),
+            None => dequantize_row(self.ty, bytes, out).expect("validated GGUF tensor row"),
+        }
     }
 
     /// Every value; the order of a vector is that of its values.
@@ -68,7 +79,7 @@ impl Rows {
         match self.order {
             Some(order) if self.rows == 1 => {
                 let mut stored = out.clone();
-                dequantize_row(self.ty, &self.bytes, &mut stored).expect("validated GGUF tensor row");
+                self.read_stored(0, &mut stored);
                 out.iter_mut().enumerate().for_each(|(i, x)| *x = stored[order.stored(i)]);
             }
             _ => out.chunks_exact_mut(self.cols).enumerate().for_each(|(r, dst)| self.read(r, dst)),

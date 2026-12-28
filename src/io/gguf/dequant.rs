@@ -1,6 +1,6 @@
 //! Row dequantisation of the legacy, K-quant and ternary GGUF encodings.
 
-use super::tensor::{type_name, type_spec};
+use super::tensor::{type_name, type_spec, I2_S};
 use crate::dtype::Half;
 use crate::{bail, Result};
 
@@ -44,6 +44,7 @@ pub fn dequantize_row(ty: u32, row: &[u8], out: &mut [f32]) -> Result<()> {
                 dequantize_superblock(ty, rb, ob);
             }
         }
+        I2_S => bail!(Format, "an {name} row has no scale of its own"),
         41 => {
             for (rb, ob) in row.chunks_exact(block_bytes).zip(out.chunks_exact_mut(block)) {
                 let d = h16(rb);
@@ -64,6 +65,27 @@ pub fn dequantize_row(ty: u32, row: &[u8], out: &mut [f32]) -> Result<()> {
         _ => unreachable!("type_spec covers the supported types"),
     }
     Ok(())
+}
+
+/// The scale of a whole [`I2_S`] matrix, which follows its `codes` bytes of
+/// 2-bit codes. Its rows are read with [`dequantize_i2_s`].
+pub(super) fn i2_s_scale(bytes: &[u8], codes: usize) -> Result<f32> {
+    let scale = f32::from_le_bytes(bytes[codes..codes + 4].try_into().expect("4 bytes"));
+    if !scale.is_finite() {
+        bail!(Format, "i2_s scale {scale} is not finite");
+    }
+    if bytes[..codes].iter().any(|b| b & (b >> 1) & 0x55 != 0) {
+        bail!(Format, "i2_s codes must be 0, 1 or 2");
+    }
+    Ok(scale)
+}
+
+/// Dequantise one row of an [`I2_S`] matrix. Each byte of a block of 32
+/// holds four values 32 apart, the first in its high bits.
+pub(super) fn dequantize_i2_s(row: &[u8], scale: f32, out: &mut [f32]) {
+    for (rb, ob) in row.as_chunks::<32>().0.iter().zip(out.as_chunks_mut::<128>().0) {
+        ob.iter_mut().enumerate().for_each(|(i, o)| *o = (i32::from(rb[i % 32] >> (6 - i / 32 * 2) & 3) - 1) as f32 * scale);
+    }
 }
 
 /// Dequantise one 256-value superblock of a K-quant or ternary type.

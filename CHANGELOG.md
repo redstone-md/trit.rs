@@ -38,6 +38,7 @@ and older are in [docs/changelog/0.2.md](docs/changelog/0.2.md). The format foll
 - **PrismML's GGUF tensor types**: `Q2_0` in blocks of 64 and of 128, `PQ2_0`, `PTQ1_0` and the
   1-bit `Q1_0`, so the official Ternary-Bonsai and Bonsai files load. The layouts were checked
   against the published safetensors weights of the same models.
+- **bitnet.cpp's `I2_S` GGUF tensors**, the only type of the official BitNet and Falcon-E GGUF files.
 
 ### Fixed
 

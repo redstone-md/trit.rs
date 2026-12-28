@@ -28,7 +28,7 @@ use crate::{bail, Result};
 pub use dequant::dequantize_row;
 use meta::{Cursor, MetaValue};
 use rows::{RowOrder, Rows};
-use tensor::{settle_q2_blocks, supported_types, type_name, type_spec, TensorInfo};
+use tensor::{settle_q2_blocks, supported_types, type_name, type_spec, TensorInfo, I2_S};
 
 pub const MAGIC: [u8; 4] = *b"GGUF";
 const DEFAULT_ALIGNMENT: usize = 32;
@@ -109,6 +109,9 @@ impl GgufModel {
             }
             if t.dims[0] % bs != 0 {
                 return fail(format!("({ty}) has {} columns, not a multiple of block size {bs}", t.dims[0]));
+            }
+            if t.ty == I2_S && t.dims.len() > 2 {
+                return fail(format!("({ty}) must be a matrix, not {:?}", t.dims));
             }
             let end = t.byte_len().and_then(|n| n.checked_add(t.offset)).and_then(|x| x.checked_add(self.data_start));
             if end.is_none_or(|x| x > self.file.len()) {

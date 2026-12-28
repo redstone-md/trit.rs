@@ -55,7 +55,8 @@ impl TensorInfo {
     /// unsupported or misaligned encoding, or a size that overflows).
     pub(super) fn byte_len(&self) -> Option<usize> {
         let (&cols, rest) = self.dims.split_first()?;
-        rest.iter().try_fold(self.encoded_row_bytes(cols).ok()?, |n, &d| n.checked_mul(d))
+        let rows = rest.iter().try_fold(self.encoded_row_bytes(cols).ok()?, |n, &d| n.checked_mul(d))?;
+        rows.checked_add(if self.ty == I2_S { I2_S_TRAILER } else { 0 })
     }
 
     /// A view restricted to expert `e` of a fused `ffn_*_exps` tensor: the
@@ -93,12 +94,17 @@ const TYPES: &[(u32, usize, usize, &str)] = &[
     (14, 256, 210, "q6_k"),
     (34, 256, 54, "tq1_0"),
     (35, 256, 66, "tq2_0"),
+    (I2_S, 128, 32, "i2_s"),
     (41, 128, 18, "q1_0"),
     (Q2_0, 64, 18, "q2_0"),
     (PQ2_0, 128, 34, "pq2_0"),
     (143, 128, 28, "ptq1_0"),
 ];
 
+/// bitnet.cpp's 2-bit codes, whose one scale follows those of the whole matrix.
+pub(super) const I2_S: u32 = 36;
+/// Bytes after the codes of an [`I2_S`] matrix: the `f32` scale and padding.
+const I2_S_TRAILER: usize = 32;
 /// ggml's 2-bit type of 64-value blocks. PrismML's older files give the same
 /// number to blocks of 128 values: see [`settle_q2_blocks`].
 const Q2_0: u32 = 42;

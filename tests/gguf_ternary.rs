@@ -213,3 +213,61 @@ fn unsupported_types_list_the_supported_ones() {
         assert!(err.contains(ty), "{err}");
     }
 }
+
+/// Codes of an `I2_S` matrix (`[rows, 128]`), whose scale follows them.
+fn i2_s(codes: &[u8], scale: f32) -> Vec<u8> {
+    let block = |c: &[u8]| (0..32).map(|j| c[j] << 6 | c[j + 32] << 4 | c[j + 64] << 2 | c[j + 96]).collect::<Vec<u8>>();
+    let mut bytes: Vec<u8> = codes.chunks(128).flat_map(block).collect();
+    bytes.extend(scale.to_le_bytes());
+    bytes.extend([0xAB; 28]);
+    bytes
+}
+
+/// bitnet.cpp's `I2_S` files, with one scale per matrix; the q rows of llama
+/// models are permuted in them too.
+#[test]
+fn i2_s_matrices_take_the_scale_behind_their_codes() {
+    let codes: Vec<u8> = (0..64 * 128).map(|i| (i * 5 + i / 7) as u8 % 3).collect();
+    let values: Vec<f32> = codes.iter().map(|&c| (f32::from(c) - 1.0) * 0.3).collect();
+    let q = permuted(&Tensor::from_vec(codes.iter().map(|&c| f32::from(c)).collect(), [64, 128]), 4);
+    let q: Vec<u8> = q.to_vec().iter().map(|&c| c as u8).collect();
+    let gguf = Crafted::llama()
+        .stored(Q, &[128, 64], 36, &i2_s(&codes, 0.3))
+        .stored("blk.0.attn_q.weight", &[128, 64], 36, &i2_s(&q, 0.3))
+        .open("i2s", 0)
+        .unwrap();
+    let entry = &gguf.tensor_entries()[0];
+    assert_eq!((entry.dtype.as_str(), entry.nbytes), ("i2_s", Some(64 * 32 + 32)));
+    for name in ["layers.0.self_attn.o_proj.weight", "layers.0.self_attn.q_proj.weight"] {
+        assert_eq!(gguf.dense(name).unwrap().unwrap().to_vec(), values, "{name}");
+        let packed = gguf.packed(name).unwrap().unwrap().to_f32();
+        assert!(packed.iter().zip(&values).all(|(p, v)| (p - v).abs() < 1e-4), "{name}");
+    }
+}
+
+/// `I2_S` matrices that cannot be read: a scale that is not finite, the
+/// unused code 3, a width that is not whole blocks, a file cut short in the
+/// scale, a fused expert tensor. A row alone has no scale.
+#[test]
+fn unreadable_i2_s_matrices_are_errors() {
+    let codes = [1u8; 4 * 128];
+    let load = |tag: &str, bytes: &[u8]| {
+        let gguf = Crafted::llama().stored(Q, &[128, 4], 36, bytes).open(tag, 0).unwrap();
+        gguf.packed("layers.0.self_attn.o_proj.weight").unwrap().err().expect(tag).to_string()
+    };
+    assert!(load("i2s-nan", &i2_s(&codes, f32::NAN)).contains("scale NaN is not finite"));
+    let mut three = codes;
+    three[200] = 3;
+    assert!(load("i2s-code", &i2_s(&three, 0.5)).contains("codes must be 0, 1 or 2"));
+    let bytes = i2_s(&codes, 0.5);
+    for (tag, dims, len, msg) in [
+        ("i2s-width", &[64, 8][..], bytes.len(), "not a multiple of block size 128"),
+        ("i2s-cut", &[128, 4], bytes.len() - 1, "is out of bounds"),
+        ("i2s-experts", &[128, 2, 2], bytes.len(), "must be a matrix"),
+    ] {
+        let err = Crafted::llama().stored(Q, dims, 36, &bytes[..len]).open_error(tag, 0);
+        assert!(err.contains(msg), "{err}");
+    }
+    let err = trit::io::gguf::dequantize_row(36, &bytes[..32], &mut [0.0; 128]).unwrap_err().to_string();
+    assert!(err.contains("no scale of its own"), "{err}");
+}
