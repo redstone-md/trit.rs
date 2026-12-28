@@ -253,7 +253,7 @@ fn unreadable_i2_s_matrices_are_errors() {
     let codes = [1u8; 4 * 128];
     let load = |tag: &str, bytes: &[u8]| {
         let gguf = Crafted::llama().stored(Q, &[128, 4], 36, bytes).open(tag, 0).unwrap();
-        gguf.packed("layers.0.self_attn.o_proj.weight").unwrap().err().expect(tag).to_string()
+        gguf.packed("layers.0.self_attn.o_proj.weight").unwrap().expect_err(tag).to_string()
     };
     assert!(load("i2s-nan", &i2_s(&codes, f32::NAN)).contains("scale NaN is not finite"));
     let mut three = codes;

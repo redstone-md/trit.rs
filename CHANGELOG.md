@@ -18,6 +18,15 @@ and older are in [docs/changelog/0.2.md](docs/changelog/0.2.md). The format foll
   answer, with the reasoning on stderr (also with `--image`); the prompt may be a plain argument.
 - **`trit chat`**: `/help`, messages of several lines between `"""`, `//` to send a line starting with `/`.
 - **`--temperature`** is accepted for `--temp`; `inference::ChatSession::reply_while` can end a reply early.
+- **`trit bench --repeat N`** prints the median, smallest and largest generation speed of N
+  runs, and `--json` the same numbers as one JSON object for scripts.
+- **PrismML's GGUF tensor types**: `Q2_0` in blocks of 64 and of 128, `PQ2_0`, `PTQ1_0` and the
+  1-bit `Q1_0`, so the official Ternary-Bonsai and Bonsai files load. The layouts were checked
+  against the published safetensors weights of the same models.
+- **bitnet.cpp's `I2_S` GGUF tensors**, the only type of the official BitNet and Falcon-E GGUF files.
+- **Qwen3.5 GGUF files** (`qwen35`), folded Hadamard rotations included: Ternary-Bonsai-2-2B `PQ2_0`
+  runs, and tensors of the 9B and 2.5-27B files were compared with their MLX packs. The matrices
+  that newer llama.cpp converters merge into one tensor are split. Text only.
 
 ### Performance
 
@@ -33,15 +42,6 @@ and older are in [docs/changelog/0.2.md](docs/changelog/0.2.md). The format foll
   (Ice Lake, Zen 4), which had only the AVX2 kernels: prefill of 512 tokens takes 1.2× less CPU
   time than with AVX-VNNI and 1.3× less than with AVX2 (same setup). Results are bit-identical;
   `TRIT_ISA=avx512vnni` names them.
-- **`trit bench --repeat N`** prints the median, smallest and largest generation speed of N
-  runs, and `--json` the same numbers as one JSON object for scripts.
-- **PrismML's GGUF tensor types**: `Q2_0` in blocks of 64 and of 128, `PQ2_0`, `PTQ1_0` and the
-  1-bit `Q1_0`, so the official Ternary-Bonsai and Bonsai files load. The layouts were checked
-  against the published safetensors weights of the same models.
-- **bitnet.cpp's `I2_S` GGUF tensors**, the only type of the official BitNet and Falcon-E GGUF files.
-- **Qwen3.5 GGUF files** (`qwen35`), folded Hadamard rotations included: Ternary-Bonsai-2-2B `PQ2_0`
-  runs, and tensors of the 9B and 2.5-27B files were compared with their MLX packs. The matrices
-  that newer llama.cpp converters merge into one tensor are split. Text only.
 
 ### Fixed
 
