@@ -220,6 +220,13 @@ pub struct SamplingArgs {
     pub min_p: f32,
     #[arg(long = "repeat-penalty", default_value_t = SamplingConfig::DEFAULT.repetition_penalty)]
     pub repetition_penalty: f32,
+    /// Penalty for tokens that occurred recently, however often (-2 to 2).
+    #[arg(long, allow_negative_numbers = true, default_value_t = SamplingConfig::DEFAULT.presence_penalty)]
+    pub presence_penalty: f32,
+    /// Penalty for tokens that occurred recently, per occurrence (-2 to 2).
+    #[arg(long, allow_negative_numbers = true, default_value_t = SamplingConfig::DEFAULT.frequency_penalty)]
+    pub frequency_penalty: f32,
+    /// Recent tokens the three penalties consider, the prompt included.
     #[arg(long = "repeat-last-n", default_value_t = SamplingConfig::DEFAULT.repetition_window)]
     pub repetition_window: usize,
     /// Random seed (default: random).
@@ -236,7 +243,10 @@ impl SamplingArgs {
             top_p: self.top_p,
             min_p: self.min_p,
             repetition_penalty: self.repetition_penalty,
+            presence_penalty: self.presence_penalty,
+            frequency_penalty: self.frequency_penalty,
             repetition_window: self.repetition_window,
+            logit_bias: Vec::new(),
             seed: self.seed,
         };
         config.validate()?;

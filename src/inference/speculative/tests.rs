@@ -87,7 +87,37 @@ fn prompt(seed: u32, vocab: u32) -> Vec<u32> {
 fn greedy(max_new_tokens: usize) -> GenerationConfig {
     // The penalty depends on the history at every guessed position.
     let sampling = SamplingConfig { repetition_penalty: 1.3, ..SamplingConfig::greedy() };
+    with_sampling(max_new_tokens, sampling)
+}
+
+fn with_sampling(max_new_tokens: usize, sampling: SamplingConfig) -> GenerationConfig {
     GenerationConfig { max_new_tokens, sampling, ..Default::default() }
+}
+
+#[test]
+fn speculative_greedy_matches_plain_greedy_with_penalties_and_biases() {
+    let (target, other) = (model(attention_config(13), 1), model(attention_config(13), 2));
+    let sampling = SamplingConfig {
+        presence_penalty: 0.4,
+        frequency_penalty: 0.3,
+        repetition_window: 12,
+        logit_bias: vec![(2, 1.5), (5, -100.0), (7, -0.5)],
+        ..SamplingConfig::greedy()
+    };
+    let cfg = with_sampling(24, sampling);
+    for seed in 0..6 {
+        let prompt = prompt(seed, 13);
+        let want = plain(&target).generate(&prompt, &cfg, |_| true).unwrap();
+        assert!(!want.tokens.contains(&5), "token 5 is banned");
+        assert_ne!(want.tokens, plain(&target).generate(&prompt, &with_sampling(24, SamplingConfig::greedy()), |_| true).unwrap().tokens);
+        for (guesser, lookup) in [(Guesser::Draft(&target), None), (Guesser::Draft(&other), Some(2)), (Guesser::Mtp, None)] {
+            let got = speculative(&target, Some(guesser), lookup, false).generate(&prompt, &cfg, |_| true).unwrap();
+            assert_eq!((got.tokens, got.stop), (want.tokens.clone(), want.stop), "prompt {seed}");
+            if matches!(guesser, Guesser::Draft(d) if std::ptr::eq(d, &target)) {
+                assert_eq!(got.stats.accepted_tokens, got.stats.draft_tokens, "the model rejected its own guesses");
+            }
+        }
+    }
 }
 
 #[test]

@@ -27,7 +27,7 @@ pub use mtp::MtpDrafter;
 pub use multimodal::{no_vision, rope_positions, ImageSpan, MultimodalPrompt, IMAGE_PLACEHOLDER};
 pub use prefill::PrefillHook;
 pub use prompt_cache::{CacheHit, DiskConfig, PromptCache, PromptCacheConfig, SavedContext};
-pub use sampler::{argmax, derive_seed, json_count, Distribution, Sampler, SamplingConfig};
+pub use sampler::{argmax, derive_seed, json_count, Distribution, Sampler, SamplingConfig, MAX_BIASES};
 pub use speculative::{check_same_vocabulary, Drafter, SpeculationConfig, Speculator};
 
 /// Prompt tokens processed per forward pass during prefill.

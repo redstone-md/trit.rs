@@ -39,7 +39,7 @@ fn meta() -> Meta {
 
 #[test]
 fn params_defaults_and_overrides() {
-    let p = params(json!({ "model": "gpt-4", "messages": [], "tools": [{}], "presence_penalty": 0.5 })).unwrap();
+    let p = params(json!({ "model": "gpt-4", "messages": [], "tools": [{}], "store": false })).unwrap();
     let defaults = Params {
         max_tokens: None,
         stop: vec![],

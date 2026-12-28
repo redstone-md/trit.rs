@@ -27,6 +27,9 @@ and older are in [docs/changelog/0.2.md](docs/changelog/0.2.md). The format foll
   "Broken pipe" panic when the process was already ending from the signal; it no longer does.
 - **Streaming with stop strings**: only text that a stop string really starts with is held back, not
   the length of the longest one, so replies are no longer shown (or sent) 10 bytes late.
+- **`presence_penalty`, `frequency_penalty` and `logit_bias`** are applied by `trit serve`, and refused
+  (400) when malformed, instead of being ignored; `--presence-penalty` and `--frequency-penalty` set the
+  first two in `generate`, `chat` and `serve`.
 
 ## [0.3.0] — 2026-12-20
 

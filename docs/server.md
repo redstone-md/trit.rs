@@ -14,18 +14,19 @@ trit serve -m bonsai-8b.trit --host 0.0.0.0 --port 8080 --ctx 8192 --no-think
 
 | Endpoint | What it does |
 |---|---|
-| `POST /v1/chat/completions` | chat: `messages` (`system`/`developer`/`user`/`assistant`/`tool`; a string or an array of `{type: "text", text}` and `{type: "image_url", image_url: {url: "data:image/…;base64,…"}}` parts — see [Images](vision.md#images-through-the-server); `assistant` messages may carry `tool_calls` and `reasoning_content`), `tools`, `tool_choice`, `parallel_tool_calls`, `response_format`, the legacy `functions`/`function_call`, `max_tokens`/`max_completion_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `repeat_penalty`/`repetition_penalty`, `repeat_last_n`, `stop`, `stream`, `stream_options.include_usage`, `n`, `logprobs`/`top_logprobs` (see [Several choices](#several-choices-and-log-probabilities)) |
+| `POST /v1/chat/completions` | chat: `messages` (`system`/`developer`/`user`/`assistant`/`tool`; a string or an array of `{type: "text", text}` and `{type: "image_url", image_url: {url: "data:image/…;base64,…"}}` parts — see [Images](vision.md#images-through-the-server); `assistant` messages may carry `tool_calls` and `reasoning_content`), `tools`, `tool_choice`, `parallel_tool_calls`, `response_format`, the legacy `functions`/`function_call`, `max_tokens`/`max_completion_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `repeat_penalty`/`repetition_penalty`, `presence_penalty`, `frequency_penalty`, `repeat_last_n`, `logit_bias`, `stop`, `stream`, `stream_options.include_usage`, `n`, `logprobs`/`top_logprobs` (see [Several choices](#several-choices-and-log-probabilities)) |
 | `POST /v1/completions` | text continuation (`prompt` is a string or token ids), the same sampling parameters, `n`, `logprobs` (a count) |
 | `POST /completion` | llama.cpp style (`prompt`, `n_predict`, `stream`; one choice) |
 | `GET /v1/models`, `GET /v1/models/{id}` | the model id is the file name without its extension; the `model` field of requests may be anything |
 | `GET /health` | liveness check (no key needed) |
 
-The `/v1` prefix is optional. Unknown fields (`presence_penalty`, `store`, …) are ignored,
+The `/v1` prefix is optional. Unknown fields (`user`, `store`, …) are ignored,
 but a known one of the wrong type or out of range is not; errors come in the OpenAI format
 `{"error": {"message", "type"}}` (400, e.g., for a `tool_choice` naming an unknown function,
 an invalid JSON schema, `n` outside 1–64, `top_logprobs` above 20, `echo: true` in a text
 completion, a non-`assistant` message without `content`, a negative `temperature`, `top_p`
-or `min_p` outside 0–1, a `repetition_penalty` that is not above 0). Counts (`max_tokens`,
+or `min_p` outside 0–1, a `repetition_penalty` that is not above 0, a
+`presence_penalty` or `frequency_penalty` outside −2–2). Counts (`max_tokens`,
 `top_k`, `seed`, …) are non-negative integers (`5.0` too); `-1` means the default for
 `seed`, `top_k` and `repeat_last_n`. Generation requests are served one at a time (see
 Network below) and end when their client leaves, see
@@ -36,6 +37,16 @@ request can override field by field. The repetition penalty (applied once to eac
 token among the last `repeat_last_n`, 64) defaults to 1.0 (off, as in llama.cpp): it spoils
 indentation in code and lowers the share of accepted `--lookup`/`--draft` guesses (see
 [Raspberry Pi](raspberry-pi.md)).
+
+`presence_penalty` (subtracted once from the logit of every token that occurred) and
+`frequency_penalty` (subtracted once per occurrence) count, as in llama.cpp, the same last
+`repeat_last_n` tokens as the repetition penalty; **the window includes the prompt**, while
+OpenAI counts the reply only. `logit_bias` maps token ids to numbers from −100 to 100 that
+are added to their logits (`{"1234": 5}`, or llama.cpp's `[[1234, 5]]`, where `false` stands
+for −100), at most 4096 of them: −100 bans a token, also under a tool-call or JSON constraint,
+while 100 does not let a token past such a constraint; ids outside the vocabulary are ignored.
+Near `max_tokens` a constrained reply is closed with other tokens of the same text; if every
+one that could close it is banned, the reply is cut off unfinished.
 
 * **Chat template** — `--template auto|plain|chatml`: `auto` picks ChatML when the tokenizer
   has `<|im_start|>`/`<|im_end|>` (Qwen), else the `--user-prefix`/`--assistant-prefix`

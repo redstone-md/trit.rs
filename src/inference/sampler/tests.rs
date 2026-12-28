@@ -27,6 +27,55 @@ fn penalty_applies_once_per_distinct_token() {
 }
 
 #[test]
+fn presence_and_frequency_penalties_count_the_window() {
+    let logits = [3.0, 2.0, -1.0];
+    let with = |presence_penalty, frequency_penalty, repetition_penalty, repetition_window| {
+        let penalties =
+            SamplingConfig { presence_penalty, frequency_penalty, repetition_penalty, repetition_window, ..SamplingConfig::DEFAULT };
+        Sampler::new(penalties).penalized(&logits, &[2, 0, 0, 1, 0, 9])
+    };
+    assert_eq!(with(0.5, 0.0, 1.0, 64), [2.5, 1.5, -1.5]);
+    assert_eq!(with(0.0, 0.5, 1.0, 64), [1.5, 1.5, -1.5]);
+    assert_eq!(with(-1.0, 0.25, 1.0, 64), [3.25, 2.75, -0.25]);
+    // Only the last 4 tokens: 0 twice, 1 once.
+    assert_eq!(with(1.0, 0.5, 1.0, 4), [1.0, 0.5, -1.0]);
+    // After the repetition penalty, as in llama.cpp.
+    assert_eq!(with(0.5, 0.5, 2.0, 64), [3.0 / 2.0 - 2.0, 0.0, -3.0]);
+    assert_eq!(with(2.0, 2.0, 1.0, 0), logits);
+    let mut s = Sampler::new(SamplingConfig { frequency_penalty: 0.6, ..SamplingConfig::greedy() });
+    assert_eq!((s.sample(&logits, &[0]), s.sample(&logits, &[0, 0])), (0, 1));
+}
+
+#[test]
+fn logit_biases_shift_and_ban_tokens() {
+    let logits = [3.0, 2.0, 1.0, 0.0];
+    let biased = |logit_bias: &[(u32, f32)], cfg: SamplingConfig| Sampler::new(SamplingConfig { logit_bias: logit_bias.to_vec(), ..cfg });
+    // Ids outside the vocabulary are ignored.
+    let mut s = biased(&[(2, 5.0), (0, -1.0), (4, 100.0), (u32::MAX, -100.0)], SamplingConfig::greedy());
+    assert_eq!(s.penalized(&logits, &[]), [2.0, 2.0, 6.0, 0.0]);
+    assert_eq!(s.sample(&logits, &[]), 2);
+    // A ban holds for every way to sample, even against an infinite-looking lead.
+    let lead = [1e30, 2.0, 1.0, 0.0];
+    for cfg in [SamplingConfig::greedy(), SamplingConfig { seed: Some(1), ..SamplingConfig::UNFILTERED }] {
+        let mut s = biased(&[(0, -100.0), (1, -100.0)], cfg);
+        assert_eq!(s.distribution(&lead, &[]).prob(0), 0.0);
+        for _ in 0..200 {
+            assert!(s.sample(&lead, &[]) > 1);
+            assert!(s.sample_where(&lead, &[], |_| true).unwrap() > 1);
+            assert_eq!(s.sample_where(&lead, &[], |t| t < 2), None, "nothing else is acceptable");
+            assert!(s.verify(&lead, &[], 0, &Distribution::one_hot(0)) > 1);
+        }
+    }
+    // The largest bias does not override a constraint.
+    let mut s = biased(&[(3, 100.0)], SamplingConfig::greedy());
+    assert_eq!((s.sample(&logits, &[]), s.sample_where(&logits, &[], |t| t != 3)), (3, Some(0)));
+    // With every token banned there is nothing to choose by, but a token to return.
+    let mut s = biased(&[(0, -100.0), (1, -100.0)], SamplingConfig { seed: Some(1), ..SamplingConfig::DEFAULT });
+    assert!(s.sample(&[1.0, 2.0], &[]) < 2);
+    assert_eq!(s.sample_where(&[1.0, 2.0], &[], |_| true), None);
+}
+
+#[test]
 fn top_k_one_is_deterministic() {
     let mut s = Sampler::new(SamplingConfig { top_k: 1, seed: Some(3), ..SamplingConfig::UNFILTERED });
     for _ in 0..20 {
@@ -74,6 +123,30 @@ fn json_overrides_ignore_unset_values() {
     assert_eq!((c.repetition_penalty, c.seed, c.temperature, c.top_k), (1.5, Some(7), 0.1, d.top_k));
     let c = d.with_overrides(&serde_json::json!({ "top_k": 5.0, "repeat_last_n": 0, "seed": 1e3 })).unwrap();
     assert_eq!((c.top_k, c.repetition_window, c.seed), (5, 0, Some(1000)));
+    let c =
+        d.with_overrides(&serde_json::json!({ "presence_penalty": -2, "frequency_penalty": 0.5, "logit_bias": { "7": -100, "3": 1.5 } }));
+    let mut c = c.unwrap();
+    c.logit_bias.sort_unstable_by_key(|b| b.0);
+    assert_eq!((c.presence_penalty, c.frequency_penalty, &c.logit_bias), (-2.0, 0.5, &vec![(3, 1.5), (7, -100.0)]));
+    // llama.cpp's pairs; an empty list clears the defaults, null keeps them.
+    let pairs = c.with_overrides(&serde_json::json!({ "logit_bias": [[5, 2], [6, false]] })).unwrap();
+    assert_eq!(pairs.logit_bias, [(5, 2.0), (6, -100.0)]);
+    assert_eq!(c.with_overrides(&serde_json::json!({ "logit_bias": null })).unwrap(), c);
+    assert!(c.with_overrides(&serde_json::json!({ "logit_bias": [] })).unwrap().logit_bias.is_empty());
+    // Neither spelling may grow without bound (duplicates count).
+    let (most, more) = (vec![(1, 0); MAX_BIASES], vec![(1, 0); MAX_BIASES + 1]);
+    assert_eq!(d.with_overrides(&serde_json::json!({ "logit_bias": most })).unwrap().logit_bias.len(), MAX_BIASES);
+    let object: serde_json::Map<_, _> = (0..=MAX_BIASES).map(|i| (i.to_string(), 0.into())).collect();
+    for bias in [serde_json::json!(more), object.into()] {
+        let e = d.with_overrides(&serde_json::json!({ "logit_bias": bias })).unwrap_err().to_string();
+        assert!(e.ends_with("'logit_bias' must have at most 4096 entries, not 4097"), "{e}");
+    }
+    // Settings saved before these fields existed still load.
+    let mut old = serde_json::to_value(&d).unwrap();
+    for key in ["presence_penalty", "frequency_penalty", "logit_bias"] {
+        old.as_object_mut().unwrap().remove(key).unwrap();
+    }
+    assert_eq!(serde_json::from_value::<SamplingConfig>(old).unwrap(), d);
 }
 
 #[test]
@@ -91,6 +164,17 @@ fn json_overrides_reject_wrong_types_and_ranges() {
         serde_json::json!({ "min_p": 7 }),
         serde_json::json!({ "repeat_penalty": 0 }),
         serde_json::json!({ "repetition_penalty": -1 }),
+        serde_json::json!({ "presence_penalty": "bad" }),
+        serde_json::json!({ "presence_penalty": 2.5 }),
+        serde_json::json!({ "frequency_penalty": -2.1 }),
+        serde_json::json!({ "logit_bias": 5 }),
+        serde_json::json!({ "logit_bias": { "Hello": 5 } }),
+        serde_json::json!({ "logit_bias": { "3": "x" } }),
+        serde_json::json!({ "logit_bias": { "3": 101 } }),
+        serde_json::json!({ "logit_bias": { "-3": 1 } }),
+        serde_json::json!({ "logit_bias": [3, 1] }),
+        serde_json::json!({ "logit_bias": [["Hello", 1]] }),
+        serde_json::json!({ "logit_bias": [[3, true]] }),
     ] {
         // The message names the key and the value as sent.
         let e = SamplingConfig::DEFAULT.with_overrides(&bad).unwrap_err().to_string();
@@ -167,6 +251,9 @@ fn invalid_settings_are_refused() {
         SamplingConfig { repetition_penalty: 0.0, ..d.clone() },
         SamplingConfig { repetition_penalty: f32::NAN, ..d.clone() },
         SamplingConfig { repetition_penalty: f32::INFINITY, ..d.clone() },
+        SamplingConfig { presence_penalty: 2.1, ..d.clone() },
+        SamplingConfig { frequency_penalty: f32::NAN, ..d.clone() },
+        SamplingConfig { logit_bias: vec![(0, 1.0), (1, -100.5)], ..d.clone() },
     ] {
         assert!(bad.validate().is_err(), "{bad:?}");
     }

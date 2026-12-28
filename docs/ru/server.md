@@ -14,18 +14,19 @@ trit serve -m bonsai-8b.trit --host 0.0.0.0 --port 8080 --ctx 8192 --no-think
 
 | Эндпоинт | Что делает |
 |---|---|
-| `POST /v1/chat/completions` | чат: `messages` (`system`/`developer`/`user`/`assistant`/`tool`; строка или массив частей `{type: "text", text}` и `{type: "image_url", image_url: {url: "data:image/…;base64,…"}}` — см. [Изображения](vision.md#изображения-через-сервер); сообщения `assistant` могут нести `tool_calls` и `reasoning_content`), `tools`, `tool_choice`, `parallel_tool_calls`, `response_format`, устаревшие `functions`/`function_call`, `max_tokens`/`max_completion_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `repeat_penalty`/`repetition_penalty`, `repeat_last_n`, `stop`, `stream`, `stream_options.include_usage`, `n`, `logprobs`/`top_logprobs` (см. [Несколько вариантов](#несколько-вариантов-и-логарифмы-вероятностей)) |
+| `POST /v1/chat/completions` | чат: `messages` (`system`/`developer`/`user`/`assistant`/`tool`; строка или массив частей `{type: "text", text}` и `{type: "image_url", image_url: {url: "data:image/…;base64,…"}}` — см. [Изображения](vision.md#изображения-через-сервер); сообщения `assistant` могут нести `tool_calls` и `reasoning_content`), `tools`, `tool_choice`, `parallel_tool_calls`, `response_format`, устаревшие `functions`/`function_call`, `max_tokens`/`max_completion_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `repeat_penalty`/`repetition_penalty`, `presence_penalty`, `frequency_penalty`, `repeat_last_n`, `logit_bias`, `stop`, `stream`, `stream_options.include_usage`, `n`, `logprobs`/`top_logprobs` (см. [Несколько вариантов](#несколько-вариантов-и-логарифмы-вероятностей)) |
 | `POST /v1/completions` | продолжение текста (`prompt` — строка или id токенов), те же параметры сэмплирования, `n`, `logprobs` (число) |
 | `POST /completion` | в стиле llama.cpp (`prompt`, `n_predict`, `stream`; один вариант) |
 | `GET /v1/models`, `GET /v1/models/{id}` | id модели — имя файла без расширения; поле `model` в запросах может быть любым |
 | `GET /health` | проверка живости (ключ не нужен) |
 
-Префикс `/v1` необязателен. Неизвестные поля (`presence_penalty`, `store`, …) игнорируются,
+Префикс `/v1` необязателен. Неизвестные поля (`user`, `store`, …) игнорируются,
 а известное поле неверного типа или вне допустимого диапазона — нет; ошибки приходят в
 формате OpenAI `{"error": {"message", "type"}}` (400, например, для `tool_choice` с
 неизвестной функцией, некорректной JSON-схемы, `n` вне 1–64, `top_logprobs` больше 20,
 `echo: true` в продолжении текста, сообщения не от `assistant` без `content`, отрицательной
-`temperature`, `top_p` или `min_p` вне 0–1, `repetition_penalty`, не большего 0). Счётчики
+`temperature`, `top_p` или `min_p` вне 0–1, `repetition_penalty`, не большего 0,
+`presence_penalty` или `frequency_penalty` вне −2–2). Счётчики
 (`max_tokens`, `top_k`, `seed`, …) — целые неотрицательные числа (`5.0` тоже); `-1` означает
 значение по умолчанию для `seed`, `top_k` и `repeat_last_n`. Запросы на генерацию
 обслуживаются по одному (см. «Сеть» ниже) и прекращаются, когда клиент уходит, см.
@@ -35,6 +36,16 @@ trit serve -m bonsai-8b.trit --host 0.0.0.0 --port 8080 --ctx 8192 --no-think
 (применяется один раз к каждому различному токену среди последних `repeat_last_n`, 64) по
 умолчанию 1.0 (выключен, как в llama.cpp): он портит отступы в коде и снижает долю принятых
 догадок `--lookup`/`--draft` (см. [Raspberry Pi](raspberry-pi.md)).
+
+`presence_penalty` (вычитается один раз из логита каждого встретившегося токена) и
+`frequency_penalty` (вычитается за каждое вхождение) учитывают, как в llama.cpp, те же
+последние `repeat_last_n` токенов, что и штраф за повторы; **в это окно входит и промпт**,
+тогда как OpenAI считает только ответ. `logit_bias` сопоставляет id токенов числам от −100 до
+100, которые прибавляются к их логитам (`{"1234": 5}` или, как в llama.cpp, `[[1234, 5]]`, где
+`false` означает −100), не больше 4096 штук: −100 запрещает токен, в том числе при ограничении
+вызовом инструмента или JSON, а 100 не проводит токен мимо такого ограничения; id вне словаря
+игнорируются. Вблизи `max_tokens` ограниченный ответ закрывается другими токенами с тем же
+текстом; если запрещены все, которыми его можно закрыть, ответ обрывается незаконченным.
 
 * **Шаблон чата** — `--template auto|plain|chatml`: `auto` выбирает ChatML, если в
   токенизаторе есть `<|im_start|>`/`<|im_end|>` (Qwen), иначе префиксы

@@ -35,7 +35,7 @@ pub struct RolloutConfig {
 
 impl RolloutConfig {
     /// Default sampling: temperature 0.7 with top-p 0.95 and min-p 0.05.
-    pub const SAMPLING: SamplingConfig = SamplingConfig { temperature: 0.7, top_p: 0.95, min_p: 0.05, ..SamplingConfig::UNFILTERED };
+    pub const SAMPLING: SamplingConfig = SamplingConfig::filtered(0.7, 0, 0.95, 0.05);
     /// Default number of samples per task (`K`).
     pub const DEFAULT_SAMPLES: usize = 4;
     /// Default limit of tokens per reply.

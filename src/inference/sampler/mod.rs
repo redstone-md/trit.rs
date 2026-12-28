@@ -1,26 +1,36 @@
-//! Next-token sampling: temperature, top-k, top-p, min-p, repetition penalty.
+//! Next-token sampling: temperature, top-k, top-p, min-p, penalties for
+//! repeated tokens and logit biases.
 
 mod config;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
 use crate::kernels::softmax::softmax_inplace;
+use config::BAN;
 
-pub use config::{json_count, SamplingConfig};
+pub use config::{json_count, SamplingConfig, MAX_BIASES};
 
 /// Stateful sampler (owns its random generator for reproducibility).
 pub struct Sampler {
     cfg: SamplingConfig,
     rng: StdRng,
+    banned: Arc<HashSet<u32>>,
 }
 
 impl Sampler {
     pub fn new(cfg: SamplingConfig) -> Self {
         let rng = cfg.seed.map_or_else(StdRng::from_entropy, StdRng::seed_from_u64);
-        Self { cfg, rng }
+        let banned = cfg.logit_bias.iter().filter(|(_, bias)| *bias <= BAN).map(|b| b.0).collect();
+        Self { cfg, rng, banned: Arc::new(banned) }
+    }
+
+    /// The tokens that the logit biases ban.
+    pub(super) fn banned(&self) -> Arc<HashSet<u32>> {
+        self.banned.clone()
     }
 
     pub fn config(&self) -> &SamplingConfig {
@@ -121,19 +131,26 @@ impl Sampler {
         residual.draw(self.rng.gen())
     }
 
-    /// `logits` with the repetition penalty applied once to every distinct
-    /// token of the last `repetition_window` (as llama.cpp and HF do,
-    /// however often the token occurs).
+    /// `logits` with the biases added and then the penalties of the tokens
+    /// among the last `repetition_window` applied, as llama.cpp does: the
+    /// repetition penalty and the presence penalty once to every distinct
+    /// one, the frequency penalty as many times as it occurs. The logit of a
+    /// banned token becomes negative infinity, which nothing can sample.
     fn penalized(&self, logits: &[f32], history: &[u32]) -> Vec<f32> {
         let c = &self.cfg;
         let mut logits = logits.to_vec();
-        if c.repetition_penalty != 1.0 {
+        for &(token, bias) in &c.logit_bias {
+            if let Some(l) = logits.get_mut(token as usize) {
+                *l = if bias <= BAN { f32::NEG_INFINITY } else { *l + bias };
+            }
+        }
+        if (c.repetition_penalty, c.presence_penalty, c.frequency_penalty) != (1.0, 0.0, 0.0) {
             let mut recent = history[history.len().saturating_sub(c.repetition_window)..].to_vec();
             recent.sort_unstable();
-            recent.dedup();
-            for t in recent {
-                if let Some(l) = logits.get_mut(t as usize) {
+            for run in recent.chunk_by(|a, b| a == b) {
+                if let Some(l) = logits.get_mut(run[0] as usize) {
                     *l = if *l > 0.0 { *l / c.repetition_penalty } else { *l * c.repetition_penalty };
+                    *l -= run.len() as f32 * c.frequency_penalty + c.presence_penalty;
                 }
             }
         }
@@ -150,10 +167,14 @@ impl Sampler {
     }
 
     /// The tokens of (penalised) `logits` that survive temperature, top-k,
-    /// min-p and top-p, with their weights.
+    /// min-p and top-p, with their weights; never a banned one, unless all are.
     fn filtered(&self, logits: &[f32]) -> Distribution {
         let c = &self.cfg;
-        let mut cand: Vec<(u32, f32)> = logits.iter().enumerate().map(|(i, &l)| (i as u32, l / c.temperature)).collect();
+        let allowed = logits.iter().enumerate().filter(|(_, &l)| l > f32::NEG_INFINITY);
+        let mut cand: Vec<(u32, f32)> = allowed.map(|(i, &l)| (i as u32, l / c.temperature)).collect();
+        if cand.is_empty() {
+            return Distribution::one_hot(argmax(logits));
+        }
         if c.top_k > 0 && c.top_k < cand.len() {
             cand.select_nth_unstable_by(c.top_k - 1, |a, b| b.1.total_cmp(&a.1));
             cand.truncate(c.top_k);

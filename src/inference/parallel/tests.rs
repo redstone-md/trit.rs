@@ -153,7 +153,9 @@ fn rows_drawn_with_their_own_settings_match_generate_text() {
     // Greedy beside seeded samples, the filters of `trit improve`'s rollouts, a repeated setting and a penalty.
     let rollouts = SamplingConfig { temperature: 0.7, top_k: 0, top_p: 0.95, min_p: 0.05, seed: Some(9), ..SamplingConfig::DEFAULT };
     let penalized = SamplingConfig { repetition_penalty: 1.3, ..SamplingConfig::greedy() };
-    let samplings = [SamplingConfig::greedy(), seeded(7, 1.2), rollouts, seeded(7, 1.2), penalized];
+    let counted =
+        SamplingConfig { presence_penalty: 0.5, frequency_penalty: 0.4, logit_bias: vec![(1, 2.0), (3, -100.0)], ..seeded(3, 1.1) };
+    let samplings = [SamplingConfig::greedy(), seeded(7, 1.2), rollouts, seeded(7, 1.2), penalized, counted];
     for threads in [1, 4] {
         for dtype in [DType::F32, DType::F16] {
             let what = format!("{threads} threads, {dtype}");
