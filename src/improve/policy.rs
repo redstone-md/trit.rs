@@ -127,6 +127,12 @@ impl Policies {
         Ok(load_model(&self.model, &opts)?.model)
     }
 
+    /// Fails unless the adapters of `lora` fit the base model, such as when
+    /// a target names none of its projections; judged on adapters of rank 1.
+    pub fn check_adapters(&self, lora: LoraConfig) -> Result<()> {
+        self.load_trainable(LoraConfig { rank: 1, ..lora }).map(drop)
+    }
+
     /// Prompt ids of `task`, as rollouts lay it out.
     pub fn prompt(&self, task: &Task) -> Result<Vec<u32>> {
         prompt_ids(&self.tokenizer, &self.template, &task.messages)

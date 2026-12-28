@@ -315,19 +315,24 @@ impl ImproveConfig {
 
     /// Set one value, `key=value`: `key` is a path (`gate.alpha`) or a name
     /// that only one setting has (`samples`, `lr`); `value` is JSON, or
-    /// else text. Returns the full key.
+    /// else text, or for a list its items as text separated by commas
+    /// (`targets=q_proj,v_proj`). Returns the full key.
     pub fn set(&mut self, assignment: &str) -> Result<String> {
         let Some((key, value)) = assignment.split_once('=') else { bail!(Config, "expected key=value, got '{assignment}'") };
         let mut tree = serde_json::to_value(&*self)?;
         let path = resolve_key(&tree, key.trim())?;
         let parsed = serde_json::from_str(value.trim()).unwrap_or_else(|_| Value::String(value.trim().to_string()));
+        let is_list = pointer(&mut tree, &path).is_array();
         let mut attempt = |v: Value| -> Result<Self> {
             *pointer(&mut tree, &path) = v;
             Ok(serde_json::from_value(tree.clone())?)
         };
-        let updated = attempt(parsed)
-            .or_else(|_| attempt(Value::String(value.trim().to_string())))
-            .map_err(|e| TritError::config(format!("{key}: {e}")))?;
+        let text = value.trim();
+        let updated = match parsed {
+            Value::String(items) if is_list => list_items(&items).and_then(attempt),
+            parsed => attempt(parsed).or_else(|_| attempt(Value::String(text.to_string()))),
+        };
+        let updated = updated.map_err(|e| TritError::config(format!("{key}: {e}")))?;
         // A number beyond the range of an `f32` (1e39) is taken as infinite, which
         // would be stored as null and read back by no later assignment.
         if serde_json::to_value(&updated).and_then(serde_json::from_value::<Self>).is_err() {
@@ -336,6 +341,21 @@ impl ImproveConfig {
         *self = updated;
         Ok(path.join("."))
     }
+}
+
+/// A list given as text, its items separated by commas (`q_proj,v_proj`).
+/// Fails on an empty item, and on brackets or quotes, those of a JSON list
+/// with a mistake.
+fn list_items(text: &str) -> Result<Value> {
+    if text.contains(['[', ']', '"']) {
+        // The parser's error says where it goes wrong.
+        return Ok(serde_json::from_str::<Vec<String>>(text)?.into());
+    }
+    let items: Vec<&str> = text.split(',').map(str::trim).collect();
+    if items.contains(&"") {
+        bail!(Config, "an empty name in the list '{text}'");
+    }
+    Ok(items.into())
 }
 
 /// Split `a=1,b=2` into assignments; a comma only separates them when what

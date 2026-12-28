@@ -113,11 +113,7 @@ pub fn finetune(a: FinetuneArgs) -> Result<()> {
 /// `--targets` as [`LoraConfig::targets`]: the default attention
 /// projections without the flag, every projection (no names) for `all`.
 fn lora_targets(targets: Option<&[String]>) -> Vec<String> {
-    match targets {
-        None => LoraConfig::default().targets,
-        Some(names) if names.iter().any(|n| n.trim() == "all") => Vec::new(),
-        Some(names) => names.iter().map(|n| n.trim().to_string()).collect(),
-    }
+    targets.map_or_else(|| LoraConfig::default().targets, LoraConfig::targets_from)
 }
 
 /// Fails for architectures that can only run inference.

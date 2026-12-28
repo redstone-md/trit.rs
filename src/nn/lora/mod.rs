@@ -61,6 +61,17 @@ impl LoraConfig {
         Ok(())
     }
 
+    /// [`LoraConfig::targets`] of the projection names given (trimmed, as
+    /// `q_proj, v_proj` splits into): `all` among them means every
+    /// projection, which no name stands for.
+    pub fn targets_from<S: AsRef<str>>(names: &[S]) -> Vec<String> {
+        let names: Vec<&str> = names.iter().map(|n| n.as_ref().trim()).collect();
+        if names.contains(&"all") {
+            return Vec::new();
+        }
+        names.into_iter().map(String::from).collect()
+    }
+
     /// Whether the projection at `path` (e.g. `layers.3.self_attn.q_proj`) is
     /// adapted. With a layer range only projections of the decoder layers
     /// (`layers.N.…`) in it are.

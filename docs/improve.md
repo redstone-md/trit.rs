@@ -246,7 +246,9 @@ or `final-round-00k.json`; `--json` writes any of them elsewhere too.
 
 `config.json` holds every setting, by section; `--set` takes `section.key=value` or, for a
 key only one section has, `key=value` (`samples`, `lr`), several separated by commas. Values
-are JSON, or text (`--set train.layers=14..`).
+are JSON, or text (`--set train.layers=14..`); a list also takes its items separated by commas
+(`--set train.targets=q_proj,v_proj`, or `all` for every projection; a name that is no
+projection of the model is refused before anything is evaluated or sampled).
 
 | Section | Settings (defaults) |
 |---|---|

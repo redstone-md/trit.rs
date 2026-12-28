@@ -23,6 +23,35 @@ fn settings_are_set_by_path_or_unique_name() {
     assert_eq!(c.guard.path.as_deref(), Some(Path::new("general.txt")));
 }
 
+/// A list of names is also given as text, the names split at commas, as
+/// `trit finetune --targets` takes them.
+#[test]
+fn lists_are_set_from_text() {
+    let mut c = config();
+    c.set("train.targets=q_proj").unwrap();
+    assert_eq!(c.train.targets, ["q_proj"]);
+    c.apply(&["train.targets=q_proj, v_proj,lr=1e-4".into()], false).unwrap();
+    assert_eq!((&c.train.targets[..], c.train.lr), (&["q_proj".to_string(), "v_proj".to_string()][..], 1e-4));
+    c.set("targets=all").unwrap();
+    assert!(c.train.lora().targets.is_empty(), "every projection");
+    c.set(r#"targets=["all"]"#).unwrap();
+    assert!(c.train.lora().targets.is_empty(), "every projection");
+    // Neither a list with a mistake in it nor an empty name is a projection.
+    let before = c.clone();
+    for (value, message) in [
+        (r#"["q_proj""#, "json error: EOF while parsing a list"),
+        (r#""q_proj","v_proj""#, "json error"),
+        ("q_proj]", "json error"),
+        ("", "an empty name in the list"),
+        ("q_proj,,v_proj", "an empty name in the list"),
+        ("5", "json error"),
+    ] {
+        let err = c.set(&format!("train.targets={value}")).unwrap_err().to_string();
+        assert!(err.contains("train.targets") && err.contains(message), "{value}: {err}");
+    }
+    assert_eq!(c, before);
+}
+
 #[test]
 fn bad_settings_are_refused() {
     let mut c = config();

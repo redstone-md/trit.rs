@@ -24,7 +24,7 @@ pub struct AdapterTraining {
     /// LoRA alpha (the update is scaled by `alpha / rank`).
     pub alpha: f32,
     /// Projections to adapt (default: the attention and MLP projections
-    /// of every layer, [`AdapterTraining::TARGETS`]); empty: every
+    /// of every layer, [`AdapterTraining::TARGETS`]); empty or `all`: every
     /// projection, the output head included.
     pub targets: Vec<String>,
     /// Decoder layers to adapt (e.g. `14..`); none: every layer.
@@ -85,7 +85,7 @@ impl AdapterTraining {
 
     /// The adapters to train.
     pub fn lora(&self) -> LoraConfig {
-        LoraConfig { rank: self.rank, alpha: self.alpha, targets: self.targets.clone(), layers: self.layers }
+        LoraConfig { rank: self.rank, alpha: self.alpha, targets: LoraConfig::targets_from(&self.targets), layers: self.layers }
     }
 
     /// Optimiser steps for `examples` examples and `extra` ones trained on

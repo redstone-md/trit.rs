@@ -86,6 +86,7 @@ impl SelfTrainer {
         let reply_tokens = this.cfg.anchors.reply_tokens;
         // Every anchor fits the context before anything is generated.
         set.prompt_ids(&this.policies, reply_tokens)?;
+        this.policies.check_adapters(this.cfg.train.lora())?;
         let model = this.policies.load(None)?;
         // First: cheaper than the gate set, and they fail fast.
         let anchors = match set.is_empty() {
@@ -230,6 +231,10 @@ impl SelfTrainer {
             bail!(Config, "no family qualifies for improvement on the base model (see base_eval.json, or set go.enforce=false)");
         }
         let mut next = self.next_round(&ledger, resume)?;
+        if next.is_ok() {
+            // Settings may have changed since init: known now, not after a round's sampling.
+            self.policies.check_adapters(self.cfg.train.lora())?;
+        }
         self.save_settings()?;
         let mut rounds = Vec::new();
         let stopped = loop {

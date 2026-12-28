@@ -86,6 +86,22 @@ fn fixed_settings_changed_by_hand_are_refused() {
     opened().base_eval().unwrap();
 }
 
+/// Targets that name no projection of the model are refused before the base
+/// model is evaluated, and before a round samples anything.
+#[test]
+fn adapter_targets_are_checked_against_the_model() {
+    let dir = workspace("improve-targets");
+    let err = SelfTrainer::init(dir.file("run"), config(&dir, &["train.targets=q_proj,foo"]), |_| {}).err().expect("no foo").to_string();
+    assert!(err.contains(r#"LoRA target(s) ["foo"] match no projection"#) && err.contains("gate_proj"), "{err}");
+    let mut trainer = init(&dir, config(&dir, &[]));
+    let saved = std::fs::read(trainer.dir().file(files::CONFIG)).unwrap();
+    trainer.configure(&["train.targets=bar".into()]).unwrap();
+    let err = trainer.run(false).unwrap_err().to_string();
+    assert!(err.contains(r#"["bar"]"#), "{err}");
+    assert!(!trainer.dir().round(1).path().exists());
+    assert_eq!(std::fs::read(trainer.dir().file(files::CONFIG)).unwrap(), saved);
+}
+
 /// A run whose task family generates or verifies otherwise than when it
 /// was initialised (its version in base_eval.json differs) is refused,
 /// naming the family; a file written before versions reads as version 0.

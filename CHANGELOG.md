@@ -58,6 +58,9 @@ and older are in [docs/changelog/0.2.md](docs/changelog/0.2.md). The format foll
   ignored, and a run with dropout resumes bit for bit (its masks come from the seed and step).
 - **Learning-rate schedule**: `--min-lr` defaults to a tenth of `--lr` (a fixed 2e-4 made the
   rate rise below it) and the default warm-up is at most a quarter of `--steps`.
+- **`improve --set train.targets=q_proj,v_proj`** sets the list (it failed with a raw parse
+  error); `all` adapts every projection. Names the model has no projection of are refused by
+  `init` and `run` at once, not after a round's sampling.
 - **Empty special tokens**: a tokenizer file with `"specials": [""]` made encoding loop until
   memory ran out; such a file is refused when it is read.
 - **Closed pipes on macOS**: a print that met the closed pipe could still report a
