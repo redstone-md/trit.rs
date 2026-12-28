@@ -80,11 +80,11 @@ src/
   константы в `nn::names` и `models::names`, общие для сборки, `children()` и импортёров.
 * Значения по умолчанию живут в `TransformerConfig::DEFAULTS`, `SamplingConfig::DEFAULT`,
   `AdamWConfig::DEFAULT`, `TrainerConfig::DEFAULT` и `PRESETS`; CLI и serde берут их оттуда.
-  Допустимые диапазоны дробных настроек сэмплирования (температура, top-p, min-p, штраф за
-  повторы) — одна таблица, `FLOATS` в `inference::sampler`: `SamplingConfig::validate`
+  Допустимые диапазоны дробных настроек сэмплирования (температура, top-p, min-p, штрафы
+  за повторы) — одна таблица, `FLOATS` в `inference::sampler`: `SamplingConfig::validate`
   проверяет флаги CLI `generate`, `chat`, `serve` и `eval-tasks` (и значения сервера по
   умолчанию при запуске), `with_overrides` — поля запроса, счётчики которого (`top_k`,
-  `repeat_last_n`, `seed`) проверяет `json_count`.
+  `repeat_last_n`, `seed`) проверяет `json_count`; `logit_bias` проверяют обе.
 * Оптимизаторы различаются только своим `UpdateRule`; генерация текста со стоп-строками —
   `Generator::generate_text` для CLI и чата и `Generator::sample_n_text` для сервера, оба
   режут текст одним `TextSink`; правила декодирования каждого токена (лимит токенов, конец

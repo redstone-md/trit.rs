@@ -82,10 +82,10 @@ Main types per module:
 * Defaults live in `TransformerConfig::DEFAULTS`, `SamplingConfig::DEFAULT`,
   `AdamWConfig::DEFAULT`, `TrainerConfig::DEFAULT` and `PRESETS`; the CLI and serde read them
   from there. The allowed ranges of the float sampling settings (temperature, top-p, min-p,
-  repetition penalty) are one table, `FLOATS` in `inference::sampler`:
+  the penalties for repeated tokens) are one table, `FLOATS` in `inference::sampler`:
   `SamplingConfig::validate` checks the CLI flags of `generate`, `chat`, `serve` and
   `eval-tasks` (and the server's defaults at start), `with_overrides` the fields of a request,
-  whose counts (`top_k`, `repeat_last_n`, `seed`) `json_count` checks.
+  whose counts (`top_k`, `repeat_last_n`, `seed`) `json_count` checks; both check `logit_bias`.
 * Optimizers differ only in their `UpdateRule`; text generation with stop strings is
   `Generator::generate_text` for the CLI and chat and `Generator::sample_n_text` for the
   server, both cutting the text with one `TextSink`; the per-token rules of decoding (token
