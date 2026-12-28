@@ -100,9 +100,7 @@ impl Generator<'_> {
     ) -> Result<Generation> {
         let t0 = Instant::now();
         let logits = self.feed_prompt(prompt, cfg.checkpoint_before)?;
-        if let Some(s) = &mut self.speculator {
-            s.prefill(&self.history, cfg.checkpoint_before, &cfg.sampling)?;
-        }
+        self.prefill_speculator(cfg)?;
         let mut stats = GenerationStats { prompt_tokens: prompt.len(), prefill_secs: t0.elapsed().as_secs_f64(), ..Default::default() };
         stats.vision_secs = self.vision.take_encode_secs();
 

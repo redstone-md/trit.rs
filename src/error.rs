@@ -18,6 +18,9 @@ pub enum TritError {
     MissingTensor(String),
     /// Invalid user-facing configuration.
     Config(String),
+    /// Whoever asked for the work no longer wants it (see
+    /// [`Generator::set_prefill_hook`](crate::inference::Generator::set_prefill_hook)).
+    Cancelled,
     /// A memory pre-flight check failed.
     OutOfMemory { requested: u64, available: u64, what: String },
     /// Underlying I/O failure.
@@ -75,6 +78,7 @@ impl fmt::Display for TritError {
             Self::Shape(m) => write!(f, "shape error: {m}"),
             Self::MissingTensor(n) => write!(f, "missing tensor '{n}'"),
             Self::Config(m) => write!(f, "configuration error: {m}"),
+            Self::Cancelled => write!(f, "cancelled"),
             Self::OutOfMemory { requested, available, what } => {
                 write!(f, "not enough memory for {what}: need {}, available {}", format_bytes(*requested), format_bytes(*available))
             }

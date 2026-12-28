@@ -71,6 +71,8 @@ pub struct KvCache {
     checkpoints: Vec<Checkpoint>,
     /// Most checkpoints kept (see [`KvCache::checkpoint`]).
     max_checkpoints: usize,
+    /// Position of a checkpoint to keep ([`KvCache::spare_checkpoint`]).
+    spared: Option<usize>,
     /// Position of the running [`KvCache::speculate`].
     speculation: Option<usize>,
     /// `(index, position)`: from cache index `index` on, rotary positions run
@@ -119,6 +121,7 @@ impl KvCache {
             len: 0,
             checkpoints: Vec::new(),
             max_checkpoints: Self::DEFAULT_CHECKPOINTS,
+            spared: None,
             speculation: None,
             rope_marks: Vec::new(),
         })
@@ -279,9 +282,34 @@ impl KvCache {
         self.checkpoints.push(Checkpoint { at: self.len, states });
     }
 
-    /// Forget the second checkpoint, or the first with a cap of one.
+    /// [`KvCache::checkpoint`], unless the cap would forget the spared one for it.
+    pub fn checkpoint_beside_spared(&mut self) {
+        let full = self.checkpoints.len() >= self.max_checkpoints;
+        if !full || self.spared != Some(self.checkpoints[self.next_dropped()].at) {
+            self.checkpoint();
+        }
+    }
+
+    /// The checkpoint to forget next: the second, or the first with a cap of
+    /// one; the one after it if that is spared and not the latest.
+    fn next_dropped(&self) -> usize {
+        let i = usize::from(self.max_checkpoints > 1);
+        i + usize::from(self.spared == Some(self.checkpoints[i].at) && i + 1 < self.checkpoints.len())
+    }
+
     fn drop_checkpoint(&mut self) {
-        self.checkpoints.remove(usize::from(self.max_checkpoints > 1));
+        self.checkpoints.remove(self.next_dropped());
+    }
+
+    /// Have the cap on checkpoints forget others than that at `at`, if any,
+    /// until the cache is cut back before it: what follows it may turn out
+    /// not to be wanted.
+    pub fn spare_checkpoint(&mut self, at: Option<usize>) {
+        self.spared = at;
+    }
+
+    pub fn spared_checkpoint(&self) -> Option<usize> {
+        self.spared
     }
 
     /// Make the coming forward passes revertible: until [`KvCache::commit`]
@@ -330,6 +358,7 @@ impl KvCache {
             _ => self.restore_linear(keep),
         }
         self.checkpoints.retain(|c| c.at <= keep);
+        self.spared = self.spared.filter(|&at| at <= keep);
         for layer in &mut self.layers {
             if let LayerState::Attention(c) = layer {
                 c.len = c.len.min(keep);
@@ -361,6 +390,7 @@ impl KvCache {
         }
         self.len = 0;
         self.checkpoints.clear();
+        self.spared = None;
         self.speculation = None;
         self.rope_marks.clear();
     }

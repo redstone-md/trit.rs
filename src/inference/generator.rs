@@ -1,6 +1,7 @@
 //! The stateful [`Generator`]: its KV cache, history and prompt feeding.
 
 use super::multimodal::VisionState;
+use super::prefill::PrefillWatch;
 use super::{Drafter, Speculator, PREFILL_CHUNK};
 use crate::data::Tokens;
 use crate::dtype::DType;
@@ -24,6 +25,7 @@ pub struct Generator<'m> {
     /// Images in the history and of the tokens fed next.
     pub(super) vision: VisionState,
     pub(super) speculator: Option<Box<Speculator<'m>>>,
+    pub(super) watch: PrefillWatch,
 }
 
 impl<'m> Generator<'m> {
@@ -48,7 +50,15 @@ impl<'m> Generator<'m> {
         model.eval();
         let mut cache = model.new_cache(1, context, dtype)?;
         cache.set_max_checkpoints(checkpoints);
-        Ok(Self { model, cache, history: Vec::new(), last_logits: None, vision: Default::default(), speculator: None })
+        Ok(Self {
+            model,
+            cache,
+            history: Vec::new(),
+            last_logits: None,
+            vision: Default::default(),
+            speculator: None,
+            watch: Default::default(),
+        })
     }
 
     pub fn model(&self) -> &'m Transformer {
@@ -172,7 +182,11 @@ impl<'m> Generator<'m> {
         let mut hidden = None;
         for (c, chunk) in tokens.chunks(PREFILL_CHUNK).enumerate() {
             let h = self.model.forward_hidden(&Tokens::single(chunk), Some(&mut self.cache));
-            self.observe(&tokens[..c * PREFILL_CHUNK + chunk.len()], &h)?;
+            let fed = &tokens[..c * PREFILL_CHUNK + chunk.len()];
+            self.observe(fed, &h)?;
+            if fed.len() < tokens.len() && !self.go_on(tokens) {
+                return Err(self.cancel_after(fed));
+            }
             hidden = Some(h);
         }
         let logits = self.model.last_logits(&hidden.expect("tokens to run"), positions).to_vec();
@@ -196,15 +210,20 @@ impl<'m> Generator<'m> {
         if prompt.is_empty() {
             return self.feed(prompt);
         }
-        let mut start = 0;
-        for at in self.checkpoint_cuts(prompt, marker) {
-            if at > start {
-                self.feed(&prompt[start..at])?;
+        self.watched(prompt, |g| {
+            let mut start = 0;
+            for at in g.checkpoint_cuts(prompt, marker) {
+                if at > start {
+                    g.feed(&prompt[start..at])?;
+                    if !g.go_on(prompt) {
+                        return Err(g.cancel_after(&[]));
+                    }
+                }
+                g.cache.checkpoint();
+                start = at;
             }
-            self.cache.checkpoint();
-            start = at;
-        }
-        self.feed(&prompt[start..])
+            g.feed(&prompt[start..])
+        })
     }
 
     /// Indices of `prompt` (fed after the history) to checkpoint before:

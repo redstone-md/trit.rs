@@ -49,6 +49,7 @@ impl KvCache {
             len: self.len,
             checkpoints: self.checkpoints.clone(),
             max_checkpoints: self.max_checkpoints,
+            spared: None,
             speculation: None,
             rope_marks: self.rope_marks.clone(),
         })

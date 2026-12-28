@@ -10,7 +10,7 @@ use crate::inference::{Generator, PREFILL_CHUNK};
 use crate::models::{Transformer, VisionConfig};
 use crate::nn::Positions;
 use crate::tensor::{NoGradGuard, Tensor};
-use crate::{bail, Result};
+use crate::{bail, Result, TritError};
 
 /// Encoded images kept for reuse (e.g. when a hybrid model must recompute a prompt).
 const ENCODED_CACHE: usize = 4;
@@ -146,7 +146,11 @@ impl Generator<'_> {
             bail!(Config, "an image does not fit the tokens being fed");
         }
         let local: Vec<ImageSpan> = images.iter().map(|s| ImageSpan { start: s.start - base, patches: s.patches.clone() }).collect();
-        let embeddings = local.iter().map(|s| self.vision.embeddings(self.model, &s.patches)).collect::<Result<Vec<_>>>()?;
+        let mut embeddings = Vec::with_capacity(local.len());
+        for s in &local {
+            embeddings.push(self.vision.embeddings(self.model, &s.patches)?);
+            self.go_on_or_back(tokens)?;
+        }
         let (positions, next) = rope_positions(tokens.len(), &local, self.cache.next_position());
         if next > self.model.config().max_seq_len {
             bail!(Config, "rotary position {next} exceeds the model's {}", self.model.config().max_seq_len);
@@ -172,6 +176,9 @@ impl Generator<'_> {
             };
             let h = self.model.forward_embedded(x, &Positions::Grid(&positions[at..at + chunk.len()]), Some(&mut self.cache));
             self.observe(&tokens[..at + chunk.len()], &h)?;
+            if at + chunk.len() < tokens.len() {
+                self.go_on_or_back(tokens)?;
+            }
             hidden = Some(h);
         }
         // A mark right after each image (not only after the whole feed), so
@@ -183,5 +190,17 @@ impl Generator<'_> {
         let hidden = hidden.expect("at least one chunk");
         self.vision.history.extend(images);
         Ok(vec![self.model.logits(&hidden.narrow(1, hidden.size(1) - 1, 1)).to_vec()])
+    }
+
+    /// Report the progress of feeding `tokens` with images. When cancelled,
+    /// the context goes back to where the feed started (or to the latest
+    /// checkpoint before): the part fed may end inside an image.
+    fn go_on_or_back(&mut self, tokens: &[u32]) -> Result<()> {
+        if self.go_on(tokens) {
+            return Ok(());
+        }
+        self.spare_start();
+        self.cut_back(self.history.len());
+        Err(TritError::Cancelled)
     }
 }
