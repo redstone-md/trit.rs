@@ -1,10 +1,12 @@
 //! Tiny models and logit comparisons for the end-to-end suites.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use trit::data::Tokens;
 use trit::dtype::DType;
-use trit::io::{export_trit, ExportOptions};
+use trit::io::safetensors::{self, RawTensor};
+use trit::io::{export_trit, ExportOptions, HfModel};
 use trit::prelude::*;
 use trit::testing::qwen_like_tokenizer_json;
 use trit::tokenizer::HfBpeTokenizer;
@@ -61,4 +63,22 @@ pub fn group_ternary(t: &Tensor) -> Tensor {
         .flat_map(|(m, chunk)| chunk.into_iter().map(move |x| if x.abs() < 0.01 { 0.0 } else { m * x.signum() }))
         .collect();
     Tensor::from_vec(v, t.shape().clone())
+}
+
+/// `config.json` of a dense model of the HuggingFace architecture `arch`.
+pub fn hf_config(cfg: &TransformerConfig, arch: &str) -> serde_json::Value {
+    serde_json::json!({
+        "architectures": [arch], "hidden_size": cfg.hidden_size, "intermediate_size": cfg.intermediate_size,
+        "num_hidden_layers": cfg.num_layers, "num_attention_heads": cfg.num_heads, "num_key_value_heads": cfg.num_kv_heads,
+        "head_dim": cfg.head_dim, "vocab_size": cfg.vocab_size, "max_position_embeddings": cfg.max_seq_len,
+        "rms_norm_eps": cfg.norm_eps, "rope_theta": cfg.rope_theta, "tie_word_embeddings": cfg.tie_embeddings
+    })
+}
+
+/// A HuggingFace directory of trit parameters.
+pub fn write_hf(dir: &Path, config: &serde_json::Value, params: &[(String, Tensor)], dtype: DType) {
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(dir.join(trit::io::hf::CONFIG_FILE), config.to_string()).unwrap();
+    let tensors: Vec<RawTensor> = params.iter().map(|(n, t)| RawTensor::from_tensor(HfModel::hf_name(n), t, dtype).unwrap()).collect();
+    safetensors::save(dir.join("model.safetensors"), &tensors, &BTreeMap::new()).unwrap();
 }

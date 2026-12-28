@@ -95,10 +95,6 @@ pub(super) fn type_spec(ty: u32) -> Option<(usize, usize, &'static str)> {
     })
 }
 
-pub(super) fn type_supported(ty: u32) -> bool {
-    type_spec(ty).is_some()
-}
-
 pub(super) fn type_name(ty: u32) -> &'static str {
     type_spec(ty).map(|(_, _, n)| n).unwrap_or("unknown")
 }

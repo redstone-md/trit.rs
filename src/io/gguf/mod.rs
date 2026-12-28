@@ -8,6 +8,7 @@ mod config;
 mod dequant;
 mod meta;
 mod names;
+mod rows;
 mod tensor;
 #[cfg(test)]
 mod tests;
@@ -26,7 +27,8 @@ use crate::{bail, Result};
 
 pub use dequant::dequantize_row;
 use meta::{Cursor, MetaValue};
-use tensor::{type_name, type_spec, type_supported, TensorInfo};
+use rows::{RowOrder, Rows};
+use tensor::{type_name, type_spec, TensorInfo};
 
 pub const MAGIC: [u8; 4] = *b"GGUF";
 const DEFAULT_ALIGNMENT: usize = 32;
@@ -216,23 +218,23 @@ impl GgufModel {
         self.file.storage(self.range(t))
     }
 
-    fn row_bytes(t: &TensorInfo) -> usize {
-        let (_, cols) = t.matrix_shape().expect("validated");
-        t.encoded_row_bytes(cols).expect("validated")
+    /// The rows of `t`, holding the parameter `name`.
+    fn rows(&self, name: &str, t: &TensorInfo) -> Result<Rows> {
+        Rows::new(t, self.storage(t), self.row_order(name, t))
     }
 
-    fn dequantize_tensor(&self, t: &TensorInfo) -> Result<Vec<f32>> {
-        let (rows, cols) = t.matrix_shape()?;
-        if !type_supported(t.ty) {
-            bail!(Format, "GGUF type {} ({}) is not supported", t.ty, type_name(t.ty));
-        }
-        let bytes = self.storage(t);
-        let rb = Self::row_bytes(t);
-        let mut out = vec![0.0; rows * cols];
-        for (r, dst) in out.chunks_exact_mut(cols).enumerate() {
-            dequantize_row(t.ty, &bytes[r * rb..(r + 1) * rb], dst)?;
-        }
-        Ok(out)
+    /// The order llama.cpp's converter gave the rows of the parameter `name`,
+    /// if it moved them.
+    fn row_order(&self, name: &str, t: &TensorInfo) -> Option<RowOrder> {
+        let (_, leaf) = name.split_once(".self_attn.")?;
+        let heads = match leaf {
+            _ if self.arch != "llama" => return None,
+            "q_proj.weight" | "q_proj.bias" => self.config.num_heads,
+            "k_proj.weight" | "k_proj.bias" => self.config.num_kv_heads,
+            _ => return None,
+        };
+        let (rows, cols) = t.matrix_shape().ok()?;
+        RowOrder::rotary(if leaf.ends_with(".bias") { cols } else { rows }, heads)
     }
 
     /// `kv_b_proj` of an MLA layer stored split for llama.cpp's absorbed
@@ -250,7 +252,7 @@ impl GgufModel {
             if (lora_v, heads_v) != (lora, heads) {
                 bail!(Format, "layer {layer}: attn_k_b {:?} and attn_v_b {:?} disagree", k_b.dims, v_b.dims);
             }
-            let (keys, values) = (self.dequantize_tensor(&k_b.rows_view())?, self.dequantize_tensor(&v_b.rows_view())?);
+            let (keys, values) = (self.rows(name, &k_b.rows_view())?.to_vec(), self.rows(name, &v_b.rows_view())?.to_vec());
             let rows = nope + width;
             let mut out = vec![0.0; heads * rows * lora];
             for (h, head) in out.chunks_exact_mut(rows * lora).enumerate() {
@@ -263,12 +265,6 @@ impl GgufModel {
             Tensor::try_from_vec(out, vec![heads * rows, lora])
         })())
     }
-
-    fn dequantize_row(&self, t: &TensorInfo, row: usize, out: &mut [f32]) {
-        let bytes = self.storage(t);
-        let rb = Self::row_bytes(t);
-        dequantize_row(t.ty, &bytes[row * rb..(row + 1) * rb], out).expect("validated GGUF tensor row")
-    }
 }
 
 impl TensorSource for GgufModel {
@@ -279,8 +275,8 @@ impl TensorSource for GgufModel {
     fn dense(&self, name: &str) -> Option<Result<Tensor>> {
         let Some((t, _)) = self.locate(name) else { return self.joined_kv_b(name) };
         Some((|| {
-            let (rows, cols) = t.matrix_shape()?;
-            let mut values = self.dequantize_tensor(&t)?;
+            let stored = self.rows(name, &t)?;
+            let ((rows, cols), mut values) = (stored.shape(), stored.to_vec());
             // llama.cpp stores the decay rates of delta-rule layers as -exp(A_log).
             if name.ends_with(A_LOG_SUFFIX) {
                 values.iter_mut().for_each(|a| *a = (-*a).ln());
@@ -296,6 +292,10 @@ impl TensorSource for GgufModel {
             30 => DType::BF16,
             _ => return None,
         };
+        // The storage is used in place: its rows cannot be reordered.
+        if self.row_order(name, &t).is_some() {
+            return None;
+        }
         let (rows, cols) = t.matrix_shape().ok()?;
         (rows > 1).then(|| HalfMatrix::from_storage(self.storage(&t), rows, cols, dtype))
     }
@@ -313,11 +313,15 @@ impl TensorSource for GgufModel {
             return None;
         }
         let (t, _) = self.locate(name)?;
-        let (rows, cols) = t.matrix_shape().ok()?;
+        let stored = match self.rows(name, &t) {
+            Ok(stored) => stored,
+            Err(e) => return Some(Err(e)),
+        };
+        let (rows, cols) = stored.shape();
         if rows <= 1 {
             return None;
         }
-        let row = |r: usize, out: &mut [f32]| self.dequantize_row(&t, r, out);
+        let row = |r: usize, out: &mut [f32]| stored.read(r, out);
         if projection {
             return Some(PackedTernary::from_group_rows(rows, cols, TernaryLayout::COMPUTE, row));
         }

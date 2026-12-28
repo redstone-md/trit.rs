@@ -68,6 +68,9 @@ and older are in [docs/changelog/0.2.md](docs/changelog/0.2.md). The format foll
   whose adapters do not fit in memory before it allocates them.
 - **Empty special tokens**: a tokenizer file with `"specials": [""]` made encoding loop until
   memory ran out; such a file is refused when it is read.
+- **GGUF files of `llama` models** came out scrambled: llama.cpp stores the q and k rows of that
+  architecture in another order, which the import now undoes. Convert again any `.trit` file made
+  from such a GGUF file (Llama, Falcon-E and others) before this change.
 - **Closed pipes on macOS**: a print that met the closed pipe could still report a
   "Broken pipe" panic when the process was already ending from the signal; it no longer does.
 - **Streaming with stop strings**: only text that a stop string really starts with is held back, not
