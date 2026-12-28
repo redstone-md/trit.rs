@@ -35,6 +35,9 @@ and older are in [docs/changelog/0.2.md](docs/changelog/0.2.md). The format foll
   `TRIT_ISA=avx512vnni` names them.
 - **`trit bench --repeat N`** prints the median, smallest and largest generation speed of N
   runs, and `--json` the same numbers as one JSON object for scripts.
+- **PrismML's GGUF tensor types**: `Q2_0` in blocks of 64 and of 128, `PQ2_0`, `PTQ1_0` and the
+  1-bit `Q1_0`, so the official Ternary-Bonsai and Bonsai files load. The layouts were checked
+  against the published safetensors weights of the same models.
 
 ### Fixed
 
@@ -73,6 +76,8 @@ and older are in [docs/changelog/0.2.md](docs/changelog/0.2.md). The format foll
   from such a GGUF file (Llama, Falcon-E and others) before this change.
 - **Crafted GGUF headers**: a layer count of 2^40 no longer hangs every command, and an overflowing
   shared-expert size is an error.
+- **NaN or infinite weights** are refused when they are packed to ternary, from
+  HuggingFace directories, GGUF files and latent models alike, instead of wrecking the scale of their matrix.
 - **Closed pipes on macOS**: a print that met the closed pipe could still report a
   "Broken pipe" panic when the process was already ending from the signal; it no longer does.
 - **Streaming with stop strings**: only text that a stop string really starts with is held back, not

@@ -44,6 +44,23 @@ pub fn dequantize_row(ty: u32, row: &[u8], out: &mut [f32]) -> Result<()> {
                 dequantize_superblock(ty, rb, ob);
             }
         }
+        41 => {
+            for (rb, ob) in row.chunks_exact(block_bytes).zip(out.chunks_exact_mut(block)) {
+                let d = h16(rb);
+                ob.iter_mut().enumerate().for_each(|(i, o)| *o = if rb[2 + i / 8] >> (i % 8) & 1 == 1 { d } else { -d });
+            }
+        }
+        42 | 142 => {
+            for (rb, ob) in row.chunks_exact(block_bytes).zip(out.chunks_exact_mut(block)) {
+                let d = h16(rb);
+                ob.iter_mut().enumerate().for_each(|(i, o)| *o = (i32::from(rb[2 + i / 4] >> (2 * (i % 4)) & 3) - 1) as f32 * d);
+            }
+        }
+        143 => {
+            for (rb, ob) in row.chunks_exact(block_bytes).zip(out.chunks_exact_mut(block)) {
+                dequantize_trits([(&rb[..16], 5), (&rb[16..24], 5), (&rb[24..26], 4)], h16(&rb[26..]), ob);
+            }
+        }
         _ => unreachable!("type_spec covers the supported types"),
     }
     Ok(())
@@ -249,32 +266,16 @@ fn dequantize_tq2(row: &[u8], out: &mut [f32; 256]) {
 }
 
 fn dequantize_tq1(row: &[u8], out: &mut [f32; 256]) {
-    let d = h16(&row[52..54]);
-    let pow3 = [1u8, 3, 9, 27, 81, 243];
-    let qs = &row[..48];
-    let mut pos = 0;
-    for &p in &pow3[..5] {
-        for &q0 in &qs[..32] {
-            let q = q0.wrapping_mul(p);
-            let xi = ((q as u16 * 3) >> 8) as i32;
-            out[pos] = (xi - 1) as f32 * d;
-            pos += 1;
-        }
-    }
-    for &p in &pow3[..5] {
-        for &q0 in &qs[32..48] {
-            let q = q0.wrapping_mul(p);
-            let xi = ((q as u16 * 3) >> 8) as i32;
-            out[pos] = (xi - 1) as f32 * d;
-            pos += 1;
-        }
-    }
-    for &p in &pow3[..4] {
-        for &q0 in &row[48..52] {
-            let q = q0.wrapping_mul(p);
-            let xi = ((q as u16 * 3) >> 8) as i32;
-            out[pos] = (xi - 1) as f32 * d;
-            pos += 1;
-        }
+    dequantize_trits([(&row[..32], 5), (&row[32..48], 5), (&row[48..52], 4)], h16(&row[52..54]), out);
+}
+
+/// Base-3 digits of ggml's `TQ1_0`, scaled by `d`: each part holds a number
+/// of digits per byte, the first digit of all its bytes first.
+fn dequantize_trits(parts: [(&[u8], usize); 3], d: f32, out: &mut [f32]) {
+    let digits =
+        parts.iter().flat_map(|&(bytes, n)| [1u8, 3, 9, 27, 81][..n].iter().flat_map(move |&p| bytes.iter().map(move |&b| (b, p))));
+    for (o, (b, p)) in out.iter_mut().zip(digits) {
+        let digit = (u16::from(b.wrapping_mul(p)) * 3) >> 8;
+        *o = (i32::from(digit) - 1) as f32 * d;
     }
 }

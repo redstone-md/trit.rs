@@ -214,7 +214,7 @@ impl ParamBuilder for SourceBuilder<'_> {
         let name = join_path(path, WEIGHT);
         let [rows, cols] = spec.weight_shape();
         if let Some(packed) = self.source.packed(&name) {
-            let packed = packed?;
+            let packed = packed.map_err(|e| e.at(name.as_ref()))?;
             check_shape(&name, packed.shape(), [rows, cols])?;
             return Ok(spec.packed(packed));
         }
@@ -228,7 +228,7 @@ impl ParamBuilder for SourceBuilder<'_> {
         }
         let weight = self.tensor(&name, &[rows, cols], spec.init)?;
         Ok(match self.ternary_mode {
-            TernaryMode::Pack => spec.packed(PackedTernary::from_weight(&weight, TernaryLayout::COMPUTE)?),
+            TernaryMode::Pack => spec.packed(PackedTernary::from_weight(&weight, TernaryLayout::COMPUTE).map_err(|e| e.at(name.as_ref()))?),
             TernaryMode::Latent => spec.latent(weight),
         })
     }

@@ -166,7 +166,7 @@ pub fn export_trit(
             ParamKind::Ternary => {
                 summary.ternary_tensors += 1;
                 summary.ternary_params += t.numel();
-                let packed = PackedTernary::from_latent(&t, opts.ternary_layout)?;
+                let packed = PackedTernary::from_latent(&t, opts.ternary_layout).map_err(|e| e.at(p.name.as_ref()))?;
                 jobs.push(packed_job(p.name, packed));
             }
             ParamKind::Dense => {

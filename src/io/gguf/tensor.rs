@@ -1,5 +1,7 @@
 //! GGUF tensor descriptors and the table of supported encodings.
 
+use std::collections::BTreeMap;
+
 use crate::{bail, Result, TritError};
 
 #[derive(Debug, Clone)]
@@ -71,30 +73,79 @@ impl TensorInfo {
     }
 }
 
+/// GGML id, values per block, bytes per block and mnemonic of every supported
+/// tensor type.
+const TYPES: &[(u32, usize, usize, &str)] = &[
+    (0, 1, 4, "f32"),
+    (1, 1, 2, "f16"),
+    (30, 1, 2, "bf16"),
+    (2, 32, 18, "q4_0"),
+    (3, 32, 20, "q4_1"),
+    (6, 32, 22, "q5_0"),
+    (7, 32, 24, "q5_1"),
+    (8, 32, 34, "q8_0"),
+    (9, 32, 36, "q8_1"),
+    (20, 32, 18, "iq4_nl"),
+    (10, 256, 84, "q2_k"),
+    (11, 256, 110, "q3_k"),
+    (12, 256, 144, "q4_k"),
+    (13, 256, 176, "q5_k"),
+    (14, 256, 210, "q6_k"),
+    (34, 256, 54, "tq1_0"),
+    (35, 256, 66, "tq2_0"),
+    (41, 128, 18, "q1_0"),
+    (Q2_0, 64, 18, "q2_0"),
+    (PQ2_0, 128, 34, "pq2_0"),
+    (143, 128, 28, "ptq1_0"),
+];
+
+/// ggml's 2-bit type of 64-value blocks. PrismML's older files give the same
+/// number to blocks of 128 values: see [`settle_q2_blocks`].
+const Q2_0: u32 = 42;
+/// PrismML's 2-bit type of 128-value blocks.
+const PQ2_0: u32 = 142;
+
 /// `(values per block, bytes per block, mnemonic)` of a GGUF tensor type.
 pub(super) fn type_spec(ty: u32) -> Option<(usize, usize, &'static str)> {
-    Some(match ty {
-        0 => (1, 4, "f32"),
-        1 => (1, 2, "f16"),
-        2 => (32, 18, "q4_0"),
-        3 => (32, 20, "q4_1"),
-        6 => (32, 22, "q5_0"),
-        7 => (32, 24, "q5_1"),
-        8 => (32, 34, "q8_0"),
-        9 => (32, 36, "q8_1"),
-        20 => (32, 18, "iq4_nl"),
-        10 => (256, 84, "q2_k"),
-        11 => (256, 110, "q3_k"),
-        12 => (256, 144, "q4_k"),
-        13 => (256, 176, "q5_k"),
-        14 => (256, 210, "q6_k"),
-        30 => (1, 2, "bf16"),
-        34 => (256, 54, "tq1_0"),
-        35 => (256, 66, "tq2_0"),
-        _ => return None,
-    })
+    TYPES.iter().find(|t| t.0 == ty).map(|&(_, values, bytes, name)| (values, bytes, name))
 }
 
 pub(super) fn type_name(ty: u32) -> &'static str {
     type_spec(ty).map(|(_, _, n)| n).unwrap_or("unknown")
+}
+
+/// Mnemonics of the supported tensor types, for messages.
+pub(super) fn supported_types() -> String {
+    TYPES.iter().map(|t| t.3).collect::<Vec<_>>().join(", ")
+}
+
+/// Tell the two encodings that share the type number 42 apart by the space
+/// the file leaves for each tensor (up to the next one, or the end of its
+/// `data_len` bytes), and give the 128-value blocks their own type,
+/// [`PQ2_0`]. An error if the tensors fit neither.
+pub(super) fn settle_q2_blocks(tensors: &mut BTreeMap<String, TensorInfo>, data_len: usize, alignment: usize) -> Result<()> {
+    let mut offsets: Vec<usize> = tensors.values().map(|t| t.offset).collect();
+    offsets.sort_unstable();
+    let next = |offset: usize| offsets.get(offsets.partition_point(|&o| o <= offset)).copied();
+    let mut spaces: Vec<(&TensorInfo, usize)> =
+        tensors.values().filter(|t| t.ty == Q2_0).filter_map(|t| Some((t, next(t.offset)? - t.offset))).collect();
+    // The end of the file only decides when nothing else can: it moves when a
+    // download is cut short, which the bounds check reports.
+    if spaces.is_empty() {
+        spaces.extend(tensors.values().filter(|t| t.ty == Q2_0).map(|t| (t, data_len.saturating_sub(t.offset))));
+    }
+    let fits = |ty: u32| {
+        spaces.iter().all(|&(t, space)| {
+            let len = TensorInfo { ty, ..t.clone() }.byte_len();
+            len.is_some_and(|len| len <= space && space - len < alignment)
+        })
+    };
+    if fits(Q2_0) {
+        return Ok(());
+    }
+    if !fits(PQ2_0) {
+        bail!(Format, "the q2_0 (type 42) tensors fit neither blocks of 64 values nor of 128");
+    }
+    tensors.values_mut().filter(|t| t.ty == Q2_0).for_each(|t| t.ty = PQ2_0);
+    Ok(())
 }

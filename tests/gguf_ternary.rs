@@ -121,3 +121,95 @@ fn biases_of_llama_queries_are_unpermuted() {
     assert!(gguf.half("layers.0.self_attn.q_proj.weight").is_none());
     assert!(gguf.half("layers.0.self_attn.v_proj.weight").is_some());
 }
+
+/// `[rows, 128]` ternary values, and their codes as blocks of `group` values
+/// of `Q2_0` (64) or `PQ2_0` (128) with the scale `0.5`.
+fn q2_blocks(rows: usize, group: usize) -> (Vec<f32>, Vec<u8>) {
+    let codes: Vec<u8> = (0..rows * 128).map(|i| (i * 5 + i / 7) as u8 % 3).collect();
+    let block = |codes: &[u8]| {
+        let packed = codes.chunks(4).map(|c| c.iter().enumerate().map(|(i, x)| x << (2 * i)).sum());
+        float(&[0.5], 1).into_iter().chain(packed).collect::<Vec<u8>>()
+    };
+    (codes.iter().map(|&c| (f32::from(c) - 1.0) * 0.5).collect(), codes.chunks(group).flat_map(block).collect())
+}
+
+const Q: &str = "blk.0.attn_output.weight";
+const V: &str = "blk.0.attn_v.weight";
+
+/// Type 42 stands for blocks of 64 values (ggml) and of 128 (older PrismML
+/// files): the space of the tensors tells which, up to the next tensor or,
+/// for a file's only one, up to its end.
+#[test]
+fn the_block_size_of_q2_0_files_is_settled_by_their_layout() {
+    for (rows, group, ty) in [(64, 64, "q2_0"), (64, 128, "pq2_0")] {
+        let (values, bytes) = q2_blocks(rows, group);
+        let one = Crafted::llama().stored(Q, &[128, rows as u64], 42, &bytes);
+        let two = Crafted::llama().stored(Q, &[128, rows as u64], 42, &bytes).stored(V, &[128, rows as u64], 42, &bytes);
+        for (tag, gguf) in [("one", one), ("two", two)] {
+            let gguf = gguf.open(&format!("q2-{group}-{tag}"), 0).unwrap();
+            assert!(gguf.tensor_entries().iter().all(|e| e.dtype == ty), "{:?}", gguf.tensor_entries());
+            let name = "layers.0.self_attn.o_proj.weight";
+            assert_eq!(gguf.dense(name).unwrap().unwrap().to_vec(), values);
+            // Packed without loss.
+            assert_eq!(gguf.packed(name).unwrap().unwrap().to_f32(), values);
+        }
+    }
+    // Room for neither.
+    let (_, bytes) = q2_blocks(64, 128);
+    let odd = |len: usize| Crafted::llama().stored(Q, &[128, 64], 42, &vec![0; len]).stored(V, &[128, 64], 142, &bytes);
+    let err = odd(3 * bytes.len()).open_error("q2-odd", 0);
+    assert!(err.contains("crafted.gguf: ") && err.contains("neither blocks of 64 values nor of 128"), "{err}");
+}
+
+/// A row has one scale per 128 weights: two `Q2_0` blocks of 64 keep their
+/// values if one is all zeros, but not with two different scales.
+#[test]
+fn q2_0_blocks_with_different_scales_are_ternarised_again() {
+    let name = "layers.0.self_attn.o_proj.weight";
+    for (second, lossless) in [(0u8, false), (0b01_01_01_01, true)] {
+        let block = |scale: f32, codes: u8| [float(&[scale], 1), vec![codes; 16]].concat();
+        // Weights of -0.5, then of -0.25 or 0.
+        let bytes = [block(0.5, 0), block(0.25, second)].concat().repeat(4);
+        let gguf = Crafted::llama().stored(Q, &[128, 4], 42, &bytes).open(&format!("q2-scales-{lossless}"), 0).unwrap();
+        let dense = gguf.dense(name).unwrap().unwrap().to_vec();
+        assert_eq!((dense[0], dense[64]), (-0.5, if lossless { 0.0 } else { -0.25 }));
+        let packed = gguf.packed(name).unwrap().unwrap().to_f32();
+        assert_eq!(packed == dense, lossless);
+        if !lossless {
+            assert!(packed.iter().all(|&x| x == -0.375), "{packed:?}");
+        }
+    }
+}
+
+/// Files cut short, whichever type their last tensor has.
+#[test]
+fn truncated_ternary_tensors_are_out_of_bounds() {
+    let (_, bytes) = q2_blocks(64, 128);
+    for ty in [42, 142, 143, 41] {
+        let gguf = Crafted::llama().stored(Q, &[128, 64], 42, &bytes).stored(V, &[128, 64], ty, &[0; 64]);
+        let err = gguf.open_error(&format!("cut-{ty}"), 0);
+        assert!(err.contains(&format!("'{V}' is out of bounds")), "{err}");
+    }
+}
+
+/// A block scale that is not finite cannot be packed.
+#[test]
+fn non_finite_block_scales_are_errors() {
+    for ty in [142, 143] {
+        let (_, mut bytes) = q2_blocks(4, 128);
+        bytes.resize(4 * if ty == 142 { 34 } else { 28 }, 0);
+        let at = if ty == 142 { 34 } else { 28 + 26 };
+        bytes[at..at + 2].copy_from_slice(&float(&[f32::NAN], 1));
+        let gguf = Crafted::llama().stored(Q, &[128, 4], ty, &bytes).open(&format!("nan-{ty}"), 0).unwrap();
+        assert!(gguf.packed("layers.0.self_attn.o_proj.weight").unwrap().is_err(), "type {ty}");
+    }
+}
+
+/// An unknown type is refused with the list of those supported.
+#[test]
+fn unsupported_types_list_the_supported_ones() {
+    let err = Crafted::llama().stored(Q, &[128, 4], 99, &[0; 512]).open_error("type", 0);
+    for ty in ["unsupported type 99", "q8_1", "iq4_nl", "pq2_0", "ptq1_0"] {
+        assert!(err.contains(ty), "{err}");
+    }
+}

@@ -7,7 +7,7 @@ use std::path::Path;
 
 use common::adapters::{arg, hf_base};
 use common::cli::{failure, trit};
-use common::models::tiny_config;
+use common::models::{hf_config, tiny_config, write_hf};
 use serde_json::{json, Value};
 use trit::data::{SftDataset, TokenDataset};
 use trit::dtype::DType;
@@ -132,5 +132,31 @@ fn hugging_face_config_errors_name_the_file_once() {
         let (failed, err) = failure(trit(1, &["generate", "-m", &arg(&model), "--draft", &arg(&draft), "-p", "hi", "-n", "1"]));
         let file = config.display().to_string();
         assert!(failed && err.contains(&format!("{file}: {expected}")) && err.matches(&file).count() == 1, "{name}: {err}");
+    }
+}
+
+/// A NaN or infinite weight stops the conversion of a HuggingFace directory
+/// and the export of a latent model, and the error names its tensor.
+#[test]
+fn non_finite_weights_are_not_packed() {
+    let cfg = tiny_config(20);
+    let name = "layers.0.self_attn.o_proj.weight";
+    for bad in [f32::NAN, f32::INFINITY] {
+        let mut params = Transformer::new(cfg.clone()).unwrap().named_parameters();
+        let (_, t) = params.iter_mut().find(|(n, _)| n == name).unwrap();
+        let mut values = t.to_vec();
+        values[7] = bad;
+        *t = Tensor::from_vec(values, t.shape().clone());
+
+        let dir = TempDir::new("non-finite");
+        let hf = dir.file("hf");
+        write_hf(&hf, &hf_config(&cfg, "BitNetForCausalLM"), &params, DType::F32);
+        let refused = |e: TritError| {
+            let e = e.to_string();
+            assert!(e.contains(name) && e.contains("weights must be finite"), "{e}");
+        };
+        refused(load_model(&hf, &LoadOptions::default()).err().expect("an error"));
+        let latent = load_model(&hf, &LoadOptions { latent: true, ..Default::default() }).unwrap().model;
+        refused(export_trit(dir.file("m.trit"), &latent, None, &ExportOptions::default()).expect_err("an error"));
     }
 }

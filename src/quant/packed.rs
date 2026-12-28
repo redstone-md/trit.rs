@@ -2,7 +2,7 @@
 
 use super::layout::{TernaryLayout, PLANAR_BLOCK};
 use crate::dtype::{Half, HALF_BYTES};
-use crate::quant::{alloc_len, check_size, matrix_len, quantize_absmean, ternary_group, Ternary};
+use crate::quant::{alloc_len, check_finite, check_size, matrix_len, quantize_absmean, ternary_group, Ternary};
 use rayon::prelude::*;
 
 use crate::storage::ByteStorage;
@@ -39,7 +39,9 @@ impl PackedTernary {
     }
 
     /// Quantise dense row-major weights with the absmean scheme and pack them.
+    /// Weights that are not finite are an error.
     pub fn quantize(weights: &[f32], rows: usize, cols: usize, layout: TernaryLayout) -> Result<Self> {
+        check_finite(weights)?;
         let (q, scale) = quantize_absmean(weights);
         Self::from_ternary(&q, rows, cols, scale, layout)
     }
@@ -178,6 +180,7 @@ impl PackedTernary {
             |(values, levels), (r, (out, s))| {
                 row(r, values);
                 for (b, (group, lv)) in values.chunks(SCALE_BLOCK).zip(levels.chunks_mut(SCALE_BLOCK)).enumerate() {
+                    check_finite(group)?;
                     let scale = crate::quant::absmean_scale(group);
                     for (dst, &w) in lv.iter_mut().zip(group) {
                         *dst = Ternary::quantize(w, scale).to_i8();
@@ -438,6 +441,25 @@ mod tests {
         assert_eq!(m.to_i8(), vec![1, -1, 0, 1, -1, 0, 1, -1]);
         let p = m.to_layout(TernaryLayout::Planar2);
         assert_eq!((p.layout(), p.to_i8(), p.scale()), (TernaryLayout::Planar2, m.to_i8(), m.scale()));
+    }
+
+    #[test]
+    fn non_finite_weights_are_errors() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut w = vec![0.5; 2 * 128];
+            w[130] = bad;
+            let t = Tensor::from_vec(w.clone(), [2, 128]);
+            for layout in BOTH {
+                let packed = [
+                    PackedTernary::from_weight(&t, layout),
+                    PackedTernary::from_latent(&t, layout),
+                    PackedTernary::quantize_grouped(&w, 2, 128, layout),
+                ];
+                for p in packed {
+                    assert!(p.unwrap_err().to_string().contains("weights must be finite"), "{bad}");
+                }
+            }
+        }
     }
 
     #[test]

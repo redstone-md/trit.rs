@@ -28,7 +28,7 @@ use crate::{bail, Result};
 pub use dequant::dequantize_row;
 use meta::{Cursor, MetaValue};
 use rows::{RowOrder, Rows};
-use tensor::{type_name, type_spec, TensorInfo};
+use tensor::{settle_q2_blocks, supported_types, type_name, type_spec, TensorInfo};
 
 pub const MAGIC: [u8; 4] = *b"GGUF";
 const DEFAULT_ALIGNMENT: usize = 32;
@@ -87,6 +87,7 @@ impl GgufModel {
             return Err(file.error(format!("invalid GGUF alignment {alignment}")));
         }
         let data_start = c.pos.next_multiple_of(alignment);
+        settle_q2_blocks(&mut tensors, file.len().saturating_sub(data_start), alignment).map_err(|e| e.at(&path))?;
         let mut model = Self { file, path, metadata, tensors, data_start, config: TransformerConfig::DEFAULTS, arch: String::new() };
         model.validate_tensors()?;
         model.arch = model.metadata.get("general.architecture").and_then(MetaValue::as_str).unwrap_or_default().to_ascii_lowercase();
@@ -101,11 +102,7 @@ impl GgufModel {
         for (name, t) in &self.tensors {
             let fail = |msg: String| Err(self.file.error(format!("tensor '{name}' {msg}")));
             let Some((bs, _, ty)) = type_spec(t.ty) else {
-                return fail(format!(
-                    "uses unsupported type {} ({}); supported: f32/f16/bf16, q4_0/q4_1/q5_0/q5_1/q8_0/q2_k..q6_k, tq1_0/tq2_0",
-                    t.ty,
-                    type_name(t.ty)
-                ));
+                return fail(format!("uses unsupported type {}; supported: {}", t.ty, supported_types()));
             };
             if t.dims.contains(&0) {
                 return fail(format!("has an empty dimension: {:?}", t.dims));

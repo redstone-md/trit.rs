@@ -155,6 +155,14 @@ impl Ternary {
     }
 }
 
+/// One NaN or infinite weight wrecks the absmean scale of all the others.
+pub(crate) fn check_finite(weights: &[f32]) -> Result<()> {
+    if weights.iter().any(|w| !w.is_finite()) {
+        bail!(Format, "weights must be finite");
+    }
+    Ok(())
+}
+
 /// `mean(|w|)` clamped to [`SCALE_EPS`].
 pub fn absmean_scale(w: &[f32]) -> f32 {
     if w.is_empty() {
