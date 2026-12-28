@@ -14,6 +14,11 @@ and older are in [docs/changelog/0.2.md](docs/changelog/0.2.md). The format foll
 - **[Error codes][u-disconnects]**: `context_length_exceeded` with a message LangChain and agents
   recognise, `invalid_api_key`, `Retry-After` with 503.
 - **Library**: `Generator::set_prefill_hook` watches and cancels the processing of a prompt.
+### Performance
+
+- **Sampling with min-p and no top-k** (the rollouts of `trit improve` and `trit eval-tasks`) sorts only
+  the tokens min-p can keep: 4.25 → 0.8 ms per draw from 151,669 logits. In rare cases of ties or a
+  cut at the very edge, a seed draws another token than before.
 
 ### Fixed
 

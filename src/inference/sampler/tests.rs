@@ -236,6 +236,62 @@ fn top_p_truncates_tail() {
     }
 }
 
+/// The tokens and probabilities [`Sampler::filtered`] should keep with
+/// `top_k` 0, by sorting the whole vocabulary, in double precision; `None`
+/// when a cut is too close to a token's probability to call.
+fn full_sort(logits: &[f32], c: &SamplingConfig) -> Option<Vec<(u32, f64)>> {
+    let mut all: Vec<(u32, f64)> = logits.iter().enumerate().map(|(i, &l)| (i as u32, f64::from(l / c.temperature))).collect();
+    all.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    let max = all[0].1;
+    all.iter_mut().for_each(|(_, p)| *p = (*p - max).exp());
+    let sum: f64 = all.iter().map(|(_, p)| p).sum();
+    all.iter_mut().for_each(|(_, p)| *p /= sum);
+    let (min_p, top_p) = (f64::from(c.min_p) * all[0].1, f64::from(c.top_p));
+    if c.min_p < 1.0 && all.iter().any(|(_, p)| (p / min_p - 1.0).abs() < 1e-4) {
+        return None;
+    }
+    all.retain(|(_, p)| *p >= min_p);
+    let mut acc = 0.0;
+    let ends: Vec<f64> = all.iter().map(|(_, p)| (acc += p, acc).1).collect();
+    if top_p < 1.0 {
+        if ends.iter().any(|end| (end - top_p).abs() < 1e-4) {
+            return None;
+        }
+        all.truncate(ends.iter().position(|&end| end >= top_p).map_or(all.len(), |i| i + 1));
+    }
+    let kept: f64 = all.iter().map(|(_, p)| p).sum();
+    Some(all.into_iter().map(|(t, p)| (t, p / kept)).collect())
+}
+
+#[test]
+fn min_p_without_sorting_every_token_keeps_what_a_full_sort_keeps() {
+    let mut rng = StdRng::seed_from_u64(11);
+    let mut compared = 0;
+    for case in 0..600 {
+        let n = [3, 50, 3000][case % 3];
+        let spread = [0.5, 4.0, 30.0][rng.gen_range(0..3)];
+        let mut logits: Vec<f32> = (0..n).map(|_| spread * rng.gen_range(-1.0f32..1.0) + 7.0).collect();
+        if case % 4 == 0 {
+            // Many ties, as with logits of low precision.
+            logits.iter_mut().for_each(|l| *l = (*l * 2.0).round() / 2.0);
+        }
+        let c = SamplingConfig {
+            temperature: [0.05, 0.7, 1.0, 3.0][rng.gen_range(0..4)],
+            min_p: [0.001, 0.05, 0.3, 1.0][rng.gen_range(0..4)],
+            top_p: [0.3, 0.95, 1.0][rng.gen_range(0..3)],
+            ..SamplingConfig::UNFILTERED
+        };
+        let Some(want) = full_sort(&logits, &c) else { continue };
+        let got = Sampler::new(c.clone()).distribution(&logits, &[]);
+        assert_eq!(got.tokens, want.iter().map(|w| w.0).collect::<Vec<_>>(), "{c:?}");
+        for &(t, p) in &want {
+            assert!((f64::from(got.prob(t)) - p).abs() < 1e-5, "{c:?}: {} vs {p}", got.prob(t));
+        }
+        compared += 1;
+    }
+    assert!(compared > 400, "only {compared} cases compared");
+}
+
 #[test]
 fn invalid_settings_are_refused() {
     let d = SamplingConfig::DEFAULT;

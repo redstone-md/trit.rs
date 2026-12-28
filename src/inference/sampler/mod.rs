@@ -9,7 +9,7 @@ use std::sync::Arc;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
-use crate::kernels::softmax::softmax_inplace;
+use crate::kernels::softmax::{row_max, softmax_inplace};
 use config::BAN;
 
 pub use config::{json_count, SamplingConfig, MAX_BIASES};
@@ -170,18 +170,35 @@ impl Sampler {
     /// min-p and top-p, with their weights; never a banned one, unless all are.
     fn filtered(&self, logits: &[f32]) -> Distribution {
         let c = &self.cfg;
-        let allowed = logits.iter().enumerate().filter(|(_, &l)| l > f32::NEG_INFINITY);
-        let mut cand: Vec<(u32, f32)> = allowed.map(|(i, &l)| (i as u32, l / c.temperature)).collect();
+        // Min-p alone usually leaves a few tokens: those that it is sure to
+        // drop are not worth sorting (the exact cut is made below).
+        let limited = c.top_k > 0 && c.top_k < logits.len();
+        let max = (c.min_p > 0.0 && !limited).then(|| row_max(logits));
+        let floor = max.map_or(f32::NEG_INFINITY, |max| min_p_floor(max, c));
+        let scaled = |l: f32| l / c.temperature;
+        let mut cand: Vec<(u32, f32)> = Vec::with_capacity(if limited { logits.len() } else { 0 });
+        let possible = logits.iter().enumerate().filter(|(_, &l)| l >= floor && l > f32::NEG_INFINITY);
+        cand.extend(possible.map(|(i, &l)| (i as u32, scaled(l))));
         if cand.is_empty() {
             return Distribution::one_hot(argmax(logits));
         }
-        if c.top_k > 0 && c.top_k < cand.len() {
-            cand.select_nth_unstable_by(c.top_k - 1, |a, b| b.1.total_cmp(&a.1));
+        // Most likely first; ties in token order, however many tokens are sorted.
+        let by_logit = |a: &(u32, f32), b: &(u32, f32)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
+        if limited && c.top_k < cand.len() {
+            cand.select_nth_unstable_by(c.top_k - 1, by_logit);
             cand.truncate(c.top_k);
         }
-        cand.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+        cand.sort_unstable_by(by_logit);
 
         let mut probs: Vec<f32> = cand.iter().map(|c| c.1).collect();
+        // Top-p counts the probability of the tokens left out above too.
+        let mut top_p = c.top_p;
+        if let Some(max) = max.filter(|_| top_p < 1.0) {
+            let weight = |l: f32| f64::from((l - scaled(max)).exp());
+            let all: f64 = logits.iter().map(|&l| weight(scaled(l))).sum();
+            let kept: f64 = probs.iter().map(|&l| weight(l)).sum();
+            top_p = (f64::from(top_p) * all / kept) as f32;
+        }
         softmax_inplace(&mut probs);
 
         let mut keep = probs.len();
@@ -189,11 +206,11 @@ impl Sampler {
             let floor = c.min_p * probs[0];
             keep = keep.min(probs.iter().position(|&p| p < floor).unwrap_or(keep).max(1));
         }
-        if c.top_p < 1.0 {
+        if top_p < 1.0 {
             let mut acc = 0.0;
             for (i, p) in probs.iter().enumerate().take(keep) {
                 acc += p;
-                if acc >= c.top_p {
+                if acc >= top_p {
                     keep = i + 1;
                     break;
                 }
@@ -203,6 +220,13 @@ impl Sampler {
         probs.truncate(keep);
         Distribution::new(cand[..keep].iter().map(|c| c.0).collect(), probs)
     }
+}
+
+/// A logit just below the least one that min-p keeps when `max` is the
+/// largest: the margin covers the rounding of the exponentials and of the
+/// division by the temperature.
+fn min_p_floor(max: f32, c: &SamplingConfig) -> f32 {
+    max + c.min_p.ln() * c.temperature - (1e-3 * c.temperature + 1e-6 * max.abs())
 }
 
 /// What a [`Sampler`] draws the next token from: candidate tokens (most

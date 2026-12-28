@@ -3,7 +3,14 @@
 /// Largest element (`-inf` for an empty row).
 #[inline]
 pub fn row_max(x: &[f32]) -> f32 {
-    x.iter().copied().fold(f32::NEG_INFINITY, f32::max)
+    // In lanes, which the compiler vectorises.
+    let mut lanes = [f32::NEG_INFINITY; 16];
+    let chunks = x.chunks_exact(lanes.len());
+    let rest = chunks.remainder();
+    for chunk in chunks {
+        lanes.iter_mut().zip(chunk).for_each(|(m, &v)| *m = m.max(v));
+    }
+    lanes.iter().chain(rest).copied().fold(f32::NEG_INFINITY, f32::max)
 }
 
 /// Largest absolute value (0 for an empty row).
@@ -55,5 +62,12 @@ mod tests {
         }
         assert!((log_sum_exp(&x) - 3.407_606).abs() < 1e-5);
         assert_eq!(abs_max(&[-4.0, 2.0]), 4.0);
+        // The largest is found wherever it is, NaNs aside.
+        for (n, at) in (1..40).flat_map(|n| (0..n).map(move |at| (n, at))) {
+            let mut x = vec![f32::NAN; n];
+            x[at] = -1.0;
+            assert_eq!(row_max(&x), -1.0);
+        }
+        assert_eq!(row_max(&[]), f32::NEG_INFINITY);
     }
 }
