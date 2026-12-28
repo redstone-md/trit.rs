@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use common::server::{post, qwen_tokenizer, spawn, KEY};
+use common::server::{post, qwen_tokenizer, serve_configured, spawn, Guesses, KEY};
 use trit::dtype::DType;
 use trit::inference::server::{Server, ServerConfig};
 use trit::inference::{ChatTemplate, DiskConfig, Generator, PromptCacheConfig, Thinking};
@@ -91,6 +91,56 @@ fn interleaved_conversations_keep_their_prompt_cache() {
     // With a single cached context, each request evicts the other conversations.
     let single = run(start_hybrid(memory_cache(0), None));
     assert!(single[1..].iter().all(|&((_, ca), (_, cb))| ca < 8 && cb < 8), "{single:?}");
+}
+
+#[test]
+fn requests_of_gone_clients_cost_no_conversation_its_cache() {
+    use std::io::Write;
+    // Room for one saved conversation only.
+    let addr = start_hybrid(memory_cache(1), None);
+    let (prompt, _, reply) = usage(addr, &conversation(AGENT_SYSTEM, &["fix the failing test"], &[]));
+    for i in 0..4 {
+        let body = conversation(&format!("{i} {}", TITLE_SYSTEM.repeat(10)), &["fix the failing test"], &[]).to_string();
+        let mut gone = common::server::connect(addr);
+        let head = format!("POST /v1/chat/completions HTTP/1.1\r\nx-api-key: {KEY}\r\nContent-Length: {}\r\n\r\n", body.len());
+        gone.write_all(format!("{head}{body}").as_bytes()).unwrap();
+    }
+    let next = conversation(AGENT_SYSTEM, &["fix the failing test", "run the linter"], &[reply]);
+    assert!(usage(addr, &next).1 >= prompt - REPLY_HEADER);
+}
+
+#[test]
+fn chats_cancelled_during_their_prompt_cost_no_conversation_its_cache() {
+    use std::io::{BufRead, BufReader, Write};
+    use trit::inference::Thinking::Unsupported;
+    let configure = |c: ServerConfig| ServerConfig { heartbeat: Duration::ZERO, choices_ram: Some(1), cache: memory_cache(1), ..c };
+    let template = ChatTemplate::ChatMl { think: Unsupported };
+    let addr = serve_configured(qwen_tokenizer, template, 8192, Guesses::None, configure);
+    let agent = conversation(AGENT_SYSTEM, &["fix the failing test"], &[]);
+    let title = conversation(TITLE_SYSTEM, &["fix the failing test"], &[]);
+    // Long enough for many passes, the first of which end at its checkpoints.
+    let essay = "a b c d e f g ".repeat(250);
+    let mut long = conversation(&TITLE_SYSTEM.repeat(2), &["one", "two", "three", &essay], &["1".into(), "2".into(), "3".into()]);
+    for retried in [false, true] {
+        let (prompt, _, _) = usage(addr, &agent);
+        long["stream"] = json!(true);
+        let body = long.to_string();
+        let mut gone = common::server::connect(addr);
+        let head = format!("POST /v1/chat/completions HTTP/1.1\r\nx-api-key: {KEY}\r\nContent-Length: {}\r\n\r\n", body.len());
+        gone.write_all(format!("{head}{body}").as_bytes()).unwrap();
+        // Until two passes were run (the first ends the system prompt).
+        let passes = BufReader::new(&gone).lines().filter(|l| l.as_ref().unwrap().starts_with(": prefill")).take(2).count();
+        assert_eq!(passes, 2);
+        drop(gone);
+        if retried {
+            // Going on from the prompt cancelled, but refused before any of it is processed.
+            (long["n"], long["stream"]) = (json!(8), json!(false));
+            assert_eq!(post(addr, "/v1/chat/completions", &long).status, 400);
+        }
+        // Its context is not saved in the place of the agent's, the only one there is room for.
+        usage(addr, &title);
+        assert!(usage(addr, &agent).1 >= prompt - REPLY_HEADER, "retried: {retried}");
+    }
 }
 
 #[test]

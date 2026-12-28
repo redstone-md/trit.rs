@@ -23,12 +23,13 @@
 
 pub mod api;
 mod choices;
+mod client;
 mod failure;
 mod front;
 pub mod http;
 pub mod images;
 
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -36,6 +37,7 @@ use serde_json::{json, Value};
 
 use self::api::{CallStyle, ChatDialect, ChatRequest, Dialect, Endpoint, LlamaDialect, Meta, Params, Prompt, TextDialect};
 use self::choices::Choices;
+use self::client::Client;
 use self::failure::{Failure, Status};
 use self::front::{Front, Incoming};
 use self::http::Request;
@@ -74,6 +76,13 @@ pub struct ServerConfig {
     /// take (`None`: the memory available once the request's prompt was
     /// resumed from the prompt cache), whatever memory is available.
     pub choices_ram: Option<u64>,
+    /// A client gets something at least this often once its reply was
+    /// started, if only a comment or white space, so that neither it nor a
+    /// proxy gives the connection up while a long prompt is processed.
+    pub heartbeat: Duration,
+    /// A reply that is not streamed is started this long after the client
+    /// connected, even if its content is not known yet.
+    pub reply_start: Duration,
 }
 
 impl ServerConfig {
@@ -89,11 +98,14 @@ impl ServerConfig {
             images: ImageLimits::default(),
             cache: PromptCacheConfig::default(),
             choices_ram: None,
+            heartbeat: Duration::from_secs(10),
+            reply_start: Duration::from_secs(60),
         }
     }
 }
 
-/// Outcome of an endpoint: a JSON body to send, `None` once a stream was written, or a failure.
+/// Outcome of an endpoint: a JSON body to send, `None` once the whole
+/// response was written, or a failure.
 type Answer = std::result::Result<Option<Value>, Failure>;
 
 /// The completion server: owns the generator whose KV cache persists across
@@ -106,12 +118,7 @@ pub struct Server<'m> {
     /// Start time, reported as the model's `created`.
     started: u64,
     requests: u64,
-    /// A response (an event stream or a chunked body) was started for the current request.
-    streaming: bool,
 }
-
-/// Generated text pieces between checks that a non-streaming client is still there.
-const PEER_CHECK_INTERVAL: usize = 16;
 
 /// A tokenized request ready to run.
 struct Job {
@@ -141,7 +148,7 @@ impl<'m> Server<'m> {
         // Requests override these defaults; they could not fix an invalid one.
         config.sampling.validate()?;
         let cache = PromptCache::new(config.cache.clone(), &generator)?;
-        Ok(Self { generator, cache, tokenizer, config, started: unix_time(), requests: 0, streaming: false })
+        Ok(Self { generator, cache, tokenizer, config, started: unix_time(), requests: 0 })
     }
 
     pub fn config(&self) -> &ServerConfig {
@@ -192,20 +199,26 @@ impl<'m> Server<'m> {
     /// Answer a generation request and close its connection. A panic
     /// anywhere (parser or generation) only drops this connection.
     fn handle(&mut self, incoming: Incoming) {
-        self.streaming = false;
         // The body's memory is given back once the request is answered.
         let Incoming { stream, request, endpoint, since, body_bytes: _body_bytes } = incoming;
+        let client = match Client::new(stream, since, !request.http10, &self.config) {
+            Ok(client) => client,
+            Err(e) => return self.log(format_args!("connection dropped: {e}")),
+        };
         let respond = AssertUnwindSafe(|| {
-            let status = self.respond(endpoint, &request, &stream);
+            let status = self.respond(endpoint, &request, &client);
             front::log_request(self.config.log, &request, status, since);
         });
         if catch_unwind(respond).is_err() {
-            // The cache may hold a half-processed prompt.
+            // The cache may hold a half-processed prompt, the hook the connection.
             self.generator.reset();
+            self.generator.take_prefill_hook();
             // Once a response has started, a second one would corrupt it;
             // closing the connection mid-response tells the client it failed.
-            if !self.streaming {
-                front::send_failure(&stream, &Failure::new(500, "server_error", "internal error while generating"));
+            if !client.started() {
+                client.answer(|out| {
+                    front::send_failure(out, &Failure::new(500, "server_error", "internal error while generating"));
+                });
             }
             self.log(format_args!("request failed with an internal error"));
         }
@@ -218,25 +231,23 @@ impl<'m> Server<'m> {
     }
 
     /// Answer `req` to `endpoint`, returning the status sent.
-    fn respond(&mut self, endpoint: Endpoint, req: &Request, out: &TcpStream) -> Status {
+    fn respond(&mut self, endpoint: Endpoint, req: &Request, client: &Client) -> Status {
         let result = match endpoint {
-            Endpoint::Chat => self.chat(req, out),
-            text => self.text(req, out, text),
+            Endpoint::Chat => self.chat(req, client),
+            text => self.text(req, client, text),
         };
         match result {
-            Ok(Some(body)) => {
-                front::send_json(out, 200, &body);
-                200
-            }
-            Ok(None) => 200,
+            Ok(Some(body)) => client.answer(|out| front::send_json(out, 200, &body)),
+            Ok(None) => {}
             Err(f) => {
-                // Once a response has started, a failure can only cut it off.
-                if !self.streaming {
-                    front::send_failure(out, &f);
+                // A response that has started holds its failure already.
+                if !f.is_cancelled() && !client.started() {
+                    client.answer(|out| front::send_failure(out, &f));
                 }
-                f.status
+                return f.status;
             }
         }
+        200
     }
 
     fn model_card(&self) -> Value {
@@ -257,7 +268,7 @@ impl<'m> Server<'m> {
     }
 
     /// `/v1/chat/completions`. `Ok(None)` means the response was streamed.
-    fn chat(&mut self, req: &Request, out: &TcpStream) -> Answer {
+    fn chat(&mut self, req: &Request, out: &Client) -> Answer {
         let (job, (calls, include_usage)) = self.chat_job(&req.body)?;
         let (meta, splitter) = (self.meta("chatcmpl"), self.config.template.splitter());
         let dialect = |i| ChatDialect::new(meta.clone(), splitter.clone(), calls, include_usage).with_index(i);
@@ -324,7 +335,7 @@ impl<'m> Server<'m> {
     }
 
     /// `/v1/completions` or llama.cpp's `/completion` (`endpoint`).
-    fn text(&mut self, req: &Request, out: &TcpStream, endpoint: Endpoint) -> Answer {
+    fn text(&mut self, req: &Request, out: &Client, endpoint: Endpoint) -> Answer {
         let body: Value = serde_json::from_slice(&req.body).map_err(TritError::from)?;
         let params = Params::parse(&body, &self.config.sampling, endpoint)?;
         let ids = match api::parse_prompt(&body)? {

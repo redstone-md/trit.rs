@@ -20,6 +20,8 @@ pub struct Request {
     pub method: String,
     /// Path without the query string.
     pub path: String,
+    /// The client speaks HTTP/1.0, which has no chunked transfer encoding.
+    pub http10: bool,
     /// Header names in lower case, in arrival order.
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
@@ -110,6 +112,7 @@ pub fn read_head(reader: &mut impl BufRead) -> Result<Option<Request>, HttpError
     };
     let path = target.split(['?', '#']).next().unwrap_or("/").to_string();
     let method = method.to_ascii_uppercase();
+    let http10 = parts.next().is_some_and(|v| v.eq_ignore_ascii_case("HTTP/1.0"));
     let mut headers = Vec::new();
     loop {
         let line = head_line(reader, &mut budget)?.ok_or_else(|| HttpError::bad("connection closed inside the headers"))?;
@@ -119,7 +122,7 @@ pub fn read_head(reader: &mut impl BufRead) -> Result<Option<Request>, HttpError
         let (name, value) = line.split_once(':').ok_or_else(|| HttpError::bad(format!("malformed header '{line}'")))?;
         headers.push((name.trim().to_ascii_lowercase(), value.trim().to_string()));
     }
-    Ok(Some(Request { method, path, headers, body: Vec::new() }))
+    Ok(Some(Request { method, path, http10, headers, body: Vec::new() }))
 }
 
 /// Read the body of `req`, whose head was read with [`read_head`]. `interim`
@@ -247,6 +250,7 @@ mod tests {
         let r = r.unwrap().unwrap();
         assert_eq!((r.method.as_str(), r.path.as_str(), r.body.as_slice()), ("POST", "/v1/models", b"{}".as_slice()));
         assert_eq!(r.header("authorization"), Some("Bearer k"));
+        assert!(!r.http10 && parse("GET / HTTP/1.0\r\n\r\n").0.unwrap().unwrap().http10);
         assert_eq!(r.header("Content-Length"), Some("2"));
         assert!(interim.is_empty());
     }

@@ -2,20 +2,20 @@
 //! prompt ([`Generator::sample_n_text`](crate::inference::Generator::sample_n_text)),
 //! answered as one JSON body or one event stream.
 
-use std::net::TcpStream;
-use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::time::Instant;
 
 use serde_json::Value;
 
 use super::api::{self, Dialect, Finished, SpelledToken};
-use super::front::{self, Peer};
-use super::http::{ChunkedResponse, EventStream};
-use super::{Answer, Failure, Job, Server, PEER_CHECK_INTERVAL};
+use super::client::Client;
+use super::{Answer, Failure, Job, Server};
 use crate::inference::{CacheHit, Constraint, Generation, GenerationConfig, StopReason, TextGeneration, TokenLogprob};
 use crate::memory::{format_bytes, MemoryBudget};
 use crate::tokenizer::Tokenizer;
 use crate::{Result, TritError};
+
+/// Generated text pieces between checks that the client is still there.
+const PEER_CHECK_INTERVAL: usize = 16;
 
 /// The response formats of the choices of one request, which share its
 /// response: one body, or one stream whose chunks name their choice.
@@ -169,68 +169,70 @@ impl Server<'_> {
         Ok(outs.into_iter().zip(spelled).map(finished).collect())
     }
 
-    /// Run `job` and answer in `choices`: a JSON body, or an event stream
-    /// written to `out` (then `Ok(None)`).
-    pub(super) fn execute(&mut self, job: &Job, mut choices: Choices, out: &TcpStream) -> Answer {
-        let prepared = self.prepare(job)?;
-        if !job.stream {
-            return self.execute_whole(job, &prepared, choices, out);
+    /// Run `job` and answer in `choices`: with the JSON body returned, or
+    /// (then `Ok(None)`) with a response written to `client`, an event stream
+    /// or a body whose response had to be started before it was known.
+    pub(super) fn execute(&mut self, job: &Job, mut choices: Choices, client: &Client) -> Answer {
+        // A request nobody waits for any more must not touch the caches.
+        if !client.begin(job.stream) {
+            return Err(Failure::cancelled());
         }
-        let Ok(mut events) = EventStream::start(out) else { return Ok(None) };
-        self.streaming = true;
-        let send_all = |events: &mut EventStream<&TcpStream>, values: Vec<Value>| values.iter().all(|v| events.send(&v.to_string()));
-        let prefill: Vec<Value> = (0..job.n).flat_map(|i| choices.delta(i, &job.prefill, None)).collect();
-        if send_all(&mut events, choices.head()) && send_all(&mut events, prefill) {
-            // Stop generating as soon as the client is gone.
-            match self.generate(job, &prepared, |i, piece, tokens| send_all(&mut events, choices.delta(i, piece, tokens))) {
-                Ok(done) => {
-                    send_all(&mut events, choices.tail(&done));
-                }
-                Err(e) => {
-                    let f = Failure::from(e);
-                    events.send(&f.body().to_string());
-                }
-            }
+        let (last, outcome) = match self.reply(job, &mut choices, client) {
+            Ok(mut body) if !client.started() => return Ok(body.pop()),
+            Ok(last) => (last, Ok(None)),
+            Err(f) if f.is_cancelled() || !client.started() => return Err(f),
+            // The status is sent: only the body can still tell.
+            Err(f) => (vec![f.body()], Err(f)),
+        };
+        last.iter().all(|value| client.send(&value.to_string()));
+        if job.stream && choices.done_marker() {
+            client.send("[DONE]");
         }
-        if choices.done_marker() {
-            events.send("[DONE]");
+        if client.finish() {
+            outcome
+        } else {
+            Err(Failure::cancelled())
         }
-        events.finish();
-        Ok(None)
     }
 
-    /// Run `job` for a client that waits for the whole reply, and stop every
-    /// choice once it is gone (the request is fully read, so nobody waits any
-    /// more). A client that only shut down its sending side may still be
-    /// reading: the response is then started at once, in chunked encoding,
-    /// and a closed socket answers that with a reset, which the next check sees.
-    fn execute_whole(&mut self, job: &Job, prepared: &Prepared, mut choices: Choices, out: &TcpStream) -> Answer {
-        let (mut pieces, mut started, mut gone) = (0usize, None, false);
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            self.generate(job, prepared, |_, _, _| {
-                pieces += 1;
-                if !gone && pieces.is_multiple_of(PEER_CHECK_INTERVAL) {
-                    gone = match front::peer(out) {
-                        Peer::Open => false,
-                        Peer::HalfClosed => {
-                            let response = started.get_or_insert_with(|| ChunkedResponse::start(out, "application/json"));
-                            !response.as_ref().is_ok_and(ChunkedResponse::is_open)
-                        }
-                        Peer::Gone => true,
-                    };
-                }
-                !gone
-            })
-        }));
-        // Known before a panic is passed on: a started response gets no second one.
-        self.streaming = started.is_some();
-        let body = choices.body(&result.unwrap_or_else(|panic| resume_unwind(panic))?);
-        let Some(started) = started else { return Ok(Some(body)) };
-        if let Ok(mut response) = started {
-            response.send(body.to_string().as_bytes());
-            response.finish();
+    /// Generate the reply to `job`, streaming it to `client` if asked for,
+    /// and return what is left to send: the last events, or the body. A
+    /// client that waits long is kept waiting; once it is gone, all work
+    /// for it ends.
+    fn reply(&mut self, job: &Job, choices: &mut Choices, client: &Client) -> std::result::Result<Vec<Value>, Failure> {
+        let prepared = self.prepare(job)?;
+        let send_all = |values: Vec<Value>| values.iter().all(|v| client.send(&v.to_string()));
+        if job.stream {
+            client.start();
+            let prefill: Vec<Value> = (0..job.n).flat_map(|i| choices.delta(i, &job.prefill, None)).collect();
+            if !(send_all(choices.head()) && send_all(prefill)) {
+                return Err(Failure::cancelled());
+            }
         }
-        Ok(None)
+        let waiting = client.clone();
+        self.generator.set_prefill_hook(Box::new(move |done, total| {
+            waiting.is_there() && waiting.keep_waiting(|| format!("prefill {done}/{total}"))
+        }));
+        let (mut pieces, mut there) = (0usize, true);
+        let result = self.generate(job, &prepared, |i, piece, tokens| {
+            pieces += 1;
+            there = there
+                && (!job.stream || send_all(choices.delta(i, piece, tokens)))
+                && (!pieces.is_multiple_of(PEER_CHECK_INTERVAL) || client.is_there())
+                && client.keep_waiting(|| "generating".into());
+            there
+        });
+        self.generator.take_prefill_hook();
+        if matches!(result, Err(TritError::Cancelled)) {
+            let fed = self.generator.history().len();
+            self.log(format_args!("prompt {} tokens, {} cached: cancelled after {fed}", job.ids.len(), prepared.cached));
+            self.cache.cancelled(&self.generator, job.ids.len());
+        }
+        let done = result?;
+        if !there {
+            return Err(Failure::cancelled());
+        }
+        Ok(if job.stream { choices.tail(&done) } else { vec![choices.body(&done)] })
     }
 }
 

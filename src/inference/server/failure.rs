@@ -23,6 +23,9 @@ pub(super) struct Failure {
 }
 
 impl Failure {
+    /// Status logged for a request whose client is gone (none is sent).
+    const CANCELLED: Status = 499;
+
     pub fn new(status: Status, kind: &'static str, message: impl Into<String>) -> Self {
         Self { status, kind, message: message.into(), code: None, tokens: None }
     }
@@ -47,6 +50,15 @@ impl Failure {
         Self { code: Some("context_length_exceeded"), tokens: Some((prompt, context)), ..Self::bad(message) }
     }
 
+    /// The client is gone: there is nobody to report it to.
+    pub fn cancelled() -> Self {
+        Self::new(Self::CANCELLED, "cancelled", "the client disconnected")
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.status == Self::CANCELLED
+    }
+
     /// The error as a response body or stream event.
     pub fn body(&self) -> Value {
         let mut body = api::error_body(&self.message, self.kind, self.code);
@@ -58,11 +70,20 @@ impl Failure {
     }
 }
 
+/// `status` as the log shows it.
+pub(super) fn outcome(status: Status) -> String {
+    match status {
+        Failure::CANCELLED => "cancelled".into(),
+        status => status.to_string(),
+    }
+}
+
 impl From<TritError> for Failure {
     fn from(e: TritError) -> Self {
         match e {
             TritError::Config(m) => Self::bad(m),
             TritError::Json(e) => Self::bad(format!("invalid JSON: {e}")),
+            TritError::Cancelled => Self::cancelled(),
             e => Self::new(500, "server_error", e.to_string()),
         }
     }
@@ -92,5 +113,12 @@ mod tests {
         assert_eq!(Failure::unauthorized().body()["error"]["code"], "invalid_api_key");
         let other = Failure::bad("no").body();
         assert!(other["error"]["code"].is_null() && other["error"].get("n_ctx").is_none(), "{other}");
+    }
+
+    #[test]
+    fn requests_of_gone_clients_are_no_answers() {
+        let f = Failure::from(TritError::Cancelled);
+        assert!(f.is_cancelled());
+        assert_eq!((outcome(f.status), outcome(200)), ("cancelled".into(), "200".into()));
     }
 }

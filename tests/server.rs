@@ -202,7 +202,7 @@ fn a_failure_after_a_half_closed_reply_started_only_cuts_it_off() {
     let head = format!("POST /v1/completions HTTP/1.1\r\nAuthorization: Bearer {KEY}\r\nContent-Length: {}\r\n\r\n", body.len());
     s.write_all(format!("{head}{body}").as_bytes()).unwrap();
     s.shutdown(std::net::Shutdown::Write).unwrap();
-    // The chunked reply started (after 16 tokens) when generation failed:
+    // The chunked reply had started when generation failed:
     // the connection closes, with no second response inside the first.
     let mut raw = String::new();
     s.read_to_string(&mut raw).unwrap();

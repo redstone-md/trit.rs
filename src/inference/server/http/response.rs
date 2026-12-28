@@ -69,22 +69,25 @@ pub fn write_preflight(out: &mut impl Write, req: &Request) -> io::Result<()> {
 }
 
 /// A `200` response whose body is sent in chunks (chunked transfer
-/// encoding) as it is produced.
+/// encoding) as it is produced, or for an HTTP/1.0 client as it is: the end
+/// of the connection ends it.
 ///
 /// Write errors (the client went away) are remembered: later sends are
 /// skipped and report `false`, so generation can stop.
 pub struct ChunkedResponse<W: Write> {
     out: W,
+    chunked: bool,
     open: bool,
 }
 
 impl<W: Write> ChunkedResponse<W> {
-    /// Send the response head.
-    pub fn start(mut out: W, content_type: &str) -> io::Result<Self> {
+    /// Send the response head; `chunked`: the client understands chunks
+    /// (see [`Request::http10`]).
+    pub fn start(mut out: W, content_type: &str, chunked: bool) -> io::Result<Self> {
         let headers = [("Content-Type", content_type), ("Cache-Control", "no-cache"), ("Transfer-Encoding", "chunked")];
-        out.write_all(head(200, &headers).as_bytes())?;
+        out.write_all(head(200, &headers[..2 + usize::from(chunked)]).as_bytes())?;
         out.flush()?;
-        Ok(Self { out, open: true })
+        Ok(Self { out, chunked, open: true })
     }
 
     /// Send `bytes` as one chunk; returns whether the client is still there.
@@ -92,6 +95,9 @@ impl<W: Write> ChunkedResponse<W> {
         // An empty chunk would end the body.
         if bytes.is_empty() {
             return self.open;
+        }
+        if !self.chunked {
+            return self.write(bytes);
         }
         let mut chunk = format!("{:X}\r\n", bytes.len()).into_bytes();
         chunk.extend_from_slice(bytes);
@@ -106,7 +112,7 @@ impl<W: Write> ChunkedResponse<W> {
 
     /// End the response (the terminating zero-length chunk).
     pub fn finish(mut self) -> bool {
-        self.write(b"0\r\n\r\n")
+        self.write(if self.chunked { b"0\r\n\r\n" } else { b"" })
     }
 
     fn write(&mut self, bytes: &[u8]) -> bool {
@@ -119,14 +125,19 @@ impl<W: Write> ChunkedResponse<W> {
 pub struct EventStream<W: Write>(ChunkedResponse<W>);
 
 impl<W: Write> EventStream<W> {
-    /// Send the response head.
-    pub fn start(out: W) -> io::Result<Self> {
-        ChunkedResponse::start(out, "text/event-stream").map(Self)
+    /// Send the response head (see [`ChunkedResponse::start`]).
+    pub fn start(out: W, chunked: bool) -> io::Result<Self> {
+        ChunkedResponse::start(out, "text/event-stream", chunked).map(Self)
     }
 
     /// Send one `data:` event; returns whether the client is still there.
     pub fn send(&mut self, data: &str) -> bool {
         self.0.send(format!("data: {data}\n\n").as_bytes())
+    }
+
+    /// Send a comment, which clients skip; returns whether the client is still there.
+    pub fn comment(&mut self, text: &str) -> bool {
+        self.0.send(format!(": {text}\n\n").as_bytes())
     }
 
     /// Whether every write so far succeeded.
@@ -157,7 +168,7 @@ mod tests {
     #[test]
     fn event_stream_framing() {
         let mut out = Vec::new();
-        let mut events = EventStream::start(&mut out).unwrap();
+        let mut events = EventStream::start(&mut out, true).unwrap();
         assert!(events.send(r#"{"a":1}"#));
         assert!(events.send("[DONE]"));
         assert!(events.finish());
@@ -179,8 +190,8 @@ mod tests {
                 Ok(())
             }
         }
-        assert!(EventStream::start(Broken).is_err());
-        let mut events = EventStream(ChunkedResponse { out: Broken, open: true });
+        assert!(EventStream::start(Broken, true).is_err());
+        let mut events = EventStream(ChunkedResponse { out: Broken, chunked: true, open: true });
         assert!(!events.send("x"));
         assert!(!events.is_open());
     }
