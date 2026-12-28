@@ -33,6 +33,8 @@ and older are in [docs/changelog/0.2.md](docs/changelog/0.2.md). The format foll
   (Ice Lake, Zen 4), which had only the AVX2 kernels: prefill of 512 tokens takes 1.2× less CPU
   time than with AVX-VNNI and 1.3× less than with AVX2 (same setup). Results are bit-identical;
   `TRIT_ISA=avx512vnni` names them.
+- **`trit bench --repeat N`** prints the median, smallest and largest generation speed of N
+  runs, and `--json` the same numbers as one JSON object for scripts.
 
 ### Fixed
 

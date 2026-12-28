@@ -1,6 +1,7 @@
 //! Cross-module scenarios: export/import round trips of `.trit` files and
 //! checkpoints, corruption detection, LoRA on packed weights, generation
-//! from an exported model and the logs of a seeded `trit train` run.
+//! from an exported model, the logs of a seeded `trit train` run and the
+//! JSON report of `trit bench`.
 //!
 //! HuggingFace and sidecar imports are in `end_to_end_import`, model
 //! architectures in `end_to_end_architectures`.
@@ -323,4 +324,21 @@ fn trit_train_logs_its_seeded_curve() {
     assert!(close(&logged(&stdout, "step", "loss"), &losses, 3e-3), "{stdout}");
     assert!(close(&logged(&stdout, "step", "grad"), &norms, 7e-2), "{stdout}");
     assert!(close(&logged(&stdout, "eval", "loss"), &TRAIN_CLI_EVALS, 3e-3), "{stdout}");
+}
+
+/// `trit bench --repeat 3 --json` prints one JSON object on standard
+/// output: the spread of the speeds of three generations.
+#[test]
+fn bench_json_reports_the_spread_of_repeated_runs() {
+    let args = ["bench", "--no-kernels", "--preset", "tiny", "--prompt-tokens", "8", "--gen-tokens", "4", "--repeat", "3", "--json"];
+    let stdout = trit_ok(1, &args);
+    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{e}: {stdout}"));
+    assert_eq!(
+        (report["runs"].as_u64(), report["prompt_tokens"].as_u64(), report["generated_tokens"].as_u64()),
+        (Some(3), Some(8), Some(4))
+    );
+    for speed in ["prefill_tokens_per_sec", "decode_tokens_per_sec"] {
+        let get = |k: &str| report[speed][k].as_f64().unwrap_or_else(|| panic!("{speed}.{k}: {stdout}"));
+        assert!(0.0 < get("min") && get("min") <= get("median") && get("median") <= get("max"), "{stdout}");
+    }
 }

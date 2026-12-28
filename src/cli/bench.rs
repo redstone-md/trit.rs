@@ -16,6 +16,7 @@ use trit::kernels::{gemm, ternary};
 use trit::memory::{format_bytes, MemoryBudget};
 use trit::models::{preset_names, Transformer, TransformerConfig};
 use trit::quant::{ActQuant, PackedTernary, TernaryLayout};
+use trit::stats::Spread;
 use trit::Result;
 
 #[derive(Args)]
@@ -46,6 +47,14 @@ pub struct BenchArgs {
     /// than greedily, so that the sampler's time is measured too.
     #[arg(long)]
     pub sampled: bool,
+    /// Generate this many times and report the median, smallest and largest
+    /// speed (one run varies with the load of the machine).
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
+    pub repeat: u32,
+    /// Print the generation speeds as one JSON object on standard output
+    /// (the rest of the report goes to standard error), for scripts.
+    #[arg(long)]
+    pub json: bool,
     /// Skip kernel benchmarks.
     #[arg(long)]
     pub no_kernels: bool,
@@ -83,21 +92,24 @@ fn with_random_block_scales(w: &PackedTernary) -> PackedTernary {
     w.clone().with_block_scales(trit::storage::ByteStorage::owned(bytes)).expect("one scale per block")
 }
 
-fn kernels(dim: usize) {
-    println!("kernels: [{dim} × {dim}] weights, ISA {:?}, {} threads", ternary::isa(), rayon::current_num_threads());
+fn kernels(dim: usize, out: Report) {
+    out.line(format_args!("kernels: [{dim} × {dim}] weights, ISA {:?}, {} threads", ternary::isa(), rayon::current_num_threads()));
     trit::manual_seed(0);
     let w = trit::Tensor::randn([dim, dim]).to_vec();
     let planar = PackedTernary::quantize(&w, dim, dim, TernaryLayout::Planar2).expect("valid shape");
     let onehot = planar.to_layout(TernaryLayout::OneHot3);
     let blocked = with_random_block_scales(&planar);
     let f32_bytes = dim * dim * F32_BYTES;
-    println!(
+    out.line(format_args!(
         "  weight memory: f32 {} | ternary 3-bit {} | ternary 2-bit {}",
         format_bytes(f32_bytes as u64),
         format_bytes(onehot.bytes().len() as u64),
         format_bytes(planar.bytes().len() as u64)
-    );
-    println!("  {:<16} {:>6} {:>10} {:>10} {:>12} {:>9} {:>9}", "kernel", "tokens", "ms", "GOP/s", "weights GB/s", "vs f32", "vs 1 tok");
+    ));
+    out.line(format_args!(
+        "  {:<16} {:>6} {:>10} {:>10} {:>12} {:>9} {:>9}",
+        "kernel", "tokens", "ms", "GOP/s", "weights GB/s", "vs f32", "vs 1 tok"
+    ));
     let mut single = Vec::new();
     for tokens in KERNEL_TOKENS {
         let x = trit::Tensor::randn([tokens, dim]).to_vec();
@@ -118,14 +130,14 @@ fn kernels(dim: usize) {
         }
         let base = rows[0].2;
         for ((name, bytes, secs), one) in rows.into_iter().zip(&single) {
-            println!(
+            out.line(format_args!(
                 "  {name:<16} {tokens:>6} {:>10.3} {:>10.2} {:>12.2} {:>8.1}× {:>8.1}×",
                 secs * 1e3,
                 ops / secs,
                 bytes as f64 / secs / 1e9,
                 base / secs,
                 secs / one
-            );
+            ));
         }
     }
 }
@@ -135,13 +147,13 @@ const TRAIN_TOKENS: [usize; 3] = [64, 256, 512];
 
 /// Input-gradient kernel `dy · W` of block-scaled ternary weights: the tiled
 /// product on `Planar2` codes and the row-by-row kernel of other layouts.
-fn train_kernels(dim: usize) {
-    println!("training kernels: dy · W through [{dim} × {dim}] block-scaled ternary weights");
+fn train_kernels(dim: usize, out: Report) {
+    out.line(format_args!("training kernels: dy · W through [{dim} × {dim}] block-scaled ternary weights"));
     trit::manual_seed(1);
     let w = trit::Tensor::randn([dim, dim]).to_vec();
     let planar = with_random_block_scales(&PackedTernary::quantize(&w, dim, dim, TernaryLayout::Planar2).expect("valid shape"));
     let onehot = planar.to_layout(TernaryLayout::OneHot3);
-    println!("  {:<16} {:>6} {:>10} {:>10} {:>9}", "kernel", "tokens", "ms", "GFLOP/s", "vs rows");
+    out.line(format_args!("  {:<16} {:>6} {:>10} {:>10} {:>9}", "kernel", "tokens", "ms", "GFLOP/s", "vs rows"));
     for tokens in TRAIN_TOKENS {
         let dy = trit::Tensor::randn([tokens, dim]).to_vec();
         let mut dx = vec![0.0; tokens * dim];
@@ -149,7 +161,7 @@ fn train_kernels(dim: usize) {
         let rows = time(2, || ternary::matmul_transposed_f32(&dy, tokens, &onehot, &mut dx));
         let tiled = time(2, || ternary::matmul_transposed_f32(&dy, tokens, &planar, &mut dx));
         for (name, secs) in [("rows (3-bit)", rows), ("tiled (2-bit)", tiled)] {
-            println!("  {name:<16} {tokens:>6} {:>10.3} {:>10.2} {:>8.1}×", secs * 1e3, flops / secs, rows / secs);
+            out.line(format_args!("  {name:<16} {tokens:>6} {:>10.3} {:>10.2} {:>8.1}×", secs * 1e3, flops / secs, rows / secs));
         }
     }
 }
@@ -178,6 +190,23 @@ fn describe_sampling(s: &SamplingConfig) -> String {
     parts.join(", ")
 }
 
+/// Where the human-readable report goes: standard output, or standard error
+/// when standard output holds the JSON report.
+#[derive(Clone, Copy)]
+struct Report {
+    json: bool,
+}
+
+impl Report {
+    fn line(self, text: std::fmt::Arguments<'_>) {
+        if self.json {
+            eprintln!("{text}");
+        } else {
+            println!("{text}");
+        }
+    }
+}
+
 /// Bytes the kernel benchmarks of `dim` allocate at most: two `f32` copies
 /// of the weights while they are drawn, and their packed layouts (under one
 /// more `f32` per weight); `None` past the address space.
@@ -186,13 +215,31 @@ fn kernel_bytes(dim: usize) -> Option<u64> {
     u64::try_from(weights).ok()
 }
 
+/// Speeds of repeated generations, as `--json` prints them.
+#[derive(serde::Serialize)]
+struct Speeds {
+    runs: usize,
+    prompt_tokens: usize,
+    generated_tokens: usize,
+    samples: u32,
+    prefill_tokens_per_sec: Spread,
+    decode_tokens_per_sec: Spread,
+}
+
+/// `name: N tokens X tok/s`, with the spread of several runs.
+fn speed_line(name: &str, tokens: usize, speed: &Spread, runs: usize, suffix: &str) -> String {
+    let spread = if runs > 1 { format!(" (median of {runs} runs; min {:.2}, max {:.2})", speed.min, speed.max) } else { String::new() };
+    format!("  {name:<8} {tokens:>5} tokens {:>9.2} tok/s{suffix}{spread}", speed.median)
+}
+
 pub fn bench(a: BenchArgs) -> Result<()> {
+    let out = Report { json: a.json };
     if !a.no_kernels {
         let what = format!("kernel benchmarks of --dim {}", a.dim);
         MemoryBudget::detect().check(kernel_bytes(a.dim).unwrap_or(u64::MAX), &what)?;
-        kernels(a.dim);
+        kernels(a.dim, out);
         if a.train {
-            train_kernels(a.dim);
+            train_kernels(a.dim, out);
         }
     }
     let (model, tokenizer) = match &a.model {
@@ -203,24 +250,42 @@ pub fn bench(a: BenchArgs) -> Result<()> {
         None => (random_packed_model(&a.preset)?, None),
     };
     let draft = a.speculation.load_draft(tokenizer.as_ref())?;
-    println!("\nmodel: {}", describe(&model));
+    out.line(format_args!("\nmodel: {}", describe(&model)));
     let vocab = model.config().vocab_size as u32;
     let prompt: Vec<u32> = (0..a.prompt_tokens as u32).map(|i| (i * 7919) % vocab).collect();
     let prompt = &prompt[..prompt.len().min(model.config().max_seq_len.saturating_sub(a.gen_tokens).max(1))];
     let sampling = if a.sampled { SamplingConfig { seed: Some(0), ..RolloutConfig::SAMPLING } } else { SamplingConfig::greedy() };
     let cfg = GenerationConfig { max_new_tokens: a.gen_tokens, sampling, ..Default::default() };
-    println!("  sampling: {}", describe_sampling(&cfg.sampling));
-    let mut gen = a.cache.generator(&model, cfg.context_for(prompt.len(), model.config().max_seq_len)?)?;
-    a.speculation.attach(&mut gen, draft.as_ref(), a.cache.cache_type)?;
-    if let Some(line) = describe_speculation(&gen) {
-        println!("  {line}");
+    out.line(format_args!("  sampling: {}", describe_sampling(&cfg.sampling)));
+    let context = cfg.context_for(prompt.len(), model.config().max_seq_len)?;
+    let (mut runs, mut cache_bytes) = (Vec::new(), 0);
+    for run in 0..a.repeat {
+        let mut gen = a.cache.generator(&model, context)?;
+        a.speculation.attach(&mut gen, draft.as_ref(), a.cache.cache_type)?;
+        if let Some(line) = describe_speculation(&gen).filter(|_| run == 0) {
+            out.line(format_args!("  {line}"));
+        }
+        let samples = gen.sample_n(prompt, &cfg, a.samples as usize)?;
+        runs.push(GenerationStats::total(samples.iter().map(|g| &g.stats)));
+        cache_bytes = gen.cache_bytes();
     }
-    let samples = gen.sample_n(prompt, &cfg, a.samples as usize)?;
-    let s = &GenerationStats::total(samples.iter().map(|g| &g.stats));
-    println!("  prefill: {:>5} tokens {:>9.2} tok/s", s.prompt_tokens, s.prefill_tokens_per_sec());
+    let spread = |speed: fn(&GenerationStats) -> f64| Spread::of(&runs.iter().map(speed).collect::<Vec<_>>()).expect("one run at least");
+    let last = runs.last().expect("one run at least");
+    let speeds = Speeds {
+        runs: runs.len(),
+        prompt_tokens: last.prompt_tokens,
+        generated_tokens: last.generated_tokens,
+        samples: a.samples,
+        prefill_tokens_per_sec: spread(GenerationStats::prefill_tokens_per_sec),
+        decode_tokens_per_sec: spread(GenerationStats::decode_tokens_per_sec),
+    };
     let together = if a.samples > 1 { format!(" in {} samples", a.samples) } else { String::new() };
-    println!("  decode:  {:>5} tokens {:>9.2} tok/s{together}", s.generated_tokens, s.decode_tokens_per_sec());
-    print_draft_stats(s);
-    println!("  KV cache: {} ({})", format_bytes(gen.cache_bytes() as u64), a.cache.cache_type);
+    out.line(format_args!("{}", speed_line("prefill:", speeds.prompt_tokens, &speeds.prefill_tokens_per_sec, speeds.runs, "")));
+    out.line(format_args!("{}", speed_line("decode:", speeds.generated_tokens, &speeds.decode_tokens_per_sec, speeds.runs, &together)));
+    print_draft_stats(last);
+    out.line(format_args!("  KV cache: {} ({})", format_bytes(cache_bytes as u64), a.cache.cache_type));
+    if a.json {
+        println!("{}", serde_json::to_string(&speeds)?);
+    }
     Ok(())
 }

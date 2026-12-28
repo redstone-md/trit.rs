@@ -177,7 +177,14 @@ number of threads:
 ```bash
 trit info model.trit --tensors
 trit bench --preset small
+trit bench -m model.trit --no-kernels --repeat 5 --json
 ```
+
+One generation varies with the load of the machine: `--repeat N` generates N times and prints
+the median, smallest and largest speed, and `--json` prints them as one JSON object on
+standard output (the rest of the report goes to standard error). `--dim` (the size of the
+kernel matrices) must be at least 1 and fit in the available memory; `--prompt-tokens` is at
+most 1048576.
 
 Speed against llama.cpp is measured with a script rather than quoted: see
 [BENCHMARKS.md](../BENCHMARKS.md).

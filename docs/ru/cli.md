@@ -180,7 +180,13 @@ trit improve eval runs/arith --set final
 ```bash
 trit info model.trit --tensors
 trit bench --preset small
+trit bench -m model.trit --no-kernels --repeat 5 --json
 ```
+
+Одна генерация зависит от загрузки машины: `--repeat N` генерирует N раз и печатает медиану,
+наименьшую и наибольшую скорость, а `--json` печатает их одним объектом JSON в стандартный
+вывод (остальной отчёт уходит в стандартный поток ошибок). `--dim` (размер матриц для ядер)
+должен быть не меньше 1 и помещаться в доступную память; `--prompt-tokens` — не больше 1048576.
 
 Скорость относительно llama.cpp измеряется скриптом, а не цитируется: см.
 [BENCHMARKS.md](../../BENCHMARKS.md) (на английском).
