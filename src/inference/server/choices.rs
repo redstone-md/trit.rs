@@ -9,7 +9,7 @@ use serde_json::Value;
 use super::api::{self, Dialect, Finished, SpelledToken};
 use super::client::Client;
 use super::{Answer, Failure, Job, Server};
-use crate::inference::{CacheHit, Constraint, Generation, GenerationConfig, StopReason, TextGeneration, TokenLogprob};
+use crate::inference::{CacheHit, Constraint, Generation, GenerationConfig, TextGeneration, TokenLogprob};
 use crate::memory::{format_bytes, MemoryBudget};
 use crate::tokenizer::Tokenizer;
 use crate::{Result, TritError};
@@ -67,7 +67,7 @@ fn spell(tokenizer: &dyn Tokenizer, spelled: &mut Vec<SpelledToken>, logprobs: &
 /// The log-probabilities of the tokens of `g` (asked for) without a final
 /// stop token (no text of the reply).
 fn reply_logprobs<'g>(cfg: &GenerationConfig, g: &'g Generation) -> &'g [TokenLogprob] {
-    let stopped = g.stop == StopReason::StopToken && g.tokens.last().is_some_and(|&t| cfg.is_stop(t));
+    let stopped = g.tokens.last().is_some_and(|&t| cfg.is_stop(t));
     &g.logprobs[..g.logprobs.len() - usize::from(stopped)]
 }
 

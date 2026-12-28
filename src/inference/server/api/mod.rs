@@ -194,9 +194,10 @@ pub fn parse_prompt(body: &Value) -> Result<Prompt> {
 
 /// OpenAI `finish_reason` of a generation.
 pub fn finish_reason(stop: StopReason) -> &'static str {
-    match stop {
-        StopReason::MaxTokens | StopReason::ContextFull => "length",
-        StopReason::StopToken | StopReason::Callback => "stop",
+    if stop.is_cut_short() {
+        "length"
+    } else {
+        "stop"
     }
 }
 

@@ -46,7 +46,8 @@ are added to their logits (`{"1234": 5}`, or llama.cpp's `[[1234, 5]]`, where `f
 for −100), at most 4096 of them: −100 bans a token, also under a tool-call or JSON constraint,
 while 100 does not let a token past such a constraint; ids outside the vocabulary are ignored.
 Near `max_tokens` a constrained reply is closed with other tokens of the same text; if every
-one that could close it is banned, the reply is cut off unfinished.
+one that could close it is banned, the reply is cut off unfinished, with `finish_reason`
+`"length"`.
 
 A constraint on the reply that the endpoint does not enforce is refused (400, naming the
 fields) rather than ignored: `grammar`, `json_schema`, `guided_json`, `guided_regex`,
@@ -284,12 +285,16 @@ Usually the model picks an admissible token anyway (on Bonsai-1.7B decoding runs
 ~14 tok/s with and without the constraint); if not, the token is masked and sampled again,
 and then the most likely candidates are tried in turn. The reply can end only once the JSON
 is complete; if few tokens remain before `max_tokens` or the end of the context, the server
-appends the shortest valid completion itself, so a call always parses. When the reply must
-be a call (`tool_choice` `"required"` or a function) or JSON (`response_format`) and even
-the shortest one cannot fit `max_tokens` or the context, the request fails at once with 400:
-`max_tokens N is too small: the reply must be a tool call or JSON value of at least M
-tokens`, or, when the context is the limit, the error of a prompt that is too long
-(`context_length_exceeded`), whose message tells how much room is left and needed.
+appends the shortest valid completion itself, so a call always parses. Such a reply is cut
+short all the same, and its `finish_reason` is `"length"`, not `"tool_calls"` or `"stop"`: a
+string in it may end early and the values after it are the shortest the schema allows, so do
+not act on it. (A reply that the model ends itself with its last token is complete.) When
+the reply must be a call (`tool_choice` `"required"` or a function) or JSON
+(`response_format`) and even the shortest one cannot fit `max_tokens` or the context, the
+request fails at once with 400: `max_tokens N is too small: the reply must be a tool call or
+JSON value of at least M tokens`, or, when the context is the limit, the error of a prompt
+that is too long (`context_length_exceeded`), whose message tells how much room is left and
+needed.
 
 | `tool_choice` | Behaviour |
 |---|---|

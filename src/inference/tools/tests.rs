@@ -59,13 +59,13 @@ fn required_and_named_calls() {
     let mut named = ReplyConstraint::new(spec);
     named.advance(b"<tool_call>\n{\"name\": \"now\", \"arguments\": ");
     assert!(named.allows(b"{}}\n</tool_call>") && !named.allows(b"[]"));
-    assert_eq!(named.completion().unwrap(), b"{}}\n</tool_call>");
+    assert_eq!(named.completion().unwrap(), b"{}}</tool_call>");
     // With reasoning the tag is not pre-filled but forced after it.
     let think = constraint(ToolChoice::Required, true, ResponseFormat::Text, true);
     assert!(think.allows(b"I should call it.</think>\n\n<tool_call>") && !think.allows(b"x</think>\n\nNo."));
     assert_eq!(
         String::from_utf8(think.completion().unwrap()).unwrap(),
-        "</think><tool_call>{\"name\":\"now\",\"arguments\":{}}\n</tool_call>"
+        "</think><tool_call>{\"name\":\"now\",\"arguments\":{}}</tool_call>"
     );
 }
 
@@ -86,7 +86,7 @@ fn json_replies() {
 }
 
 #[test]
-fn completions_are_accepted_and_contain_no_stop_string() {
+fn completions_are_accepted_unless_they_contain_a_stop_string() {
     let properties = json!({ "name": { "type": "string" }, "n": { "type": "integer" } });
     let schema = json!({ "type": "object", "properties": properties, "required": ["name", "n"] });
     let c = |choice, format, stop: &str| {
@@ -94,18 +94,21 @@ fn completions_are_accepted_and_contain_no_stop_string() {
     };
     let cases = [
         (ToolChoice::None, ResponseFormat::Json { schema: Some(Json::from_value(&schema)) }, "{\"n\": 12,\"name\":\"a", "\"}"),
-        (ToolChoice::Required, ResponseFormat::Text, CALL, "}\n</"),
+        (ToolChoice::Required, ResponseFormat::Text, CALL, "}</"),
     ];
     for (choice, format, text, stop) in cases {
         let mut free = c(choice.clone(), format.clone(), "<|im_end|>");
         let mut stopped = c(choice, format, stop);
         let mut cut = 0;
-        for b in text.as_bytes().chunks(1) {
+        for (at, b) in text.as_bytes().chunks(1).enumerate() {
             let rest = String::from_utf8(free.completion().unwrap()).unwrap();
             assert!(accepts(&free, &rest), "{rest}");
-            // Written out, the stop string would cut the reply before its end.
-            assert_eq!(stopped.completion().is_some(), accepts(&stopped, &rest), "{rest}");
-            cut += usize::from(stopped.completion().is_none());
+            // The room needed is known all the same, but the stop string
+            // would cut the reply before its end: it is never written.
+            assert_eq!(stopped.completion(), free.completion());
+            let stops = (text[..at].to_string() + &rest).contains(stop);
+            assert_eq!(accepts(&stopped, &rest), !stops, "{rest}");
+            cut += usize::from(stops);
             if !stopped.allows(b) {
                 break;
             }
@@ -113,6 +116,30 @@ fn completions_are_accepted_and_contain_no_stop_string() {
             stopped.advance(b);
         }
         assert!(cut > 0, "{stop}");
+    }
+}
+
+#[test]
+fn a_stop_string_after_the_json_of_a_call_ends_the_reply() {
+    let stopped = |stop: &str, text: &str| {
+        let spec = ReplySpec::new(&tools(), &ToolChoice::Auto, true, &ResponseFormat::Text, false, vec![stop.into()]).unwrap().unwrap();
+        let mut c = ReplyConstraint::new(spec);
+        let allowed = c.allows(text.as_bytes());
+        c.advance(text.as_bytes());
+        (allowed, allowed && c.can_end())
+    };
+    // (The tag ends a call by itself: `CALL` is whole.)
+    for stop in ["</tool_call>", "\n</tool_call>", "</"] {
+        let end = CALL.find(stop).unwrap() + stop.len();
+        assert_eq!(stopped(stop, &CALL[..end]), (true, true), "{stop:?}");
+        assert_eq!(stopped(stop, &CALL[..end - 1]), (true, false), "{stop:?}");
+        // What is left of the text is a whole call.
+        let r = parse(&CALL[..end - stop.len()], false);
+        assert_eq!(calls(&r), [("get_weather", r#"{"city": "Paris"}"#)], "{stop:?}");
+    }
+    // These would take a part of the JSON with them.
+    for stop in ["}\n</tool_call>", "}}", "Par"] {
+        assert!(!stopped(stop, CALL).0, "{stop:?}");
     }
 }
 

@@ -70,6 +70,11 @@ impl SamplingConfig {
         Self { temperature: 0.0, ..Self::UNFILTERED }
     }
 
+    /// The tokens that the logit biases ban.
+    pub(in crate::inference) fn banned(&self) -> impl Iterator<Item = u32> + '_ {
+        self.logit_bias.iter().filter(|(_, bias)| *bias <= BAN).map(|b| b.0)
+    }
+
     /// The settings of sample `i` of several drawn for one prompt
     /// ([`Generator::sample_n`](super::Generator::sample_n)): the seed, if
     /// any, becomes [`derive_seed`]`(seed, i)`.

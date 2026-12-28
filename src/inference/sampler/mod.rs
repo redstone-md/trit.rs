@@ -3,8 +3,7 @@
 
 mod config;
 
-use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::collections::HashMap;
 
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -18,19 +17,12 @@ pub use config::{json_count, SamplingConfig, MAX_BIASES};
 pub struct Sampler {
     cfg: SamplingConfig,
     rng: StdRng,
-    banned: Arc<HashSet<u32>>,
 }
 
 impl Sampler {
     pub fn new(cfg: SamplingConfig) -> Self {
         let rng = cfg.seed.map_or_else(StdRng::from_entropy, StdRng::seed_from_u64);
-        let banned = cfg.logit_bias.iter().filter(|(_, bias)| *bias <= BAN).map(|b| b.0).collect();
-        Self { cfg, rng, banned: Arc::new(banned) }
-    }
-
-    /// The tokens that the logit biases ban.
-    pub(super) fn banned(&self) -> Arc<HashSet<u32>> {
-        self.banned.clone()
+        Self { cfg, rng }
     }
 
     pub fn config(&self) -> &SamplingConfig {

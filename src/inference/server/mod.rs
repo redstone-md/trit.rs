@@ -42,6 +42,7 @@ use self::failure::{Failure, Status};
 use self::front::{Front, Incoming};
 use self::http::Request;
 use self::images::ImageLimits;
+use crate::inference::guide::Spelling;
 use crate::inference::tools::{Body, ReplyConstraint, ReplySpec};
 use crate::inference::{
     no_vision, ChatTemplate, Constraint, GenerationConfig, Generator, ImageSpan, MultimodalPrompt, PromptCache, PromptCacheConfig,
@@ -320,8 +321,11 @@ impl<'m> Server<'m> {
     /// ends cut off.
     fn check_room(&self, job: &Job) -> std::result::Result<(), Failure> {
         let Some(completion) = job.constraint.as_ref().and_then(Constraint::completion) else { return Ok(()) };
-        // The shortest completion, then the end-of-turn token.
-        let needed = self.tokenizer.encode(&String::from_utf8_lossy(&completion)).len() + 1;
+        // The shortest completion, then the end-of-turn token. Bans may leave
+        // no way to write that one: another may do, but none in less room.
+        let count = |sampling: &SamplingConfig| Spelling::new(sampling).whole(self.tokenizer, &completion);
+        let Some(tokens) = count(&job.cfg.sampling).or_else(|| count(&SamplingConfig::DEFAULT)) else { return Ok(()) };
+        let needed = tokens + 1;
         let room = self.generator.context_capacity() - job.ids.len();
         let what = format!("the reply must be a tool call or JSON value of at least {needed} tokens");
         match job.cfg.max_new_tokens {

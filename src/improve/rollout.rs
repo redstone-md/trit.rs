@@ -10,9 +10,7 @@ use super::task::{Task, TaskFamily};
 use super::throughput::Throughput;
 use super::verify::Verdict;
 use crate::dtype::DType;
-use crate::inference::{
-    ChatMessage, ChatTemplate, GenerationConfig, GenerationStats, Generator, SamplingConfig, StopReason, TextGeneration,
-};
+use crate::inference::{ChatMessage, ChatTemplate, GenerationConfig, GenerationStats, Generator, SamplingConfig, TextGeneration};
 use crate::memory::MemoryBudget;
 use crate::models::{KvCache, Transformer};
 use crate::tokenizer::Tokenizer;
@@ -73,7 +71,7 @@ pub struct Reply {
 
 impl From<TextGeneration> for Reply {
     fn from(out: TextGeneration) -> Self {
-        let truncated = matches!(out.generation.stop, StopReason::MaxTokens | StopReason::ContextFull);
+        let truncated = out.generation.stop.is_cut_short();
         Self { text: out.text, tokens: out.generation.tokens, truncated }
     }
 }

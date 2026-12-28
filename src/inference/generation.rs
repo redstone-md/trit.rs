@@ -67,13 +67,24 @@ impl Default for GenerationConfig {
     }
 }
 
-/// Why generation ended.
+/// Why generation ended. Constrained output that was closed early to fit a
+/// limit ([`Guide`](super::Guide)) ended by that limit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopReason {
     MaxTokens,
     StopToken,
     ContextFull,
     Callback,
+    /// No token could follow in a constrained output that may not end yet
+    /// (every one that could is banned).
+    Unfinished,
+}
+
+impl StopReason {
+    /// Whether the output ended before it was complete.
+    pub fn is_cut_short(self) -> bool {
+        matches!(self, Self::MaxTokens | Self::ContextFull | Self::Unfinished)
+    }
 }
 
 /// Timing statistics (llama.cpp style).

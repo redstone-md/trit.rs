@@ -34,6 +34,7 @@
 mod drafter;
 mod lookup;
 
+use super::guide::Closing;
 use super::{Generator, Guide, PREFILL_CHUNK};
 use crate::inference::sampler::{Sampler, SamplingConfig};
 use crate::tensor::Tensor;
@@ -108,6 +109,8 @@ pub struct Speculator<'m> {
     drafter: Option<Drafter<'m>>,
     /// Picks the drafter's guesses (see [`Speculator::prefill`]).
     sampler: Sampler,
+    /// What the guide of its guesses remembers.
+    closing: Closing,
     lookup_len: DraftLength,
     model_len: DraftLength,
     /// Source and length of the guesses being verified.
@@ -131,7 +134,9 @@ impl<'m> Speculator<'m> {
             bail!(Config, "speculative decoding needs a draft model, a prediction head or prompt lookup");
         }
         let len = DraftLength::new(cfg.max_draft);
-        Ok(Self { cfg, drafter, sampler: Sampler::new(SamplingConfig::greedy()), lookup_len: len, model_len: len, pending: None })
+        let greedy = SamplingConfig::greedy();
+        let closing = Closing::new(&greedy);
+        Ok(Self { cfg, drafter, sampler: Sampler::new(greedy), closing, lookup_len: len, model_len: len, pending: None })
     }
 
     pub fn config(&self) -> &SpeculationConfig {
@@ -196,6 +201,7 @@ impl<'m> Speculator<'m> {
     pub(super) fn prefill(&mut self, history: &[u32], marker: Option<u32>, sampling: &SamplingConfig) -> Result<()> {
         // A different stream than the target's, reproducible with its seed.
         self.sampler = Sampler::new(SamplingConfig { seed: sampling.seed.map(|s| s ^ 0x9e37_79b9_7f4a_7c15), ..sampling.clone() });
+        self.closing = Closing::new(sampling);
         self.pending = None;
         match &mut self.drafter {
             Some(d) => d.prefill(history, marker),
@@ -248,6 +254,7 @@ impl<'m> Speculator<'m> {
         let Some((mut logits, n)) = d.start(context, n)? else { return Ok(Draft::default()) };
         let mut fork = guide.and_then(|g| Some((g.constraint.fork()?, g.tokenizer)));
         let stochastic = fork.is_none() && !self.sampler.config().is_greedy();
+        self.closing.cut = false;
         let mut greedy = Sampler::new(SamplingConfig { temperature: 0.0, ..self.sampler.config().clone() });
         // The context at each guess, for the repetition penalty.
         let mut seen = context.to_vec();
@@ -256,7 +263,7 @@ impl<'m> Speculator<'m> {
             let token = match &mut fork {
                 Some((constraint, tokenizer)) => {
                     let mut g = Guide { constraint: constraint.as_mut(), tokenizer: *tokenizer };
-                    match g.choose(&mut greedy, &logits, &seen, budget.saturating_sub(i).max(1), is_stop) {
+                    match g.choose(&mut greedy, &logits, &seen, budget.saturating_sub(i).max(1), &mut self.closing, is_stop) {
                         Some(t) => t,
                         None => break,
                     }

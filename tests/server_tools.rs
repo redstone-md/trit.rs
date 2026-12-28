@@ -146,9 +146,9 @@ fn small_limits_give_whole_calls_or_an_error() {
             calls.iter().for_each(|c| drop(check_call(c)));
             assert!(message["content"].as_str().is_none_or(|c| !c.contains("tool_call")), "{v}");
             assert!(v["usage"]["completion_tokens"].as_u64().unwrap() <= limit);
-            // The shortest limit leaves room to end the turn: the reply is not cut off.
+            // At the shortest limit the call was written for the model, which wanted another one.
             if limit == needed {
-                assert_eq!(v["choices"][0]["finish_reason"], "tool_calls", "{v}");
+                assert_eq!(v["choices"][0]["finish_reason"], "length", "{v}");
             }
         }
     }

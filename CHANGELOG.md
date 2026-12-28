@@ -110,6 +110,16 @@ and older are in [docs/changelog/0.2.md](docs/changelog/0.2.md). The format foll
 - **Key order of `response_format` schemas**: the schema was shown to the model with sorted
   keys, so that `answer` came before `reasoning`; the prompt and the closed objects of the
   reply keep the order of the request now.
+- **`finish_reason` of replies closed for the token limit**: a tool call or JSON reply that
+  the server had to close early was reported as `tool_calls` or `stop`; it is `length` now
+  (`StopReason::MaxTokens` or `ContextFull` in the library, so that `trit improve` would count
+  such a constrained reply as truncated), and also when bans leave no token to go on with
+  (`StopReason::Unfinished`).
+- **`logit_bias` bans under a constraint**: a ban on the newline no longer keeps tool calls from
+  being closed, the least `max_tokens` counts the bans, and a ban does not make every token of a
+  long reply cost a new look at all that is left to write.
+- **`</tool_call>` as a stop string** ends the reply after a whole call; its arguments used to end
+  in `</tool_call`.
 - **Closed pipes on macOS**: a print that met the closed pipe could still report a
   "Broken pipe" panic when the process was already ending from the signal; it no longer does.
 - **Streaming with stop strings**: only text that a stop string really starts with is held back, not

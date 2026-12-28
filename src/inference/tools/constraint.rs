@@ -58,7 +58,8 @@ fn advance_tag(tag: &str, matched: usize, b: u8) -> usize {
 /// Token constraint of a chat reply (see the [`tools`](super) module documentation).
 ///
 /// Stop strings may only complete where the reply may end, so that e.g. a
-/// client stop string never cuts a tool call in half.
+/// client stop string never cuts a tool call in half, or after the JSON of a
+/// call: with `</tool_call>` as a stop string, the call is the end of the reply.
 #[derive(Debug, Clone)]
 pub struct ReplyConstraint {
     spec: Arc<ReplySpec>,
@@ -101,20 +102,27 @@ impl ReplyConstraint {
         if self.ended {
             return true;
         }
-        if self.stops_at(b) {
-            self.ended = self.can_end();
+        self.tail.push(b);
+        let mut stops = self.spec.stops.iter().filter(|s| self.tail.ends_with(s.as_bytes())).peekable();
+        if stops.peek().is_some() {
+            // The text ends before the stop string: without a brace, that one
+            // starts after the JSON of the call.
+            let after_json = stops.all(|s| !s.contains('}'));
+            self.ended = self.can_end() || (after_json && self.call_is_written() && self.step(b));
             return self.ended;
         }
+        let keep = self.spec.stops.iter().map(String::len).max().unwrap_or(0);
+        self.tail.drain(..self.tail.len().saturating_sub(keep));
         self.step(b)
     }
 
-    /// Whether the byte `b`, read next, is the last one of a stop string.
-    fn stops_at(&mut self, b: u8) -> bool {
-        self.tail.push(b);
-        let stops = self.spec.stops.iter().any(|s| self.tail.ends_with(s.as_bytes()));
-        let keep = self.spec.stops.iter().map(String::len).max().unwrap_or(0);
-        self.tail.drain(..self.tail.len().saturating_sub(keep));
-        stops
+    /// Whether the JSON of a call is complete, but not its closing tag.
+    fn call_is_written(&self) -> bool {
+        match &self.phase {
+            Phase::Call(m) => m.is_complete(),
+            Phase::Close { .. } => true,
+            _ => false,
+        }
     }
 
     fn step(&mut self, b: u8) -> bool {
@@ -215,7 +223,7 @@ impl ReplyConstraint {
             Phase::Think { matched, .. } => Some(THINK_CLOSE.as_bytes()[*matched..].to_vec()),
             Phase::Start { .. } => Some(TOOL_CALL_OPEN.into()),
             Phase::Open { pos } => Some(TOOL_CALL_OPEN.as_bytes()[*pos..].to_vec()),
-            Phase::Call(m) if m.is_complete() => Some(format!("\n{TOOL_CALL_CLOSE}").into()),
+            Phase::Call(m) if m.is_complete() => Some(TOOL_CALL_CLOSE.into()),
             Phase::Call(m) | Phase::Json(m) => Some(m.completion()),
             Phase::Close { pos, .. } => Some(TOOL_CALL_CLOSE.as_bytes()[*pos..].to_vec()),
             Phase::Text { .. } | Phase::AfterCall { .. } | Phase::End { .. } => None,
@@ -258,14 +266,13 @@ impl Constraint for ReplyConstraint {
             // Every phase leads to a later one, up to the end of the reply.
             let bytes = c.closing()?;
             // The JSON may be long and have many parse states, and this is
-            // asked for every token: its completion is not parsed again. It
-            // may not end before its last byte, so no stop string either.
+            // asked for every token: its completion is not parsed again.
             let read = match &mut c.phase {
                 Phase::Call(m) | Phase::Json(m) if !m.is_complete() => {
                     m.finish();
-                    !bytes.iter().any(|&b| c.stops_at(b))
+                    true
                 }
-                _ => bytes.iter().all(|&b| c.feed_byte(b)),
+                _ => bytes.iter().all(|&b| c.step(b)),
             };
             if !read {
                 return None;

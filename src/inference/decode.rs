@@ -3,6 +3,7 @@
 use std::collections::VecDeque;
 use std::time::Instant;
 
+use super::guide::Closing;
 use super::speculative::Draft;
 use super::{
     Constraint, Distribution, Generation, GenerationConfig, GenerationStats, Generator, Guide, Sampler, SamplingConfig, StopReason,
@@ -199,6 +200,10 @@ pub(super) struct Decoding<'c> {
     sampler: Sampler,
     tokens: Vec<u32>,
     logprobs: Vec<TokenLogprob>,
+    closing: Closing,
+    /// The limit that made the guide end the sequence earlier than its
+    /// tokens would have, if one did.
+    cut: Option<StopReason>,
 }
 
 /// What a [`Decoding::step`] did.
@@ -239,7 +244,8 @@ impl<'c> Decoding<'c> {
     /// A sequence generated as `cfg` says, its tokens drawn with `sampling`,
     /// in a context of `capacity` tokens.
     pub(super) fn new(cfg: &'c GenerationConfig, sampling: SamplingConfig, capacity: usize) -> Self {
-        Self { cfg, capacity, sampler: Sampler::new(sampling), tokens: Vec::new(), logprobs: Vec::new() }
+        let closing = Closing::new(&sampling);
+        Self { cfg, capacity, sampler: Sampler::new(sampling), tokens: Vec::new(), logprobs: Vec::new(), closing, cut: None }
     }
 
     /// Why the sequence ends before its next token, after a context of
@@ -286,12 +292,21 @@ impl<'c> Decoding<'c> {
             return Draw::Ended(stop);
         }
         let is_stop = |t: u32| self.cfg.is_stop(t);
-        let budget = (self.cfg.max_new_tokens - self.tokens.len()).min(self.capacity - history.len());
+        let (allowed, room) = (self.cfg.max_new_tokens - self.tokens.len(), self.capacity - history.len());
+        let budget = allowed.min(room);
         let token = match (guide, guess) {
-            (Some(g), _) => match g.choose(&mut self.sampler, logits, history, budget, is_stop) {
-                Some(t) => t,
-                None => return Draw::Ended(StopReason::StopToken),
-            },
+            (Some(g), _) => {
+                let chosen = g.choose(&mut self.sampler, logits, history, budget, &mut self.closing, is_stop);
+                if self.closing.cut {
+                    let limit = if allowed <= room { StopReason::MaxTokens } else { StopReason::ContextFull };
+                    self.cut.get_or_insert(limit);
+                }
+                match chosen {
+                    Some(t) => t,
+                    None if g.constraint.can_end() => return Draw::Ended(StopReason::StopToken),
+                    None => return Draw::Ended(StopReason::Unfinished),
+                }
+            }
             (None, Some((guess, Some(q)))) => self.sampler.verify(logits, history, *guess, q),
             (None, _) => self.sampler.sample(logits, history),
         };
@@ -315,11 +330,12 @@ impl<'c> Decoding<'c> {
         }
     }
 
-    /// The outcome: the tokens drawn, ended by `stop`, with `stats`, whose
+    /// The outcome: the tokens drawn, ended by `stop` (or by the limit its
+    /// guide closed it early for, whatever came last), with `stats`, whose
     /// count of generated tokens is set.
     pub(super) fn finish(self, stop: StopReason, stats: GenerationStats) -> Generation {
         let stats = GenerationStats { generated_tokens: self.tokens.len(), ..stats };
-        Generation { tokens: self.tokens, stop, stats, logprobs: self.logprobs }
+        Generation { tokens: self.tokens, stop: self.cut.unwrap_or(stop), stats, logprobs: self.logprobs }
     }
 }
 

@@ -42,6 +42,8 @@ pub trait Constraint {
 
     /// Bytes that complete the output from here (empty when it may end now),
     /// used to close it before the token budget runs out; `None` if unknown.
+    /// They may hold a text that [`Constraint::allows`] refuses, such as a
+    /// stop string: others are needed there, but hardly fewer.
     fn completion(&self) -> Option<Vec<u8>> {
         None
     }

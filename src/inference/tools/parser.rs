@@ -179,8 +179,8 @@ impl ToolCallSplitter {
 
     fn finish(&mut self, out: &mut Vec<ReplyEvent>) {
         if let Some(call) = self.call.take() {
-            // A call cut off before its closing tag (or the model omitted it).
-            let end = self.pending.len();
+            // A call that ended before its closing tag or within it.
+            let end = self.pending.len() - partial_suffix(&self.pending, TOOL_CALL_CLOSE);
             self.finish_call(&call, end, false, out);
         } else if self.calls > 0 {
             push_text(out, self.pending.trim_end());

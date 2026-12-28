@@ -1,0 +1,170 @@
+//! Writing the end of a constrained output without the banned tokens.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
+
+use super::super::SamplingConfig;
+use crate::tokenizer::Tokenizer;
+
+/// Length up to which a part of a text reaches as far back as it can, in bytes.
+const PART: usize = 64;
+/// Longest part, in bytes: a text without a place to split it (see
+/// [`splits`]) for longer than that is split anywhere.
+const LONGEST_PART: usize = 512;
+
+/// Spells text without the tokens that logit biases ban.
+///
+/// A text is spelled part by part (see [`parts`]), and the spelling of every
+/// part is kept: a long completion hardly changes from token to token.
+pub(in crate::inference) struct Spelling {
+    banned: HashSet<u32>,
+    /// The tokens of the parts seen so far (`None`: they need a banned one).
+    parts: HashMap<String, Option<Vec<u32>>>,
+    /// The token of every byte that has one which is not banned.
+    bytes: OnceLock<Vec<Option<u32>>>,
+}
+
+impl Spelling {
+    /// Without the tokens that `sampling` bans.
+    pub fn new(sampling: &SamplingConfig) -> Self {
+        Self { banned: sampling.banned().collect(), parts: HashMap::new(), bytes: OnceLock::new() }
+    }
+
+    /// Whether `text` can be written in fewer than `room` tokens, i.e. with
+    /// an end-of-turn token after it.
+    pub fn fits(&mut self, tokenizer: &dyn Tokenizer, text: &[u8], room: usize) -> bool {
+        // A token has at least a byte: most texts need no spelling.
+        (self.banned.is_empty() && text.len() < room) || self.count(tokenizer, text).is_some_and(|n| n < room)
+    }
+
+    /// How many tokens write `text`; `None` if that takes a banned one. The
+    /// model may do with fewer: this is how the tokenizer spells the text,
+    /// which has the least tokens only within the text of a banned one. It is
+    /// [`Spelling::whole`], but for a token or so at every place where a long
+    /// text had to be split anywhere.
+    pub fn count(&mut self, tokenizer: &dyn Tokenizer, text: &[u8]) -> Option<usize> {
+        // The rest of a character that was begun takes at most a token a byte.
+        let begun = text.iter().take_while(|&&b| b & 0xC0 == 0x80).count();
+        if !self.banned.is_empty() {
+            self.by_bytes(tokenizer, &text[..begun])?;
+        }
+        let text = std::str::from_utf8(&text[begun..]).ok()?;
+        parts(text).try_fold(begun, |sum, part| Some(sum + self.part(tokenizer, part)?.len()))
+    }
+
+    /// [`Spelling::count`] of a text spelled at once, which takes a look at
+    /// all of it every time.
+    pub fn whole(&self, tokenizer: &dyn Tokenizer, text: &[u8]) -> Option<usize> {
+        Some(self.spell(tokenizer, std::str::from_utf8(text).ok()?)?.len())
+    }
+
+    /// The first token of `text`, unless that starts within a character.
+    pub fn first(&mut self, tokenizer: &dyn Tokenizer, text: &[u8]) -> Option<u32> {
+        let text = std::str::from_utf8(text).ok()?;
+        let mut end = parts(text).last()?.len();
+        if end < text.len() && !splits(text, end) {
+            // The token may reach over the end of the part.
+            end = boundary(text, text.len().min(end + LONGEST_PART));
+        }
+        self.part(tokenizer, &text[..end])?.first().copied()
+    }
+
+    /// The tokens of a part.
+    fn part(&mut self, tokenizer: &dyn Tokenizer, part: &str) -> Option<&[u32]> {
+        if !self.parts.contains_key(part) {
+            self.parts.insert(part.to_string(), self.spell(tokenizer, part));
+        }
+        self.parts[part].as_deref()
+    }
+
+    /// `text` as the tokenizer spells it, but with others where it would
+    /// take a banned token; `None` if there are none.
+    fn spell(&self, tokenizer: &dyn Tokenizer, text: &str) -> Option<Vec<u32>> {
+        let mut spelled = Vec::new();
+        for token in tokenizer.encode(text) {
+            if !self.banned.contains(&token) {
+                spelled.push(token);
+                continue;
+            }
+            let bytes = tokenizer.decode_bytes(&[token]);
+            spelled.extend(match std::str::from_utf8(&bytes) {
+                Ok(text) => self.respell(tokenizer, text),
+                Err(_) => self.by_bytes(tokenizer, &bytes),
+            }?);
+        }
+        Some(spelled)
+    }
+
+    /// The fewest tokens not banned that write `text`, the text of a token:
+    /// each one the spelling of a piece of it, or of one character with
+    /// others, those of its bytes if need be.
+    fn respell(&self, tokenizer: &dyn Tokenizer, text: &str) -> Option<Vec<u32>> {
+        // The best spelling of the text before every character and before the end.
+        let mut best: Vec<(usize, Option<Vec<u32>>)> = vec![(0, Some(Vec::new()))];
+        for (at, c) in text.char_indices() {
+            let end = at + c.len_utf8();
+            let spellings = best.iter().filter_map(|(start, before)| {
+                let before = before.as_ref()?;
+                let mut piece = tokenizer.encode(&text[*start..end]);
+                if piece.iter().any(|t| self.banned.contains(t)) {
+                    piece = (*start == at).then(|| self.by_bytes(tokenizer, c.encode_utf8(&mut [0; 4]).as_bytes()))??;
+                }
+                (piece.len() == 1 || *start == at).then(|| [before.as_slice(), &piece].concat())
+            });
+            let shortest = spellings.min_by_key(Vec::len);
+            best.push((end, shortest));
+        }
+        best.pop()?.1
+    }
+
+    /// `bytes` as tokens of a byte each, none of them banned.
+    fn by_bytes(&self, tokenizer: &dyn Tokenizer, bytes: &[u8]) -> Option<Vec<u32>> {
+        if bytes.is_empty() {
+            return Some(Vec::new());
+        }
+        let tokens = self.bytes.get_or_init(|| {
+            let mut tokens = vec![None; 256];
+            for token in (0..tokenizer.vocab_size() as u32).filter(|t| !self.banned.contains(t)) {
+                if let [byte] = tokenizer.decode_bytes(&[token])[..] {
+                    tokens[usize::from(byte)].get_or_insert(token);
+                }
+            }
+            tokens
+        });
+        bytes.iter().map(|&b| tokens[usize::from(b)]).collect()
+    }
+}
+
+/// The parts of `text`, last one first. Each one starts where the text
+/// [`splits`], so that the parts take no more tokens than the whole text: as
+/// far back as [`PART`] allows, else at the next such place before that, else
+/// (after [`LONGEST_PART`] bytes) at any character. Where a part starts
+/// depends on the text around it alone: writing the first tokens of a text
+/// leaves the other parts as they are.
+fn parts(text: &str) -> impl Iterator<Item = &str> {
+    let mut end = text.len();
+    std::iter::from_fn(move || {
+        let last = end.checked_sub(1)?;
+        let (near, far) = (end.saturating_sub(PART), end.saturating_sub(LONGEST_PART));
+        let starts = |&at: &usize| at == 0 || splits(text, at);
+        let start = (near..=last).find(starts).or_else(|| (far..near).rev().find(starts));
+        let start = start.unwrap_or_else(|| boundary(text, far));
+        let part = &text[start..end];
+        end = start;
+        Some(part)
+    })
+}
+
+/// Whether tokenizers split `text` at `at` (within it) too: there a letter or
+/// digit is followed by something else, but for what the tags that may be one
+/// token are made of, e.g. `<tool_call>`.
+fn splits(text: &str, at: usize) -> bool {
+    text.is_char_boundary(at)
+        && text[at..].starts_with(|c: char| !c.is_alphanumeric() && !matches!(c, '<' | '>' | '|' | '_'))
+        && text[..at].ends_with(char::is_alphanumeric)
+}
+
+/// The first character boundary of `text` from `at` on.
+fn boundary(text: &str, at: usize) -> usize {
+    (at..text.len()).find(|&at| text.is_char_boundary(at)).unwrap_or(text.len())
+}
