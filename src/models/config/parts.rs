@@ -148,9 +148,21 @@ pub enum ActivationKind {
     Silu,
     /// `gelu_tanh(gate) · up` (Gemma).
     Gelu,
+    /// `max(gate, 0)² · up` (BitNet b1.58 2B4T).
+    Relu2,
 }
 
 impl ActivationKind {
+    /// The activation of a HuggingFace name (`hidden_act`), if supported.
+    pub fn from_hf(name: &str) -> Option<Self> {
+        Some(match name {
+            "silu" | "swish" => Self::Silu,
+            "gelu_pytorch_tanh" | "gelu_new" => Self::Gelu,
+            "relu2" => Self::Relu2,
+            _ => return None,
+        })
+    }
+
     /// `act(gate) · up` of one hidden unit.
     pub fn apply(&self, gate: f32, up: f32) -> f32 {
         match self {
@@ -159,6 +171,7 @@ impl ActivationKind {
                 let inner = gate + 0.044_715 * gate * gate * gate;
                 0.5 * gate * (1.0 + (0.797_884_6 * inner).tanh()) * up
             }
+            Self::Relu2 => gate.max(0.0) * gate.max(0.0) * up,
         }
     }
 }

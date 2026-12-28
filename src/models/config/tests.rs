@@ -129,3 +129,25 @@ fn max_seq_len_and_num_layers_are_bounded() {
         rejected(TransformerConfig { num_layers: value, ..base.clone() }, format!("num_layers {value} "));
     }
 }
+
+/// Sub-norms count as parameters; no code applies them inside experts, MLA or
+/// linear attention.
+#[test]
+fn sub_norms_need_softmax_attention_and_dense_mlps() {
+    use crate::models::MoeConfig;
+    let plain = TransformerConfig::new(20, 32, 2, 4, 2, 64);
+    let c = TransformerConfig { sub_norms: true, ..plain.clone() };
+    c.validate().unwrap();
+    assert_eq!(c.num_params(), plain.num_params() + 2 * (plain.q_dim() + plain.intermediate_size));
+    assert_eq!(crate::nn::Module::num_parameters(&crate::models::Transformer::new(c.clone()).unwrap()), c.num_params());
+    let mla = MlaConfig { q_lora_rank: 0, kv_lora_rank: 8, qk_nope_head_dim: 4, qk_rope_head_dim: 4, v_head_dim: 4 };
+    let moe = MoeConfig { num_experts: 4, experts_per_token: 2, expert_intermediate_size: 16, ..MoeConfig::DEFAULTS };
+    let hybrid = crate::testing::tiny_hybrid_config(20, 64);
+    for bad in [
+        TransformerConfig { mla: Some(mla), ..c.clone() },
+        TransformerConfig { moe: Some(moe), ..c.clone() },
+        TransformerConfig { sub_norms: true, ..hybrid },
+    ] {
+        assert!(bad.validate().unwrap_err().to_string().contains("sub-norms"), "{bad:?}");
+    }
+}

@@ -1,9 +1,9 @@
 //! Typed metadata accessors and the architecture-to-config mapping.
 
 use super::meta::MetaValue;
-use super::names::QWEN35;
+use super::names::{BITNET, BITNET_B158, QWEN35};
 use super::{GgufModel, MAX_IMPORTED_CONTEXT};
-use crate::models::{LayerAttention, LinearAttentionConfig, LinearKind, TransformerConfig};
+use crate::models::{ActivationKind, LayerAttention, LinearAttentionConfig, LinearKind, TransformerConfig};
 use crate::nn::RopeScaling;
 use crate::{Result, TritError};
 
@@ -91,9 +91,20 @@ impl GgufModel {
         const MLA_ARCHS: &[&str] = &["deepseek2", "deepseek32", "glm4moe", "kimi-linear"];
         if !matches!(
             self.arch.as_str(),
-            "llama" | "mistral" | "qwen2" | "qwen3" | "bitnet" | "glm4" | "glm4moe" | "deepseek2" | "deepseek32" | "kimi-linear" | QWEN35
+            "llama"
+                | "mistral"
+                | "qwen2"
+                | "qwen3"
+                | BITNET
+                | BITNET_B158
+                | "glm4"
+                | "glm4moe"
+                | "deepseek2"
+                | "deepseek32"
+                | "kimi-linear"
+                | QWEN35
         ) {
-            return Err(self.config_error(format!("GGUF architecture '{}' is not supported yet (supported: llama, mistral, qwen2, qwen3, bitnet, glm4, glm4moe, deepseek2, deepseek32, kimi-linear, qwen35)", self.arch)));
+            return Err(self.config_error(format!("GGUF architecture '{}' is not supported yet (supported: llama, mistral, qwen2, qwen3, bitnet, bitnet-b1.58, glm4, glm4moe, deepseek2, deepseek32, kimi-linear, qwen35)", self.arch)));
         }
         let moe_arch = self.opt_u64("expert_count").is_some_and(|n| n > 0);
         let mla_arch = MLA_ARCHS.contains(&self.arch.as_str());
@@ -107,6 +118,7 @@ impl GgufModel {
             None => self.opt_u64("attention.head_count_kv").unwrap_or(heads),
         };
         let qwen35 = self.arch == QWEN35;
+        let bitnet = [BITNET, BITNET_B158].contains(&self.arch.as_str());
         let mut layers = self.need_u64("block_count")?;
         // The blocks of the multi-token prediction head follow the model's.
         if let Some(mtp) = self.opt_u64("nextn_predict_layers").filter(|&n| qwen35 && n > 0) {
@@ -128,6 +140,8 @@ impl GgufModel {
             .ok_or_else(|| self.file.error("missing vocabulary size"))?;
         let rope_scaling = match self.meta("rope.scaling.type").and_then(MetaValue::as_str) {
             None | Some("none" | "default") => None,
+            // llama.cpp's converter writes this for BitNet models.
+            Some("linear") if self.opt_f64("rope.scaling.factor") == Some(1.0) => None,
             // llama.cpp writes YaRN as scaling factor + original context length,
             // with attention_factor / beta_fast / beta_slow when non-default.
             Some("yarn") => {
@@ -172,7 +186,9 @@ impl GgufModel {
             qk_norm: self.arch == "qwen3" || qwen35,
             attn_output_gate: qwen35,
             hadamard_block: self.hadamard.as_ref().map(|h| h.block),
-            activation_blocks: self.arch != "bitnet",
+            activation: if self.arch == BITNET_B158 { ActivationKind::Relu2 } else { ActivationKind::Silu },
+            sub_norms: bitnet,
+            activation_blocks: !bitnet,
             rotary_fraction: (rope_dim as f32 / head_dim.max(1) as f32).min(1.0),
             rope_scaling,
             tie_embeddings: !self.tensors.contains_key("output.weight"),

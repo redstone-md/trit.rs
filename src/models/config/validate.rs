@@ -87,6 +87,9 @@ impl TransformerConfig {
                 bail!(Config, "moe.dense_layers ({}) must be below num_layers ({})", m.dense_layers, self.num_layers);
             }
         }
+        if self.sub_norms && (self.moe.is_some() || self.mla.is_some() || self.layer_types.contains(&LayerAttention::Linear)) {
+            bail!(Config, "sub-norms are only supported with softmax attention and dense MLPs");
+        }
         if let Some(o) = &self.full_attention {
             if o.num_kv_heads == 0 || !self.num_heads.is_multiple_of(o.num_kv_heads) {
                 bail!(Config, "full_attention: num_heads ({}) must be a multiple of num_kv_heads ({})", self.num_heads, o.num_kv_heads);

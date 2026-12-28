@@ -166,8 +166,9 @@ impl TransformerConfig {
         // KV-shared layers normalise queries only.
         let qk_norm = if self.qk_norm { (if self.kv_shared(i) { 1 } else { 2 }) * self.layer_head_dim(i) } else { 0 };
         let norms = (if self.sandwich_norms { 4 } else { 2 } + usize::from(self.per_layer_inputs.is_some())) * self.hidden_size;
+        let sub_norms = if self.sub_norms { self.layer_q_dim(i) + self.layer_intermediate_size(i) } else { 0 };
         let scalar = usize::from(self.layer_scalar);
-        self.layer_projection_shapes(i).iter().map(|(r, c)| r * c).sum::<usize>() + router + qk_norm + norms + scalar
+        self.layer_projection_shapes(i).iter().map(|(r, c)| r * c).sum::<usize>() + router + qk_norm + norms + sub_norms + scalar
     }
 
     /// Parameters stored as ternary weights.

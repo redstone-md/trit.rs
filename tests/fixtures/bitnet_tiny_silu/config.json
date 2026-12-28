@@ -1,0 +1,19 @@
+{
+ "hidden_size": 32,
+ "intermediate_size": 48,
+ "num_hidden_layers": 2,
+ "num_attention_heads": 4,
+ "num_key_value_heads": 2,
+ "vocab_size": 64,
+ "max_position_embeddings": 128,
+ "rms_norm_eps": 1e-05,
+ "rope_theta": 500000.0,
+ "tie_word_embeddings": true,
+ "architectures": [
+  "BitnetForCausalLM"
+ ],
+ "model_type": "llama",
+ "hidden_act": "silu",
+ "input_bits": 8,
+ "weight_bits": 1
+}

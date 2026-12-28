@@ -46,9 +46,13 @@ pub mod names {
     pub const O_PROJ: &str = "o_proj";
     pub const Q_NORM: &str = "q_norm";
     pub const K_NORM: &str = "k_norm";
+    /// Norm of the merged heads, before `o_proj` (BitNet b1.58).
+    pub const ATTN_SUB_NORM: &str = "attn_sub_norm";
     pub const GATE_PROJ: &str = "gate_proj";
     pub const UP_PROJ: &str = "up_proj";
     pub const DOWN_PROJ: &str = "down_proj";
+    /// Norm of the gated product, before `down_proj` (BitNet b1.58).
+    pub const FFN_SUB_NORM: &str = "ffn_sub_norm";
     pub const INPUT_LAYERNORM: &str = "input_layernorm";
     pub const SELF_ATTN: &str = "self_attn";
     pub const LINEAR_ATTN: &str = "linear_attn";

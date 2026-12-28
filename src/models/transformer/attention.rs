@@ -38,6 +38,8 @@ pub struct Attention {
     k_norm: Option<RMSNorm>,
     /// Unit per-head RMSNorm of values (Gemma 4; constant weight, not a parameter).
     v_norm: Option<RMSNorm>,
+    /// RMSNorm of the merged heads before `o_proj` (BitNet b1.58).
+    sub_norm: Option<RMSNorm>,
     num_heads: usize,
     num_kv_heads: usize,
     head_dim: usize,
@@ -75,6 +77,7 @@ impl Attention {
         let o_proj = projection(O_PROJ, q, h, true)?;
         let mut norm = |name: &str, on: bool| on.then(|| f.norm_of(&join_path(path, name), head_dim)).transpose();
         let (q_norm, k_norm) = (norm(Q_NORM, c.qk_norm)?, norm(K_NORM, c.qk_norm && own_kv)?);
+        let sub_norm = c.sub_norms.then(|| f.norm_of(&join_path(path, ATTN_SUB_NORM), q)).transpose()?;
         let mut bias = |name: &str, width: usize| f.builder.optional(&join_path(&join_path(path, name), "bias"), &[width]);
         let biases = match (bias(Q_PROJ, q_width)?, own_kv.then(|| bias(K_PROJ, kv)).transpose()?.flatten()) {
             (Some(qb), Some(kb)) => Some((qb, kb, bias(V_PROJ, kv)?)),
@@ -88,6 +91,7 @@ impl Attention {
             q_norm,
             k_norm,
             v_norm: c.v_norm.then(|| RMSNorm::new(head_dim, c.norm_eps)),
+            sub_norm,
             num_heads: c.num_heads,
             num_kv_heads: c.layer_kv_heads(layer),
             head_dim,
@@ -125,8 +129,12 @@ impl Attention {
             _ => panic!("cache layout does not match the model's KV sharing"),
         };
         let out = F::merge_heads(&out);
-        self.o_proj.forward(&match gate {
+        let out = match gate {
             Some(g) => out.mul(&g),
+            None => out,
+        };
+        self.o_proj.forward(&match &self.sub_norm {
+            Some(norm) => norm.forward(&out),
             None => out,
         })
     }
@@ -215,7 +223,7 @@ impl Module for Attention {
             }
         }
         children.push((O_PROJ.into(), self.o_proj.as_ref() as &dyn Module));
-        for (name, norm) in [(Q_NORM, &self.q_norm), (K_NORM, &self.k_norm)] {
+        for (name, norm) in [(Q_NORM, &self.q_norm), (K_NORM, &self.k_norm), (ATTN_SUB_NORM, &self.sub_norm)] {
             if let Some(n) = norm {
                 children.push((name.into(), n as &dyn Module));
             }

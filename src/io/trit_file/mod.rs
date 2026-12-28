@@ -1,8 +1,8 @@
-//! `.trit` v5: a self-contained, memory-mapped inference file.
+//! `.trit` v6: a self-contained, memory-mapped inference file.
 //!
 //! ```text
 //! 0x00  4   magic "TRIT"
-//! 0x04  4   version (u32 LE) = 5 (2 to 4 are still read)
+//! 0x04  4   version (u32 LE), the oldest that has what the file uses
 //! 0x08  8   header length N (u64 LE)
 //! 0x10  N   JSON header: config, tokenizer, tensor index, metadata
 //! ...       zero padding to a 64-byte boundary
@@ -38,10 +38,10 @@ use crate::{Result, TritError};
 pub use export::{export_trit, ExportOptions, ExportSummary};
 
 pub const MAGIC: &[u8; 4] = b"TRIT";
-/// Version written by this build: v3 added the `ternary2` dtype and per-tensor
-/// CRC32, v4 per-block scales of ternary tensors (`<name>.block_scales`), v5
-/// attention layouts and mixture-of-experts settings in the config.
-pub const VERSION: u32 = 5;
+/// Newest version: v3 added the `ternary2` dtype and per-tensor CRC32, v4
+/// per-block scales of ternary tensors (`<name>.block_scales`), v5 attention
+/// layouts and mixture-of-experts settings in the config, v6 sub-norms.
+pub const VERSION: u32 = 6;
 /// Oldest version that can still be read (v2 files simply lack both additions).
 pub const MIN_VERSION: u32 = 2;
 const ALIGN: usize = 64;
@@ -74,6 +74,17 @@ struct Header {
     tensors: BTreeMap<String, TensorRecord>,
     #[serde(default)]
     metadata: BTreeMap<String, String>,
+}
+
+/// Version of a file of `config`: v6 only for the models that need it. Readers
+/// of v5 ignore the sub-norms and would compute another model without a word;
+/// everything else they read as before.
+fn version_of(config: &TransformerConfig) -> u32 {
+    if config.sub_norms {
+        VERSION
+    } else {
+        5
+    }
 }
 
 /// An opened (memory-mapped) `.trit` file.

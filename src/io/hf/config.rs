@@ -82,11 +82,7 @@ pub fn config_from_hf(v: &Value, has_lm_head: bool) -> Result<TransformerConfig>
         head_dim: opt("head_dim").unwrap_or_else(|| TransformerConfig::default_head_dim(hidden, heads)),
         // Kimi Linear only gives the tokenizer's `model_max_length`.
         max_seq_len: opt("max_position_embeddings").or(opt("model_max_length")).unwrap_or(2048).min(MAX_IMPORTED_CONTEXT),
-        activation: if v["hidden_activation"].as_str().is_some_and(|a| a.starts_with("gelu")) {
-            ActivationKind::Gelu
-        } else {
-            ActivationKind::Silu
-        },
+        activation: activation_from_hf(v)?,
         final_logit_softcap: v["final_logit_softcapping"].as_f64().map(|x| x as f32),
         embedding_scale: gemma4.then(|| (hidden as f32).sqrt()),
         attention_scale: gemma4.then_some(1.0),
@@ -134,6 +130,7 @@ pub fn config_from_hf(v: &Value, has_lm_head: bool) -> Result<TransformerConfig>
         rope_scaling: rope_scaling_from_hf(rope, v["max_position_embeddings"].as_u64())?,
         qk_norm: is("Qwen3") || gemma4 || v["use_qk_norm"].as_bool() == Some(true),
         activation_blocks: !bitnet,
+        sub_norms: is_bitnet_architecture(v),
         rotary_fraction: v["partial_rotary_factor"].as_f64().or(rope["partial_rotary_factor"].as_f64()).map_or(1.0, |f| f as f32),
         // trit's window counts the keys before the query (Maple's flash-attention
         // `window_size = (w, 0)`); HuggingFace's mask includes the query in `w`.
@@ -164,6 +161,26 @@ pub fn config_from_hf(v: &Value, has_lm_head: bool) -> Result<TransformerConfig>
     };
     cfg.validate()?;
     Ok(cfg)
+}
+
+/// Whether the decoder is that of BitNet b1.58 (`BitNetForCausalLM` of
+/// `transformers`, `BitnetForCausalLM` of 1bitLLM), which normalises before
+/// `o_proj` and `down_proj`; Llama models with BitNet's ternary weights only
+/// (Falcon-E, Falcon3-1.58bit) keep their own architecture.
+fn is_bitnet_architecture(v: &Value) -> bool {
+    let named = |a: &Value| a.as_str().is_some_and(|a| a.eq_ignore_ascii_case("BitNetForCausalLM"));
+    v["model_type"] == "bitnet" || v["architectures"].as_array().is_some_and(|a| a.iter().any(named))
+}
+
+/// The gate activation of the MLPs: Gemma calls it `hidden_activation`,
+/// next to a `hidden_act` that its code ignores.
+fn activation_from_hf(v: &Value) -> Result<ActivationKind> {
+    match v["hidden_activation"].as_str().or(v["hidden_act"].as_str()) {
+        Some(name) => ActivationKind::from_hf(name).ok_or_else(|| TritError::config(format!("activation '{name}' is not supported"))),
+        // What `BitNetConfig` defaults to.
+        None if v["model_type"] == "bitnet" => Ok(ActivationKind::Relu2),
+        None => Ok(ActivationKind::Silu),
+    }
 }
 
 /// The vision tower of a vision-language `config.json` (`vision_config` and

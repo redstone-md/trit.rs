@@ -5,16 +5,18 @@ use super::names::*;
 use crate::models::config::ActivationKind;
 use crate::models::moe::MoeMlp;
 use crate::nn::join_path;
-use crate::nn::{project_all, Forward, Module, Projection};
+use crate::nn::{project_all, Forward, Module, Projection, RMSNorm};
 use crate::tensor::Tensor;
 use crate::Result;
 
-/// SwiGLU feed-forward network: `down(silu(gate(x)) · up(x))`, optionally
-/// with clamped gate and up projections.
+/// Gated feed-forward network: `down(act(gate(x)) · up(x))`, optionally with
+/// clamped gate and up projections and a norm of the product.
 pub struct Mlp {
     gate_proj: Box<dyn Projection>,
     up_proj: Box<dyn Projection>,
     down_proj: Box<dyn Projection>,
+    /// RMSNorm of the gated product before `down_proj` (BitNet b1.58).
+    sub_norm: Option<RMSNorm>,
     clamp: Option<f32>,
     activation: ActivationKind,
 }
@@ -26,6 +28,7 @@ impl Mlp {
             gate_proj: f.block_projection(&join_path(path, GATE_PROJ), h, intermediate, false)?,
             up_proj: f.block_projection(&join_path(path, UP_PROJ), h, intermediate, false)?,
             down_proj: f.block_projection(&join_path(path, DOWN_PROJ), intermediate, h, true)?,
+            sub_norm: f.cfg.sub_norms.then(|| f.norm_of(&join_path(path, FFN_SUB_NORM), intermediate)).transpose()?,
             clamp: f.cfg.mlp_clamp,
             activation: f.cfg.activation,
         })
@@ -41,8 +44,12 @@ impl Mlp {
         kind.apply(gate, up)
     }
 
-    /// The three projections, if all of them are packed with the same input quantisation.
+    /// The three projections, if all of them are packed with the same input
+    /// quantisation and nothing but the activation lies between them.
     pub(crate) fn packed(&self) -> Option<[(&std::sync::Arc<crate::quant::PackedTernary>, crate::quant::ActQuant); 3]> {
+        if self.sub_norm.is_some() {
+            return None;
+        }
         let [g, u, d] = [&self.gate_proj, &self.up_proj, &self.down_proj].map(|p| p.packed_int8());
         let [g, u, d] = [g?, u?, d?];
         (g.1 == u.1 && u.1 == d.1).then_some([g, u, d])
@@ -59,11 +66,13 @@ impl Mlp {
 
 impl Module for Mlp {
     fn children(&self) -> Vec<(String, &dyn Module)> {
-        vec![
+        let mut children = vec![
             (GATE_PROJ.into(), self.gate_proj.as_ref() as &dyn Module),
             (UP_PROJ.into(), self.up_proj.as_ref() as &dyn Module),
             (DOWN_PROJ.into(), self.down_proj.as_ref() as &dyn Module),
-        ]
+        ];
+        children.extend(self.sub_norm.iter().map(|n| (FFN_SUB_NORM.into(), n as &dyn Module)));
+        children
     }
 }
 
@@ -78,7 +87,11 @@ impl Forward for Mlp {
             Some(c) => up.clamp(-c, c),
             None => up,
         };
-        self.down_proj.forward(&gated(self.activation, &gate, &up))
+        let hidden = gated(self.activation, &gate, &up);
+        self.down_proj.forward(&match &self.sub_norm {
+            Some(norm) => norm.forward(&hidden),
+            None => hidden,
+        })
     }
 }
 
@@ -87,6 +100,7 @@ pub(super) fn gated(activation: ActivationKind, gate: &Tensor, up: &Tensor) -> T
     match activation {
         ActivationKind::Silu => gate.silu().mul(up),
         ActivationKind::Gelu => gate.gelu().mul(up),
+        ActivationKind::Relu2 => gate.relu().square().mul(up),
     }
 }
 

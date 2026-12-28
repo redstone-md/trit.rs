@@ -14,7 +14,7 @@ use serde_json::Value;
 use super::mlx::{MlxMatrix, MlxQuant};
 use super::safetensors::SafeTensors;
 use super::{TensorEntry, TensorSource, Unread};
-use crate::models::names::{EMBED_TOKENS, LM_HEAD, NORM};
+use crate::models::names::{ATTN_SUB_NORM, EMBED_TOKENS, FFN_SUB_NORM, LM_HEAD, NORM};
 use crate::models::TransformerConfig;
 use crate::nn::join_path;
 use crate::nn::names::WEIGHT;
@@ -190,9 +190,11 @@ impl HfModel {
         if let Some(rest) = name.strip_prefix("visual.") {
             return VISION_PREFIXES.iter().find_map(|p| find(format!("{p}{rest}")));
         }
-        // Some architectures (Maple) call the token embedding `word_embeddings`.
-        let aliases = [self.full_name(name), self.full_name(&name.replacen(EMBED_TOKENS, "word_embeddings", 1))];
-        aliases.into_iter().chain(kimi_expert_name(name).map(|n| self.full_name(&n))).find_map(find)
+        // Maple calls the token embedding `word_embeddings`; 1bitLLM's BitNet
+        // code has names of its own for the sub-norms.
+        let spellings = [("", ""), (EMBED_TOKENS, "word_embeddings"), (ATTN_SUB_NORM, "inner_attn_ln"), (FFN_SUB_NORM, "ffn_layernorm")];
+        let aliases = spellings.iter().map(|(ours, theirs)| self.full_name(&name.replacen(ours, theirs, 1)));
+        aliases.chain(kimi_expert_name(name).map(|n| self.full_name(&n))).find_map(find)
     }
 
     /// The patch embedding's `Conv3d` kernel as an `[out, channels · temporal · patch · patch]`

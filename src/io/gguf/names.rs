@@ -1,5 +1,9 @@
 //! llama.cpp's tensor names of trit parameters.
 
+/// BitNet b1.58 with SiLU, as llama.cpp computes files of this architecture.
+pub(super) const BITNET: &str = "bitnet";
+/// BitNet b1.58 with the squared ReLU of the 2B4T model (bitnet.cpp's files).
+pub(super) const BITNET_B158: &str = "bitnet-b1.58";
 /// Architecture of Qwen3.5: Gated DeltaNet layers between full attention.
 pub(super) const QWEN35: &str = "qwen35";
 
@@ -69,6 +73,9 @@ fn gguf_name(arch: &str, name: &str) -> Option<String> {
         "self_attn.q_proj.bias" => "attn_q.bias",
         "self_attn.k_proj.bias" => "attn_k.bias",
         "self_attn.v_proj.bias" => "attn_v.bias",
+        // BitNet b1.58.
+        "self_attn.attn_sub_norm.weight" => "attn_sub_norm.weight",
+        "mlp.ffn_sub_norm.weight" => "ffn_sub_norm.weight",
         "self_attn.q_norm.weight" => "attn_q_norm.weight",
         "self_attn.k_norm.weight" => "attn_k_norm.weight",
         "mlp.gate_proj.weight" => "ffn_gate.weight",

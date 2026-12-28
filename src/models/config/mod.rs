@@ -171,6 +171,10 @@ pub struct TransformerConfig {
     /// RMS-normalise every value head (without a learned weight, Gemma 4).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub v_norm: bool,
+    /// RMS-normalise the merged attention heads before `o_proj` and the gated
+    /// product of the MLP before `down_proj` (BitNet b1.58).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sub_norms: bool,
     /// Trained per-layer scalar multiplying the whole residual stream at the
     /// end of every decoder layer (Gemma 4 `layer_scalar` buffer).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -250,6 +254,7 @@ impl TransformerConfig {
         attention_scale: None,
         sandwich_norms: false,
         v_norm: false,
+        sub_norms: false,
         layer_scalar: false,
         hadamard_block: None,
         tie_embeddings: true,

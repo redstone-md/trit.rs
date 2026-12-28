@@ -139,7 +139,7 @@ fn hugging_face_config_errors_name_the_file_once() {
 /// and the export of a latent model, and the error names its tensor.
 #[test]
 fn non_finite_weights_are_not_packed() {
-    let cfg = tiny_config(20);
+    let cfg = TransformerConfig { sub_norms: true, ..tiny_config(20) };
     let name = "layers.0.self_attn.o_proj.weight";
     for bad in [f32::NAN, f32::INFINITY] {
         let mut params = Transformer::new(cfg.clone()).unwrap().named_parameters();

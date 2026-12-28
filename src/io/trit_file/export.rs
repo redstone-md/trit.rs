@@ -5,7 +5,7 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
-use super::{Header, TensorRecord, ALIGN, BLOCK_SCALES_SUFFIX, MAGIC, PREAMBLE, VERSION};
+use super::{version_of, Header, TensorRecord, ALIGN, BLOCK_SCALES_SUFFIX, MAGIC, PREAMBLE};
 use crate::dtype::DType;
 use crate::models::names::{EMBED_TOKENS, EMBED_TOKENS_PER_LAYER, LM_HEAD, MTP};
 use crate::models::vision_names::{POS_EMBED, VISUAL};
@@ -295,7 +295,7 @@ pub fn export_trit(
             Ok(())
         };
         let reservation = vec![0u8; header_cap];
-        pad_block(w, &[MAGIC, &VERSION.to_le_bytes(), &(header_cap as u64).to_le_bytes(), &reservation], &mut written)?;
+        pad_block(w, &[MAGIC, &version_of(model.config()).to_le_bytes(), &(header_cap as u64).to_le_bytes(), &reservation], &mut written)?;
         drop(reservation);
         let mut next = 0usize;
         for job in jobs {

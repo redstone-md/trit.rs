@@ -32,6 +32,7 @@ fn qwen3_config_mapping() {
     let bitnet = serde_json::json!({"architectures": ["BitnetForCausalLM"], "hidden_size": 64, "intermediate_size": 176,
         "num_hidden_layers": 2, "num_attention_heads": 4, "vocab_size": 100, "input_bits": 8});
     assert!(!config_from_hf(&bitnet, true).unwrap().activation_blocks);
+    assert!(config_from_hf(&bitnet, true).unwrap().sub_norms && !c.sub_norms);
     let Some(RopeScaling::Yarn { factor, original_max_positions, attention_factor, .. }) = c.rope_scaling else { panic!() };
     assert_eq!((factor, original_max_positions), (4.0, 8192));
     assert!((attention_factor - (0.1 * 4f32.ln() + 1.0)).abs() < 1e-6);
@@ -180,6 +181,32 @@ fn incomplete_mla_and_indexer_configs_name_the_missing_key() {
         v.as_object_mut().unwrap().remove(key);
         let err = config_from_hf(&v, true).unwrap_err().to_string();
         assert!(err.contains(&format!("missing '{key}'")), "{key}: {err}");
+    }
+}
+
+/// Falcon-E names Llama's architecture and only its weights are BitNet's;
+/// `transformers`' BitNet has sub-norms and a squared ReLU of its own.
+#[test]
+fn activations_and_sub_norms_are_mapped_by_name() {
+    let config = |extra: Value| {
+        let mut v = serde_json::json!({"hidden_size": 64, "intermediate_size": 176, "num_hidden_layers": 2,
+            "num_attention_heads": 4, "vocab_size": 100});
+        v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        config_from_hf(&v, true)
+    };
+    let of = |extra: Value| config(extra).map(|c| (c.activation, c.sub_norms, c.activation_blocks)).unwrap();
+    let falcon =
+        serde_json::json!({"architectures": ["LlamaForCausalLM"], "hidden_act": "silu", "quantization_config": {"quant_method": "bitnet"}});
+    assert_eq!(of(falcon), (ActivationKind::Silu, false, false));
+    let b1_58 = serde_json::json!({"architectures": ["BitNetForCausalLM"], "model_type": "bitnet", "hidden_act": "relu2"});
+    assert_eq!(of(b1_58), (ActivationKind::Relu2, true, false));
+    assert_eq!(of(serde_json::json!({"model_type": "bitnet"})), (ActivationKind::Relu2, true, false));
+    // Gemma's `hidden_act` is not what its code reads.
+    let gemma = serde_json::json!({"hidden_activation": "gelu_pytorch_tanh", "hidden_act": "gelu"});
+    assert_eq!(of(gemma), (ActivationKind::Gelu, false, true));
+    for name in ["gelu", "relu", "xielu"] {
+        let e = config(serde_json::json!({"hidden_act": name})).unwrap_err().to_string();
+        assert!(e.contains(&format!("activation '{name}' is not supported")), "{e}");
     }
 }
 

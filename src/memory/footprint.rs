@@ -2,7 +2,7 @@
 
 use super::format_bytes;
 use crate::dtype::F32_BYTES;
-use crate::models::{Transformer, TransformerConfig};
+use crate::models::{ActivationKind, Transformer, TransformerConfig};
 use crate::nn::names::LORA_B;
 use crate::nn::{LoraConfig, Module};
 
@@ -97,6 +97,13 @@ impl TrainingFootprint {
         let mut per_layer = m * (11 * h + 4 * q + 3 * kv + 5 * f + 2) + attention_probs;
         if !cfg.quantize_activations {
             per_layer -= m * (5 * h + q + f);
+        }
+        if cfg.sub_norms {
+            per_layer += m * (q + f + 2);
+        }
+        // One elementwise step more than SiLU.
+        if cfg.activation == ActivationKind::Relu2 {
+            per_layer += m * f;
         }
         if cfg.dropout > 0.0 {
             per_layer += 4 * m * h;
