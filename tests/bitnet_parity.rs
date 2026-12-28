@@ -9,7 +9,7 @@ mod common;
 use std::path::{Path, PathBuf};
 
 use common::gguf::{kv_f32, kv_str, Crafted};
-use common::models::{lossless, tiny_config, write_hf};
+use common::models::{lossless, packed_bitnet_config, tiny_config, write_hf, write_packed_bitnet};
 use serde_json::{json, Value};
 use trit::dtype::DType;
 use trit::io::{export_trit, load_model, LoadOptions};
@@ -55,6 +55,13 @@ fn packed_and_latent_forward_match_the_reference() {
             assert_close(&logits(&model), &reference(name), 1e-3);
         }
     }
+}
+
+/// The published form of the first model: codes of four rows per byte.
+#[test]
+fn a_packed_checkpoint_matches_the_reference() {
+    let model = load(fixture("bitnet_tiny_packed"), LoadOptions::default());
+    assert_close(&logits(&model), &reference("bitnet_tiny"), 1e-3);
 }
 
 fn format_version(path: &Path) -> u32 {
@@ -205,7 +212,26 @@ fn what_trit_would_compute_differently_is_refused() {
     let dir = TempDir::new("bitnet-refused");
     let e = edited_error(&dir, "bitnet_tiny", |c| c["hidden_act"] = json!("relu"));
     assert!(e.contains("activation 'relu' is not supported") && e.contains("config.json"), "{e}");
+    let e = edited_error(&dir, "bitnet_tiny_packed", |c| c["quantization_config"]["use_rms_norm"] = json!(true));
+    assert!(e.contains("use_rms_norm"), "{e}");
+    let e = edited_error(&dir, "bitnet_tiny_packed", |c| c["quantization_config"] = Value::Null);
+    assert!(e.contains("stored as U8, an unsupported packing"), "{e}");
     // The sub-norms of a model whose config names another architecture.
     let e = edited_error(&dir, "bitnet_tiny", |c| (c["architectures"], c["model_type"]) = (json!(["LlamaForCausalLM"]), json!("llama")));
     assert!(e.contains("normalisation layers") && e.contains("sub_norm"), "{e}");
+}
+
+/// Without a layer class the scale divides, as in Falcon-E and Falcon3-1.58bit.
+#[test]
+fn llama_models_with_packed_weights_divide_by_the_scale() {
+    let dir = TempDir::new("bitnet-divide");
+    let cfg = TransformerConfig { activation_blocks: false, ..tiny_config(20) };
+    let params = Transformer::new(cfg.clone()).unwrap().named_parameters();
+    let config = packed_bitnet_config(&cfg);
+    let (floats, packed) = (dir.file("floats"), dir.file("packed"));
+    write_hf(&floats, &config, &params, DType::F32);
+    write_packed_bitnet(&packed, &config, &params);
+    let (a, b) = (load(&packed, LoadOptions::default()), load(&floats, LoadOptions::default()));
+    common::models::assert_same_logits(&a, &b, 1e-4);
+    assert!(!a.config().sub_norms && a.config().activation == ActivationKind::Silu);
 }

@@ -1,6 +1,7 @@
 //! Import of HuggingFace Llama-family checkpoints (Llama, Mistral, BitNet
 //! b1.58 reproductions, ...): `config.json` plus one or more safetensors shards.
 
+mod bitnet;
 mod config;
 #[cfg(test)]
 mod tests;
@@ -24,6 +25,7 @@ use crate::tensor::Tensor;
 use crate::tokenizer::{AnyTokenizer, HfBpeTokenizer};
 use crate::{bail, Result, TritError};
 
+use bitnet::BitnetScale;
 pub use config::config_from_hf;
 use config::{preprocessing_from_hf, vision_from_hf};
 
@@ -58,6 +60,8 @@ pub struct HfModel {
     prediction_layers: usize,
     /// MLX affine quantisation of the checkpoint (`quantization` in its config).
     mlx: Option<MlxQuant>,
+    /// Encoding of the ternary weights of a BitNet checkpoint stored packed.
+    bitnet: Option<BitnetScale>,
     /// Per-module MLX settings overriding `mlx`, by checkpoint name without `.weight`.
     mlx_overrides: HashMap<String, MlxQuant>,
 }
@@ -159,6 +163,7 @@ impl HfModel {
             norm_offset,
             prediction_layers: text["num_nextn_predict_layers"].as_u64().unwrap_or(0) as usize,
             mlx,
+            bitnet: BitnetScale::parse(&text["quantization_config"]).map_err(in_config)?,
             mlx_overrides,
         })
     }
@@ -284,9 +289,13 @@ impl TensorSource for HfModel {
         shard.half(&hf)
     }
 
-    /// MLX-quantised matrices that are ternary in 128-column groups (codes
-    /// 0..=2 with `bias = -scale`, as PrismML's ternary Bonsai) pack losslessly.
+    /// The packed weights of BitNet checkpoints, and MLX-quantised matrices
+    /// that are ternary in 128-column groups (codes 0..=2 with `bias = -scale`,
+    /// as PrismML's ternary Bonsai): both pack losslessly.
     fn packed(&self, name: &str) -> Option<Result<PackedTernary>> {
+        if let Some(packed) = self.packed_bitnet(name) {
+            return Some(packed);
+        }
         let m = match self.mlx_matrix(name)? {
             Ok(m) => m,
             Err(e) => return Some(Err(e)),

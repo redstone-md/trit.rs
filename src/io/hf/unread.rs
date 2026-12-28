@@ -2,12 +2,12 @@
 
 use std::collections::{BTreeSet, HashSet};
 
-use super::{HfModel, VISION_PREFIXES};
+use super::{bitnet, HfModel, VISION_PREFIXES};
 use crate::io::Unread;
 use crate::models::names::LM_HEAD;
 
-/// Tensors stored next to `<base>.weight` that belong to its encoding:
-/// MLX and FP8 scales.
+/// Tensors stored next to `<base>.weight` that belong to its encoding, beside
+/// those of packed BitNet weights: MLX and FP8 scales.
 const COMPANIONS: [&str; 3] = ["scales", "biases", "weight_scale_inv"];
 /// Words in the names of modules for other modalities.
 const MODALITIES: [&str; 5] = ["vision", "visual", "audio", "image", "projector"];
@@ -31,7 +31,10 @@ impl HfModel {
     /// Whether the unread tensor `name` belongs to the decoder, or `None` if
     /// it is redundant or belongs to a part that was left out knowingly.
     fn in_decoder(&self, name: &str, read: &HashSet<String>) -> Option<bool> {
-        let companion = |base: &str, kind: &str| COMPANIONS.contains(&kind) && read.contains(&format!("{base}.weight"));
+        let companion = |base: &str, kind: &str| {
+            let known = COMPANIONS.contains(&kind) || kind == bitnet::SCALE && self.bitnet.is_some();
+            known && read.contains(&format!("{base}.weight"))
+        };
         if name.rsplit_once('.').is_some_and(|(base, kind)| companion(base, kind))
             || name.ends_with("rotary_emb.inv_freq")
             || name.split('.').any(|part| part == "mtp" || part.starts_with("mtp_"))

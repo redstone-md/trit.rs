@@ -83,6 +83,42 @@ pub fn write_hf(dir: &Path, config: &serde_json::Value, params: &[(String, Tenso
     safetensors::save(dir.join("model.safetensors"), &tensors, &BTreeMap::new()).unwrap();
 }
 
+/// The ternary codes 0 to 2 of the matrix `t` and their scale, by BitNet's absmean rule.
+pub fn bitnet_codes(t: &Tensor) -> (Vec<u8>, f32) {
+    let values = t.to_vec();
+    let scale = values.iter().map(|v| v.abs()).sum::<f32>() / values.len() as f32;
+    (values.iter().map(|v| ((v / scale).round().clamp(-1.0, 1.0) + 1.0) as u8).collect(), scale)
+}
+
+/// `config.json` of a packed 1.58-bit model without sub-norms, as Falcon-E's.
+pub fn packed_bitnet_config(cfg: &TransformerConfig) -> serde_json::Value {
+    let mut config = hf_config(cfg, "LlamaForCausalLM");
+    config["quantization_config"] = serde_json::json!({"quant_method": "bitnet", "modules_to_not_convert": ["lm_head"]});
+    config
+}
+
+/// A HuggingFace directory of trit parameters whose projections are packed,
+/// four rows per byte, with a scale that divides them.
+pub fn write_packed_bitnet(dir: &Path, config: &serde_json::Value, params: &[(String, Tensor)]) {
+    let floats = |v: &[f32]| DType::F32.encode_f32(v).unwrap();
+    let mut entries = Vec::new();
+    for (name, t) in params {
+        let name = HfModel::hf_name(name);
+        if !name.contains("_proj") {
+            entries.push((name, "F32", t.dims().to_vec(), floats(&t.to_vec())));
+            continue;
+        }
+        let (codes, scale) = bitnet_codes(t);
+        let quarter = codes.len() / 4;
+        let packed = (0..quarter).map(|b| (0..4).fold(0, |byte, i| byte | codes[i * quarter + b] << (2 * i))).collect();
+        entries.push((format!("{name}_scale"), "F32", vec![1], floats(&[1.0 / scale])));
+        entries.push((name, "U8", vec![t.size(0) / 4, t.size(1)], packed));
+    }
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(dir.join(trit::io::hf::CONFIG_FILE), config.to_string()).unwrap();
+    write_safetensors(&dir.join("model.safetensors"), &entries, serde_json::json!({}));
+}
+
 /// Write a safetensors file of `(name, dtype, shape, bytes)` entries (any dtype, e.g. MLX's `U32` codes).
 pub fn write_safetensors(path: &Path, entries: &[(String, &str, Vec<usize>, Vec<u8>)], metadata: serde_json::Value) {
     let mut header = serde_json::Map::from_iter([("__metadata__".to_string(), metadata)]);

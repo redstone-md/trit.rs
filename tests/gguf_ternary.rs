@@ -3,7 +3,9 @@
 mod common;
 
 use common::gguf::Crafted;
-use common::models::{assert_same_logits, group_ternary, hf_config, tiny_config, write_hf};
+use common::models::{
+    assert_same_logits, bitnet_codes, group_ternary, hf_config, packed_bitnet_config, tiny_config, write_hf, write_packed_bitnet,
+};
 use trit::dtype::DType;
 use trit::io::{load_model, LoadOptions, TensorSource};
 use trit::nn::Module;
@@ -20,6 +22,17 @@ fn float(t: &[f32], ty: u32) -> Vec<u8> {
 fn permuted(t: &Tensor, heads: usize) -> Tensor {
     let (rows, cols) = (t.size(0), t.size(1));
     t.reshape([heads, 2, rows / heads / 2, cols]).permute(&[0, 2, 1, 3]).reshape([rows, cols])
+}
+
+/// The parameter `name` of a model of `cfg` as files of `llama` models store it.
+fn as_llama(name: &str, t: &Tensor, cfg: &TransformerConfig) -> Tensor {
+    let heads = [("q_proj", cfg.num_heads), ("k_proj", cfg.num_kv_heads)].into_iter().find(|(p, _)| name.contains(p));
+    heads.map_or_else(|| t.clone(), |(_, heads)| permuted(t, heads))
+}
+
+/// GGUF dimensions of `t`, innermost first.
+fn gguf_dims(t: &Tensor) -> Vec<u64> {
+    t.dims().iter().rev().map(|&d| d as u64).collect()
 }
 
 /// Metadata of `cfg` for a dense architecture.
@@ -69,12 +82,8 @@ fn assert_same_as_hf(tag: &str, (hf_arch, arch, permute): (&str, &str, bool), cf
     for ty in [0, 1] {
         let mut gguf = dense_arch(arch, &cfg);
         for (name, t) in &params {
-            let heads = [("q_proj", cfg.num_heads), ("k_proj", cfg.num_kv_heads)].into_iter().find(|(p, _)| name.contains(p));
-            let t = match heads {
-                Some((_, heads)) if permute => permuted(t, heads),
-                _ => t.clone(),
-            };
-            let dims: Vec<u64> = t.dims().iter().rev().map(|&d| d as u64).collect();
+            let t = if permute { as_llama(name, t, &cfg) } else { t.clone() };
+            let dims = gguf_dims(&t);
             // Weights rounded to f16 as in the directory.
             let bytes = float(&DType::F16.decode_f32(&float(&t.to_vec(), 1)).unwrap(), ty);
             gguf = gguf.stored(&dense_name(name), &dims, ty, &bytes);
@@ -243,6 +252,39 @@ fn i2_s_matrices_take_the_scale_behind_their_codes() {
         let packed = gguf.packed(name).unwrap().unwrap().to_f32();
         assert!(packed.iter().zip(&values).all(|(p, v)| (p - v).abs() < 1e-4), "{name}");
     }
+}
+
+/// bitnet.cpp's converter writes Falcon-E and its like as `llama`. Their
+/// activations have one scale per token, as in the HuggingFace checkpoint, not
+/// one per 128 inputs as in other ternary files of that architecture.
+#[test]
+fn an_i2_s_llama_file_matches_the_packed_checkpoint() {
+    let dir = TempDir::new("i2s-llama");
+    manual_seed(5);
+    let mut cfg = TransformerConfig::new(24, 256, 2, 4, 2, 64);
+    cfg.intermediate_size = 384;
+    let mut params = Transformer::new(cfg.clone()).unwrap().named_parameters();
+    // Scales that f16 holds: the GGUF import rounds them to it.
+    for (_, t) in params.iter_mut().filter(|(name, _)| name.contains("_proj")) {
+        *t = t.mul_scalar(0.03125 / bitnet_codes(t).1);
+    }
+    let (hf, path) = (dir.file("hf"), dir.file("m.gguf"));
+    write_packed_bitnet(&hf, &packed_bitnet_config(&cfg), &params);
+    let mut gguf = dense_arch("llama", &cfg);
+    for (name, t) in &params {
+        let stored = as_llama(name, t, &cfg);
+        let (ty, bytes) = if name.contains("_proj") {
+            let (codes, scale) = bitnet_codes(&stored);
+            (36, i2_s(&codes, scale))
+        } else {
+            (0, float(&stored.to_vec(), 0))
+        };
+        gguf = gguf.stored(&dense_name(name), &gguf_dims(&stored), ty, &bytes);
+    }
+    gguf.write(&path, 0);
+    let [a, b] = [&path, &hf].map(|p| load_model(p, &LoadOptions::default()).unwrap().model);
+    assert_eq!(a.config(), b.config());
+    assert_same_logits(&a, &b, 1e-4);
 }
 
 /// `I2_S` matrices that cannot be read: a scale that is not finite, the

@@ -1,7 +1,8 @@
 //! Typed metadata accessors and the architecture-to-config mapping.
 
 use super::meta::MetaValue;
-use super::names::{BITNET, BITNET_B158, QWEN35};
+use super::names::{block, BITNET, BITNET_B158, QWEN35};
+use super::tensor::I2_S;
 use super::{GgufModel, MAX_IMPORTED_CONTEXT};
 use crate::models::{ActivationKind, LayerAttention, LinearAttentionConfig, LinearKind, TransformerConfig};
 use crate::nn::RopeScaling;
@@ -119,6 +120,9 @@ impl GgufModel {
         };
         let qwen35 = self.arch == QWEN35;
         let bitnet = [BITNET, BITNET_B158].contains(&self.arch.as_str());
+        // bitnet.cpp stores Falcon-E and the other 1.58-bit models without
+        // sub-norms as `llama`; only it writes matrices of this type.
+        let bitnet_weights = bitnet || self.tensors.iter().any(|(name, t)| t.ty == I2_S && block(name).is_some());
         let mut layers = self.need_u64("block_count")?;
         // The blocks of the multi-token prediction head follow the model's.
         if let Some(mtp) = self.opt_u64("nextn_predict_layers").filter(|&n| qwen35 && n > 0) {
@@ -188,7 +192,7 @@ impl GgufModel {
             hadamard_block: self.hadamard.as_ref().map(|h| h.block),
             activation: if self.arch == BITNET_B158 { ActivationKind::Relu2 } else { ActivationKind::Silu },
             sub_norms: bitnet,
-            activation_blocks: !bitnet,
+            activation_blocks: !bitnet_weights,
             rotary_fraction: (rope_dim as f32 / head_dim.max(1) as f32).min(1.0),
             rope_scaling,
             tie_embeddings: !self.tensors.contains_key("output.weight"),

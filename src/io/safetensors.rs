@@ -166,6 +166,7 @@ impl SafeTensors {
             if re.dtype == "F8_E4M3" {
                 return self.fp8_tensor(name, re);
             }
+            return Err(self.file.error(format!("tensor '{name}' is stored as {}, an unsupported packing", re.dtype)));
         }
         Err(TritError::MissingTensor(name.to_string()))
     }
