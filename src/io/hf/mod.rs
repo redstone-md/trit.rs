@@ -4,15 +4,16 @@
 mod config;
 #[cfg(test)]
 mod tests;
+mod unread;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
 use super::mlx::{MlxMatrix, MlxQuant};
 use super::safetensors::SafeTensors;
-use super::{TensorEntry, TensorSource};
+use super::{TensorEntry, TensorSource, Unread};
 use crate::models::names::{EMBED_TOKENS, LM_HEAD, NORM};
 use crate::models::TransformerConfig;
 use crate::nn::join_path;
@@ -52,6 +53,9 @@ pub struct HfModel {
     /// The checkpoint stores RMSNorm weights as offsets from one (`x · (1 + w)`,
     /// Qwen3.5 / Qwen3-Next); they are converted on load.
     norm_offset: bool,
+    /// Decoder layers stored after those of the model for multi-token
+    /// prediction (`num_nextn_predict_layers`), which trit does not read.
+    prediction_layers: usize,
     /// MLX affine quantisation of the checkpoint (`quantization` in its config).
     mlx: Option<MlxQuant>,
     /// Per-module MLX settings overriding `mlx`, by checkpoint name without `.weight`.
@@ -153,6 +157,7 @@ impl HfModel {
             model_prefix: model_prefix.into(),
             head_prefix: head_prefix.into(),
             norm_offset,
+            prediction_layers: text["num_nextn_predict_layers"].as_u64().unwrap_or(0) as usize,
             mlx,
             mlx_overrides,
         })
@@ -290,6 +295,10 @@ impl TensorSource for HfModel {
             Ok(None) => None,
             Err(e) => Some(Err(e)),
         }
+    }
+
+    fn unread(&self, requested: &BTreeSet<String>) -> Vec<Unread> {
+        self.unread_tensors(requested)
     }
 }
 

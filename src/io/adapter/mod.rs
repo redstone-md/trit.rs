@@ -7,11 +7,11 @@
 //! on: megabytes where the model takes hundreds, and refused by any other
 //! base (a lossless conversion of it is the same base).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 use super::safetensors::{self, RawTensor, SafeTensors};
-use super::{Checkpoint, TensorSource};
+use super::{Checkpoint, TensorSource, Unread};
 use crate::dtype::DType;
 use crate::models::{Transformer, TransformerConfig};
 use crate::nn::names::{LORA_A, LORA_B};
@@ -359,6 +359,10 @@ impl TensorSource for Adapted<'_> {
 
     fn q8(&self, name: &str) -> Option<Result<Q8Matrix>> {
         self.base(name, |b| b.q8(name))
+    }
+
+    fn unread(&self, requested: &BTreeSet<String>) -> Vec<Unread> {
+        self.base.unread(requested)
     }
 }
 

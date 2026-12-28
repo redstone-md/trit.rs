@@ -13,8 +13,9 @@ mod mlx;
 pub mod mtp;
 pub mod safetensors;
 pub mod trit_file;
+mod unread;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -25,6 +26,7 @@ pub use gguf::GgufModel;
 pub use hf::HfModel;
 pub use mtp::MtpSidecar;
 pub use trit_file::{export_trit, ExportOptions, ExportSummary, TritFile, BLOCK_SCALES_SUFFIX, MIN_VERSION, VERSION};
+pub use unread::Unread;
 
 use crate::models::{Transformer, TransformerConfig};
 use crate::nn::names::WEIGHT;
@@ -55,6 +57,12 @@ pub trait TensorSource {
     /// A 2-D 8-bit matrix, if stored that way.
     fn q8(&self, _name: &str) -> Option<Result<Q8Matrix>> {
         None
+    }
+
+    /// Tensors that hold none of the parameters `requested`, redundant ones
+    /// aside. Only formats written by other programs may have any.
+    fn unread(&self, _requested: &BTreeSet<String>) -> Vec<Unread> {
+        Vec::new()
     }
 }
 
@@ -409,12 +417,14 @@ pub fn load_model(path: impl AsRef<Path>, opts: &LoadOptions) -> Result<LoadedMo
             // Adapters to train are tensors; an adapter file or a
             // checkpoint to resume holds all of them (see `Adapters`), so
             // only `lora` initialises any.
+            let source = &unread::Recorded::new(source);
             let mut b = SourceBuilder::new(source)
                 .trainable(opts.trainable)
                 .ternary_mode(mode)
                 .trainable_adapters(opts.lora.is_some() || opts.train_adapter || resumed.is_some())
                 .init_missing_adapters(opts.lora.is_some());
             let model = Transformer::build(cfg, &mut b)?;
+            source.check()?;
             if let Some(lora) = model.config().lora.as_ref().filter(|_| opts.lora.is_some() || resumed.is_some()) {
                 // Resumed settings are the checkpoint's.
                 lora.check_targets(&b.projections).map_err(|e| match &opts.resume {

@@ -34,6 +34,17 @@ pub(super) fn merged_name(gg: &str) -> Option<(String, bool)> {
     })
 }
 
+/// The two tensors that can hold the MLA parameter `kv_b_proj` instead of one.
+pub(super) fn split_kv_b(name: &str) -> Option<[String; 2]> {
+    let layer = name.strip_prefix("layers.")?.strip_suffix(".self_attn.kv_b_proj.weight")?;
+    Some(["attn_k_b", "attn_v_b"].map(|part| format!("blk.{layer}.{part}.weight")))
+}
+
+/// The block that the tensor `gg` belongs to.
+pub(super) fn block(gg: &str) -> Option<usize> {
+    gg.strip_prefix("blk.")?.split_once('.')?.0.parse().ok()
+}
+
 /// GGUF tensor name for a trit parameter name.
 fn gguf_name(arch: &str, name: &str) -> Option<String> {
     if name == "embed_tokens.weight" {

@@ -14,10 +14,10 @@ mod tensor;
 #[cfg(test)]
 mod tests;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use super::{TensorEntry, TensorSource};
+use super::{TensorEntry, TensorSource, Unread};
 use crate::dtype::DType;
 use crate::models::{GatedDeltaNet, KimiDeltaAttention, TransformerConfig};
 use crate::quant::{HalfMatrix, PackedTernary, TernaryLayout};
@@ -193,7 +193,9 @@ impl GgufModel {
         self.tensors.keys().map(String::as_str)
     }
 
-    fn locate(&self, name: &str) -> Option<(std::borrow::Cow<'_, TensorInfo>, Option<usize>)> {
+    /// GGUF name of the trit parameter `name` and, in fused expert tensors,
+    /// its expert (see [`names::tensor_name`]); the file may not have it.
+    fn stored_name(&self, name: &str) -> Option<(String, Option<usize>)> {
         let (gg, expert) = names::tensor_name(&self.arch, name)?;
         // The MoE correction bias is `exp_probs_b.bias` in llama.cpp
         // conversions, but some writers store it with the `.weight` suffix.
@@ -208,6 +210,11 @@ impl GgufModel {
         } else {
             gg
         };
+        Some((gg, expert))
+    }
+
+    fn locate(&self, name: &str) -> Option<(std::borrow::Cow<'_, TensorInfo>, Option<usize>)> {
+        let (gg, expert) = self.stored_name(name)?;
         let Some(t) = self.tensors.get(&gg) else {
             return Some((std::borrow::Cow::Owned(self.merged_part(&gg)?), None));
         };
@@ -239,15 +246,14 @@ impl GgufModel {
     /// (`[heads, kv_lora, nope]`), `attn_v_b` its value rows
     /// (`[heads, v, kv_lora]`). Joined back into `[heads · (nope + v), kv_lora]`.
     fn joined_kv_b(&self, name: &str) -> Option<Result<Tensor>> {
-        let layer = name.strip_prefix("layers.")?.strip_suffix(".self_attn.kv_b_proj.weight")?;
-        let k_b = self.tensors.get(&format!("blk.{layer}.attn_k_b.weight"))?;
-        let v_b = self.tensors.get(&format!("blk.{layer}.attn_v_b.weight"))?;
+        let [k_b, v_b] = names::split_kv_b(name)?;
+        let (k_b, v_b) = (self.tensors.get(&k_b)?, self.tensors.get(&v_b)?);
         Some((|| {
             let (&[nope, lora, heads], &[lora_v, width, heads_v]) = (&k_b.dims[..], &v_b.dims[..]) else {
-                bail!(Format, "layer {layer}: attn_k_b {:?} and attn_v_b {:?} are not 3-D", k_b.dims, v_b.dims);
+                bail!(Format, "'{name}': attn_k_b {:?} and attn_v_b {:?} are not 3-D", k_b.dims, v_b.dims);
             };
             if (lora_v, heads_v) != (lora, heads) {
-                bail!(Format, "layer {layer}: attn_k_b {:?} and attn_v_b {:?} disagree", k_b.dims, v_b.dims);
+                bail!(Format, "'{name}': attn_k_b {:?} and attn_v_b {:?} disagree", k_b.dims, v_b.dims);
             }
             let (keys, values) = (self.rows(name, &k_b.rows_view())?.to_vec(), self.rows(name, &v_b.rows_view())?.to_vec());
             let rows = nope + width;
@@ -330,5 +336,19 @@ impl TensorSource for GgufModel {
             return Some(PackedTernary::from_group_rows(rows, cols, TernaryLayout::COMPUTE, row));
         }
         PackedTernary::from_ternary_group_rows(rows, cols, TernaryLayout::COMPUTE, row).transpose()
+    }
+
+    fn unread(&self, requested: &BTreeSet<String>) -> Vec<Unread> {
+        let mut read = BTreeSet::new();
+        for name in requested {
+            let Some((gg, _)) = self.stored_name(name) else { continue };
+            read.extend(names::merged_name(&gg).map(|(merged, _)| merged));
+            read.extend(names::split_kv_b(name).into_iter().flatten());
+            read.insert(gg);
+        }
+        let blocks = self.config.num_layers..self.opt_u64("block_count").unwrap_or(0);
+        let prediction = |name: &str| name.contains(".nextn.") || names::block(name).is_some_and(|b| blocks.contains(&b));
+        let unread = self.tensors.keys().filter(|n| !read.contains(*n) && !prediction(n));
+        unread.map(|n| Unread { name: n.clone(), in_decoder: true }).collect()
     }
 }
