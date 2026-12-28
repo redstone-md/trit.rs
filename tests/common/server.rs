@@ -191,7 +191,11 @@ pub fn send(addr: SocketAddr, raw: &str) -> Reply {
 }
 
 pub fn post(addr: SocketAddr, path: &str, body: &Value) -> Reply {
-    let body = body.to_string();
+    post_raw(addr, path, &body.to_string())
+}
+
+/// [`post`] with the text of the body, whose keys keep their order.
+pub fn post_raw(addr: SocketAddr, path: &str, body: &str) -> Reply {
     send(
         addr,
         &format!(

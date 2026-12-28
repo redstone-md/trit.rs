@@ -7,7 +7,7 @@ use std::net::SocketAddr;
 
 use serde_json::{json, Value};
 
-use common::server::{post, start_tools, Reply};
+use common::server::{post, post_raw, start_tools, Reply};
 
 /// A chat request with the fields of `extra`.
 fn chat(addr: SocketAddr, extra: Value) -> Reply {
@@ -92,5 +92,21 @@ fn schemas_that_cannot_be_followed_are_invalid_requests() {
             let error = reply.json()["error"]["message"].as_str().unwrap().to_string();
             assert!(error.contains(message) && error.contains(field), "{error}");
         }
+    }
+}
+
+#[test]
+fn replies_keep_the_key_order_of_the_schema() {
+    let addr = start_tools();
+    let schema = r#"{"type": "object", "properties": {"reasoning": {"type": "string", "enum": ["b", "c"]}, "answer": {"type": "boolean"}},
+                      "required": ["answer", "reasoning"], "additionalProperties": false}"#;
+    for seed in 0..6 {
+        let raw = format!(
+            r#"{{"messages": [{{"role": "user", "content": "Is it?"}}], "max_tokens": 120, "temperature": 1.0, "seed": {seed},
+                "response_format": {{"type": "json_schema", "json_schema": {{"name": "s", "schema": {schema}}}}}}}"#
+        );
+        let v = post_raw(addr, "/v1/chat/completions", &raw).json();
+        let content = v["choices"][0]["message"]["content"].as_str().unwrap_or_else(|| panic!("{v}"));
+        assert!(content.find("reasoning").unwrap() < content.find("answer").unwrap(), "{content}");
     }
 }

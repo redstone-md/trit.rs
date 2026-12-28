@@ -305,7 +305,10 @@ least M tokens` или, когда не хватает контекста, ош�
 **Структурированный вывод.** `response_format: {"type": "json_object"}` делает весь ответ
 JSON-объектом, `{"type": "json_schema", "json_schema": {"schema": …}}` — объектом по схеме
 (после рассуждения, если оно включено). В системный промпт добавляется короткая инструкция
-«Respond with a JSON object only…» со схемой.
+«Respond with a JSON object only…» со схемой. Схема показывается с порядком ключей из
+запроса, и объекты с `additionalProperties: false` (в том числе вложенные) пишутся в том же
+порядке: поставьте свойство `reasoning` перед `answer`, и модель сначала порассуждает. Ключи
+аргументов инструментов могут идти в любом порядке.
 
 Проверено на Ternary-Bonsai-8B и 1.7B (`--no-think`) с SDK `openai`, OpenAI Agents SDK и
 LangChain (`bind_tools`, со стримингом): модель вызывает `get_weather`/`read_file`, получает

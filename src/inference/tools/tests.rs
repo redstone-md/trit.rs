@@ -78,7 +78,7 @@ fn json_replies() {
     open.advance(b"{\"a\": \"x");
     assert_eq!(open.completion().unwrap(), b"\"}");
     let schema = json!({ "type": "object", "properties": { "n": { "type": "integer" } }, "required": ["n"] });
-    let typed = constraint(ToolChoice::None, true, ResponseFormat::Json { schema: Some(schema) }, true);
+    let typed = constraint(ToolChoice::None, true, ResponseFormat::Json { schema: Some(Json::from_value(&schema)) }, true);
     assert!(accepts(&typed, "Thinking.</think>\n{\"n\": 3}") && !typed.allows(b"</think>{\"n\": \"3\""));
     // JSON or a tool call.
     let either = constraint(ToolChoice::Auto, true, ResponseFormat::Json { schema: None }, false);
@@ -93,7 +93,7 @@ fn completions_are_accepted_and_contain_no_stop_string() {
         ReplyConstraint::new(ReplySpec::new(&tools(), &choice, true, &format, false, vec![stop.into()]).unwrap().unwrap())
     };
     let cases = [
-        (ToolChoice::None, ResponseFormat::Json { schema: Some(schema) }, "{\"n\": 12,\"name\":\"a", "\"}"),
+        (ToolChoice::None, ResponseFormat::Json { schema: Some(Json::from_value(&schema)) }, "{\"n\": 12,\"name\":\"a", "\"}"),
         (ToolChoice::Required, ResponseFormat::Text, CALL, "}\n</"),
     ];
     for (choice, format, text, stop) in cases {

@@ -2,6 +2,7 @@
 //! be completed, and that their cost is bounded.
 
 use super::*;
+use crate::inference::json::Json;
 
 /// The machine of `schema` alone, and of a tool with it as its parameters.
 fn both(schema: &Value) -> [(JsonMachine, &'static str, &'static str); 2] {
@@ -201,6 +202,29 @@ fn keywords_side_by_side_hold_together() {
     accepts(&numbers, &["12"], &["1.5", r#""1""#]);
     let items = json!({ "allOf": [{ "type": "array", "items": { "type": ["string", "null"] } }, { "items": { "enum": ["a", 1] } }] });
     accepts(&items, &["[]", r#"["a","a"]"#], &["[null]", "[1]", r#"["b"]"#]);
+}
+
+#[test]
+fn closed_objects_of_ordered_schemas_follow_the_key_order() {
+    let schema = r##"{
+        "$defs": {"Step": {"type": "object", "properties": {"why": {"type": "string"}, "do": {"type": "string"}, "n": {"type": "integer"}},
+                           "required": ["do", "why"], "additionalProperties": false}},
+        "type": "object",
+        "properties": {"steps": {"type": "array", "items": {"$ref": "#/$defs/Step"}}, "reasoning": {"type": "string"},
+                       "open": {"type": "object", "properties": {"z": {}, "a": {}}}, "answer": {"type": "integer"}},
+        "required": ["answer", "reasoning", "steps"],
+        "additionalProperties": false
+    }"##;
+    let ordered = JsonMachine::new(Arc::new(Schema::compile_ordered(&Json::parse(schema).unwrap()).unwrap()));
+    assert_eq!(String::from_utf8(ordered.completion()).unwrap(), r#"{"steps":[],"reasoning":"","answer":0}"#);
+    let steps = r#"[{"why":"w","do":"d"},{"why":"","do":"","n":1}]"#;
+    let yes = format!(r#"{{"steps":{steps},"reasoning":"r","open":{{"a":1,"z":2,"b":3}},"answer":4}}"#);
+    let swapped = [r#"{"reasoning":"r","steps":[],"answer":4}"#, r#"{"steps":[{"do":"d","why":"w"}],"reasoning":"r","answer":4}"#];
+    assert!(complete(&ordered, &yes));
+    assert!(swapped.iter().all(|text| !complete(&ordered, text)));
+    // Tool parameters may come in any order.
+    let free = machine(&serde_json::from_str(schema).unwrap());
+    assert!(swapped.iter().all(|text| complete(&free, text)) && complete(&free, &yes));
 }
 
 #[test]

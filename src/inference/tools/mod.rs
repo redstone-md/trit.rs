@@ -60,9 +60,10 @@ pub enum ToolChoice {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ResponseFormat {
     Text,
-    /// A JSON object (`json_object`), valid against `schema` if given (`json_schema`).
+    /// A JSON object (`json_object`), valid against `schema` if given
+    /// (`json_schema`), whose key order the reply follows.
     Json {
-        schema: Option<Value>,
+        schema: Option<Json>,
     },
 }
 
@@ -124,7 +125,7 @@ impl ReplySpec {
         };
         let body = match (choice, format) {
             (ToolChoice::Required | ToolChoice::Function(_), _) if calls.is_some() => Body::Calls,
-            (_, ResponseFormat::Json { schema: Some(s) }) => Body::Json(Arc::new(Schema::compile(s)?)),
+            (_, ResponseFormat::Json { schema: Some(s) }) => Body::Json(Arc::new(Schema::compile_ordered(s)?)),
             (_, ResponseFormat::Json { schema: None }) => Body::Json(Arc::new(Schema::any_object())),
             (_, ResponseFormat::Text) if tools.is_empty() => return Ok(None),
             (_, ResponseFormat::Text) => Body::Text,

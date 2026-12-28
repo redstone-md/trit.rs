@@ -107,6 +107,9 @@ and older are in [docs/changelog/0.2.md](docs/changelog/0.2.md). The format foll
   finite value answers 400.
 - **Combined schemas**: keywords beside `$ref`, `anyOf` and `allOf`, and `allOf` with several
   members, were ignored; they hold together now.
+- **Key order of `response_format` schemas**: the schema was shown to the model with sorted
+  keys, so that `answer` came before `reasoning`; the prompt and the closed objects of the
+  reply keep the order of the request now.
 - **Closed pipes on macOS**: a print that met the closed pipe could still report a
   "Broken pipe" panic when the process was already ending from the signal; it no longer does.
 - **Streaming with stop strings**: only text that a stop string really starts with is held back, not

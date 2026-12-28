@@ -307,7 +307,10 @@ the request the reply text is not parsed.
 **Structured output.** `response_format: {"type": "json_object"}` makes the whole reply a
 JSON object, `{"type": "json_schema", "json_schema": {"schema": …}}` an object matching the
 schema (after the reasoning, if it is on). A short instruction "Respond with a JSON object
-only…" with the schema is added to the system prompt.
+only…" with the schema is added to the system prompt. The schema is shown with the key order
+of the request, and objects with `additionalProperties: false` are also written in that order
+(nested ones too): put a `reasoning` property before `answer` and the model reasons first.
+Tool arguments may have their keys in any order.
 
 Tested on Ternary-Bonsai-8B and 1.7B (`--no-think`) with the `openai` SDK, the OpenAI Agents
 SDK and LangChain (`bind_tools`, streaming included): the model calls

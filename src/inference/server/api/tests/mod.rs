@@ -4,6 +4,7 @@ use serde_json::{json, Value};
 
 use super::super::images::ImageRef;
 use super::*;
+use crate::inference::json::Json;
 use crate::inference::tools::{ResponseFormat, ToolChoice};
 use crate::inference::{ChatMessage, ReasoningSplitter, Role, SamplingConfig, IMAGE_PLACEHOLDER};
 use crate::Result;
@@ -311,8 +312,22 @@ fn chat_requests_with_tools() {
     assert_eq!(formats(json!({ "type": "json_object" })).unwrap(), ResponseFormat::Json { schema: None });
     let schema = json!({ "type": "object", "properties": { "a": { "type": "integer" } } });
     let strict = json!({ "type": "json_schema", "json_schema": { "name": "x", "schema": schema, "strict": true } });
-    assert_eq!(formats(strict).unwrap(), ResponseFormat::Json { schema: Some(schema.clone()) });
-    assert_eq!(formats(json!({ "type": "json_object", "schema": schema })).unwrap(), ResponseFormat::Json { schema: Some(schema) });
+    assert_eq!(formats(strict).unwrap(), ResponseFormat::Json { schema: Some(Json::from_value(&schema)) });
+    assert_eq!(
+        formats(json!({ "type": "json_object", "schema": schema })).unwrap(),
+        ResponseFormat::Json { schema: Some(Json::from_value(&schema)) }
+    );
+}
+
+#[test]
+fn the_format_instruction_keeps_the_key_order_of_the_schema() {
+    let schema = r#"{"type": "object", "properties": {"reasoning": {"type": "string"}, "answer": {"type": "integer"}}, "additionalProperties": false}"#;
+    let format = format!(r#"{{"type": "json_schema", "json_schema": {{"name": "x", "schema": {schema}}}}}"#);
+    let raw = format!(r#"{{"messages": [{{"role": "user", "content": "hi"}}], "response_format": {format}}}"#);
+    let mut r = ChatRequest::parse(raw.as_bytes(), &serde_json::from_str(&raw).unwrap()).unwrap();
+    r.add_format_instruction();
+    assert_eq!(r.messages[0].role, Role::System);
+    assert_eq!(r.messages[0].content, format!("Respond with a JSON object only. It must match this JSON schema:\n{schema}"));
 }
 
 #[test]
@@ -373,7 +388,7 @@ fn format_instructions_go_into_the_system_prompt() {
     r.add_format_instruction();
     assert_eq!(
         r.messages[0].content,
-        "Be brief.\n\nRespond with a JSON object only. It must match this JSON schema:\n{\"type\":\"object\"}"
+        "Be brief.\n\nRespond with a JSON object only. It must match this JSON schema:\n{\"type\": \"object\"}"
     );
     assert_eq!(r.messages.len(), 2);
 }

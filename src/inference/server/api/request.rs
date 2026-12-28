@@ -28,9 +28,9 @@ pub struct ChatRequest {
 
 impl ChatRequest {
     /// Read the chat fields of `body`, whose raw bytes are `raw` (tool
-    /// definitions are rendered from them with their key order).
+    /// definitions and the response schema keep their key order from them).
     pub fn parse(raw: &[u8], body: &Value) -> Result<Self> {
-        let needs_order = ["tools", "functions"].iter().any(|k| !body[*k].is_null())
+        let needs_order = ["tools", "functions", "response_format"].iter().any(|k| !body[*k].is_null())
             || body["messages"].as_array().is_some_and(|m| m.iter().any(|m| !m["tool_calls"].is_null() || !m["function_call"].is_null()));
         let ordered = match needs_order {
             true => Some(Json::parse(std::str::from_utf8(raw).map_err(|_| TritError::config("the request body is not UTF-8"))?)?),
@@ -39,7 +39,7 @@ impl ChatRequest {
         let (messages, images) = parse_conversation(body, ordered.as_ref())?;
         let (tools, legacy_functions) = parse_tools(body, ordered.as_ref())?;
         let tool_choice = parse_tool_choice(body, &tools)?;
-        let response_format = parse_response_format(&body["response_format"])?;
+        let response_format = parse_response_format(ordered.as_ref().and_then(|o| o.get("response_format")))?;
         Ok(Self {
             messages,
             tools,
@@ -74,7 +74,7 @@ impl ChatRequest {
         }
         let mut note = "Respond with a JSON object only.".to_string();
         if let Some(schema) = schema {
-            note.push_str(&format!(" It must match this JSON schema:\n{schema}"));
+            note.push_str(&format!(" It must match this JSON schema:\n{}", schema.python()));
         }
         match self.messages.first_mut() {
             Some(m) if m.role == Role::System && !m.content.is_empty() => m.content = format!("{}\n\n{note}", m.content),
@@ -222,30 +222,36 @@ fn parse_tool_choice(body: &Value, tools: &[Tool]) -> Result<ToolChoice> {
 
 /// A `response_format`: `text`, `json_object` or `json_schema` (also a
 /// llama.cpp-style `schema` next to the type).
-fn parse_response_format(v: &Value) -> Result<ResponseFormat> {
-    let schema = |s: &Value| -> Result<Option<Value>> {
-        match s {
-            Value::Null => Ok(None),
-            Value::Object(_) | Value::Bool(_) => {
-                Schema::compile(s).map_err(|e| TritError::config(format!("invalid response_format schema: {e}")))?;
+fn parse_response_format(format: Option<&Json>) -> Result<ResponseFormat> {
+    let Some(format) = given(format) else { return Ok(ResponseFormat::Text) };
+    if !matches!(format, Json::Object(_)) {
+        bail!(Config, "'response_format' must be an object");
+    }
+    let schema = |s: Option<&Json>| -> Result<Option<Json>> {
+        match given(s) {
+            None => Ok(None),
+            Some(s @ (Json::Object(_) | Json::Bool(_))) => {
+                Schema::compile_ordered(s).map_err(|e| TritError::config(format!("invalid response_format schema: {e}")))?;
                 Ok(Some(s.clone()))
             }
-            _ => bail!(Config, "the response_format schema must be a JSON schema object"),
+            Some(_) => bail!(Config, "the response_format schema must be a JSON schema object"),
         }
     };
-    match v {
-        Value::Null => Ok(ResponseFormat::Text),
-        Value::Object(_) => match v["type"].as_str() {
-            Some("text") => Ok(ResponseFormat::Text),
-            Some("json_object") => Ok(ResponseFormat::Json { schema: schema(&v["schema"])? }),
-            Some("json_schema") => {
-                let s = if v["json_schema"]["schema"].is_null() { &v["schema"] } else { &v["json_schema"]["schema"] };
-                Ok(ResponseFormat::Json { schema: Some(schema(s)?.ok_or_else(|| TritError::config("json_schema needs a 'schema'"))?) })
-            }
-            _ => bail!(Config, "response_format type must be text, json_object or json_schema"),
-        },
-        _ => bail!(Config, "'response_format' must be an object"),
+    match format.get("type").and_then(Json::as_str) {
+        Some("text") => Ok(ResponseFormat::Text),
+        Some("json_object") => Ok(ResponseFormat::Json { schema: schema(format.get("schema"))? }),
+        Some("json_schema") => {
+            let named = given(format.get("json_schema").and_then(|s| s.get("schema")));
+            let schema = schema(named.or(format.get("schema")))?.ok_or_else(|| TritError::config("json_schema needs a 'schema'"))?;
+            Ok(ResponseFormat::Json { schema: Some(schema) })
+        }
+        _ => bail!(Config, "response_format type must be text, json_object or json_schema"),
     }
+}
+
+/// A field that is set: `null` is the same as leaving it out.
+fn given(field: Option<&Json>) -> Option<&Json> {
+    field.filter(|v| **v != Json::Null)
 }
 
 /// Text of a message `content`: a string, `null` (assistant tool calls) or
