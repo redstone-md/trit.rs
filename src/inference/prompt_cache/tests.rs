@@ -4,7 +4,7 @@
 use super::*;
 use crate::dtype::DType;
 use crate::inference::{GenerationConfig, SamplingConfig};
-use crate::models::Transformer;
+use crate::models::{Transformer, TransformerConfig};
 use crate::testing::{tiny_hybrid_config, TempDir};
 
 const MARKER: u32 = 19;
@@ -295,4 +295,128 @@ fn corrupt_files_are_deleted_and_never_used() {
         assert_eq!(request(&mut cache, &mut g, &a2).hit, CacheHit::Miss, "header {corrupt_header}");
         assert!(!path.exists(), "header {corrupt_header}");
     }
+}
+
+/// A model whose context can be cut anywhere, unlike that of the hybrid [`model`].
+fn dense_model(seed: u64) -> Transformer {
+    crate::rng::manual_seed(seed);
+    Transformer::new(TransformerConfig::new(20, 32, 2, 4, 2, CONTEXT)).unwrap()
+}
+
+/// Resume `ids` and cancel the request after `calls` reports of progress.
+fn cancel(cache: &mut PromptCache, g: &mut Generator<'_>, ids: &[u32], mut calls: usize) -> Resumed {
+    let resumed = cache.resume(g, ids, &[]);
+    g.set_prefill_hook(Box::new(move |_, _| {
+        calls -= 1;
+        calls > 0
+    }));
+    let e = g.generate(&ids[resumed.tokens..], &cfg(), |_| true).unwrap_err();
+    assert!(matches!(e, crate::TritError::Cancelled), "{e}");
+    g.take_prefill_hook();
+    cache.cancelled(g, ids.len());
+    resumed
+}
+
+#[test]
+fn cancelled_requests_leave_the_other_contexts_alone() {
+    let models = [model(13), dense_model(13)];
+    for (m, slots) in models.iter().flat_map(|m| [(m, 1), (m, 4)]) {
+        let mut g = Generator::with_cache(m, CONTEXT, DType::F32).unwrap();
+        let mut cache = PromptCache::new(memory(slots), &g).unwrap();
+        // `b` is saved, `a` is live after a second turn, with a full set of checkpoints.
+        let (a, b) = (conversation(1, &[&[5, 6], &[7], &[8], &[9]]), conversation(2, &[&[8, 9]]));
+        request(&mut cache, &mut g, &b);
+        request(&mut cache, &mut g, &a);
+        assert_eq!((cache.len(), g.cache.checkpoints().count()), (1, 4));
+        // Requests carrying `a` on, cancelled at any point of their prompts.
+        let a2 = [&a[..a.len() - 2], &[MARKER, 3, 3, MARKER, 4, 4, MARKER, 5, 5, MARKER, 6, MARKER, 2]].concat();
+        for calls in 1..=2 {
+            assert_eq!(cancel(&mut cache, &mut g, &[&a2[..], &[MARKER, calls as u32, MARKER, 2]].concat(), calls).hit, CacheHit::Live);
+        }
+        assert_eq!(cache.len(), 1);
+        // Another conversation: only what was live before is saved for it.
+        let c = conversation(3, &[&[4; 40]]);
+        request(&mut cache, &mut g, &c);
+        assert_eq!(cache.len(), 2.min(slots));
+        assert_eq!(cache.slots.last().unwrap().context.tokens(), &a[..a.len() - 2]);
+        assert_eq!(request(&mut cache, &mut g, &a2), hit(a.len() - 2, CacheHit::Memory));
+    }
+}
+
+#[test]
+fn a_prompt_cancelled_while_it_grows_costs_no_conversation_its_checkpoint() {
+    for m in [model(16), dense_model(16)] {
+        for checkpoints in [1, 2, 4] {
+            let mut g = Generator::with_checkpoints(&m, CONTEXT, DType::F32, checkpoints).unwrap();
+            let mut cache = PromptCache::new(memory(4), &g).unwrap();
+            let a = conversation(1, &[&[5, 6], &[7], &[8], &[9]]);
+            request(&mut cache, &mut g, &a);
+            // Cancelled with more turns every time, each taking checkpoints of its own.
+            let mut grown = a[..a.len() - 2].to_vec();
+            for (turns, calls) in [(3, 3), (2, 2), (2, 1)] {
+                grown.extend((0..turns).flat_map(|t| [MARKER, 3 + t, 3]));
+                cancel(&mut cache, &mut g, &[&grown[..], &[MARKER, 2]].concat(), calls.min((checkpoints - 1).max(1)));
+            }
+            request(&mut cache, &mut g, &conversation(2, &[&[4; 40]]));
+            assert_eq!(cache.slots[0].context.tokens(), &a[..a.len() - 2], "{checkpoints} checkpoints");
+            assert_eq!(request(&mut cache, &mut g, &a), hit(a.len() - 2, CacheHit::Memory), "{checkpoints} checkpoints");
+        }
+    }
+}
+
+#[test]
+fn a_retry_that_fails_before_its_prompt_leaves_the_cancelled_one_dead() {
+    for m in [model(17), dense_model(17)] {
+        let mut g = Generator::with_cache(&m, CONTEXT, DType::F32).unwrap();
+        let mut cache = PromptCache::new(memory(1), &g).unwrap();
+        let (a, dead) = (conversation(1, &[&[5, 6, 7]]), conversation(2, &[&[8; 50], &[9]]));
+        request(&mut cache, &mut g, &a);
+        cancel(&mut cache, &mut g, &dead, 2);
+        for _ in 0..2 {
+            assert_eq!(cache.resume(&mut g, &dead, &[]).hit, CacheHit::Live);
+        }
+        // Not saved in the place of the conversation before it.
+        request(&mut cache, &mut g, &conversation(3, &[&[4; 40]]));
+        assert_eq!(request(&mut cache, &mut g, &a), hit(a.len() - 2, CacheHit::Memory));
+    }
+}
+
+#[test]
+fn a_streak_of_cancelled_requests_saves_none_of_them() {
+    let m = model(14);
+    let mut g = Generator::with_cache(&m, CONTEXT, DType::F32).unwrap();
+    let mut cache = PromptCache::new(memory(4), &g).unwrap();
+    let a = conversation(1, &[&[5, 6, 7]]);
+    request(&mut cache, &mut g, &a);
+    for seed in 2..7 {
+        assert_eq!(cancel(&mut cache, &mut g, &conversation(seed, &[&[8; 50], &[9]]), 2).tokens, 0);
+    }
+    assert_eq!(cache.len(), 1);
+    // Sent again, the last one goes on from where it was cancelled, and
+    // again; then nothing of it is dead any more.
+    let last = conversation(6, &[&[8; 50], &[9]]);
+    let first = cancel(&mut cache, &mut g, &last, 1);
+    assert_eq!(first, hit(last.len() - 4, CacheHit::Live));
+    assert_eq!(request(&mut cache, &mut g, &last), hit(last.len() - 2, CacheHit::Live));
+    let next = conversation(1, &[&[5, 6, 7], &[3]]);
+    assert_eq!(request(&mut cache, &mut g, &next), hit(a.len() - 2, CacheHit::Memory));
+    assert_eq!(cache.len(), 1);
+    assert_eq!(cache.slots[0].context.tokens(), &last[..last.len() - 2]);
+}
+
+#[test]
+fn a_saved_context_taken_by_a_cancelled_request_is_saved_again() {
+    let m = model(15);
+    let mut g = Generator::with_cache(&m, CONTEXT, DType::F32).unwrap();
+    let mut cache = PromptCache::new(memory(4), &g).unwrap();
+    let (a, b) = (conversation(1, &[&[5, 6, 7]]), conversation(2, &[&[8, 9]]));
+    request(&mut cache, &mut g, &a);
+    request(&mut cache, &mut g, &b);
+    let resend = |turn: &[u32]| [&a[..a.len() - 2], &[MARKER], turn, &[MARKER, 4, MARKER, 2]].concat();
+    // Taken out of memory, since the live context carries on all of it.
+    assert_eq!(cancel(&mut cache, &mut g, &resend(&[3; 40]), 1), hit(a.len() - 2, CacheHit::Memory));
+    assert_eq!(cache.len(), 1);
+    let b2 = conversation(2, &[&[8, 9], &[1]]);
+    assert_eq!(request(&mut cache, &mut g, &b2), hit(b.len() - 2, CacheHit::Memory));
+    assert_eq!(request(&mut cache, &mut g, &resend(&[7])), hit(a.len() - 2, CacheHit::Memory));
 }

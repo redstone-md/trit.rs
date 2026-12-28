@@ -23,6 +23,11 @@
 //! (taking checkpoints and images into account); the live context is
 //! saved first when the request would discard much of it and it fits the
 //! memory budget on its own.
+//!
+//! What a request fed before it was cancelled ([`PromptCache::cancelled`])
+//! stays in the live context for the case that it is sent again, but is never
+//! saved: for any other request the live context is cut back to what the
+//! cancelled one had reused, and what it replaced was saved as for any request.
 
 mod context;
 mod disk;
@@ -105,6 +110,12 @@ pub struct PromptCache {
     slots: Vec<Slot>,
     /// Requests seen.
     clock: u64,
+    /// The live context past this length was fed by the last request, or by
+    /// cancelled ones before it.
+    base: usize,
+    /// The live context past `base` is what cancelled requests fed, and no
+    /// request that goes on from it had its prompt processed yet.
+    cancelled: bool,
     disk: Option<DiskCache>,
 }
 
@@ -122,7 +133,7 @@ impl PromptCache {
             }
             None => None,
         };
-        Ok(Self { config, slots: Vec::new(), clock: 0, disk })
+        Ok(Self { config, slots: Vec::new(), clock: 0, base: 0, cancelled: false, disk })
     }
 
     pub fn config(&self) -> &PromptCacheConfig {
@@ -171,9 +182,16 @@ impl PromptCache {
         let slot = self.slots.iter().enumerate().map(|(i, s)| (s.context.reusable(ids, images), i)).filter(|&(n, _)| n > live).max();
         let best = slot.map_or(live, |(n, _)| n);
         let file = self.disk.as_mut().and_then(|d| d.find(ids, images)).filter(|&(n, _)| n >= best + MIN_DISK_GAIN);
+        // What a cancelled request left is worth going on from, but not saving.
+        let goes_on = self.cancelled && file.is_none() && slot.is_none() && live > self.base;
+        if self.cancelled && !goes_on {
+            g.cut_back(self.base);
+        }
+        // It stays unsaved until a request going on from it is processed.
+        self.cancelled = goes_on;
         // What the live context would lose is saved first, if it fits the budget.
         let kept = if file.is_some() || slot.is_some() { 0 } else { live };
-        let fits = self.config.slots > 0 && g.saved_bytes() <= self.config.ram_bytes;
+        let fits = !goes_on && self.config.slots > 0 && g.saved_bytes() <= self.config.ram_bytes;
         let outgoing = (g.saved_len() >= kept + MIN_SAVED_TOKENS && fits).then(|| g.save_context());
         let mut hit = if live > 0 { CacheHit::Live } else { CacheHit::Miss };
         if let Some((_, i)) = file {
@@ -196,12 +214,26 @@ impl PromptCache {
         if let Some(context) = outgoing {
             self.insert(context);
         }
-        Resumed { tokens: g.resume_with_images(ids, images), hit }
+        let tokens = g.resume_with_images(ids, images);
+        if !goes_on {
+            self.base = tokens;
+        }
+        Resumed { tokens, hit }
     }
 
-    /// After a request: save the context of `g` to disk if it is worth it
-    /// (see [`DiskConfig`]).
+    /// The request resumed last, of `prompt` tokens, was cancelled while they
+    /// were being processed ([`TritError::Cancelled`](crate::TritError::Cancelled)):
+    /// unless the next one goes on from what it fed, that is forgotten. A
+    /// prompt that `g` holds in full (all but its draft model processed it)
+    /// is as good as any other.
+    pub fn cancelled(&mut self, g: &Generator<'_>, prompt: usize) {
+        self.cancelled = g.history().len() < prompt;
+    }
+
+    /// After a request whose prompt was processed: save the context of `g`
+    /// to disk if it is worth it (see [`DiskConfig`]).
     pub fn finish(&mut self, g: &Generator<'_>) {
+        self.cancelled = false;
         if let Some(d) = &mut self.disk {
             d.offer(g);
         }
