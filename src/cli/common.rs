@@ -210,7 +210,7 @@ pub(super) fn check_context(capacity: usize, tok: &dyn Tokenizer, template: &Cha
 #[derive(Args, Clone)]
 pub struct SamplingArgs {
     /// Sampling temperature (0 = greedy).
-    #[arg(long = "temp", default_value_t = SamplingConfig::DEFAULT.temperature)]
+    #[arg(long = "temp", visible_alias = "temperature", default_value_t = SamplingConfig::DEFAULT.temperature)]
     pub temperature: f32,
     #[arg(long, default_value_t = SamplingConfig::DEFAULT.top_k)]
     pub top_k: usize,

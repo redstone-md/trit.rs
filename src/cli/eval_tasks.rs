@@ -42,7 +42,7 @@ pub struct EvalTasksArgs {
     #[arg(long, default_value_t = RolloutConfig::DEFAULT_SAMPLES)]
     pub samples: usize,
     /// Temperature of the samples.
-    #[arg(long = "temp", default_value_t = RolloutConfig::SAMPLING.temperature)]
+    #[arg(long = "temp", visible_alias = "temperature", default_value_t = RolloutConfig::SAMPLING.temperature)]
     pub temperature: f32,
     /// Sample only among this many most likely tokens (0: no limit).
     #[arg(long, default_value_t = RolloutConfig::SAMPLING.top_k)]
