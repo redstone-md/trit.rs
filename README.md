@@ -138,7 +138,7 @@ train. More: [Training from scratch](docs/cli.md#training-from-scratch).
 | | What you get |
 |---|---|
 | **Run** | `generate` and `chat`; speculative decoding with a draft model, an MTP head or prompt lookup; images for Qwen3.5 vision models → [CLI](docs/cli.md#generation-chat-and-perplexity) · [Speculative](docs/speculative.md) · [Images](docs/vision.md) |
-| **Serve** | OpenAI-compatible API: streaming, tool calling, JSON output, prompt caching; works with opencode, Continue, Cline, aider → [Server](docs/server.md) |
+| **Serve** | OpenAI-compatible API: streaming, tool calling, JSON output, prompt caching; works with opencode, Continue, Cline, aider → [Server](docs/server.md), [Tool calling](docs/tool-calling.md) |
 | **Train** | ternary transformers from scratch on a CPU; `trit plan` fits a model to a memory budget → [CLI](docs/cli.md#training-from-scratch) · [Budgets](docs/how-it-works.md#how-much-can-be-trained) |
 | **Fine-tune** | LoRA on frozen ternary weights, on token streams or supervised examples; adapter files of megabytes; pass@k with `eval-tasks` → [Fine-tuning](docs/training.md) |
 | **Self-improve** | `improve`: LoRA adapters trained on the model's own verified answers to machine-checked tasks, each kept only if a statistical test on held-out tasks accepts it → [Self-improvement](docs/improve.md) |
