@@ -83,8 +83,9 @@ accumulators to the stack, see [the kernel on Cortex-A72](raspberry-pi.md#the-ke
 ## Testing the NEON kernels on x86
 
 The NEON kernels can be tested on an x86 machine under QEMU user-mode emulation (`apt install
-gcc-aarch64-linux-gnu qemu-user`), as CI does: `QEMU_CPU=max` has `sdot`, `QEMU_CPU=cortex-a72`
-(Pi 4) only baseline NEON.
+gcc-aarch64-linux-gnu qemu-user`): `QEMU_CPU=max` has `sdot`, `QEMU_CPU=cortex-a72` (Pi 4) only
+baseline NEON. CI runs all tests on a native ARM machine with `sdot`, there with debug assertions
+and integer overflow checks, and only the kernel tests (`--lib kernels`) under QEMU, as a Cortex-A72.
 
 ```bash
 export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc

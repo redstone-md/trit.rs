@@ -84,8 +84,10 @@ CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc cargo build 
 ## Проверка NEON-ядер на x86
 
 NEON-ядра можно проверить на x86-машине под эмуляцией QEMU в пользовательском режиме
-(`apt install gcc-aarch64-linux-gnu qemu-user`), как это делает CI: у `QEMU_CPU=max` есть
-`sdot`, у `QEMU_CPU=cortex-a72` (Pi 4) — только базовый NEON.
+(`apt install gcc-aarch64-linux-gnu qemu-user`): у `QEMU_CPU=max` есть `sdot`, у
+`QEMU_CPU=cortex-a72` (Pi 4) — только базовый NEON. CI запускает все тесты на настоящей
+ARM-машине с `sdot`, причём с отладочными проверками (debug assertions) и контролем
+целочисленного переполнения, а под QEMU, как Cortex-A72, — только тесты ядер (`--lib kernels`).
 
 ```bash
 export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc

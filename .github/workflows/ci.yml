@@ -42,9 +42,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # macos-latest is Apple silicon: the NEON and `sdot` kernels run natively.
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # ubuntu-24.04-arm and macos-latest (Apple silicon) run the NEON and
+        # `sdot` kernels natively.
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
     steps:
+      # Without `sdot` the tests would silently cover the baseline kernels only.
+      - name: the ARM runner has sdot
+        if: matrix.os == 'ubuntu-24.04-arm'
+        run: grep -qw asimddp /proc/cpuinfo
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -54,17 +59,21 @@ jobs:
         run: cargo check --all-targets
       - name: test
         run: cargo test --release
+        env:
+          # One platform runs all tests with the checks a release build leaves out.
+          CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS: ${{ matrix.os == 'ubuntu-24.04-arm' }}
+          CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS: ${{ matrix.os == 'ubuntu-24.04-arm' }}
       # Formatting does not depend on the platform.
       - name: fmt
-        if: runner.os == 'Linux'
+        if: matrix.os == 'ubuntu-latest'
         run: cargo fmt --check
       - name: clippy
         run: cargo clippy --all-targets -- -D warnings
       - name: clippy (gpu feature)
         run: cargo clippy --all-targets --features gpu -- -D warnings
-      # lavapipe (Mesa's software Vulkan) is installed from apt on Linux only.
+      # lavapipe (Mesa's software Vulkan) is installed from apt on x86 Linux only.
       - name: GPU tests (software Vulkan)
-        if: runner.os == 'Linux'
+        if: matrix.os == 'ubuntu-latest'
         run: |
           sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers
           cargo test --features gpu --test gpu_matvec --test gpu_dispatch
@@ -72,32 +81,22 @@ jobs:
           TRIT_REQUIRE_GPU: 1
 
   cross:
-    name: aarch64 (qemu)
+    name: aarch64 without sdot (qemu)
     runs-on: ubuntu-latest
     env:
       CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
       CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER: qemu-aarch64
-      # The sysroot for every emulated process, including those the tests
-      # start themselves (through binfmt, without the runner's flags).
       QEMU_LD_PREFIX: /usr/aarch64-linux-gnu
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-unknown-linux-gnu
-          components: clippy
       - uses: Swatinem/rust-cache@v2
       - run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu qemu-user
-      - name: clippy
-        run: cargo clippy --target aarch64-unknown-linux-gnu --all-targets -- -D warnings
-      # A CPU with `sdot`: the kernel tests cover both NEON variants, the rest
-      # runs on the `sdot` one.
-      - name: test (NEON with sdot)
-        run: cargo test --target aarch64-unknown-linux-gnu --lib --tests
-        env:
-          QEMU_CPU: max
-      # A Cortex-A72 (Raspberry Pi 4) has no `sdot`: detection must fall back.
-      - name: test (baseline NEON)
+      # A Cortex-A72 (Raspberry Pi 4) has no `sdot`, unlike the native ARM
+      # runner of the `test` job: detection must fall back.
+      - name: kernel tests (baseline NEON)
         run: cargo test --target aarch64-unknown-linux-gnu --lib kernels
         env:
           QEMU_CPU: cortex-a72
