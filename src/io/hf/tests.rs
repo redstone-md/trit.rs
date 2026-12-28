@@ -182,3 +182,13 @@ fn incomplete_mla_and_indexer_configs_name_the_missing_key() {
         assert!(err.contains(&format!("missing '{key}'")), "{key}: {err}");
     }
 }
+
+/// GLM-4.5 configs name neither a scoring function nor a `topk_method`: its
+/// code always scores experts by a sigmoid and the correction bias.
+#[test]
+fn glm_4_5_routes_by_sigmoid_scores() {
+    let v = serde_json::json!({"architectures": ["Glm4MoeForCausalLM"], "model_type": "glm4_moe", "attention_bias": true,
+        "hidden_size": 64, "intermediate_size": 176, "num_hidden_layers": 2, "num_attention_heads": 4, "vocab_size": 100,
+        "hidden_act": "silu", "moe_intermediate_size": 32, "n_routed_experts": 8, "num_experts_per_tok": 2, "norm_topk_prob": true});
+    assert_eq!(config_from_hf(&v, true).unwrap().moe.unwrap().routing, Routing::Sigmoid);
+}

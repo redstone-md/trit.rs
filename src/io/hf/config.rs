@@ -286,9 +286,10 @@ fn moe_from_hf(v: &Value) -> Result<Option<MoeConfig>> {
     // scoring with the aux-loss-free correction bias.
     let shared = any(&["n_shared_experts", "num_shared_experts"]).as_u64().unwrap_or(0) as usize * field("moe_intermediate_size")?;
     // DeepSeek-V3 writes scoring_func explicitly; GLM-4.7/5 imply the same
-    // aux-loss-free sigmoid routing through `topk_method = "noaux_tc"`.
+    // aux-loss-free sigmoid routing through `topk_method = "noaux_tc"`, and
+    // GLM-4.5 only by its architecture.
     let scoring = any(&["scoring_func", "moe_router_activation_func"]).as_str();
-    let sigmoid = scoring == Some("sigmoid") || v["topk_method"].as_str() == Some("noaux_tc");
+    let sigmoid = scoring == Some("sigmoid") || v["topk_method"].as_str() == Some("noaux_tc") || v["model_type"] == "glm4_moe";
     if sigmoid && v["moe_router_enable_expert_bias"].as_bool() == Some(false) {
         bail!(Config, "sigmoid routing without a correction bias is not supported");
     }
