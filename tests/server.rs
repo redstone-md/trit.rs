@@ -93,6 +93,49 @@ fn text_completions_stream_and_not() {
 }
 
 #[test]
+fn penalties_and_biases_are_honoured() {
+    let addr = start();
+    let request = |extra: Value| {
+        let mut body = json!({ "prompt": [2, 3, 4], "temperature": 0, "max_tokens": 6, "logprobs": 0 });
+        body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        body
+    };
+    let text = |extra: Value| {
+        let reply = post(addr, "/v1/completions", &request(extra)).json();
+        reply["choices"][0]["text"].as_str().unwrap_or_else(|| panic!("no text: {reply}")).to_string()
+    };
+    // Biased up, one token takes every place; its frequency penalty lets others in; banned, it never comes.
+    let forced = text(json!({ "logit_bias": { "5": 50 } }));
+    assert_eq!(text(json!({ "logit_bias": { "5": 50 }, "frequency_penalty": 0, "presence_penalty": 0 })), forced);
+    let one = forced.chars().next().unwrap();
+    assert_eq!(forced, one.to_string().repeat(6));
+    assert!(!text(json!({ "logit_bias": { "5": -100 } })).contains(one));
+    let mixed = text(json!({ "logit_bias": { "5": 4, "6": 3.5 }, "frequency_penalty": 2 }));
+    assert_ne!(mixed, text(json!({ "logit_bias": { "5": 4, "6": 3.5 } })));
+}
+
+#[test]
+fn bad_penalties_and_unenforced_constraints_are_refused() {
+    let addr = start();
+    for extra in [
+        json!({ "presence_penalty": "bad" }),
+        json!({ "frequency_penalty": 3 }),
+        json!({ "logit_bias": { "x": 1 } }),
+        json!({ "guided_choice": ["a"] }),
+        json!({ "response_format": { "type": "json_object" } }),
+    ] {
+        for path in ["/v1/completions", "/completion"] {
+            let mut body = json!({ "prompt": "hi", "max_tokens": 1 });
+            body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            let reply = post(addr, path, &body);
+            let key = extra.as_object().unwrap().keys().next().unwrap();
+            assert_eq!(reply.status, 400, "{path}: {extra}");
+            assert!(reply.json()["error"]["message"].as_str().unwrap().contains(&format!("'{key}'")), "{path}: {extra}");
+        }
+    }
+}
+
+#[test]
 fn http_protocol_details() {
     let addr = start();
     let models = get(addr, "/v1/models").json();

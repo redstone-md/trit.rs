@@ -47,6 +47,11 @@ trit serve -m bonsai-8b.trit --host 0.0.0.0 --port 8080 --ctx 8192 --no-think
 игнорируются. Вблизи `max_tokens` ограниченный ответ закрывается другими токенами с тем же
 текстом; если запрещены все, которыми его можно закрыть, ответ обрывается незаконченным.
 
+Ограничение на ответ, которое эндпоинт не соблюдает, отклоняется (400 с именами полей), а не
+игнорируется: `grammar`, `json_schema`, `guided_json`, `guided_regex`, `guided_choice`,
+`guided_grammar` и `structured_outputs` везде, а `response_format`, отличный от `text`, — в
+`/v1/completions` и `/completion`. `null` и пустая строка означают, что поля нет.
+
 * **Шаблон чата** — `--template auto|plain|chatml`: `auto` выбирает ChatML, если в
   токенизаторе есть `<|im_start|>`/`<|im_end|>` (Qwen), иначе префиксы
   `--user-prefix`/`--assistant-prefix`. У моделей, в токенизаторе которых есть токен

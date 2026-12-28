@@ -80,6 +80,37 @@ fn params_defaults_and_overrides() {
 }
 
 #[test]
+fn constraints_that_are_not_enforced_are_refused() {
+    let (schema, format) = (json!({ "type": "object" }), json!({ "type": "json_object" }));
+    let parse = |body: &Value, endpoint| Params::parse(body, &SamplingConfig::DEFAULT, endpoint);
+    let all = [Endpoint::Chat, Endpoint::Text, Endpoint::Llama];
+    for (key, value) in [
+        ("grammar", json!("root ::= \"a\"")),
+        ("json_schema", schema.clone()),
+        ("guided_json", schema.clone()),
+        ("guided_regex", json!("a+")),
+        ("guided_choice", json!(["a", "b"])),
+        ("guided_grammar", json!("root ::= \"a\"")),
+        ("structured_outputs", json!({ "choice": ["a"] })),
+    ] {
+        for endpoint in all {
+            let e = parse(&json!({ key: value }), endpoint).unwrap_err().to_string();
+            assert!(e.contains(&format!("not supported here: '{key}';")), "{endpoint:?}: {e}");
+            assert!(parse(&json!({ key: null }), endpoint).is_ok() && parse(&json!({ key: "" }), endpoint).is_ok(), "{key}");
+        }
+    }
+    for endpoint in [Endpoint::Text, Endpoint::Llama] {
+        for format in [&format, &json!({ "type": "json_schema", "json_schema": { "schema": schema } }), &json!("json")] {
+            let e = parse(&json!({ "response_format": format, "guided_regex": "a" }), endpoint).unwrap_err().to_string();
+            assert!(e.contains("'guided_regex', 'response_format';"), "{e}");
+        }
+        assert!(parse(&json!({ "response_format": { "type": "text" } }), endpoint).is_ok());
+        assert!(parse(&json!({ "response_format": null }), endpoint).is_ok());
+    }
+    assert!(parse(&json!({ "response_format": format }), Endpoint::Chat).is_ok());
+}
+
+#[test]
 fn params_errors() {
     assert!(params(json!([1])).is_err());
     assert!(params(json!({ "stop": 3 })).is_err());

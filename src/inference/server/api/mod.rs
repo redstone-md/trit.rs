@@ -56,7 +56,8 @@ pub struct Params {
 impl Params {
     /// Read the options of a request body to `endpoint`; sampling fields
     /// override `defaults`. Unknown fields are ignored; known ones of the
-    /// wrong type are errors.
+    /// wrong type are errors, and so are constraints on the reply that
+    /// `endpoint` does not enforce.
     pub fn parse(body: &Value, defaults: &SamplingConfig, endpoint: Endpoint) -> Result<Self> {
         if !body.is_object() {
             bail!(Config, "the request body must be a JSON object");
@@ -66,6 +67,7 @@ impl Params {
             // prompt's log-probabilities would give them wrong scores.
             bail!(Config, "'echo' is not supported: the log-probabilities of the prompt are not reported");
         }
+        refuse_constraints(body, endpoint)?;
         let n = match count(body, "n", false)? {
             Some(0) => bail!(Config, "'n' must be at least 1"),
             Some(n) if n > MAX_CHOICES as u64 => bail!(Config, "at most {MAX_CHOICES} choices per request are supported ('n' is {n})"),
@@ -99,6 +101,27 @@ impl Params {
             logprobs: parse_logprobs(body, endpoint)?,
         })
     }
+}
+
+/// Fields of other servers (llama.cpp, vLLM) that constrain the reply in ways
+/// not supported here.
+const CONSTRAINT_KEYS: [&str; 7] =
+    ["grammar", "json_schema", "guided_json", "guided_regex", "guided_choice", "guided_grammar", "structured_outputs"];
+
+/// Fails when `body` asks for a constraint that `endpoint` does not enforce:
+/// a client would take the unconstrained reply for one that satisfies it.
+/// Empty strings, which some clients send for unset fields, ask for nothing.
+fn refuse_constraints(body: &Value, endpoint: Endpoint) -> Result<()> {
+    let mut asked: Vec<&str> = CONSTRAINT_KEYS.into_iter().filter(|k| field(body, k).is_some_and(|v| v != "")).collect();
+    // Chat completions enforce it.
+    if endpoint != Endpoint::Chat && field(body, "response_format").is_some_and(|f| f["type"] != "text") {
+        asked.push("response_format");
+    }
+    if asked.is_empty() {
+        return Ok(());
+    }
+    let fields = asked.iter().map(|k| format!("'{k}'")).collect::<Vec<_>>().join(", ");
+    bail!(Config, "not supported here: {fields}; replies are constrained only by the 'response_format' and 'tools' of chat completions");
 }
 
 /// [`Params::logprobs`] of a request to `endpoint`.

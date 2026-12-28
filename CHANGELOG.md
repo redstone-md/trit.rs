@@ -30,6 +30,9 @@ and older are in [docs/changelog/0.2.md](docs/changelog/0.2.md). The format foll
 - **`presence_penalty`, `frequency_penalty` and `logit_bias`** are applied by `trit serve`, and refused
   (400) when malformed, instead of being ignored; `--presence-penalty` and `--frequency-penalty` set the
   first two in `generate`, `chat` and `serve`.
+- **Behaviour change in `trit serve`**: constraints that are not enforced (`grammar`, `json_schema`,
+  `guided_*`, `structured_outputs`, and `response_format` on the text endpoints) are answered with a
+  400 naming them; the reply used to ignore them with status 200.
 
 ## [0.3.0] — 2026-12-20
 

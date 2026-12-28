@@ -48,6 +48,12 @@ while 100 does not let a token past such a constraint; ids outside the vocabular
 Near `max_tokens` a constrained reply is closed with other tokens of the same text; if every
 one that could close it is banned, the reply is cut off unfinished.
 
+A constraint on the reply that the endpoint does not enforce is refused (400, naming the
+fields) rather than ignored: `grammar`, `json_schema`, `guided_json`, `guided_regex`,
+`guided_choice`, `guided_grammar` and `structured_outputs` everywhere, and a
+`response_format` other than `text` on `/v1/completions` and `/completion`. `null` and an
+empty string count as absent.
+
 * **Chat template** — `--template auto|plain|chatml`: `auto` picks ChatML when the tokenizer
   has `<|im_start|>`/`<|im_end|>` (Qwen), else the `--user-prefix`/`--assistant-prefix`
   prefixes. With models whose tokenizer has a `<think>` token the reply starts with
