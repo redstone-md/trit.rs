@@ -27,15 +27,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # smoke: the runner can execute the target, so the packaged binary is
+        # started before it is published.
         include:
           # Linked against glibc 2.28 by zig: the binaries run on Debian 10,
           # Ubuntu 18.10, RHEL 8 and newer (Colab and Kaggle included), and
           # as fast as ones built against the runner's glibc.
-          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, glibc: '2.28' }
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, glibc: '2.28', smoke: true }
           - { os: ubuntu-latest, target: aarch64-unknown-linux-gnu, glibc: '2.28' }
-          - { os: macos-latest, target: aarch64-apple-darwin }
+          - { os: macos-latest, target: aarch64-apple-darwin, smoke: true }
           - { os: macos-latest, target: x86_64-apple-darwin }
-          - { os: windows-latest, target: x86_64-pc-windows-msvc }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, smoke: true }
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -65,6 +67,12 @@ jobs:
             cp target/${{ matrix.target }}/release/trit package/
             tar -czf dist/trit-${{ matrix.target }}.tar.gz -C package trit LICENSE-MIT LICENSE-APACHE README.md
           fi
+      - name: smoke test
+        if: matrix.smoke
+        shell: bash
+        run: |
+          package/trit --version | grep -Fx "trit $(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml)"
+          package/trit bench --preset nano --dim 256 --prompt-tokens 8 --gen-tokens 8
       - uses: actions/upload-artifact@v4
         with:
           name: trit-${{ matrix.target }}
