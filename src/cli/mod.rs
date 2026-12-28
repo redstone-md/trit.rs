@@ -15,6 +15,7 @@ mod plan;
 mod resume;
 mod run;
 mod serve;
+pub mod signals;
 mod template;
 mod tokens;
 mod train;

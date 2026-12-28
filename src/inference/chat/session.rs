@@ -53,10 +53,33 @@ impl ChatSession {
         tokenizer: &dyn Tokenizer,
         prompt: &[u32],
         cfg: &GenerationConfig,
-        on_text: impl FnMut(&str),
+        mut on_text: impl FnMut(&str),
+    ) -> Result<TextGeneration> {
+        self.reply_while(gen, tokenizer, prompt, cfg, |piece| {
+            on_text(piece);
+            true
+        })
+    }
+
+    /// [`Self::reply`] whose `on_text` may return `false` to end the reply
+    /// after the piece it was given; the conversation keeps what it was
+    /// given and goes on from there.
+    pub fn reply_while(
+        &mut self,
+        gen: &mut Generator<'_>,
+        tokenizer: &dyn Tokenizer,
+        prompt: &[u32],
+        cfg: &GenerationConfig,
+        mut on_text: impl FnMut(&str) -> bool,
     ) -> Result<TextGeneration> {
         let start = gen.history().len() + prompt.len();
-        let out = gen.generate_text(tokenizer, prompt, cfg, &self.template.stop_strings(), on_text)?;
+        let mut shown = 0;
+        let mut out = gen.generate_text_while(tokenizer, prompt, cfg, &self.template.stop_strings(), |piece| {
+            shown += piece.len();
+            on_text(piece)
+        })?;
+        // Ended early, the text may go on with some that was held back.
+        out.text.truncate(shown);
         self.first = false;
         // A full context is cleared before the next turn.
         self.after_reply = out.generation.stop != StopReason::ContextFull;
@@ -153,6 +176,38 @@ mod tests {
         assert_eq!(spelled_prefix(&tok, &[0, 1, 2, 4], "abé"), (1, 2), "é ends inside a token");
         assert_eq!(spelled_prefix(&tok, &[0, 0], "abab"), (2, 4));
         assert_eq!(spelled_prefix(&tok, &[1], "\u{FFFD}"), (0, 0));
+    }
+
+    #[test]
+    fn a_reply_ended_early_stays_in_the_conversation() {
+        let tok = Pieces(PIECES);
+        crate::rng::manual_seed(21);
+        let m = Transformer::new(TransformerConfig::new(PIECES.len(), 16, 2, 2, 1, 512)).unwrap();
+        let template = ChatTemplate::Plain { user: "U ".into(), assistant: "A:".into() };
+        let mut early = 0;
+        for (seed, pieces) in (0..8).flat_map(|s| (1..6).map(move |p| (s, p))) {
+            let sampling = SamplingConfig { seed: Some(seed), ..SamplingConfig::UNFILTERED };
+            let cfg = GenerationConfig { max_new_tokens: 12, sampling, ..Default::default() };
+            let mut gen = Generator::with_cache(&m, 512, DType::F32).unwrap();
+            let mut session = ChatSession::new(template.clone(), "S");
+            let mut messages = vec![ChatMessage::new(Role::System, "S")];
+            for message in ["x", "yx"] {
+                messages.push(ChatMessage::new(Role::User, message));
+                let text = session.turn(message);
+                assert_eq!(tok.decode(gen.history()) + &text, template.render(&messages));
+                let mut shown = Vec::new();
+                let more = |piece: &str| {
+                    shown.push(piece.to_string());
+                    shown.len() < pieces
+                };
+                let out = session.reply_while(&mut gen, &tok, &tok.encode(&text), &cfg, more).unwrap();
+                assert!(shown.len() <= pieces);
+                assert_eq!(out.text, shown.concat(), "the reply is what was shown");
+                early += usize::from(shown.len() == pieces && out.generation.tokens.len() < 12);
+                messages.push(ChatMessage::new(Role::Assistant, out.text));
+            }
+        }
+        assert!(early > 20, "only {early} replies ended early");
     }
 
     #[test]

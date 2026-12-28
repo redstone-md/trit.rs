@@ -28,16 +28,9 @@ fn main() {
 /// calls into the kernel: it waits there, so that nothing is reported.
 #[cfg(unix)]
 fn end_on_closed_pipe() {
-    use std::ffi::c_int;
-    extern "C" {
-        /// The C library's `signal`; a handler is a pointer-sized value.
-        fn signal(signum: c_int, handler: usize) -> usize;
-        /// The C library's `raise`: signals the calling thread.
-        fn raise(signum: c_int) -> c_int;
-    }
-    const SIG_DFL: usize = 0;
-    // SAFETY: SIG_DFL is a valid disposition for SIGPIPE, and no other code
-    // changes signal handlers.
+    use cli::signals::{raise, signal, SIGPIPE, SIG_DFL};
+    // SAFETY: SIG_DFL is a valid disposition for SIGPIPE, which no other code
+    // changes (`cli::signals::Interrupt` handles SIGINT alone).
     unsafe { signal(SIGPIPE, SIG_DFL) };
     let report = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -63,10 +56,6 @@ fn is_closed_stdout(message: Option<&str>) -> bool {
     };
     message.and_then(os_error).is_some_and(|code| std::io::Error::from_raw_os_error(code).kind() == std::io::ErrorKind::BrokenPipe)
 }
-
-/// The signal number of SIGPIPE: 13 on every Unix but Haiku.
-#[cfg(unix)]
-const SIGPIPE: std::ffi::c_int = if cfg!(target_os = "haiku") { 7 } else { 13 };
 
 #[cfg(not(unix))]
 fn end_on_closed_pipe() {}
@@ -122,7 +111,7 @@ mod tests {
         drop(stdout);
         let out = child.wait_with_output().unwrap();
         let stderr = String::from_utf8_lossy(&out.stderr);
-        assert_eq!(out.status.signal(), Some(super::SIGPIPE), "{:?}: {stderr}", out.status);
+        assert_eq!(out.status.signal(), Some(super::cli::signals::SIGPIPE), "{:?}: {stderr}", out.status);
         assert!(!stderr.contains("panicked"), "{stderr}");
     }
 

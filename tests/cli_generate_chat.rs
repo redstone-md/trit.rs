@@ -1,5 +1,6 @@
 //! `trit generate` and `trit chat` as commands: where the prompt comes from,
-//! chat turns of one question, and the lines and commands a chat reads.
+//! chat turns of one question, the lines and commands a chat reads, and
+//! Ctrl-C during a reply.
 
 mod common;
 
@@ -163,4 +164,75 @@ fn temperature_is_an_alias_of_temp() {
     let (_dir, m) = model("temperature-alias");
     let run = |flag: &str| trit_ok(1, &["generate", "-m", &m, "-p", "hi", "-n", "4", flag, "0"]);
     assert_eq!(run("--temperature"), run("--temp"));
+}
+
+/// Ctrl-C during a reply ends the reply, not the chat.
+#[cfg(unix)]
+mod interrupt {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::process::Command;
+    use std::sync::mpsc::{channel, Receiver};
+    use std::time::Duration;
+
+    use super::*;
+    use common::cli::spawn;
+    use common::models::tiny_config;
+    use trit::io::{export_trit, ExportOptions};
+    use trit::prelude::*;
+
+    /// Forward what `next` reads until it ends.
+    fn forward<T: Send + 'static>(mut next: impl FnMut() -> Option<T> + Send + 'static) -> Receiver<T> {
+        let (tx, rx) = channel();
+        std::thread::spawn(move || while next().is_some_and(|t| tx.send(t).is_ok()) {});
+        rx
+    }
+
+    /// Receive until `found`; what was received.
+    #[track_caller]
+    fn wait<T>(rx: &Receiver<T>, found: impl Fn(&T) -> bool) -> Vec<T> {
+        let mut got = Vec::new();
+        while !got.last().is_some_and(&found) {
+            got.push(rx.recv_timeout(Duration::from_secs(120)).expect("the chat goes on"));
+        }
+        got
+    }
+
+    #[test]
+    fn stops_the_reply_and_keeps_the_conversation() {
+        let dir = TempDir::new("chat-interrupt");
+        let path = dir.file("m.trit");
+        // A context that takes far longer to fill than the test waits, and a
+        // token per character, so that replies are fed back as they are.
+        let tok: AnyTokenizer = CharTokenizer::from_text("abcdefghijklmnopqrstuvwxyzABU ?.:\n").into();
+        manual_seed(3);
+        let model = Transformer::new(TransformerConfig { max_seq_len: 1 << 16, ..tiny_config(tok.vocab_size()) }).unwrap();
+        export_trit(&path, &model, Some(&tok), &ExportOptions::default()).unwrap();
+        let args = ["chat", "-m", path.to_str().unwrap(), "-c", "65536", "-n", "65000", "--temp", "0", "--system", "Be brief."];
+        let mut chat = spawn(1, &args);
+        let mut stdin = chat.stdin.take().unwrap();
+        let mut stdout = chat.stdout.take().unwrap();
+        let output = forward(move || {
+            let mut buf = [0; 4096];
+            stdout.read(&mut buf).ok().filter(|&n| n > 0).map(|n| buf[..n].to_vec())
+        });
+        let mut lines = BufReader::new(chat.stderr.take().unwrap()).lines();
+        let log = forward(move || lines.next()?.ok());
+
+        let mut prompts = Vec::new();
+        for message in ["color?", "color?"] {
+            stdin.write_all(format!("{message}\n").as_bytes()).unwrap();
+            wait(&output, |_| true);
+            assert!(Command::new("kill").args(["-INT", &chat.id().to_string()]).status().unwrap().success());
+            // The replies of this model hold no line end: it is the one after the reply.
+            let rest = wait(&output, |piece| piece.contains(&b'\n')).concat();
+            assert_eq!(rest.iter().position(|&b| b == b'\n'), Some(rest.len() - 1));
+            wait(&log, |line| line.contains("reply stopped"));
+            let stats = wait(&log, |line| line.contains("prompt eval:"));
+            prompts.push(prompt_tokens(stats.last().unwrap()));
+        }
+        // The second turn continued the context: the system prompt was not sent again.
+        assert!(prompts[1] < prompts[0], "{prompts:?}");
+        stdin.write_all(b"/exit\n").unwrap();
+        assert!(chat.wait().unwrap().success());
+    }
 }

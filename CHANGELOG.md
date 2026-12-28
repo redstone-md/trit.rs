@@ -17,7 +17,7 @@ and older are in [docs/changelog/0.2.md](docs/changelog/0.2.md). The format foll
 - **`trit generate --chat`** and `--system TEXT` ask the prompt as one chat message and print only the
   answer, with the reasoning on stderr (also with `--image`); the prompt may be a plain argument.
 - **`trit chat`**: `/help`, messages of several lines between `"""`, `//` to send a line starting with `/`.
-- **`--temperature`** is accepted for `--temp`.
+- **`--temperature`** is accepted for `--temp`; `inference::ChatSession::reply_while` can end a reply early.
 
 ### Performance
 
@@ -45,6 +45,8 @@ and older are in [docs/changelog/0.2.md](docs/changelog/0.2.md). The format foll
   400 naming them; the reply used to ignore them with status 200.
 - **Prompt of `trit generate`**: piped input is read, `-f -` too; `-p` next to `-f` and a missing or empty
   prompt are errors instead of being dropped or continued from nothing.
+- **Ctrl-C in `trit chat`** stops the reply and keeps the conversation instead of ending the process
+  (not on Windows); a second one ends it.
 - **Input of `trit chat`**: unknown commands are reported, not sent to the model, and piped chats no
   longer print `> ` markers.
 

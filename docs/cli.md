@@ -102,6 +102,10 @@ unknown one is reported and not sent; `//` sends a line starting with `/`, and p
 `/etc/hosts` are ordinary messages. The `> ` markers appear only when both input and output are
 a terminal; piped, the output is the replies, each ended by a line end.
 
+Ctrl-C during a reply stops it, and the conversation goes on from what was written; while the
+prompt is still being processed it counts at the first piece of the reply. A second Ctrl-C, or
+one while no reply is written, ends the chat. On Windows every Ctrl-C ends the chat.
+
 The KV cache is stored in f16 by default (where the 16-bit kernels are vectorised: x86-64
 with AVX2, FMA and F16C, or AArch64); `--cache-type f32|bf16|f16` changes it for
 `generate`, `chat`, `serve`, `bench` and `eval-tasks`. Speculative decoding (`--draft`,

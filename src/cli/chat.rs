@@ -10,6 +10,7 @@ use super::images::{with_images, ImageArgs};
 use super::input::{ChatInput, Input};
 use super::parse::positive;
 use super::run::print_piece;
+use super::signals::Interrupt;
 use super::template::TemplateArgs;
 use trit::image::ImagePatches;
 use trit::inference::{ChatSession, Generation, GenerationConfig, Generator, MultimodalPrompt};
@@ -73,10 +74,13 @@ pub fn chat(a: ChatArgs) -> Result<()> {
                 Err(e) => eprintln!("({e})"),
             },
             Input::Message(message) => {
-                if let Some(out) = chat.send(&message) {
+                if let Some((out, stopped)) = chat.send(&message) {
                     if !input.terminal {
                         // On a terminal the line ends with the next marker.
                         println!();
+                    }
+                    if stopped {
+                        eprintln!("\n(reply stopped; the conversation goes on from it)");
                     }
                     print_stats(&out.stats);
                 }
@@ -94,7 +98,8 @@ const HELP: &str = "\
 /help          show this list
 /exit, /quit   end the chat
 Every other line is a message; one that starts with / may need a second one: //reset
-sends \"/reset\". A message of several lines stands between a line \"\"\" and another.";
+sends \"/reset\". A message of several lines stands between a line \"\"\" and another.
+Ctrl-C stops a reply (pressed again, or while no reply is written, it ends the chat).";
 
 /// A conversation kept in the context of a generator.
 struct Conversation<'a, 'm> {
@@ -114,10 +119,11 @@ impl Conversation<'_, '_> {
     }
 
     /// Send `message` with the attached images (detaching them) and stream
-    /// the reply. Reports on stderr why the message could not be sent (the
+    /// the reply, which Ctrl-C ends (the second value tells whether it was
+    /// pressed; during the prefill it counts at the first piece). Reports on stderr why the message could not be sent (the
     /// conversation and the images are kept) or why generating failed (the
     /// conversation is cleared).
-    fn send(&mut self, message: &str) -> Option<Generation> {
+    fn send(&mut self, message: &str) -> Option<(Generation, bool)> {
         let images = std::mem::take(&mut self.images);
         let prompt = match self.next_turn(message, &images) {
             Ok(prompt) => prompt,
@@ -128,8 +134,13 @@ impl Conversation<'_, '_> {
             }
         };
         self.gen.attach_images(&prompt.images);
-        match self.session.reply(&mut self.gen, self.tok, &prompt.ids, &self.cfg, print_piece) {
-            Ok(out) => Some(out.generation),
+        let interrupt = Interrupt::watch();
+        let print = |piece: &str| {
+            print_piece(piece);
+            !interrupt.pressed()
+        };
+        match self.session.reply_while(&mut self.gen, self.tok, &prompt.ids, &self.cfg, print) {
+            Ok(out) => Some((out.generation, interrupt.pressed())),
             Err(e) => {
                 self.reset();
                 eprintln!("({e}; context cleared)");
