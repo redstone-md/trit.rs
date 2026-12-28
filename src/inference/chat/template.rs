@@ -1,47 +1,25 @@
 //! Prompt layout: ChatML turns, Hermes tool lists and calls, and Qwen3-style
-//! reasoning blocks.
+//! reasoning blocks ([`XmlVariant`] lays out the XML ones).
 
+use super::marks::Marks;
 use super::reasoning::ReasoningSplitter;
-use super::{ChatMessage, Role, ToolCall, EMPTY_THINK, IM_END, IM_START, THINK_CLOSE, THINK_OPEN, TOOL_CALL_CLOSE, TOOL_CALL_OPEN};
-use crate::tokenizer::Tokenizer;
+use super::xml::{push_turn, XmlVariant};
+use super::{
+    ChatMessage, ReplyStart, Role, Thinking, ThinkingChoice, ToolCall, IM_END, IM_START, THINK_CLOSE, THINK_OPEN, TOOL_CALL_CLOSE,
+    TOOL_CALL_OPEN,
+};
+use crate::tokenizer::{Tokenizer, EOS_TOKEN};
 use crate::{bail, Result};
 
-/// How a ChatML model handles Qwen3-style `<think>` reasoning.
+/// How a model writes its tool calls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Thinking {
-    /// The model has no reasoning markers (plain ChatML).
-    Unsupported,
-    /// An empty reasoning block is pre-filled, so the model answers directly
-    /// (Qwen3's non-thinking mode; the chat template of Ternary-Bonsai).
-    Skip,
-    /// `<think>\n` is pre-filled, so every reply starts with reasoning (the
-    /// chat template of Maple).
-    Open,
-}
-
-impl Thinking {
-    /// When the tokenizer knows `<think>`: `Open`, or `Skip` unless `think`
-    /// or when the model's own chat template always pre-fills an empty
-    /// reasoning block (Ternary-Bonsai's: the model was trained to answer
-    /// straight away, and an open block makes it write even its tool calls
-    /// into the reasoning).
-    pub fn detect(tokenizer: &dyn Tokenizer, think: bool) -> Self {
-        let skips = tokenizer.chat_template().is_some_and(prefills_empty_think);
-        match (tokenizer.token_id(THINK_OPEN).is_some(), think && !skips) {
-            (false, _) => Self::Unsupported,
-            (true, true) => Self::Open,
-            (true, false) => Self::Skip,
-        }
-    }
-}
-
-/// Whether a chat template starts every reply with an empty reasoning block
-/// (`<|im_start|>assistant\n<think>\n\n</think>`, in one piece rather than
-/// behind a condition such as Qwen3's `enable_thinking`).
-fn prefills_empty_think(template: &str) -> bool {
-    // Jinja string literals spell newlines as `\n`.
-    let template = template.replace("\\n", "\n");
-    template.contains(&format!("{IM_START}assistant\n{}", EMPTY_THINK.trim_end()))
+pub enum CallFormat {
+    /// `<tool_call>` around a JSON object with the name and the arguments
+    /// (Hermes; Qwen3, Ternary-Bonsai, Maple).
+    Hermes,
+    /// `<tool_call>` around `<function=NAME>` and `<parameter=NAME>` blocks
+    /// (Qwen3.5, Ternary-Bonsai 27B, 2 and 2.5).
+    QwenXml,
 }
 
 /// How a conversation is laid out as text.
@@ -51,21 +29,68 @@ pub enum ChatTemplate {
     Plain { user: String, assistant: String },
     /// ChatML (Qwen, many others): `<|im_start|>role\n…<|im_end|>`.
     ChatMl { think: Thinking },
+    /// ChatML with tool calls as XML ([`CallFormat::QwenXml`]).
+    QwenXml { think: Thinking, variant: XmlVariant },
+    /// Marks around the messages (Falcon3, BitNet).
+    Marked(&'static Marks),
 }
 
 impl ChatTemplate {
     /// ChatML when the tokenizer knows its markers, else `fallback`.
     pub fn detect(tokenizer: &dyn Tokenizer, think: bool, fallback: Self) -> Self {
         if tokenizer.token_id(IM_START).is_some() && tokenizer.token_id(IM_END).is_some() {
-            Self::ChatMl { think: Thinking::detect(tokenizer, think) }
+            Self::chatml(tokenizer, think)
         } else {
             fallback
         }
     }
 
+    /// ChatML with the reasoning and the tool calls of the model's own chat
+    /// template (Hermes calls if that is unknown).
+    pub fn chatml(tokenizer: &dyn Tokenizer, think: bool) -> Self {
+        let think = Thinking::detect(tokenizer, think);
+        match tokenizer.chat_template().and_then(XmlVariant::detect) {
+            Some(variant) => Self::QwenXml { think, variant },
+            None => Self::ChatMl { think },
+        }
+    }
+
+    /// Whether this is not the layout of the model's own chat template,
+    /// which is there but not one of those known.
+    pub fn is_foreign(&self, tokenizer: &dyn Tokenizer) -> bool {
+        tokenizer.chat_template().is_some_and(|own| match self {
+            Self::Plain { .. } => true,
+            Self::ChatMl { .. } => !own.contains(IM_START),
+            Self::QwenXml { .. } => !XmlVariant::is_known(own),
+            Self::Marked(_) => false,
+        })
+    }
+
+    /// How the model writes tool calls.
+    pub fn call_format(&self) -> CallFormat {
+        match self {
+            Self::QwenXml { .. } => CallFormat::QwenXml,
+            _ => CallFormat::Hermes,
+        }
+    }
+
+    /// How replies start unless a request says otherwise.
+    pub fn default_start(&self) -> ReplyStart {
+        let think = match self {
+            Self::ChatMl { think } | Self::QwenXml { think, .. } => *think,
+            Self::Plain { .. } | Self::Marked(_) => Thinking::Unsupported,
+        };
+        ReplyStart { think, effort: None }
+    }
+
+    /// How the reply to a request with `choice` starts.
+    pub fn start(&self, tokenizer: &dyn Tokenizer, choice: ThinkingChoice) -> ReplyStart {
+        ReplyStart::chosen(self.default_start().think, tokenizer, choice)
+    }
+
     /// Whether replies start inside a `<think>` reasoning block.
     pub fn reasoning(&self) -> bool {
-        matches!(self, Self::ChatMl { think: Thinking::Open })
+        self.default_start().reasoning()
     }
 
     /// Whether replies start inside a reasoning block only by default, as
@@ -77,11 +102,7 @@ impl ChatTemplate {
 
     /// Splitter of the reasoning and the answer of a reply.
     pub fn splitter(&self) -> ReasoningSplitter {
-        if self.reasoning() {
-            ReasoningSplitter::opened()
-        } else {
-            ReasoningSplitter::new(false)
-        }
+        self.default_start().splitter()
     }
 
     /// Text of one user turn and the start of the reply. `system` is only
@@ -93,11 +114,15 @@ impl ChatTemplate {
         if after_reply {
             out.push_str(&self.reply_end());
         }
-        if first && !system.is_empty() {
-            self.push_turn(&mut out, Role::System, system);
+        let start = self.default_start();
+        let given = (!system.is_empty()).then_some(system);
+        match self {
+            Self::QwenXml { variant, .. } if first => out.push_str(&variant.system_turn(given, &[], start)),
+            _ if first => given.into_iter().for_each(|s| self.push_turn(&mut out, Role::System, s)),
+            _ => {}
         }
         self.push_turn(&mut out, Role::User, message);
-        self.push_reply_prefix(&mut out);
+        self.push_reply_prefix(&mut out, start);
         out
     }
 
@@ -107,6 +132,8 @@ impl ChatTemplate {
     /// after [`Self::turn`] (for ChatML: `turn` + reply + the next `turn`
     /// with `after_reply` give the same text), so a server can reuse the KV
     /// cache of the previous request. Empty system messages are skipped.
+    /// [`Self::QwenXml`] follows the models' own templates instead, which
+    /// drop the reasoning block of earlier replies.
     pub fn render(&self, messages: &[ChatMessage]) -> String {
         self.render_with_tools(messages, &[])
     }
@@ -121,21 +148,32 @@ impl ChatTemplate {
     /// results are `<tool_response>` blocks of a user turn. The tools text
     /// only depends on the tools, so it stays in the prompt cache.
     pub fn render_with_tools(&self, messages: &[ChatMessage], tools: &[String]) -> String {
+        self.render_from(messages, tools, self.default_start())
+    }
+
+    /// [`Self::render_with_tools`] with the reply starting as `start` says.
+    /// That changes nothing before the reply, so conversations that switch
+    /// the reasoning on and off keep their KV cache (but for the system turn
+    /// of [`XmlVariant::Efforts`], which tells how much to reason).
+    pub fn render_from(&self, messages: &[ChatMessage], tools: &[String], start: ReplyStart) -> String {
+        if let Self::QwenXml { variant, .. } = self {
+            return variant.render(messages, tools, start);
+        }
         let exact = !tools.is_empty();
         let mut out = String::new();
-        let mut start = 0;
+        let mut first = 0;
         if exact {
             let system = match messages.first() {
                 Some(m) if m.role == Role::System => {
-                    start = 1;
+                    first = 1;
                     Some(m.content.as_str())
                 }
                 _ => None,
             };
             self.push_turn(&mut out, Role::System, &tools_system(system, tools));
         }
-        let last_query = last_query_index(messages);
-        for (i, m) in messages.iter().enumerate().skip(start) {
+        let last_query = last_query_index(messages, |content| content);
+        for (i, m) in messages.iter().enumerate().skip(first) {
             match m.role {
                 Role::Tool => {
                     let first = i == 0 || messages[i - 1].role != Role::Tool;
@@ -153,7 +191,7 @@ impl ChatTemplate {
                 role => self.push_turn(&mut out, role, &m.content),
             }
         }
-        self.push_reply_prefix(&mut out);
+        self.push_reply_prefix(&mut out, start);
         out
     }
 
@@ -178,7 +216,9 @@ impl ChatTemplate {
         }
         let prompt = self.render_with_tools(context, tools);
         let full = self.render_with_tools(messages, tools);
-        let Some(reply) = full.strip_prefix(prompt.as_str()).and_then(|r| r.strip_suffix(self.render(&[]).as_str())) else {
+        let mut next = String::new();
+        self.push_reply_prefix(&mut next, self.default_start());
+        let Some(reply) = full.strip_prefix(prompt.as_str()).and_then(|r| r.strip_suffix(next.as_str())) else {
             let hint = if self.reasoning() { " (the template pre-fills <think>, so the reply needs its reasoning)" } else { "" };
             bail!(Config, "the reply does not continue the prompt as the chat template lays it out{hint}")
         };
@@ -191,7 +231,7 @@ impl ChatTemplate {
     fn through_stop(&self, reply: &str) -> Result<String> {
         let text = match self {
             Self::Plain { user, .. } => format!("{reply}{}", user.trim_end()),
-            Self::ChatMl { .. } => reply.to_string(),
+            _ => reply.to_string(),
         };
         let stops = self.stop_strings();
         let ends: Vec<usize> = stops.iter().flat_map(|s| text.match_indices(s.as_str()).map(|(at, _)| at + s.len())).collect();
@@ -212,9 +252,13 @@ impl ChatTemplate {
                 };
                 out.push_str(&format!("{prefix}{content}\n"));
             }
-            Self::ChatMl { .. } => {
-                let name = if role == Role::System { "system" } else { "user" };
-                out.push_str(&format!("{IM_START}{name}\n{content}{IM_END}\n"));
+            Self::Marked(marks) => {
+                let [before, after] = marks.around(role);
+                out.push_str(&format!("{before}{}{after}", marks.text(content)));
+            }
+            Self::ChatMl { .. } | Self::QwenXml { .. } => {
+                let content = if matches!(self, Self::QwenXml { .. }) { content.trim() } else { content };
+                push_turn(out, if role == Role::System { "system" } else { "user" }, content);
             }
         }
     }
@@ -223,7 +267,11 @@ impl ChatTemplate {
     fn push_tool_response(&self, out: &mut String, content: &str, first: bool, last: bool) {
         let (open, close) = match self {
             Self::Plain { user, .. } => (user.trim_end().to_string(), "\n".to_string()),
-            Self::ChatMl { .. } => (format!("{IM_START}user"), format!("{IM_END}\n")),
+            Self::Marked(marks) => {
+                let [before, after] = marks.around(Role::Tool);
+                (before.trim_end().to_string(), after.to_string())
+            }
+            Self::ChatMl { .. } | Self::QwenXml { .. } => (format!("{IM_START}user"), format!("{IM_END}\n")),
         };
         if first {
             out.push_str(&open);
@@ -240,13 +288,15 @@ impl ChatTemplate {
     /// message follows the last user query (Qwen3 keeps reasoning only there).
     fn push_assistant(&self, out: &mut String, m: &ChatMessage, skip_block: bool, after_query: bool) {
         let think = match self {
-            Self::Plain { assistant, .. } => {
-                out.push_str(&format!("{assistant}{}", m.content));
-                push_tool_calls(out, &m.content, &m.tool_calls);
+            Self::ChatMl { think } | Self::QwenXml { think, .. } => *think,
+            Self::Plain { .. } | Self::Marked(_) => {
+                self.push_reply_prefix(out, self.default_start());
+                let content = if let Self::Marked(marks) = self { marks.text(&m.content) } else { &m.content };
+                out.push_str(content);
+                push_tool_calls(out, content, &m.tool_calls);
                 out.push_str(&self.reply_end());
                 return;
             }
-            Self::ChatMl { think } => *think,
         };
         out.push_str(&format!("{IM_START}assistant\n"));
         let (reasoning, content) = match think {
@@ -271,22 +321,17 @@ impl ChatTemplate {
     fn reply_end(&self) -> String {
         match self {
             Self::Plain { .. } => "\n".to_string(),
-            Self::ChatMl { .. } => format!("{IM_END}\n"),
+            Self::Marked(marks) => marks.assistant[1].to_string(),
+            Self::ChatMl { .. } | Self::QwenXml { .. } => format!("{IM_END}\n"),
         }
     }
 
     /// Append the text that starts an assistant reply.
-    fn push_reply_prefix(&self, out: &mut String) {
+    fn push_reply_prefix(&self, out: &mut String, start: ReplyStart) {
         match self {
             Self::Plain { assistant, .. } => out.push_str(assistant),
-            Self::ChatMl { think } => {
-                out.push_str(&format!("{IM_START}assistant\n"));
-                match think {
-                    Thinking::Unsupported => {}
-                    Thinking::Skip => out.push_str(EMPTY_THINK),
-                    Thinking::Open => out.push_str(&format!("{THINK_OPEN}\n")),
-                }
-            }
+            Self::Marked(marks) => out.push_str(marks.assistant[0]),
+            Self::ChatMl { .. } | Self::QwenXml { .. } => out.push_str(&start.chatml()),
         }
     }
 
@@ -294,23 +339,29 @@ impl ChatTemplate {
     pub fn stop_strings(&self) -> Vec<String> {
         match self {
             Self::Plain { user, .. } => vec![format!("\n{}", user.trim_end())],
-            Self::ChatMl { .. } => vec![IM_END.to_string()],
+            Self::Marked(marks) => vec![marks.stop.to_string()],
+            Self::ChatMl { .. } | Self::QwenXml { .. } => vec![IM_END.to_string()],
         }
     }
 
     /// Token opening a turn (see [`crate::inference::GenerationConfig::checkpoint_before`]).
     pub fn turn_start(&self, tokenizer: &dyn Tokenizer) -> Option<u32> {
         match self {
-            Self::Plain { .. } => None,
-            Self::ChatMl { .. } => tokenizer.token_id(IM_START),
+            Self::Plain { .. } | Self::Marked(_) => None,
+            Self::ChatMl { .. } | Self::QwenXml { .. } => tokenizer.token_id(IM_START),
         }
     }
 
-    /// Token ids that end a reply.
+    /// Token ids that end a reply, and that no tool call or JSON value holds.
+    /// A model that goes on after its turn may end the text or open another
+    /// turn instead.
     pub fn stop_tokens(&self, tokenizer: &dyn Tokenizer) -> Vec<u32> {
         match self {
             Self::Plain { .. } => Vec::new(),
-            Self::ChatMl { .. } => tokenizer.token_id(IM_END).into_iter().collect(),
+            Self::Marked(marks) => tokenizer.token_id(marks.stop).into_iter().collect(),
+            Self::ChatMl { .. } | Self::QwenXml { .. } => {
+                [IM_END, IM_START, EOS_TOKEN].iter().filter_map(|t| tokenizer.token_id(t)).collect()
+            }
         }
     }
 }
@@ -353,20 +404,27 @@ pub(super) fn split_reasoning(m: &ChatMessage) -> (String, String) {
     if let Some(r) = &m.reasoning {
         return (r.clone(), m.content.clone());
     }
-    let c = &m.content;
-    if !c.contains(THINK_CLOSE) {
-        return (String::new(), c.clone());
-    }
-    let before = c.split(THINK_CLOSE).next().unwrap_or_default().trim_end_matches('\n');
-    let reasoning = before.rsplit(THINK_OPEN).next().unwrap_or_default().trim_start_matches('\n');
-    let content = c.rsplit(THINK_CLOSE).next().unwrap_or_default().trim_start_matches('\n');
+    let (reasoning, content) = split_think(&m.content);
     (reasoning.to_string(), content.to_string())
 }
 
+/// The reasoning of a `<think>` block in `content`, and what follows it.
+pub(super) fn split_think(content: &str) -> (&str, &str) {
+    if !content.contains(THINK_CLOSE) {
+        return ("", content);
+    }
+    let before = content.split(THINK_CLOSE).next().unwrap_or_default().trim_end_matches('\n');
+    let reasoning = before.rsplit(THINK_OPEN).next().unwrap_or_default().trim_start_matches('\n');
+    (reasoning, content.rsplit(THINK_CLOSE).next().unwrap_or_default().trim_start_matches('\n'))
+}
+
 /// Index of the last user message that is a query rather than relayed tool
-/// output (Qwen3's `last_query_index`), else of the last message.
-fn last_query_index(messages: &[ChatMessage]) -> usize {
-    let query =
-        |m: &ChatMessage| m.role == Role::User && !(m.content.starts_with("<tool_response>") && m.content.ends_with("</tool_response>"));
+/// output (Qwen3's `last_query_index`), else of the last message; `shown` is
+/// the content as the template looks at it.
+pub(super) fn last_query_index(messages: &[ChatMessage], shown: fn(&str) -> &str) -> usize {
+    let query = |m: &ChatMessage| {
+        let content = shown(&m.content);
+        m.role == Role::User && !(content.starts_with("<tool_response>") && content.ends_with("</tool_response>"))
+    };
     messages.iter().rposition(query).unwrap_or(messages.len().saturating_sub(1))
 }

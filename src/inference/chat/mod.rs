@@ -1,17 +1,23 @@
 //! Chat prompt templates, tool calls and reasoning (`<think>`) extraction.
 
 mod layout;
+mod marks;
 mod reasoning;
 mod session;
 mod template;
 #[cfg(test)]
 mod tests;
+mod thinking;
+mod xml;
 
 pub use layout::{Layout, TemplateKind};
+pub use marks::Marks;
 pub use reasoning::{ReasoningSplitter, ReplyParts};
 pub use session::ChatSession;
 pub(crate) use template::tools_system;
-pub use template::{ChatTemplate, Thinking};
+pub use template::{CallFormat, ChatTemplate};
+pub use thinking::{Effort, ReplyStart, Thinking, ThinkingChoice};
+pub use xml::XmlVariant;
 
 pub(in crate::inference) use crate::tokenizer::partial_suffix;
 

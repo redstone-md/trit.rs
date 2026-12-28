@@ -22,8 +22,9 @@ pub struct LayoutArgs {
     /// Assistant prefix of the plain template.
     #[arg(long, default_value = Layout::ASSISTANT_PREFIX)]
     pub assistant_prefix: String,
-    /// Prompt layout: ChatML when the tokenizer has its markers, else the
-    /// plain user/assistant prefixes.
+    /// Prompt layout: ChatML when the tokenizer has its markers, else that of
+    /// Falcon3 or BitNet when the model carries their chat template, else the
+    /// plain user/assistant prefixes (these too when a prefix is given).
     #[arg(long, value_enum, default_value_t = TemplateArg::Auto)]
     pub template: TemplateArg,
 }
@@ -74,7 +75,19 @@ impl TemplateArgs {
     /// The selected template (`auto` inspects `tokenizer`), with a note on
     /// stderr when it pre-fills reasoning without knowing that the model does.
     pub fn resolve(&self, tokenizer: &dyn Tokenizer) -> ChatTemplate {
-        let template = self.layout.resolve(tokenizer, !self.no_think);
+        let layout = self.layout.layout(!self.no_think);
+        let template = layout.resolve(tokenizer);
+        if layout.picks_foreign(&template, tokenizer) {
+            let used = match &template {
+                ChatTemplate::Plain { .. } => format!("`{}` and `{}` lines", layout.user_prefix.trim(), layout.assistant_prefix.trim()),
+                ChatTemplate::QwenXml { .. } => "ChatML with the tool prompt of Qwen3.5".to_string(),
+                _ => "ChatML".to_string(),
+            };
+            eprintln!(
+                "note: the model carries a chat template that trit does not know; conversations are laid out as {used}, which the model \
+                 may not have been trained on (--template, --user-prefix and --assistant-prefix change that)"
+            );
+        }
         if template.reasoning_is_guessed(tokenizer) {
             eprintln!(
                 "note: replies start with reasoning (`<think>`), but the model's own chat template is unknown (`.trit` files \

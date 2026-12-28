@@ -1,6 +1,7 @@
 use super::template::{split_reasoning, tools_system};
 use super::*;
-use crate::tokenizer::Tokenizer;
+use crate::testing::qwen_like_tokenizer_json;
+use crate::tokenizer::{HfBpeTokenizer, Tokenizer};
 
 fn conversation() -> Vec<ChatMessage> {
     vec![
@@ -24,6 +25,13 @@ fn chatml_turns() {
     assert_eq!(plain.turn("", true, false, "hi"), "User: hi\nAssistant:");
     assert_eq!(plain.turn("", false, true, "next"), "\nUser: next\nAssistant:", "the reply is closed");
     assert_eq!(plain.stop_strings(), ["\nUser:"]);
+}
+
+#[test]
+fn chat_tokens_end_a_reply() {
+    let tok = HfBpeTokenizer::from_tokenizer_json(&qwen_like_tokenizer_json()).unwrap();
+    let stops = ChatTemplate::ChatMl { think: Thinking::Skip }.stop_tokens(&tok);
+    assert_eq!(tok.decode(&stops), "<|im_end|><|im_start|><|endoftext|>");
 }
 
 #[test]

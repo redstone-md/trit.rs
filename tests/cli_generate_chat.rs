@@ -5,7 +5,7 @@
 mod common;
 
 use common::cli::{failure, trit, trit_ok, trit_ok_with_input, trit_with_input};
-use common::models::{export_random, tiny_chat_config};
+use common::models::{export_random, export_random_with, tiny_chat_config};
 use trit::testing::TempDir;
 
 /// A random model in a directory of its own, and its path.
@@ -235,4 +235,20 @@ mod interrupt {
         stdin.write_all(b"/exit\n").unwrap();
         assert!(chat.wait().unwrap().success());
     }
+}
+
+#[test]
+fn chat_notes_a_chat_template_it_does_not_know() {
+    let note = |template: Option<&str>| {
+        let dir = TempDir::new("chat-foreign-template");
+        let path = dir.file("m.trit");
+        export_random_with(&path, tiny_chat_config(), 3, template);
+        let out = trit_with_input(1, &["chat", "-m", path.to_str().unwrap(), "-n", "2"], b"hi\n");
+        let (failed, err) = failure(out);
+        assert!(!failed, "{err}");
+        err.contains("a chat template that trit does not know; conversations are laid out as ChatML")
+    };
+    assert!(note(Some("{% for m in messages %}[INST] {{ m.content }} [/INST]{% endfor %}")));
+    assert!(!note(None), "a file without a template");
+    assert!(!note(Some("{{ '<|im_start|>' + message.role + '\\n' }}")), "ChatML");
 }

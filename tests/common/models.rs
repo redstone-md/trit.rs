@@ -49,8 +49,17 @@ pub fn tiny_chat_config() -> TransformerConfig {
 /// Export a random model of `cfg` initialised from `seed`, with
 /// [`qwen_like_tokenizer`] embedded, to `path`.
 pub fn export_random(path: &Path, cfg: TransformerConfig, seed: u64) {
+    export_random_with(path, cfg, seed, None);
+}
+
+/// [`export_random`] with the model's own chat template.
+pub fn export_random_with(path: &Path, cfg: TransformerConfig, seed: u64, chat_template: Option<&str>) {
     manual_seed(seed);
-    export_trit(path, &Transformer::new(cfg).unwrap(), Some(&qwen_like_tokenizer()), &ExportOptions::default()).unwrap();
+    let mut tokenizer = qwen_like_tokenizer();
+    if let AnyTokenizer::Hf(t) = tokenizer {
+        tokenizer = AnyTokenizer::Hf(t.with_chat_template(chat_template.map(str::to_string)));
+    }
+    export_trit(path, &Transformer::new(cfg).unwrap(), Some(&tokenizer), &ExportOptions::default()).unwrap();
 }
 
 /// The 2-D tensor `t` ternary in 128-column groups, each group with its own

@@ -3,14 +3,15 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{ChatTemplate, Thinking};
+use super::{ChatTemplate, Marks};
 use crate::tokenizer::Tokenizer;
 
 /// A prompt template, or detection from the tokenizer.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TemplateKind {
-    /// ChatML when the tokenizer has its markers, else plain.
+    /// ChatML when the tokenizer has its markers, else the marks of a known
+    /// chat template that came with it, else plain.
     #[default]
     Auto,
     /// ChatML.
@@ -50,16 +51,31 @@ impl Layout {
     pub fn resolve(&self, tokenizer: &dyn Tokenizer) -> ChatTemplate {
         let plain = ChatTemplate::Plain { user: self.user_prefix.clone(), assistant: self.assistant_prefix.clone() };
         match self.template {
-            TemplateKind::Auto => ChatTemplate::detect(tokenizer, self.think, plain),
+            TemplateKind::Auto => {
+                let marks = Marks::detect(tokenizer).filter(|_| self.has_default_prefixes());
+                ChatTemplate::detect(tokenizer, self.think, marks.map_or(plain, ChatTemplate::Marked))
+            }
             TemplateKind::Plain => plain,
-            TemplateKind::Chatml => ChatTemplate::ChatMl { think: Thinking::detect(tokenizer, self.think) },
+            TemplateKind::Chatml => ChatTemplate::chatml(tokenizer, self.think),
         }
+    }
+
+    fn has_default_prefixes(&self) -> bool {
+        (self.user_prefix.as_str(), self.assistant_prefix.as_str()) == (Self::USER_PREFIX, Self::ASSISTANT_PREFIX)
+    }
+
+    /// Whether `template`, as [`Self::resolve`] picked it with nothing said
+    /// by the user, is not the layout the model came with
+    /// ([`ChatTemplate::is_foreign`]).
+    pub fn picks_foreign(&self, template: &ChatTemplate, tokenizer: &dyn Tokenizer) -> bool {
+        self.template == TemplateKind::Auto && self.has_default_prefixes() && template.is_foreign(tokenizer)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::inference::Thinking;
     use crate::testing::qwen_like_tokenizer_json;
     use crate::tokenizer::{CharTokenizer, HfBpeTokenizer};
 
