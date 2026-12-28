@@ -77,7 +77,8 @@ and older are in [docs/changelog/0.2.md](docs/changelog/0.2.md). The format foll
   memory ran out; such a file is refused when it is read.
 - **GGUF files of `llama` models** came out scrambled: llama.cpp stores the q and k rows of that
   architecture in another order, which the import now undoes. Convert again any `.trit` file made
-  from such a GGUF file (Llama, Falcon-E and others) before this change.
+  from such a GGUF file before this change ([details](docs/conversion.md#gguf--trit)). Perplexity of
+  Falcon-E-1B-Instruct on trit's own docs (1,536 tokens): 34.9, against 193.7 without the fix.
 - **Crafted GGUF headers**: a layer count of 2^40 no longer hangs every command, and an overflowing
   shared-expert size is an error.
 - **NaN or infinite weights** are refused when they are packed to ternary, from

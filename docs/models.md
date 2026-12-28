@@ -26,6 +26,13 @@ trit convert path/to/Ternary-Bonsai-8B-unpacked bonsai-8b.trit
 trit chat -m bonsai-8b.trit --no-think
 ```
 
+The GGUF files of the family work too (`PQ2_0`, `PTQ1_0`, `Q2_0`, `TQ2_0`; see
+[GGUF → trit](conversion.md#gguf--trit)). The 1.7B, at a pinned revision:
+
+```bash
+curl -L -o Ternary-Bonsai-1.7B-TQ2_0.gguf https://huggingface.co/ewchampion/Ternary-Bonsai-1.7B-TQ2_0-GGUF/resolve/666db9813c38d60775c36ebe99c977b3bd9dbf0b/Ternary-Bonsai-1.7B-TQ2_0.gguf
+```
+
 | Model | `.trit` | Memory in use | x86, 4 threads (measured) | Raspberry Pi 5 (estimate) |
 |---|---|---|---|---|
 | Ternary-Bonsai-1.7B | 440 MB | ~0.5 GB | 34–39 tok/s decode (`cb6ac3d`, 2026-12-18) | ~15–20 tok/s |
@@ -55,7 +62,9 @@ fixed-size recurrent state instead of a KV cache) for every full-attention layer
 output gate, partial RoPE and `x·(1+w)` norms. Qwen3.5-0.8B matches `transformers` to within
 10⁻⁴ in the logits (370 tokens, with and without the cache). Both regular HF checkpoints
 and MLX packs (`*-mlx-2bit`) import; ternary MLX matrices (codes 0..2, `bias = −scale`,
-groups of 128) carry over losslessly. The strongest ternary model for code is
+groups of 128) carry over losslessly. GGUF files of the text model import as well:
+Ternary-Bonsai-2-2B `PQ2_0` was run on 28 December 2026, and tensors of the 2-9B and
+2.5-27B files were compared with their MLX packs, not run. The strongest ternary model for code is
 Ternary-Bonsai-27B (from Qwen3.6-27B):
 
 ```bash

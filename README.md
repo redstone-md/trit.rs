@@ -101,7 +101,13 @@ A GGUF file also runs as it is (`trit chat -m model.gguf` converts it at load). 
 [Command line](docs/cli.md); bigger ternary models, up to 27B: [Ternary models](docs/models.md).
 
 Without a clone, `curl -fsSL https://raw.githubusercontent.com/redstone-md/trit.rs/main/scripts/install.sh | sh`
-installs a prebuilt binary (or builds one). No machine at hand? The
+installs a prebuilt binary (or builds one), and this fetches the model (596 MiB):
+
+```bash
+curl -L --create-dirs -o models/Ternary-Bonsai-1.7B-TQ2_0.gguf https://huggingface.co/ewchampion/Ternary-Bonsai-1.7B-TQ2_0-GGUF/resolve/666db9813c38d60775c36ebe99c977b3bd9dbf0b/Ternary-Bonsai-1.7B-TQ2_0.gguf
+```
+
+No machine at hand? The
 [quickstart notebook](notebooks/quickstart.ipynb) runs on the free CPU of Kaggle or Colab
 ([Free compute](docs/free-compute.md)): [![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/redstone-md/trit.rs/blob/main/notebooks/quickstart.ipynb) [![Open in Kaggle](https://kaggle.com/static/images/open-in-kaggle.svg)](https://kaggle.com/kernels/welcome?src=https://github.com/redstone-md/trit.rs/blob/main/notebooks/quickstart.ipynb)
 

@@ -26,6 +26,13 @@ trit convert path/to/Ternary-Bonsai-8B-unpacked bonsai-8b.trit
 trit chat -m bonsai-8b.trit --no-think
 ```
 
+GGUF-файлы семейства тоже подходят (`PQ2_0`, `PTQ1_0`, `Q2_0`, `TQ2_0`; см.
+[GGUF → trit](conversion.md#gguf--trit)). Модель 1.7B закреплённой ревизии:
+
+```bash
+curl -L -o Ternary-Bonsai-1.7B-TQ2_0.gguf https://huggingface.co/ewchampion/Ternary-Bonsai-1.7B-TQ2_0-GGUF/resolve/666db9813c38d60775c36ebe99c977b3bd9dbf0b/Ternary-Bonsai-1.7B-TQ2_0.gguf
+```
+
 | Модель | `.trit` | Занятая память | x86, 4 потока (замер) | Raspberry Pi 5 (оценка) |
 |---|---|---|---|---|
 | Ternary-Bonsai-1.7B | 440 MB | ~0.5 GB | 34–39 tok/s, декодирование (`cb6ac3d`, 2026-12-18) | ~15–20 tok/s |
@@ -55,7 +62,9 @@ trit chat -m bonsai-8b.trit --no-think
 (рекуррентное состояние фиксированного размера вместо KV-кэша). Qwen3.5-0.8B совпадает с
 `transformers` с точностью до 10⁻⁴ в логитах (370 токенов, с кэшем и без). Импортируются и
 обычные HF-чекпоинты, и MLX-паки (`*-mlx-2bit`); тернарные MLX-матрицы (коды 0..2,
-`bias = −scale`, группы по 128) переносятся без потерь. Сильнейшая тернарная модель для кода —
+`bias = −scale`, группы по 128) переносятся без потерь. Импортируются и
+GGUF-файлы текстовой модели: Ternary-Bonsai-2-2B `PQ2_0` запускалась 28 декабря 2026 года,
+а тензоры файлов 2-9B и 2.5-27B сверены с их MLX-паками, но не запускались. Сильнейшая тернарная модель для кода —
 Ternary-Bonsai-27B (из Qwen3.6-27B):
 
 ```bash

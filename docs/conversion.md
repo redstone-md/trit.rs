@@ -57,18 +57,47 @@ trit convert model.gguf model.trit
 trit info model.gguf
 ```
 
-Streaming import of GGUF v2/v3: llama, mistral, qwen2/qwen3, bitnet, glm4, plus the MLA/MoE
-families (deepseek2/deepseek32/glm4moe — fused expert tensors are sliced per expert at
+Streaming import of GGUF v2/v3: llama, mistral, qwen2/qwen3, qwen35, bitnet, glm4, plus the
+MLA/MoE families (deepseek2/deepseek32/glm4moe — fused expert tensors are sliced per expert at
 row granularity, split `attn_k_b`/`attn_v_b` are joined back) and Kimi Linear
 (kimi-linear). Dequantizes `f32/f16/bf16`, `q8_0/q8_1`, `q4_0/q4_1`, `q5_0/q5_1`,
-`q2_K`–`q6_K`, `tq1_0/tq2_0` and the importance-matrix `iq4_nl` row-by-row without
-materializing the model in memory. Ternary tensors (`tq1_0/tq2_0`) keep their exact block
-scales, and a token table whose every 128-group is ternary is packed to 2 bits as well. The
-embedded tokenizer (`tokenizer.ggml.*`) is extracted automatically — verified
-token-for-token identical to the reference `tokenizer.json` — so conversion needs no extra
-flags, and YaRN rope-scaling metadata maps exactly (attention factor bit-matched against
-the safetensors conversion). A GGUF file also runs directly (`trit generate -m model.gguf`),
-converted at load. Measured: a 15.7B-param MoE GGUF converts in 25 seconds on a 6-core CPU.
+`q2_K`–`q6_K`, the importance-matrix `iq4_nl` and the types below row-by-row without
+materializing the model in memory. Ternary tensors keep their block scales (as f16; the
+exception among `q2_0` files is described below the table), and a token table whose every
+128-group is ternary is packed to 2 bits as well. The embedded tokenizer (`tokenizer.ggml.*`) is extracted automatically — verified token-for-token
+identical to the reference `tokenizer.json` — so conversion needs no extra flags, and YaRN
+rope-scaling metadata maps exactly (attention factor bit-matched against the safetensors
+conversion). A GGUF file also runs directly (`trit generate -m model.gguf`), converted at
+load. Measured: a 15.7B-param MoE GGUF converts in 25 seconds on a 6-core CPU.
+
+| Ternary and 1-bit types | Files |
+|---|---|
+| `tq1_0`, `tq2_0` | ggml's own, blocks of 256 weights |
+| `pq2_0`, `ptq1_0` | PrismML Ternary-Bonsai, blocks of 128 |
+| `q2_0` | the same models; blocks of 64 weights, or of 128 in older PrismML files under the same type number: the space each tensor takes tells which |
+| `q1_0` | PrismML Bonsai, 1 bit per weight; dequantized, then ternarised with a scale per 128 weights, which keeps ±scale values |
+| `i2_s` | bitnet.cpp (Falcon-E), one scale per matrix |
+
+trit has one scale per 128 weights of a row, but `q2_0` blocks of 64 have one each. Such a
+tensor is kept without loss when the two blocks of every 128 weights share their scale (or one
+is all zeros), as in the published Ternary-Bonsai-1.7B file; otherwise it is ternarised again
+with one absmean scale per 128 weights, which changes its values.
+
+**Rows stored in another order.** llama.cpp's converter reorders the q and k rows of `llama`
+models for its rotary embedding, and the value heads of Qwen3.5's linear attention; the
+import undoes both. Versions up to 0.3.0 did not for `llama`: convert again any `.trit` file
+made from a GGUF file of that architecture (its `general.architecture`), or its output stays
+degraded. Files made from HuggingFace directories and from other architectures are not
+affected.
+
+**Qwen3.5 (`qwen35`).** Weights folded with signed Hadamard rotations (`prism.hadamard.*`,
+versions 1 and 2) are supported; metadata that trit cannot apply exactly is an error. The
+matrices that newer llama.cpp converters store as one (`attn_qkv_gate`, `ssm_beta_alpha`) are
+split again. A multi-token prediction head in the file is skipped with a note, and a separate
+`mmproj` file (the vision tower) cannot be used: convert the HuggingFace or MLX directory for images.
+
+Falcon-E's own tokenizer is not supported yet: its GGUF files load, but text needs token
+ids from elsewhere.
 
 ## Tokenizers
 

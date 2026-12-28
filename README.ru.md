@@ -103,7 +103,13 @@ GGUF-файл запускается и как есть (`trit chat -m model.ggu
 команды: [Командная строка](docs/ru/cli.md); модели крупнее, до 27B: [Тернарные модели](docs/ru/models.md).
 
 Без клонирования: `curl -fsSL https://raw.githubusercontent.com/redstone-md/trit.rs/main/scripts/install.sh | sh`
-ставит готовый бинарник (или собирает его). Нет своей машины? [Ноутбук быстрого
+ставит готовый бинарник (или собирает его), а модель (596 MiB) скачивается так:
+
+```bash
+curl -L --create-dirs -o models/Ternary-Bonsai-1.7B-TQ2_0.gguf https://huggingface.co/ewchampion/Ternary-Bonsai-1.7B-TQ2_0-GGUF/resolve/666db9813c38d60775c36ebe99c977b3bd9dbf0b/Ternary-Bonsai-1.7B-TQ2_0.gguf
+```
+
+Нет своей машины? [Ноутбук быстрого
 старта](notebooks/quickstart.ipynb) работает на бесплатном CPU Kaggle или Colab
 ([Бесплатные вычисления](docs/ru/free-compute.md)): [![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/redstone-md/trit.rs/blob/main/notebooks/quickstart.ipynb) [![Open in Kaggle](https://kaggle.com/static/images/open-in-kaggle.svg)](https://kaggle.com/kernels/welcome?src=https://github.com/redstone-md/trit.rs/blob/main/notebooks/quickstart.ipynb)
 
