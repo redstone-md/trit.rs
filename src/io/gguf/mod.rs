@@ -6,6 +6,7 @@
 
 mod config;
 mod dequant;
+mod hadamard;
 mod meta;
 mod names;
 mod rows;
@@ -18,7 +19,7 @@ use std::path::{Path, PathBuf};
 
 use super::{TensorEntry, TensorSource};
 use crate::dtype::DType;
-use crate::models::{KimiDeltaAttention, TransformerConfig};
+use crate::models::{GatedDeltaNet, KimiDeltaAttention, TransformerConfig};
 use crate::quant::{HalfMatrix, PackedTernary, TernaryLayout};
 use crate::storage::{ByteStorage, MappedFile};
 use crate::tensor::Tensor;
@@ -26,8 +27,9 @@ use crate::tokenizer::AnyTokenizer;
 use crate::{bail, Result};
 
 pub use dequant::dequantize_row;
+use hadamard::Hadamard;
 use meta::{Cursor, MetaValue};
-use rows::{RowOrder, Rows};
+use names::QWEN35;
 use tensor::{settle_q2_blocks, supported_types, type_name, type_spec, TensorInfo, I2_S};
 
 pub const MAGIC: [u8; 4] = *b"GGUF";
@@ -45,6 +47,8 @@ pub struct GgufModel {
     data_start: usize,
     config: TransformerConfig,
     arch: String,
+    /// Input rotations folded into the weights (PrismML).
+    hadamard: Option<Hadamard>,
 }
 
 impl GgufModel {
@@ -88,9 +92,11 @@ impl GgufModel {
         }
         let data_start = c.pos.next_multiple_of(alignment);
         settle_q2_blocks(&mut tensors, file.len().saturating_sub(data_start), alignment).map_err(|e| e.at(&path))?;
-        let mut model = Self { file, path, metadata, tensors, data_start, config: TransformerConfig::DEFAULTS, arch: String::new() };
+        let mut model =
+            Self { file, path, metadata, tensors, data_start, config: TransformerConfig::DEFAULTS, arch: String::new(), hadamard: None };
         model.validate_tensors()?;
         model.arch = model.metadata.get("general.architecture").and_then(MetaValue::as_str).unwrap_or_default().to_ascii_lowercase();
+        model.hadamard = Hadamard::read(&model)?;
         model.config = model.read_config()?;
         Ok(model)
     }
@@ -188,7 +194,7 @@ impl GgufModel {
     }
 
     fn locate(&self, name: &str) -> Option<(std::borrow::Cow<'_, TensorInfo>, Option<usize>)> {
-        let (gg, expert) = names::tensor_name(name)?;
+        let (gg, expert) = names::tensor_name(&self.arch, name)?;
         // The MoE correction bias is `exp_probs_b.bias` in llama.cpp
         // conversions, but some writers store it with the `.weight` suffix.
         // Only that vector may swap suffixes: for any other name a missing
@@ -202,11 +208,21 @@ impl GgufModel {
         } else {
             gg
         };
-        let t = self.tensors.get(&gg)?;
+        let Some(t) = self.tensors.get(&gg) else {
+            return Some((std::borrow::Cow::Owned(self.merged_part(&gg)?), None));
+        };
         match expert {
             Some(e) if t.dims.len() == 3 => Some((std::borrow::Cow::Owned(t.expert_view(e).ok()?), None)),
             Some(_) | None => Some((std::borrow::Cow::Borrowed(t), None)),
         }
+    }
+
+    /// The rows of the tensor `gg` within the one it is merged into, if any.
+    fn merged_part(&self, gg: &str) -> Option<TensorInfo> {
+        let l = self.config.linear_attention.filter(|_| self.arch == QWEN35)?;
+        let (name, second) = names::merged_name(gg)?;
+        let first_rows = if name.contains(".ssm_") { l.value_heads } else { 2 * l.key_size() + l.value_size() };
+        self.tensors.get(&name)?.split_view(first_rows, second).ok()
     }
 
     fn range(&self, t: &TensorInfo) -> std::ops::Range<usize> {
@@ -216,25 +232,6 @@ impl GgufModel {
 
     fn storage(&self, t: &TensorInfo) -> ByteStorage {
         self.file.storage(self.range(t))
-    }
-
-    /// The rows of `t`, holding the parameter `name`.
-    fn rows(&self, name: &str, t: &TensorInfo) -> Result<Rows> {
-        Rows::new(t, self.storage(t), self.row_order(name, t))
-    }
-
-    /// The order llama.cpp's converter gave the rows of the parameter `name`,
-    /// if it moved them.
-    fn row_order(&self, name: &str, t: &TensorInfo) -> Option<RowOrder> {
-        let (_, leaf) = name.split_once(".self_attn.")?;
-        let heads = match leaf {
-            _ if self.arch != "llama" => return None,
-            "q_proj.weight" | "q_proj.bias" => self.config.num_heads,
-            "k_proj.weight" | "k_proj.bias" => self.config.num_kv_heads,
-            _ => return None,
-        };
-        let (rows, cols) = t.matrix_shape().ok()?;
-        RowOrder::rotary(if leaf.ends_with(".bias") { cols } else { rows }, heads)
     }
 
     /// `kv_b_proj` of an MLA layer stored split for llama.cpp's absorbed
@@ -273,6 +270,9 @@ impl TensorSource for GgufModel {
     }
 
     fn dense(&self, name: &str) -> Option<Result<Tensor>> {
+        if let Some(module) = name.strip_suffix(".signs") {
+            return self.signs(module).map(Ok);
+        }
         let Some((t, _)) = self.locate(name) else { return self.joined_kv_b(name) };
         Some((|| {
             let stored = self.rows(name, &t)?;
@@ -292,8 +292,8 @@ impl TensorSource for GgufModel {
             30 => DType::BF16,
             _ => return None,
         };
-        // The storage is used in place: its rows cannot be reordered.
-        if self.row_order(name, &t).is_some() {
+        // The storage is used in place: its values cannot be reordered.
+        if self.orders(name, &t) != (None, None) {
             return None;
         }
         let (rows, cols) = t.matrix_shape().ok()?;
@@ -301,10 +301,14 @@ impl TensorSource for GgufModel {
     }
 
     fn packed(&self, name: &str) -> Option<Result<PackedTernary>> {
-        // KDA's low-rank gates and β stay dense, as Gated DeltaNet's (`linear_attn.*`).
+        // KDA's low-rank gates and β stay dense, as Gated DeltaNet's `in_proj_a` and `in_proj_b`.
         let gate = KimiDeltaAttention::DENSE_PROJECTIONS.iter().any(|p| name.ends_with(&format!(".{p}.weight")));
         let projection = !gate
-            && (name.contains(".self_attn.") && name.ends_with("_proj.weight") || name.contains(".mlp.") && name.ends_with("_proj.weight"));
+            && (name.contains(".self_attn.") && name.ends_with("_proj.weight")
+                || name.contains(".mlp.") && name.ends_with("_proj.weight")
+                || name
+                    .split_once(".linear_attn.")
+                    .is_some_and(|(_, leaf)| leaf.strip_suffix(".weight").is_some_and(|p| GatedDeltaNet::BLOCK_PROJECTIONS.contains(&p))));
         // Token tables pack only when every group is ternary (a ternary-trained
         // model's table stored as q6_K/q8_0): the 2-bit head then reads an
         // eighth of the bytes of an f16 one per decoded token. Others stay dense.

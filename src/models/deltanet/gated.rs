@@ -29,6 +29,10 @@ pub struct GatedDeltaNet {
 }
 
 impl GatedDeltaNet {
+    /// Projections of the block's weight type; the other two, one row per
+    /// head, stay dense unless stored ternary.
+    pub const BLOCK_PROJECTIONS: [&str; 3] = [IN_PROJ_QKV, IN_PROJ_Z, OUT_PROJ];
+
     pub(super) fn build(f: &mut LayerFactory<'_>, path: &str, cfg: LinearAttentionConfig) -> Result<Self> {
         let h = f.cfg.hidden_size;
         let (k, v, heads) = (cfg.key_size(), cfg.value_size(), cfg.value_heads);
@@ -40,7 +44,6 @@ impl GatedDeltaNet {
         Ok(Self {
             in_proj_qkv: f.block_projection(&join_path(path, IN_PROJ_QKV), h, 2 * k + v, false)?,
             in_proj_z: f.block_projection(&join_path(path, IN_PROJ_Z), h, v, false)?,
-            // The small gate projections stay dense unless stored ternary.
             in_proj_b: f.projection(&join_path(path, IN_PROJ_B), h, heads, ProjectionKind::Dense, 0.02)?,
             in_proj_a: f.projection(&join_path(path, IN_PROJ_A), h, heads, ProjectionKind::Dense, 0.02)?,
             core: Recurrence::build(f, path, conv, NORM, cfg)?,

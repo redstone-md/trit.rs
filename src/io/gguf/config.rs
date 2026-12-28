@@ -1,6 +1,7 @@
 //! Typed metadata accessors and the architecture-to-config mapping.
 
 use super::meta::MetaValue;
+use super::names::QWEN35;
 use super::{GgufModel, MAX_IMPORTED_CONTEXT};
 use crate::models::{LayerAttention, LinearAttentionConfig, LinearKind, TransformerConfig};
 use crate::nn::RopeScaling;
@@ -62,13 +63,37 @@ impl GgufModel {
         Ok((types, LinearAttentionConfig { key_heads: heads, key_dim: dim, value_heads: heads, value_dim: dim, conv_kernel, kind }))
     }
 
+    /// Qwen3.5's layer pattern: Gated DeltaNet, with full attention at every
+    /// `full_attention_interval`-th of the `layers` layers.
+    fn qwen35_layers(&self, layers: usize) -> Result<(Vec<LayerAttention>, LinearAttentionConfig)> {
+        let interval = self.opt_u64("full_attention_interval").unwrap_or(4);
+        let recurrent = self.opt_bools("attention.recurrent_layers");
+        if recurrent.as_ref().is_some_and(|r| r.len() < layers) {
+            return Err(self.file.error("attention.recurrent_layers has fewer entries than the model layers"));
+        }
+        let linear = |i: usize| recurrent.as_ref().map_or(!(i + 1).is_multiple_of(interval), |r| r[i]);
+        // A count beyond the limit is refused with the configuration.
+        let layers = layers.min(TransformerConfig::MAX_LAYERS + 1);
+        let types = (0..layers).map(|i| if linear(i) { LayerAttention::Linear } else { LayerAttention::Full }).collect();
+        let dim = self.need_u64("ssm.state_size")?;
+        let shape = LinearAttentionConfig {
+            key_heads: self.need_u64("ssm.group_count")?,
+            key_dim: dim,
+            value_heads: self.need_u64("ssm.time_step_rank")?,
+            value_dim: dim,
+            conv_kernel: self.need_u64("ssm.conv_kernel")?,
+            kind: LinearKind::GatedDeltaNet,
+        };
+        Ok((types, shape))
+    }
+
     pub(super) fn read_config(&self) -> Result<TransformerConfig> {
         const MLA_ARCHS: &[&str] = &["deepseek2", "deepseek32", "glm4moe", "kimi-linear"];
         if !matches!(
             self.arch.as_str(),
-            "llama" | "mistral" | "qwen2" | "qwen3" | "bitnet" | "glm4" | "glm4moe" | "deepseek2" | "deepseek32" | "kimi-linear"
+            "llama" | "mistral" | "qwen2" | "qwen3" | "bitnet" | "glm4" | "glm4moe" | "deepseek2" | "deepseek32" | "kimi-linear" | QWEN35
         ) {
-            return Err(self.config_error(format!("GGUF architecture '{}' is not supported yet (supported: llama, mistral, qwen2, qwen3, bitnet, glm4, glm4moe, deepseek2, deepseek32, kimi-linear)", self.arch)));
+            return Err(self.config_error(format!("GGUF architecture '{}' is not supported yet (supported: llama, mistral, qwen2, qwen3, bitnet, glm4, glm4moe, deepseek2, deepseek32, kimi-linear, qwen35)", self.arch)));
         }
         let moe_arch = self.opt_u64("expert_count").is_some_and(|n| n > 0);
         let mla_arch = MLA_ARCHS.contains(&self.arch.as_str());
@@ -81,7 +106,18 @@ impl GgufModel {
             Some(kv) => kv.into_iter().max().map_or(heads, |n| n as usize),
             None => self.opt_u64("attention.head_count_kv").unwrap_or(heads),
         };
-        let (layer_types, linear_attention) = if kimi { self.kimi_layers(heads).map(|(t, l)| (t, Some(l)))? } else { (Vec::new(), None) };
+        let qwen35 = self.arch == QWEN35;
+        let mut layers = self.need_u64("block_count")?;
+        // The blocks of the multi-token prediction head follow the model's.
+        if let Some(mtp) = self.opt_u64("nextn_predict_layers").filter(|&n| qwen35 && n > 0) {
+            layers = layers.checked_sub(mtp).ok_or_else(|| self.file.error(format!("{mtp} prediction layers of {layers} blocks")))?;
+            eprintln!("note: skipping the multi-token prediction head of {} (text model only)", self.path.display());
+        }
+        let (layer_types, linear_attention) = match () {
+            _ if kimi => self.kimi_layers(heads).map(|(t, l)| (t, Some(l)))?,
+            _ if qwen35 => self.qwen35_layers(layers).map(|(t, l)| (t, Some(l)))?,
+            _ => (Vec::new(), None),
+        };
         let head_dim = self
             .opt_u64("attention.key_length")
             .or_else(|| (self.arch == "llama" || self.arch == "mistral").then(|| self.opt_u64("rope.dimension_count")).flatten())
@@ -126,14 +162,16 @@ impl GgufModel {
             vocab_size: vocab,
             hidden_size: hidden,
             intermediate_size: self.need_u64("feed_forward_length")?,
-            num_layers: self.need_u64("block_count")?,
+            num_layers: layers,
             num_heads: heads,
             num_kv_heads: kv_heads,
             head_dim,
             max_seq_len: self.need_u64("context_length")?.min(MAX_IMPORTED_CONTEXT),
             rope_theta: self.opt_f64("rope.freq_base").map_or(TransformerConfig::DEFAULTS.rope_theta, |x| x as f32),
             norm_eps: self.opt_f64("attention.layer_norm_rms_epsilon").map_or(TransformerConfig::DEFAULTS.norm_eps, |x| x as f32),
-            qk_norm: self.arch == "qwen3",
+            qk_norm: self.arch == "qwen3" || qwen35,
+            attn_output_gate: qwen35,
+            hadamard_block: self.hadamard.as_ref().map(|h| h.block),
             activation_blocks: self.arch != "bitnet",
             rotary_fraction: (rope_dim as f32 / head_dim.max(1) as f32).min(1.0),
             rope_scaling,

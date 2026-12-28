@@ -141,3 +141,18 @@ pub fn temp_dir(tag: &str) -> std::path::PathBuf {
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
+
+pub fn kv_bool(out: &mut Vec<u8>, k: &str, v: bool) {
+    s(out, k);
+    out.extend_from_slice(&7u32.to_le_bytes());
+    out.push(v.into());
+}
+
+/// An array of `i32`, as llama.cpp's converter writes integer lists.
+pub fn kv_i32s(out: &mut Vec<u8>, k: &str, items: &[i32]) {
+    s(out, k);
+    out.extend_from_slice(&9u32.to_le_bytes());
+    out.extend_from_slice(&5u32.to_le_bytes());
+    out.extend_from_slice(&(items.len() as u64).to_le_bytes());
+    items.iter().for_each(|v| out.extend_from_slice(&v.to_le_bytes()));
+}

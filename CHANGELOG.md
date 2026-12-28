@@ -39,6 +39,9 @@ and older are in [docs/changelog/0.2.md](docs/changelog/0.2.md). The format foll
   1-bit `Q1_0`, so the official Ternary-Bonsai and Bonsai files load. The layouts were checked
   against the published safetensors weights of the same models.
 - **bitnet.cpp's `I2_S` GGUF tensors**, the only type of the official BitNet and Falcon-E GGUF files.
+- **Qwen3.5 GGUF files** (`qwen35`), folded Hadamard rotations included: Ternary-Bonsai-2-2B `PQ2_0`
+  runs, and tensors of the 9B and 2.5-27B files were compared with their MLX packs. The matrices
+  that newer llama.cpp converters merge into one tensor are split. Text only.
 
 ### Fixed
 

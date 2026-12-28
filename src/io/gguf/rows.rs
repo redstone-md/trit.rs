@@ -1,20 +1,27 @@
-//! Row access to a stored matrix, in the row order of the model's parameters.
+//! Row access to a stored matrix, in the row and column order of the model's
+//! parameters.
 
 use super::dequant::{dequantize_i2_s, dequantize_row, i2_s_scale};
+use super::names::QWEN35;
 use super::tensor::{TensorInfo, I2_S};
+use super::GgufModel;
 use crate::storage::ByteStorage;
 use crate::Result;
 
-/// Where llama.cpp's converter moved the rows of a matrix (or the values of
-/// a bias).
+/// Where llama.cpp's converter moved the rows (or columns) of a matrix, or
+/// the values of a vector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum RowOrder {
+pub(super) enum Order {
     /// q and k rows of `llama` models: ggml rotates neighbouring pairs of a
     /// head's `width` rows, HuggingFace (and trit) rows `width / 2` apart.
     Rotary { width: usize },
+    /// Value heads of Gated DeltaNet, `width` rows each from row `first` on:
+    /// trit keeps the `per_key` heads of a key head together, ggml repeats
+    /// the `key_heads` key heads `per_key` times.
+    ValueHeads { first: usize, key_heads: usize, per_key: usize, width: usize },
 }
 
-impl RowOrder {
+impl Order {
     /// The order of the q or k projection of `heads` heads with `rows` rows,
     /// unless they do not split into heads of even width (such a tensor
     /// fails the shape check of its projection).
@@ -30,6 +37,11 @@ impl RowOrder {
                 let (head, i) = (row - row % width, row % width);
                 head + if i < width / 2 { 2 * i } else { 2 * i - width + 1 }
             }
+            Self::ValueHeads { first, .. } if row < first => row,
+            Self::ValueHeads { first, key_heads, per_key, width } => {
+                let (head, i) = ((row - first) / width, (row - first) % width);
+                first + (head % per_key * key_heads + head / per_key) * width + i
+            }
         }
     }
 }
@@ -41,18 +53,20 @@ pub(super) struct Rows {
     row_bytes: usize,
     rows: usize,
     cols: usize,
-    order: Option<RowOrder>,
+    order: Option<Order>,
+    columns: Option<Order>,
     /// Scale of the whole matrix, for `i2_s`.
     scale: Option<f32>,
 }
 
 impl Rows {
-    /// The rows of `t`, whose data is `bytes`, stored in `order`.
-    pub(super) fn new(t: &TensorInfo, bytes: ByteStorage, order: Option<RowOrder>) -> Result<Self> {
+    /// The rows of `t`, whose data is `bytes`, stored with its rows and
+    /// columns in the orders `(rows, columns)`.
+    fn new(t: &TensorInfo, bytes: ByteStorage, (order, columns): (Option<Order>, Option<Order>)) -> Result<Self> {
         let (rows, cols) = t.matrix_shape()?;
         let row_bytes = t.encoded_row_bytes(cols)?;
         let scale = (t.ty == I2_S).then(|| i2_s_scale(&bytes, rows * row_bytes)).transpose()?;
-        Ok(Self { ty: t.ty, row_bytes, bytes, rows, cols, order, scale })
+        Ok(Self { ty: t.ty, row_bytes, bytes, rows, cols, order, columns, scale })
     }
 
     pub(super) fn shape(&self) -> (usize, usize) {
@@ -62,6 +76,10 @@ impl Rows {
     /// Dequantise row `row` of the parameter into `out`.
     pub(super) fn read(&self, row: usize, out: &mut [f32]) {
         self.read_stored(self.order.map_or(row, |o| o.stored(row)), out);
+        if let Some(columns) = self.columns {
+            let stored = out.to_vec();
+            out.iter_mut().enumerate().for_each(|(i, x)| *x = stored[columns.stored(i)]);
+        }
     }
 
     /// Dequantise the row stored at `r` into `out`.
@@ -85,5 +103,51 @@ impl Rows {
             _ => out.chunks_exact_mut(self.cols).enumerate().for_each(|(r, dst)| self.read(r, dst)),
         }
         out
+    }
+}
+
+impl GgufModel {
+    /// The rows of `t`, holding the parameter `name`.
+    pub(super) fn rows(&self, name: &str, t: &TensorInfo) -> Result<Rows> {
+        Rows::new(t, self.storage(t), self.orders(name, t))
+    }
+
+    /// The orders llama.cpp's converter gave the rows and columns of the
+    /// parameter `name`, where it moved them.
+    pub(super) fn orders(&self, name: &str, t: &TensorInfo) -> (Option<Order>, Option<Order>) {
+        let Ok((rows, cols)) = t.matrix_shape() else { return (None, None) };
+        // The values of a vector move as the rows of a matrix do.
+        let rows = if rows == 1 { cols } else { rows };
+        let Some((module, leaf)) = name.strip_prefix("layers.").and_then(|n| n.split_once('.')?.1.split_once('.')) else {
+            return (None, None);
+        };
+        let c = &self.config;
+        match (self.arch.as_str(), module, leaf) {
+            ("llama", "self_attn", "q_proj.weight" | "q_proj.bias") => (Order::rotary(rows, c.num_heads), None),
+            ("llama", "self_attn", "k_proj.weight" | "k_proj.bias") => (Order::rotary(rows, c.num_kv_heads), None),
+            (QWEN35, "linear_attn", _) => {
+                let Some(l) = c.linear_attention else { return (None, None) };
+                let order = |first: usize, width: usize, len: usize| {
+                    let per_key = l.value_heads / l.key_heads;
+                    // A tensor of another size fails the shape check of its parameter.
+                    (per_key > 1 && len == first + l.value_heads * width).then_some(Order::ValueHeads {
+                        first,
+                        key_heads: l.key_heads,
+                        per_key,
+                        width,
+                    })
+                };
+                match leaf {
+                    "in_proj_qkv.weight" | "conv1d.weight" => (order(2 * l.key_size(), l.value_dim, rows), None),
+                    "in_proj_z.weight" => (order(0, l.value_dim, rows), None),
+                    "in_proj_a.weight" | "in_proj_b.weight" | "A_log" | "dt_bias" => (order(0, 1, rows), None),
+                    // A weight folded with a Hadamard rotation of its inputs
+                    // cannot have them reordered: the converter left it as it was.
+                    "out_proj.weight" if !self.is_folded(name) => (None, order(0, l.value_dim, cols)),
+                    _ => (None, None),
+                }
+            }
+            _ => (None, None),
+        }
     }
 }

@@ -5,7 +5,7 @@ mod common;
 
 use std::collections::BTreeMap;
 
-use common::models::{assert_same_logits, group_ternary, lossless, tiny_config, PROBE};
+use common::models::{assert_same_logits, group_ternary, lossless, tiny_config, write_safetensors, PROBE};
 use trit::data::Tokens;
 use trit::dtype::DType;
 use trit::io::safetensors::{self, RawTensor};
@@ -158,21 +158,6 @@ fn hadamard_folded_checkpoint_matches_original() {
     let hf = HfModel::open(dir.path()).unwrap();
     let folded = Transformer::build(loaded_cfg, &mut trit::io::SourceBuilder::new(&hf).trainable(true)).unwrap();
     assert_same_logits(&folded, &source, 1e-4);
-}
-
-/// Write a safetensors file of `(name, dtype, shape, bytes)` entries (any dtype, e.g. MLX's `U32` codes).
-fn write_safetensors(path: &std::path::Path, entries: &[(String, &str, Vec<usize>, Vec<u8>)], metadata: serde_json::Value) {
-    let mut header = serde_json::Map::from_iter([("__metadata__".to_string(), metadata)]);
-    let mut offset = 0;
-    for (name, dtype, shape, bytes) in entries {
-        header.insert(name.clone(), serde_json::json!({ "dtype": dtype, "shape": shape, "data_offsets": [offset, offset + bytes.len()] }));
-        offset += bytes.len();
-    }
-    let header = serde_json::to_vec(&header).unwrap();
-    let mut out = (header.len() as u64).to_le_bytes().to_vec();
-    out.extend(header);
-    entries.iter().for_each(|e| out.extend(&e.3));
-    std::fs::write(path, out).unwrap();
 }
 
 /// The matrix `w` (`[rows, cols]`) snapped to MLX's affine 4-bit grid of

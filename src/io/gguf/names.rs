@@ -1,8 +1,11 @@
 //! llama.cpp's tensor names of trit parameters.
 
+/// Architecture of Qwen3.5: Gated DeltaNet layers between full attention.
+pub(super) const QWEN35: &str = "qwen35";
+
 /// GGUF tensor for a trit parameter name, with fused expert tensors
-/// resolved down to the rows of their expert.
-pub(super) fn tensor_name(name: &str) -> Option<(String, Option<usize>)> {
+/// resolved down to the rows of their expert, in files of architecture `arch`.
+pub(super) fn tensor_name(arch: &str, name: &str) -> Option<(String, Option<usize>)> {
     // `layers.N.mlp.experts.E.<part>_proj.weight` fuses into `blk.N.ffn_<part>_exps.weight`.
     if let Some((pre, post)) = name.split_once(".mlp.experts.") {
         let (expert, part) = post.split_once('.')?;
@@ -15,11 +18,24 @@ pub(super) fn tensor_name(name: &str) -> Option<(String, Option<usize>)> {
         };
         return Some((format!("blk.{layer}.{leaf}"), expert.parse().ok()));
     }
-    gguf_name(name).map(|n| (n, None))
+    gguf_name(arch, name).map(|n| (n, None))
+}
+
+/// Matrices of a Qwen3.5 linear-attention layer that llama.cpp's converter
+/// stores as one, the rows of the first above those of the second.
+const MERGED: [(&str, [&str; 2]); 2] =
+    [("attn_qkv_gate.weight", ["attn_qkv.weight", "attn_gate.weight"]), ("ssm_beta_alpha.weight", ["ssm_beta.weight", "ssm_alpha.weight"])];
+
+/// The merged tensor that can hold `gg`, and whether `gg` is its second part.
+pub(super) fn merged_name(gg: &str) -> Option<(String, bool)> {
+    MERGED.iter().find_map(|(merged, parts)| {
+        let part = parts.iter().position(|p| gg.ends_with(&format!(".{p}")))?;
+        Some((gg.replace(parts[part], merged), part == 1))
+    })
 }
 
 /// GGUF tensor name for a trit parameter name.
-fn gguf_name(name: &str) -> Option<String> {
+fn gguf_name(arch: &str, name: &str) -> Option<String> {
     if name == "embed_tokens.weight" {
         return Some("token_embd.weight".into());
     }
@@ -33,6 +49,7 @@ fn gguf_name(name: &str) -> Option<String> {
     let (layer, rest) = rest.split_once('.')?;
     let leaf = match rest {
         "input_layernorm.weight" => "attn_norm.weight",
+        "post_attention_layernorm.weight" if arch == QWEN35 => "post_attention_norm.weight",
         "post_attention_layernorm.weight" => "ffn_norm.weight",
         "self_attn.q_proj.weight" => "attn_q.weight",
         "self_attn.k_proj.weight" => "attn_k.weight",
@@ -72,6 +89,16 @@ fn gguf_name(name: &str) -> Option<String> {
         "self_attn.o_norm.weight" => "ssm_norm.weight",
         "self_attn.A_log" => "ssm_a",
         "self_attn.dt_bias" => "ssm_dt.bias",
+        // Gated DeltaNet (qwen35 naming); `ssm_a` as in KDA.
+        "linear_attn.in_proj_qkv.weight" => "attn_qkv.weight",
+        "linear_attn.in_proj_z.weight" => "attn_gate.weight",
+        "linear_attn.in_proj_a.weight" => "ssm_alpha.weight",
+        "linear_attn.in_proj_b.weight" => "ssm_beta.weight",
+        "linear_attn.conv1d.weight" => "ssm_conv1d.weight",
+        "linear_attn.norm.weight" => "ssm_norm.weight",
+        "linear_attn.out_proj.weight" => "ssm_out.weight",
+        "linear_attn.A_log" => "ssm_a",
+        "linear_attn.dt_bias" => "ssm_dt.bias",
         // Mixture-of-experts router, correction bias and shared expert.
         "mlp.gate.weight" => "ffn_gate_inp.weight",
         "mlp.gate.e_score_correction_bias" => "exp_probs_b.bias",

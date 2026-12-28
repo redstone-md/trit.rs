@@ -67,10 +67,30 @@ impl TensorInfo {
         if e >= experts {
             bail!(Format, "expert {e} of {experts} is out of range");
         }
-        let offset = self.encoded_row_bytes(cols)?.checked_mul(rows).and_then(|stride| stride.checked_mul(e)?.checked_add(self.offset));
+        let first = e.checked_mul(rows).ok_or_else(|| TritError::format(format!("expert {e} of a {:?} tensor overflows", self.dims)))?;
+        self.row_view(first, rows, cols)
+    }
+
+    /// A view of the `rows` rows of `cols` values from row `first` on.
+    fn row_view(&self, first: usize, rows: usize, cols: usize) -> Result<Self> {
+        let offset = self.encoded_row_bytes(cols)?.checked_mul(first).and_then(|n| n.checked_add(self.offset));
         let offset =
-            offset.ok_or_else(|| TritError::format(format!("expert {e} of a {:?} tensor overflows the file offset", self.dims)))?;
+            offset.ok_or_else(|| TritError::format(format!("row {first} of a {:?} tensor overflows the file offset", self.dims)))?;
         Ok(Self { dims: vec![cols, rows], ty: self.ty, offset })
+    }
+
+    /// The first `rows` rows of a matrix, or those after them if `rest`.
+    pub(super) fn split_view(&self, rows: usize, rest: bool) -> Result<Self> {
+        let (total, cols) = self.matrix_shape()?;
+        // The scale of an `I2_S` matrix follows all of its rows.
+        if rows >= total || self.ty == I2_S {
+            bail!(Format, "GGUF {} tensor of {total} rows does not split at row {rows}", type_name(self.ty));
+        }
+        if rest {
+            self.row_view(rows, total - rows, cols)
+        } else {
+            self.row_view(0, rows, cols)
+        }
     }
 }
 

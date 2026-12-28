@@ -7,6 +7,9 @@ use crate::{bail, Result};
 /// few thousand): larger values from a corrupt header would only overflow
 /// the sizes derived from them, or allocate rotary tables without limit.
 const MAX_MLA_WIDTH: usize = 1 << 16;
+/// Largest head count, head width and kernel of linear-attention layers: the
+/// products of three of them that size their states cannot overflow.
+const MAX_LINEAR_WIDTH: usize = 1 << 16;
 
 impl TransformerConfig {
     /// Longest supported context. The rotary tables are built for every
@@ -63,11 +66,10 @@ impl TransformerConfig {
         if self.layer_types.contains(&LayerAttention::Linear) {
             match &self.linear_attention {
                 Some(l)
-                    if l.key_heads > 0
-                        && l.value_heads.is_multiple_of(l.key_heads)
-                        && l.key_dim > 0
-                        && l.value_dim > 0
-                        && l.conv_kernel > 0 => {}
+                    if [l.key_heads, l.value_heads, l.key_dim, l.value_dim, l.conv_kernel]
+                        .iter()
+                        .all(|n| (1..=MAX_LINEAR_WIDTH).contains(n))
+                        && l.value_heads.is_multiple_of(l.key_heads) => {}
                 _ => bail!(Config, "linear-attention layers need a valid linear_attention section"),
             }
         }

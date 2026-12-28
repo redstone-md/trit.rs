@@ -82,3 +82,18 @@ pub fn write_hf(dir: &Path, config: &serde_json::Value, params: &[(String, Tenso
     let tensors: Vec<RawTensor> = params.iter().map(|(n, t)| RawTensor::from_tensor(HfModel::hf_name(n), t, dtype).unwrap()).collect();
     safetensors::save(dir.join("model.safetensors"), &tensors, &BTreeMap::new()).unwrap();
 }
+
+/// Write a safetensors file of `(name, dtype, shape, bytes)` entries (any dtype, e.g. MLX's `U32` codes).
+pub fn write_safetensors(path: &Path, entries: &[(String, &str, Vec<usize>, Vec<u8>)], metadata: serde_json::Value) {
+    let mut header = serde_json::Map::from_iter([("__metadata__".to_string(), metadata)]);
+    let mut offset = 0;
+    for (name, dtype, shape, bytes) in entries {
+        header.insert(name.clone(), serde_json::json!({ "dtype": dtype, "shape": shape, "data_offsets": [offset, offset + bytes.len()] }));
+        offset += bytes.len();
+    }
+    let header = serde_json::to_vec(&header).unwrap();
+    let mut out = (header.len() as u64).to_le_bytes().to_vec();
+    out.extend(header);
+    entries.iter().for_each(|e| out.extend(&e.3));
+    std::fs::write(path, out).unwrap();
+}
