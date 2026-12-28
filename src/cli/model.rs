@@ -97,6 +97,7 @@ impl ConvertArgs {
         if !dir.is_dir() {
             bail!(Config, "cannot write {out}: directory {} does not exist", dir.display());
         }
+        self.check_output_is_not_read()?;
         if !to_trit {
             let input = self.input.display();
             match ModelFormat::detect(&self.input)? {
@@ -118,6 +119,37 @@ impl ConvertArgs {
         }
         Ok(to_trit)
     }
+
+    /// Fails when the output is a file the conversion reads (the input,
+    /// `--tokenizer`, `--adapter` or `--mtp`, or a weight file of an input
+    /// directory, the only files there an output can be named as), whatever
+    /// the path it is named by: writing it would destroy the source, such as
+    /// the optimizer state of a checkpoint. Files are compared resolved, as
+    /// the weights of a downloaded model are often links into a cache.
+    fn check_output_is_not_read(&self) -> Result<()> {
+        // A file that does not exist yet is none of the inputs.
+        let Ok(out) = self.output.canonicalize() else { return Ok(()) };
+        let inputs = [
+            ("the input", Some(&self.input)),
+            ("--tokenizer", self.tokenizer.as_ref()),
+            ("--adapter", self.adapter.as_ref()),
+            ("--mtp", self.mtp.as_ref()),
+        ];
+        for (name, path) in inputs.into_iter().filter_map(|(n, p)| Some((n, p?))) {
+            let is_out = |read: &Path| read.canonicalize().is_ok_and(|read| read == out);
+            let shard = path.is_dir() && HfModel::shard_paths(path)?.iter().any(|shard| is_out(shard));
+            if shard || is_out(path) {
+                bail!(
+                    Config,
+                    "cannot write {}: it is {}{name} ({}), which the conversion reads; choose another output",
+                    self.output.display(),
+                    if shard { "a weight file of " } else { "" },
+                    path.display()
+                );
+            }
+        }
+        Ok(())
+    }
 }
 
 pub fn convert(a: ConvertArgs) -> Result<()> {
@@ -138,7 +170,9 @@ pub fn convert(a: ConvertArgs) -> Result<()> {
             vision_dtype: a.vision_dtype,
             ..Default::default()
         };
-        opts.metadata.insert("source".into(), a.input.display().to_string());
+        // A `.trit` input keeps the source it was converted from.
+        opts.metadata = loaded.metadata.clone();
+        opts.metadata.entry("source".into()).or_insert_with(|| a.input.display().to_string());
         let s = export_trit(&a.output, &loaded.model, tokenizer.as_ref(), &opts)?;
         println!(
             "wrote {} ({}): {} ternary tensors ({:.2} M weights), {} dense tensors ({:.2} M values)",

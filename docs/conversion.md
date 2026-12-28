@@ -30,6 +30,12 @@ MLX packs, whose projections always load packed. `--adapter FILE` stores a LoRA 
 trained on the source in the output (see [LoRA adapters on converted
 models](models.md#lora-adapters-on-converted-models)).
 
+The output never replaces what the conversion reads: a path that names one of those files
+(the source, `--tokenizer`, `--adapter`, `--mtp` or a `.safetensors` file of a source
+directory), through `./`, `..` or a symbolic link too, is refused before anything is
+written. A `.trit` file converted again keeps the `source` of its metadata, the model it was
+first converted from.
+
 Conversion streams tensors one row at a time — a 15.7B model converts in minutes without
 ever holding it wholly in RAM. Projections become packed 2-bit ternary; embeddings, norms
 and the output head stay dense (f16 by default, `--dense-dtype`, or 8-bit `--head-dtype q8`

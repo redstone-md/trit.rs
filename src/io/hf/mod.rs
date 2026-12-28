@@ -74,16 +74,22 @@ fn is_zero_centred_norm(name: &str) -> bool {
 }
 
 impl HfModel {
-    pub fn open(dir: impl AsRef<Path>) -> Result<Self> {
-        let dir = dir.as_ref().to_path_buf();
-        let config_path = dir.join(CONFIG_FILE);
-        let raw: Value = read_json(&config_path)?;
-        let mut paths: Vec<PathBuf> = std::fs::read_dir(&dir)
-            .map_err(|e| TritError::io_at(&dir, e))?
+    /// The weight files of the model directory `dir`, in order.
+    pub fn shard_paths(dir: &Path) -> Result<Vec<PathBuf>> {
+        let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)
+            .map_err(|e| TritError::io_at(dir, e))?
             .filter_map(|e| e.ok().map(|e| e.path()))
             .filter(|p| p.extension().is_some_and(|e| e == "safetensors"))
             .collect();
         paths.sort();
+        Ok(paths)
+    }
+
+    pub fn open(dir: impl AsRef<Path>) -> Result<Self> {
+        let dir = dir.as_ref().to_path_buf();
+        let config_path = dir.join(CONFIG_FILE);
+        let raw: Value = read_json(&config_path)?;
+        let paths = Self::shard_paths(&dir)?;
         if paths.is_empty() {
             return Err(TritError::format_at(&dir, "no .safetensors files"));
         }

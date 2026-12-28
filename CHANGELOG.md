@@ -42,6 +42,10 @@ and older are in [docs/changelog/0.2.md](docs/changelog/0.2.md). The format foll
   instead of a connection reset.
 - **HTTP/1.0 clients** of `trit serve` get streamed replies without chunked encoding, which
   they do not know.
+- **`trit convert` onto its own input**: an output that is the source (or `--tokenizer`,
+  `--adapter`, `--mtp`), also through `./` or a symbolic link, rewrote it in place, so that a
+  checkpoint lost its optimizer state for good; it is refused before anything is written. A
+  `.trit` converted again keeps its original `source` metadata.
 - **Closed pipes on macOS**: a print that met the closed pipe could still report a
   "Broken pipe" panic when the process was already ending from the signal; it no longer does.
 - **Streaming with stop strings**: only text that a stop string really starts with is held back, not

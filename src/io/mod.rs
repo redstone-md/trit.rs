@@ -14,6 +14,7 @@ pub mod mtp;
 pub mod safetensors;
 pub mod trit_file;
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -359,6 +360,8 @@ pub struct LoadedModel {
     pub format: ModelFormat,
     /// Optimiser step of a checkpoint (0 otherwise).
     pub step: u64,
+    /// The metadata of a `.trit` file, such as its `source` (empty otherwise).
+    pub metadata: BTreeMap<String, String>,
 }
 
 /// Load a model from any supported format.
@@ -432,13 +435,13 @@ pub fn load_model(path: impl AsRef<Path>, opts: &LoadOptions) -> Result<LoadedMo
         ModelFormat::Trit => {
             let file = TritFile::open(path)?;
             let model = build(&file, file.config().clone(), TernaryMode::Pack)?;
-            Ok(LoadedModel { model, tokenizer: file.tokenizer()?, format, step: 0 })
+            Ok(LoadedModel { model, tokenizer: file.tokenizer()?, format, step: 0, metadata: file.metadata().clone() })
         }
         ModelFormat::Checkpoint => {
             let ckpt = Checkpoint::open(path)?;
             ckpt.check_complete()?;
             let model = build(&ckpt, ckpt.config().clone(), TernaryMode::Latent)?;
-            Ok(LoadedModel { model, tokenizer: ckpt.tokenizer()?, format, step: ckpt.step() })
+            Ok(LoadedModel { model, tokenizer: ckpt.tokenizer()?, format, step: ckpt.step(), metadata: BTreeMap::new() })
         }
 
         ModelFormat::Gguf => {
@@ -451,7 +454,7 @@ pub fn load_model(path: impl AsRef<Path>, opts: &LoadOptions) -> Result<LoadedMo
                 eprintln!("warning: ignoring embedded GGUF tokenizer: {e}");
                 None
             });
-            Ok(LoadedModel { model, tokenizer, format, step: 0 })
+            Ok(LoadedModel { model, tokenizer, format, step: 0, metadata: BTreeMap::new() })
         }
         ModelFormat::HuggingFace => {
             let hf = HfModel::open(path)?;
@@ -463,7 +466,7 @@ pub fn load_model(path: impl AsRef<Path>, opts: &LoadOptions) -> Result<LoadedMo
                 eprintln!("warning: ignoring {}: {e}", hf::TOKENIZER_FILE);
                 None
             });
-            Ok(LoadedModel { model, tokenizer, format, step: 0 })
+            Ok(LoadedModel { model, tokenizer, format, step: 0, metadata: BTreeMap::new() })
         }
     }
 }

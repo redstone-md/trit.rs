@@ -7,7 +7,7 @@ use super::model::ConvertArgs;
 use super::{Cli, Command};
 use trit::dtype::DType;
 use trit::inference::ChatTemplate;
-use trit::io::{export_trit, Checkpoint, ExportOptions};
+use trit::io::{export_trit, Checkpoint, ExportOptions, TritFile};
 use trit::models::{Transformer, TransformerConfig};
 use trit::quant::TernaryLayout;
 use trit::testing::TempDir;
@@ -94,6 +94,73 @@ fn convert_refuses_impossible_targets_before_loading() {
     assert!(convert_args(&[&ckpt, &path("x.trit")]).to_trit().unwrap());
     assert!(convert_args(&[&packed, &path("x.trit")]).to_trit().unwrap());
     assert!(!convert_args(&[&ckpt, &path("x.safetensors")]).to_trit().unwrap());
+}
+
+/// A conversion never writes over a file it reads, however the path is
+/// spelt: the output is refused before anything is written.
+#[test]
+fn convert_refuses_to_write_over_its_inputs() {
+    let dir = TempDir::new("cli-convert-inputs");
+    let path = |name: &str| dir.file(name).display().to_string();
+    let model = tiny_model();
+    let (packed, ckpt) = (path("m.trit"), path("m.safetensors"));
+    export_trit(&packed, &model, None, &ExportOptions::default()).unwrap();
+    Checkpoint::save(&ckpt, &model, None, 0, None).unwrap();
+    std::fs::create_dir_all(dir.file("hf/sub")).unwrap();
+    std::fs::copy(&ckpt, dir.file("hf/model.safetensors")).unwrap();
+    std::fs::write(dir.file("hf/config.json"), "{}").unwrap();
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut cases = vec![
+        vec![packed.clone(), packed.clone()],
+        vec![packed.clone(), path("./m.trit")],
+        vec![packed.clone(), path("hf/sub/../../m.trit")],
+        vec![ckpt.clone(), ckpt.clone()],
+        vec![path("hf"), path("hf/model.safetensors")],
+        vec![ckpt.clone(), packed.clone(), "--tokenizer".into(), packed.clone()],
+        vec![ckpt.clone(), packed.clone(), "--adapter".into(), packed.clone()],
+        vec![ckpt.clone(), packed.clone(), "--mtp".into(), packed.clone()],
+    ];
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&packed, dir.file("link.trit")).unwrap();
+        cases.push(vec![packed.clone(), path("link.trit")]);
+        cases.push(vec![path("link.trit"), packed.clone()]);
+        // As in the HuggingFace cache: a directory of links to files elsewhere.
+        std::fs::create_dir_all(dir.file("snapshot")).unwrap();
+        std::fs::write(dir.file("snapshot/config.json"), "{}").unwrap();
+        std::os::unix::fs::symlink("../m.safetensors", dir.file("snapshot/model.safetensors")).unwrap();
+        cases.push(vec![path("snapshot"), path("snapshot/model.safetensors")]);
+        cases.push(vec![path("snapshot"), ckpt.clone()]);
+        cases.push(vec![packed.clone(), path("snapshot/model.safetensors"), "--tokenizer".into(), path("snapshot")]);
+    }
+    let before = [&packed, &ckpt].map(|p| std::fs::read(p).unwrap());
+    for args in cases {
+        let e = convert_args(&args).to_trit().unwrap_err().to_string();
+        assert!(e.contains("which the conversion reads"), "{args:?}: {e}");
+    }
+    assert_eq!([&packed, &ckpt].map(|p| std::fs::read(p).unwrap()), before);
+    // A new file in an input directory is none of the files it holds, and
+    // the import never reads a `.trit` there: it can be exported again.
+    assert!(!convert_args(&[path("hf"), path("hf/new.safetensors")]).to_trit().unwrap());
+    std::fs::copy(&packed, dir.file("hf/model.trit")).unwrap();
+    assert!(convert_args(&[path("hf"), path("hf/model.trit")]).to_trit().unwrap());
+}
+
+/// A `.trit` converted again keeps the source it was converted from.
+#[test]
+fn converting_a_trit_file_keeps_its_source() {
+    let dir = TempDir::new("cli-convert-source");
+    let path = |name: &str| dir.file(name).display().to_string();
+    let mut opts = ExportOptions::default();
+    opts.metadata.insert("source".into(), "models/original".into());
+    export_trit(path("a.trit"), &tiny_model(), None, &opts).unwrap();
+    Checkpoint::save(path("c.safetensors"), &tiny_model(), None, 0, None).unwrap();
+    let source = |input: &str, output: &str| {
+        super::model::convert(convert_args(&[path(input), path(output)])).unwrap();
+        TritFile::open(path(output)).unwrap().metadata().get("source").cloned()
+    };
+    assert_eq!(source("a.trit", "b.trit").as_deref(), Some("models/original"));
+    assert_eq!(source("c.safetensors", "d.trit"), Some(path("c.safetensors")));
 }
 
 /// A tiny `.trit` model in `dir` embedding a character tokenizer of `chars`.
