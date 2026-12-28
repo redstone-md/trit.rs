@@ -47,13 +47,21 @@ impl LoraConfig {
         self.alpha / self.rank as f32
     }
 
-    /// Fails unless the settings describe adapters: a rank of 1 or more and a
-    /// finite alpha. An infinite alpha (1e39 in a file reads as one in `f32`)
-    /// makes every gradient NaN, and files saved with it store `"alpha":
-    /// null`, which none reads back.
+    /// Largest rank: far above any useful one (a rank as large as a
+    /// projection's width is no longer low), and small enough that the sizes
+    /// of adapters cannot overflow.
+    pub const MAX_RANK: usize = 1 << 16;
+
+    /// Fails unless the settings describe adapters: a rank from 1 to
+    /// [`LoraConfig::MAX_RANK`] and a finite alpha. An infinite alpha (1e39
+    /// in a file reads as one in `f32`) makes every gradient NaN, and files
+    /// saved with it store `"alpha": null`, which none reads back.
     pub fn validate(&self) -> Result<()> {
         if self.rank == 0 {
             bail!(Config, "LoRA settings of rank 0; an adapter has rank 1 or more");
+        }
+        if self.rank > Self::MAX_RANK {
+            bail!(Config, "LoRA settings of rank {}; the rank is at most {}", self.rank, Self::MAX_RANK);
         }
         if !self.alpha.is_finite() {
             bail!(Config, "LoRA settings with alpha {}; alpha must be a finite number", self.alpha);

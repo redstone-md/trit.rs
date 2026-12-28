@@ -1,7 +1,9 @@
 use super::super::parse::non_negative;
 use super::*;
 use clap::Parser;
+use trit::io::{export_trit, ExportOptions};
 use trit::optim::{CosineWithWarmup, LrScheduler};
+use trit::testing::TempDir;
 use trit::Result;
 
 #[derive(Parser)]
@@ -117,4 +119,28 @@ fn default_schedules_peak_and_never_rise() {
     assert_eq!((s.min_lr, s.warmup_steps), (1e-3, 50));
     let err = schedule(&["--lr", "1e-4", "--min-lr", "2e-4"]).unwrap_err().to_string();
     assert!(err.contains("--min-lr 0.0002 is above --lr 0.0001"), "{err}");
+}
+
+/// Adapters of a huge `--rank` are refused before they are allocated, on a
+/// model that is small itself.
+#[test]
+fn adapters_too_large_for_the_memory_are_never_allocated() {
+    let dir = TempDir::new("cli-huge-rank");
+    let mut cfg = TransformerConfig::new(16, 8, 1, 2, 1, 32);
+    cfg.intermediate_size = 1 << 18;
+    let base = dir.file("base.trit").display().to_string();
+    export_trit(&base, &Transformer::new(cfg).unwrap(), None, &ExportOptions::default()).unwrap();
+    let run = |rank: usize| {
+        let rank = rank.to_string();
+        // No data to read: the memory is checked first.
+        let args = ["finetune", "-m", &base, "-d", "missing.bin", "--targets", "gate_proj,up_proj,down_proj", "--rank", &rank];
+        finetune(Finetune::try_parse_from(args).unwrap().args).unwrap_err().to_string()
+    };
+    // 3 * 2^18 * 2^16 weights, their gradients and two moments: 768 GiB and more.
+    let err = run(LoraConfig::MAX_RANK);
+    assert!(err.contains("not enough memory for training adapters of rank 65536: need 7"), "{err}");
+    assert!(run(LoraConfig::MAX_RANK + 1).contains("the rank is at most 65536"));
+    for rank in [1, UNCHECKED_RANK + 1] {
+        assert!(run(rank).contains("missing.bin"), "rank {rank}");
+    }
 }

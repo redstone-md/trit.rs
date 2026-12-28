@@ -82,6 +82,11 @@ pub fn finetune(a: FinetuneArgs) -> Result<()> {
         targets: lora_targets(a.targets.as_deref()),
         layers: a.lora_layers,
     });
+    if let Some(lora) = lora.as_ref().filter(|l| l.rank > UNCHECKED_RANK) {
+        check_adapters_fit(&a, lora)?;
+        // The adapters start as they would without the check.
+        trit::manual_seed(a.batching.seed);
+    }
     let opts = LoadOptions { lora, train_adapter, resume: a.resume.clone(), no_vision: true, ..Default::default() };
     let (loaded, tokenizer) = a.model.load(&opts)?;
     let model = loaded.model;
@@ -108,6 +113,25 @@ pub fn finetune(a: FinetuneArgs) -> Result<()> {
         }
         (None, None) => bail!(Config, "pass --data or --sft"),
     }
+}
+
+/// Largest rank whose adapters are allocated unchecked: they are small next
+/// to the model, which is then loaded only once.
+const UNCHECKED_RANK: usize = 64;
+
+/// Fails unless training adapters of `lora` can fit in memory at all, before
+/// they are allocated: judged on the model with adapters of rank 1 and on
+/// micro-batches of one token ([`run_training`] checks those of the run).
+fn check_adapters_fit(a: &FinetuneArgs, lora: &LoraConfig) -> Result<()> {
+    lora.validate()?;
+    let one = LoraConfig { rank: 1, ..lora.clone() };
+    let opts = LoadOptions { lora: Some(one), fresh_adapters: true, no_vision: true, ..Default::default() };
+    let model = a.model.load(&opts)?.0.model;
+    check_trainable(model.config())?;
+    model.freeze_except(&LoraConfig::is_adapter_param);
+    let trainable = model.num_trainable_parameters() * lora.rank;
+    let footprint = TrainingFootprint::for_model(&model, TrainingShape { batch: 1, seq: 1 }, trainable, AdamWConfig::SLOTS.len());
+    MemoryBudget::detect().check(footprint.beyond_loaded(), &format!("training adapters of rank {}", lora.rank))
 }
 
 /// `--targets` as [`LoraConfig::targets`]: the default attention

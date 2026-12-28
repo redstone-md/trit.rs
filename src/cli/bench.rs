@@ -7,12 +7,13 @@ use clap::builder::PossibleValuesParser;
 use clap::Args;
 
 use super::common::{describe, describe_speculation, print_draft_stats, CacheArgs, SpeculationArgs};
+use super::parse::{context_length, positive};
 use trit::dtype::F32_BYTES;
 use trit::improve::RolloutConfig;
 use trit::inference::{GenerationConfig, GenerationStats, SamplingConfig};
 use trit::io::{export_trit, load_model, ExportOptions, LoadOptions};
 use trit::kernels::{gemm, ternary};
-use trit::memory::format_bytes;
+use trit::memory::{format_bytes, MemoryBudget};
 use trit::models::{preset_names, Transformer, TransformerConfig};
 use trit::quant::{ActQuant, PackedTernary, TernaryLayout};
 use trit::Result;
@@ -28,10 +29,11 @@ pub struct BenchArgs {
     pub adapter: Option<PathBuf>,
     #[arg(long, default_value = "small", value_parser = PossibleValuesParser::new(preset_names()))]
     pub preset: String,
-    /// Square matrix size for kernel benchmarks.
-    #[arg(long, default_value_t = 2048)]
+    /// Square matrix size for kernel benchmarks (refused when its matrices
+    /// do not fit in the available memory).
+    #[arg(long, default_value_t = 2048, value_parser = positive)]
     pub dim: usize,
-    #[arg(long, default_value_t = 128)]
+    #[arg(long, default_value_t = 128, value_parser = context_length)]
     pub prompt_tokens: usize,
     #[arg(long, default_value_t = 64)]
     pub gen_tokens: usize,
@@ -176,8 +178,18 @@ fn describe_sampling(s: &SamplingConfig) -> String {
     parts.join(", ")
 }
 
+/// Bytes the kernel benchmarks of `dim` allocate at most: two `f32` copies
+/// of the weights while they are drawn, and their packed layouts (under one
+/// more `f32` per weight); `None` past the address space.
+fn kernel_bytes(dim: usize) -> Option<u64> {
+    let weights = dim.checked_mul(dim)?.checked_mul(3 * F32_BYTES)?;
+    u64::try_from(weights).ok()
+}
+
 pub fn bench(a: BenchArgs) -> Result<()> {
     if !a.no_kernels {
+        let what = format!("kernel benchmarks of --dim {}", a.dim);
+        MemoryBudget::detect().check(kernel_bytes(a.dim).unwrap_or(u64::MAX), &what)?;
         kernels(a.dim);
         if a.train {
             train_kernels(a.dim);

@@ -329,6 +329,33 @@ fn meaningless_numbers_are_refused() {
     assert!(parse(&[&train[..], &["--val-fraction", "0", "--lr", "0.01", "--ctx", "64"][..]].concat()).is_ok());
 }
 
+/// Numbers so large that they would only exhaust memory are refused when
+/// the flags are read: each bound is accepted, one more is not.
+#[test]
+fn numbers_beyond_their_bounds_are_refused() {
+    let max_seq = TransformerConfig::MAX_SEQ_LEN.to_string();
+    let tokenizer = ["tokenizer", "-i", "a.txt", "-o", "t.json", "--vocab-size"];
+    let train = ["train", "-d", "data.bin", "--grad-accum"];
+    let bench = ["bench", "--prompt-tokens"];
+    for (args, max, flag) in
+        [(&tokenizer[..], "16777216", "--vocab-size"), (&train, "4096", "--grad-accum"), (&bench, &max_seq, "--prompt-tokens")]
+    {
+        assert!(parse(&[args, &[max]].concat()).is_ok(), "{flag} {max}");
+        let above = (max.parse::<u64>().unwrap() + 1).to_string();
+        for bad in [above.as_str(), "0", "18446744073709551615"] {
+            let e = refusal(&[args, &[bad]].concat());
+            assert!(e.contains(flag) && e.contains(&format!("at most {max}")), "{flag} {bad}: {e}");
+        }
+    }
+    let e = refusal(&["bench", "--dim", "0"]);
+    assert!(e.contains("--dim") && e.contains("at least 1"), "{e}");
+    let Command::Bench(a) = command(&["bench", "--dim", "200000", "--no-kernels"]) else { unreachable!() };
+    assert!(a.no_kernels);
+    let Command::Bench(a) = command(&["bench", "--dim", "4000000000"]) else { unreachable!() };
+    let e = super::bench::bench(a).unwrap_err().to_string();
+    assert!(e.contains("kernel benchmarks of --dim 4000000000"), "{e}");
+}
+
 #[test]
 fn threads_are_bounded() {
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());

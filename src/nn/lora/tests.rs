@@ -165,6 +165,11 @@ fn settings_need_a_rank_and_a_finite_alpha() {
     cfg(1, -8.0).validate().unwrap();
     let err = cfg(0, 16.0).validate().unwrap_err().to_string();
     assert!(err.contains("LoRA settings of rank 0; an adapter has rank 1 or more"), "{err}");
+    cfg(LoraConfig::MAX_RANK, 16.0).validate().unwrap();
+    for rank in [LoraConfig::MAX_RANK + 1, usize::MAX] {
+        let err = cfg(rank, 16.0).validate().unwrap_err().to_string();
+        assert!(err.contains(&format!("LoRA settings of rank {rank}; the rank is at most 65536")), "{err}");
+    }
     for alpha in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
         let err = cfg(8, alpha).validate().unwrap_err().to_string();
         assert!(err.contains(&format!("LoRA settings with alpha {alpha}; alpha must be a finite number")), "{err}");

@@ -6,6 +6,7 @@ use std::time::Instant;
 use clap::{Args, ValueEnum};
 
 use super::common::read_corpus;
+use super::parse::vocab_size;
 use trit::data::write_token_file;
 use trit::io::load_tokenizer;
 use trit::tokenizer::{AnyTokenizer, BpeTokenizer, CharTokenizer, Tokenizer};
@@ -28,8 +29,8 @@ pub struct TokenizerArgs {
     pub output: PathBuf,
     #[arg(long, value_enum, default_value = "bpe")]
     pub kind: TokenizerKind,
-    /// Target vocabulary size (BPE).
-    #[arg(long, default_value_t = 4096)]
+    /// Target vocabulary size (BPE), at most 2^24.
+    #[arg(long, default_value_t = 4096, value_parser = vocab_size)]
     pub vocab_size: usize,
     /// Minimum pair frequency for a merge (BPE).
     #[arg(long, default_value_t = 2)]

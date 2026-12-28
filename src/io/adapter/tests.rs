@@ -131,10 +131,14 @@ fn adapter_files_whose_tensors_their_settings_do_not_describe_are_refused() {
     save();
     let err = refused(&path, |_, metadata| settings(metadata, |c| c.rank = 0));
     assert!(err.contains("LoRA settings of rank 0"), "{err}");
-    // Checked against the tensors, a rank no file holds allocates nothing.
+    // A rank above the largest is refused as it is read.
     save();
     let err = refused(&path, |_, metadata| settings(metadata, |c| c.rank = 1 << 40));
-    let expected = "tensor 'layers.0.mlp.down_proj.lora_a' has shape [2, 128], not [rank, in] of the rank 1099511627776";
+    assert!(err.contains("LoRA settings of rank 1099511627776; the rank is at most 65536"), "{err}");
+    // Checked against the tensors, a rank no file holds allocates nothing.
+    save();
+    let err = refused(&path, |_, metadata| settings(metadata, |c| c.rank = LoraConfig::MAX_RANK));
+    let expected = "tensor 'layers.0.mlp.down_proj.lora_a' has shape [2, 128], not [rank, in] of the rank 65536";
     assert!(err.contains(expected), "{err}");
     save();
     let err = refused(&path, |tensors, _| {
@@ -257,7 +261,7 @@ fn trainable_adapters_are_loaded_never_initialised() {
         assert_eq!((params, buffers), if trainable { (8, 0) } else { (0, 8) });
     }
 
-    let cfg = TransformerConfig { lora: Some(LoraConfig { rank: 1 << 40, ..q_and_down() }), ..base.config().clone() };
+    let cfg = TransformerConfig { lora: Some(LoraConfig { rank: LoraConfig::MAX_RANK, ..q_and_down() }), ..base.config().clone() };
     let err = Transformer::build(cfg, &mut SourceBuilder::new(&base).trainable_adapters(true)).err().unwrap();
     assert!(matches!(&err, TritError::MissingTensor(name) if name.starts_with("layers.0.self_attn.q_proj.lora_a")), "{err}");
 }

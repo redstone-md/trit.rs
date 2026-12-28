@@ -93,21 +93,32 @@ fn bpe_merges_with_unknown_tokens_are_errors() {
 /// safetensors file at `path` to a rank of 2^40, and leave out its `q_proj`
 /// tensors; with `empty`, its `k_proj` tensors become of that rank too,
 /// holding no values.
-fn claim_huge_rank(path: &Path, key: &str, lora: impl Fn(&mut Value) -> &mut Value, empty: bool) {
+fn claim_huge_rank(path: &Path, key: &str, lora: impl Fn(&mut Value) -> &mut Value, rank: u64, empty: bool) {
     rewrite_header(path, 0, 1, |h| {
-        edit_metadata(h, key, |c| lora(c)["rank"] = (1u64 << 40).into());
+        edit_metadata(h, key, |c| lora(c)["rank"] = rank.into());
         let tensors = h.as_object_mut().unwrap();
         tensors.retain(|name, _| !name.contains("q_proj"));
         for (name, entry) in tensors.iter_mut().filter(|(name, _)| empty && name.contains("k_proj")) {
-            entry["shape"] = if name.ends_with("lora_a") { json!([1u64 << 40, 0]) } else { json!([0, 1u64 << 40]) };
+            entry["shape"] = if name.ends_with("lora_a") { json!([rank, 0]) } else { json!([0, rank]) };
             entry["data_offsets"] = json!([0, 0]);
         }
     });
 }
 
-/// Adapter files whose settings claim a rank of 2^40, which `trit finetune
-/// --adapter` sized the adapter tensors it lacked by (aborting on the
-/// allocation): the rank is checked against the tensors of the file, and
+/// Ranks claimed, whether the k_proj tensors hold no values, and the error.
+fn huge_rank_cases() -> [(u64, bool, &'static str); 3] {
+    const MAX: u64 = LoraConfig::MAX_RANK as u64;
+    [
+        (MAX, false, "tensor 'layers.0.self_attn.k_proj.lora_a' has shape [2, "),
+        (MAX, true, "holds no tensor 'layers.0.self_attn.q_proj.lora_a', which its LoRA settings (rank 65536, "),
+        (1 << 40, false, "LoRA settings of rank 1099511627776; the rank is at most 65536"),
+    ]
+}
+
+/// Huge ranks the settings of an adapter file claim: `trit finetune
+/// --adapter` sized the adapter tensors it lacked by them (aborting on the
+/// allocation of 2^40). A rank above [`LoraConfig::MAX_RANK`] is refused as
+/// it is read; a lower one is checked against the tensors of the file, and
 /// those it lacks are reported, never initialised.
 #[test]
 fn huge_adapter_ranks_are_refused() {
@@ -117,14 +128,11 @@ fn huge_adapter_ranks_are_refused() {
     let model = load_model(&base, &LoadOptions { lora: Some(lora), ..Default::default() }).unwrap().model;
     let (adapter, huge) = (dir.file("a.safetensors"), dir.file("huge.safetensors"));
     save_adapter(&adapter, &model, DType::F32).unwrap();
-    // Without q_proj tensors, and with k_proj ones of rank 2, or of rank
-    // 2^40 holding no values.
-    for (empty, expected) in [
-        (false, "tensor 'layers.0.self_attn.k_proj.lora_a' has shape [2, "),
-        (true, "holds no tensor 'layers.0.self_attn.q_proj.lora_a', which its LoRA settings (rank 1099511627776, "),
-    ] {
+    // Without q_proj tensors, and with k_proj ones of rank 2, or of the
+    // rank claimed holding no values.
+    for (rank, empty, expected) in huge_rank_cases() {
         std::fs::copy(&adapter, &huge).unwrap();
-        claim_huge_rank(&huge, "lora_config", |c| c, empty);
+        claim_huge_rank(&huge, "lora_config", |c| c, rank, empty);
         let args = ["--adapter", &arg(&huge), "--adapter-out", &arg(&dir.file("out.safetensors"))];
         let out = trit(1, &[&finetune_args(&arg(&base), &arg(&data), "1")[..], &args].concat());
         assert!(out.status.code().is_some(), "killed by a signal: {out:?}");
@@ -144,12 +152,9 @@ fn huge_ranks_of_resumed_fine_tunes_are_refused() {
     let [base, data, run_arg, huge] = [&base, &data, &run, &dir.file("huge.safetensors")].map(|p| arg(p));
     let targets = ["--targets", "q_proj,k_proj", "--rank", "2"];
     trit_ok(1, &[&finetune_args(&base, &data, "1")[..], &["-o", &run_arg], &targets].concat());
-    for (empty, expected) in [
-        (false, "tensor 'layers.0.self_attn.k_proj.lora_a' has shape [2, "),
-        (true, "holds no tensor 'layers.0.self_attn.q_proj.lora_a', which its LoRA settings (rank 1099511627776, "),
-    ] {
+    for (rank, empty, expected) in huge_rank_cases() {
         std::fs::copy(run.join("checkpoint.safetensors"), &huge).unwrap();
-        claim_huge_rank(Path::new(&huge), "config", |c| &mut c["lora"], empty);
+        claim_huge_rank(Path::new(&huge), "config", |c| &mut c["lora"], rank, empty);
         let resume = ["-o", &arg(&dir.file("resumed")), "--resume", &huge];
         let out = trit(1, &[&finetune_args(&base, &data, "2")[..], &resume].concat());
         assert!(out.status.code().is_some(), "killed by a signal: {out:?}");
