@@ -1,12 +1,13 @@
 //! `trit chat`.
 
-use std::io::{BufRead, Write};
+use std::io::IsTerminal;
 use std::sync::Arc;
 
 use clap::Args;
 
 use super::common::{chat_context, describe, describe_speculation, print_stats, CacheArgs, ModelArgs, SamplingArgs, SpeculationArgs};
 use super::images::{with_images, ImageArgs};
+use super::input::{ChatInput, Input};
 use super::parse::positive;
 use super::run::print_piece;
 use super::template::TemplateArgs;
@@ -51,56 +52,49 @@ pub fn chat(a: ChatArgs) -> Result<()> {
     a.speculation.attach(&mut gen, draft.as_ref(), a.cache.cache_type)?;
     let mut cfg = GenerationConfig::for_tokenizer(a.n_predict, sampling, &tok, false);
     cfg.stop_tokens = template.stop_tokens(&tok);
-    let commands = if model.vision().is_some() { "/image <path>, /reset, /exit" } else { "/reset, /exit" };
-    eprintln!("model: {}\ncontext: {} tokens. Commands: {commands}", describe(&model), gen.context_capacity());
+    eprintln!("model: {}\ncontext: {} tokens. /help lists the commands", describe(&model), gen.context_capacity());
     if let Some(line) = describe_speculation(&gen) {
         eprintln!("{line}");
     }
     let images = a.images.load_all(&model)?;
     let mut chat = Conversation { gen, tok: &tok, session: ChatSession::new(template, a.system.clone()), cfg, images };
-    let mut input = std::io::stdin().lock();
-    loop {
-        print!("\n> ");
-        std::io::stdout().flush()?;
-        let Some(line) = read_message(&mut input)? else { break };
-        match line.as_str() {
-            "/exit" | "/quit" => break,
-            "/reset" => {
+    let stdin = std::io::stdin();
+    let mut input = ChatInput::new(stdin.lock(), stdin.is_terminal() && std::io::stdout().is_terminal());
+    while let Some(next) = input.next()? {
+        match next {
+            Input::Exit => break,
+            Input::Reset => {
                 chat.reset();
                 eprintln!("(context cleared)");
             }
-            "" => {}
-            line => match line.strip_prefix("/image ") {
-                Some(path) => match a.images.load(&model, path.trim().as_ref()) {
-                    Ok(img) => chat.images.push(img),
-                    Err(e) => eprintln!("({e})"),
-                },
-                None => {
-                    if let Some(out) = chat.send(line) {
-                        print_stats(&out.stats);
-                    }
-                }
+            Input::Help => eprintln!("{HELP}"),
+            Input::Image(path) => match a.images.load(&model, path.as_ref()) {
+                Ok(img) => chat.images.push(img),
+                Err(e) => eprintln!("({e})"),
             },
+            Input::Message(message) => {
+                if let Some(out) = chat.send(&message) {
+                    if !input.terminal {
+                        // On a terminal the line ends with the next marker.
+                        println!();
+                    }
+                    print_stats(&out.stats);
+                }
+            }
+            Input::Refused(why) => eprintln!("({why})"),
+            Input::Nothing => {}
         }
     }
     Ok(())
 }
 
-/// The next line of `input` without surrounding whitespace, `None` at its
-/// end; a line that is not UTF-8 is reported on stderr and read as empty.
-fn read_message(input: &mut impl BufRead) -> Result<Option<String>> {
-    let mut bytes = Vec::new();
-    if input.read_until(b'\n', &mut bytes)? == 0 {
-        return Ok(None);
-    }
-    match String::from_utf8(bytes) {
-        Ok(line) => Ok(Some(line.trim().to_string())),
-        Err(_) => {
-            eprintln!("(the message is not valid UTF-8; not sent)");
-            Ok(Some(String::new()))
-        }
-    }
-}
+const HELP: &str = "\
+/reset         forget the conversation
+/image <path>  attach an image to the next message (vision-language models)
+/help          show this list
+/exit, /quit   end the chat
+Every other line is a message; one that starts with / may need a second one: //reset
+sends \"/reset\". A message of several lines stands between a line \"\"\" and another.";
 
 /// A conversation kept in the context of a generator.
 struct Conversation<'a, 'm> {
@@ -242,12 +236,5 @@ mod tests {
         assert!(err.contains("cannot hold a chat turn"), "{err}");
         assert!(check_context(turn + 2, &tok, &plain(), "be brief").is_err());
         assert!(check_context(0, &tok, &plain(), "").is_err());
-    }
-
-    #[test]
-    fn lines_that_are_not_utf8_are_skipped() {
-        let mut input: &[u8] = b"Hi \xff\xfe there\n  second \nthird";
-        let lines: Vec<_> = std::iter::from_fn(|| read_message(&mut input).unwrap()).collect();
-        assert_eq!(lines, ["", "second", "third"]);
     }
 }

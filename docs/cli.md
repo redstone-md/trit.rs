@@ -92,6 +92,16 @@ git diff | trit generate -m bonsai.trit --system "Summarise the diff." -n 200
 last `--repeat-last-n` tokens (64), the prompt's included; see [Server](server.md) for what
 each does.
 
+`chat` reads one message per line, so **pasted text of several lines is sent line by line**;
+to send it as one message, type `"""` on a line of its own, paste, and close it with another
+such line. Quotes that are indented or follow text, as in the docstrings of Python code, do not
+close it; an unindented line of `"""` alone does. A block that starts with text right after the
+quotes (`"""first line`) ends at the first line that ends with `"""`. A line that is a single
+word after a slash is a command: `/help`, `/reset`, `/image <path>`, `/exit` (or `/quit`). An
+unknown one is reported and not sent; `//` sends a line starting with `/`, and paths such as
+`/etc/hosts` are ordinary messages. The `> ` markers appear only when both input and output are
+a terminal; piped, the output is the replies, each ended by a line end.
+
 The KV cache is stored in f16 by default (where the 16-bit kernels are vectorised: x86-64
 with AVX2, FMA and F16C, or AArch64); `--cache-type f32|bf16|f16` changes it for
 `generate`, `chat`, `serve`, `bench` and `eval-tasks`. Speculative decoding (`--draft`,

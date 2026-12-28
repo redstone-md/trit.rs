@@ -1,5 +1,5 @@
 //! `trit generate` and `trit chat` as commands: where the prompt comes from,
-//! and chat turns of one question.
+//! chat turns of one question, and the lines and commands a chat reads.
 
 mod common;
 
@@ -114,6 +114,48 @@ fn generate_goes_on_after_the_end_of_a_chat_turn_with_ignore_eos() {
     };
     assert!(generated(&[]) < 200);
     assert_eq!(generated(&["--ignore-eos"]), 200);
+}
+
+#[test]
+fn chat_reads_messages_commands_and_blocks() {
+    let (_dir, m) = model("chat-input");
+    let run = |input: &str| {
+        let out = trit_with_input(1, &["chat", "-m", &m, "-n", "4", "--temp", "0"], input.as_bytes());
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        (String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    let replies = |log: &str| log.matches("prompt eval").count();
+    let tokens = |input: &str| {
+        let log = run(input).1;
+        assert_eq!(replies(&log), 1, "{input:?}: {log}");
+        prompt_tokens(&log)
+    };
+    // Piped, the output is the replies alone.
+    let (out, log) = run("color?\nsize?\n");
+    assert_eq!(replies(&log), 2);
+    assert!(!out.contains("> "), "{out:?}");
+
+    // Commands are not sent, known or not; `//` and paths are.
+    let (out, log) = run("/help\n/rset\n/reset\n\n");
+    assert_eq!((replies(&log), out.as_str()), (0, ""));
+    for part in ["/exit", "\"\"\"", "unknown command /rset", "(context cleared)"] {
+        assert!(log.contains(part), "no {part:?} in {log}");
+    }
+    // The byte tokenizer makes the prompt's length that of the message.
+    let empty = tokens("x\n") - 1;
+    for (input, sent) in [
+        ("//help\n", "/help"),
+        ("/etc/hosts\n", "/etc/hosts"),
+        ("/reset it please\n", "/reset it please"),
+        ("\"\"\"\na\n  /exit\n\nb\n\"\"\"\n", "a\n  /exit\n\nb"),
+        ("\"\"\"one line\"\"\"\n", "one line"),
+        ("\"\"\"a\nb\"\"\"\n", "a\nb"),
+    ] {
+        assert_eq!(tokens(input) - empty, sent.len(), "{input:?}");
+    }
+    // A block that the input ends in is not sent.
+    let (_, log) = run("\"\"\"\nhalf");
+    assert!(replies(&log) == 0 && log.contains("not sent"), "{log}");
 }
 
 #[test]
