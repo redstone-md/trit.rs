@@ -139,8 +139,12 @@ impl BpeTokenizer {
     }
 
     /// [`Self::from_merges`] for untrusted merge lists: merge `r` may only
-    /// join the 256 bytes and the tokens of earlier merges.
+    /// join the 256 bytes and the tokens of earlier merges, and no special
+    /// token may be empty (it would match everywhere, and encoding never end).
     fn checked(merges: Vec<Pair>, specials: Vec<String>) -> Result<Self, String> {
+        if let Some(i) = specials.iter().position(String::is_empty) {
+            return Err(format!("BPE special token {i} is empty"));
+        }
         let mut tokens: Vec<Vec<u8>> = (0..BYTE_VOCAB).map(|b| vec![b as u8]).collect();
         let mut ranks = HashMap::with_capacity(merges.len());
         for (r, &(a, b)) in merges.iter().enumerate() {
@@ -177,7 +181,8 @@ impl BpeTokenizer {
         }
         let mut heap: BinaryHeap<(u64, Reverse<Pair>)> = pair_counts.iter().map(|(&p, &c)| (c, Reverse(p))).collect();
 
-        let mut merges = Vec::with_capacity(target_merges);
+        // Not reserved: `vocab_size` is only an upper bound.
+        let mut merges = Vec::new();
         while merges.len() < target_merges {
             let Some((count, Reverse(pair))) = heap.pop() else { break };
             if pair_counts.get(&pair).copied() != Some(count) {
@@ -340,5 +345,20 @@ mod tests {
             let err = parse(merges).err().expect("unknown token accepted").to_string();
             assert!(err.contains(&format!("uses unknown token id {id}")), "{merges}: {err}");
         }
+    }
+
+    /// An empty special token matches everywhere, so encoding would never
+    /// advance: such a file is refused.
+    #[test]
+    fn empty_special_tokens_are_rejected() {
+        let err = serde_json::from_str::<BpeTokenizer>(r#"{"merges":[],"specials":["<s>",""]}"#).err().expect("accepted");
+        assert!(err.to_string().contains("special token 1 is empty"), "{err}");
+    }
+
+    /// The vocabulary asked for only bounds the merges learnt.
+    #[test]
+    fn a_huge_vocabulary_allocates_nothing_up_front() {
+        let t = BpeTokenizer::train(["abab abab"], usize::MAX, 1);
+        assert!(t.num_merges() < 10);
     }
 }

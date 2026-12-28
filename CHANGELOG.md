@@ -46,6 +46,8 @@ and older are in [docs/changelog/0.2.md](docs/changelog/0.2.md). The format foll
   `--adapter`, `--mtp`), also through `./` or a symbolic link, rewrote it in place, so that a
   checkpoint lost its optimizer state for good; it is refused before anything is written. A
   `.trit` converted again keeps its original `source` metadata.
+- **Empty special tokens**: a tokenizer file with `"specials": [""]` made encoding loop until
+  memory ran out; such a file is refused when it is read.
 - **Closed pipes on macOS**: a print that met the closed pipe could still report a
   "Broken pipe" panic when the process was already ending from the signal; it no longer does.
 - **Streaming with stop strings**: only text that a stop string really starts with is held back, not
