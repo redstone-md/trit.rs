@@ -8,7 +8,7 @@ use trit::io::{load_tokenizer, Checkpoint, LoadOptions};
 use trit::memory::{MemoryBudget, TrainingFootprint, TrainingShape};
 use trit::models::{Transformer, TransformerConfig};
 use trit::nn::{LoraConfig, Module, ProjectionKind};
-use trit::optim::{AdamW, AdamWConfig, CosineWithWarmup, UpdateRule};
+use trit::optim::{AdamW, AdamWConfig, UpdateRule};
 use trit::storage::read_json;
 use trit::tokenizer::{AnyTokenizer, Tokenizer};
 use trit::train::{TrainEvent, Trainer, TrainerConfig};
@@ -144,6 +144,7 @@ where
     if let Some(resume) = &resume {
         resume.check_steps(o.steps)?;
     }
+    let scheduler = o.schedule()?;
     saves.prepare()?;
     let Loaders { mut train, mut val, seq, summary } = loaders;
     let budget = MemoryBudget::detect();
@@ -165,7 +166,6 @@ where
     if let Some(resume) = resume {
         resume.restore(&mut optimizer, &mut train)?;
     }
-    let scheduler = CosineWithWarmup { max_lr: o.lr, min_lr: o.min_lr, warmup_steps: o.warmup, total_steps: o.steps };
     let tc = TrainerConfig {
         max_steps: o.steps,
         grad_accum: o.grad_accum,

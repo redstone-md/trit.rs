@@ -10,8 +10,9 @@ use super::super::parse::{context_length, finite, fraction, non_negative, positi
 use super::super::template::TemplateArgs;
 use trit::models::preset_names;
 use trit::nn::{LayerRange, LoraConfig};
-use trit::optim::AdamWConfig;
+use trit::optim::{AdamWConfig, CosineWithWarmup};
 use trit::train::TrainerConfig;
+use trit::{bail, Result};
 
 /// Batching and the validation split.
 #[derive(Args, Clone)]
@@ -33,6 +34,10 @@ pub struct DataArgs {
 const CLI_PEAK_LR: f32 = 2e-3;
 /// Validation batches per evaluation in CLI runs.
 const CLI_EVAL_BATCHES: usize = 16;
+/// Warm-up steps of CLI runs, at most a quarter of theirs.
+const CLI_WARMUP: u64 = 100;
+/// The default final learning rate is the peak one divided by this.
+const CLI_LR_DECAY: f32 = 10.0;
 
 #[derive(Args, Clone)]
 pub struct OptimArgs {
@@ -43,11 +48,14 @@ pub struct OptimArgs {
     /// Peak learning rate.
     #[arg(long, default_value_t = CLI_PEAK_LR, value_parser = non_negative)]
     pub lr: f32,
-    /// Final learning rate of the cosine schedule.
-    #[arg(long, default_value_t = 2e-4, value_parser = non_negative)]
-    pub min_lr: f32,
-    #[arg(long, default_value_t = 100)]
-    pub warmup: u64,
+    /// Final learning rate of the cosine schedule, at most --lr (default: a
+    /// tenth of --lr).
+    #[arg(long, value_parser = non_negative)]
+    pub min_lr: Option<f32>,
+    /// Warm-up steps (default: 100, at most a quarter of --steps, so that
+    /// short runs reach the peak learning rate).
+    #[arg(long)]
+    pub warmup: Option<u64>,
     #[arg(long, default_value_t = AdamWConfig::DEFAULT.weight_decay, value_parser = non_negative)]
     pub weight_decay: f32,
     #[arg(long, default_value_t = TrainerConfig::DEFAULT.grad_accum, value_parser = positive)]
@@ -63,6 +71,28 @@ pub struct OptimArgs {
     pub eval_batches: usize,
     #[arg(long, default_value_t = 500)]
     pub save_every: u64,
+}
+
+impl OptimArgs {
+    /// The learning rate schedule: warm-up, then cosine decay to the final
+    /// rate, which never rises. Fails when an explicit --min-lr is above
+    /// --lr; warns when an explicit --warmup leaves no step at the peak.
+    pub fn schedule(&self) -> Result<CosineWithWarmup> {
+        let min_lr = self.min_lr.unwrap_or(self.lr / CLI_LR_DECAY);
+        if min_lr > self.lr {
+            bail!(Config, "--min-lr {min_lr} is above --lr {}: the learning rate would rise as it decays", self.lr);
+        }
+        let warmup = match self.warmup {
+            Some(w) => {
+                if w >= self.steps {
+                    eprintln!("warning: --warmup {w} is not below --steps {}: the learning rate never reaches --lr", self.steps);
+                }
+                w
+            }
+            None => CosineWithWarmup::capped_warmup(CLI_WARMUP, self.steps),
+        };
+        Ok(CosineWithWarmup { max_lr: self.lr, min_lr, warmup_steps: warmup, total_steps: self.steps })
+    }
 }
 
 #[derive(Args)]

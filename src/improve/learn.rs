@@ -97,7 +97,7 @@ impl AdapterTraining {
 
     /// Warm-up steps of a run of `steps` steps.
     pub fn warmup_steps(&self, steps: u64) -> u64 {
-        self.warmup.min(steps / 4)
+        CosineWithWarmup::capped_warmup(self.warmup, steps)
     }
 
     /// Fails on settings that cannot train, or not in bounded memory.

@@ -1,6 +1,8 @@
 use super::super::parse::non_negative;
 use super::*;
 use clap::Parser;
+use trit::optim::{CosineWithWarmup, LrScheduler};
+use trit::Result;
 
 #[derive(Parser)]
 struct Finetune {
@@ -88,4 +90,31 @@ fn model_flags_conflict_with_resume() {
         assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict, "{flag:?}");
         assert!(Train::try_parse_from([&resume[..2], &["t.bin"], flag].concat()).is_ok(), "{flag:?}");
     }
+}
+
+/// The schedule of the flags given.
+fn schedule(flags: &[&str]) -> Result<CosineWithWarmup> {
+    Train::try_parse_from([&["train", "-d", "t.bin"][..], flags].concat()).unwrap().args.optim.schedule()
+}
+
+/// With the default --min-lr and --warmup, every run reaches its peak
+/// learning rate and decays from it without ever rising again.
+#[test]
+fn default_schedules_peak_and_never_rise() {
+    for lr in ["1e-5", "1e-4", "2e-3", "0.1"] {
+        for steps in [1u64, 2, 3, 4, 10, 30, 100, 401, 5000] {
+            let s = schedule(&["--lr", lr, "--steps", &steps.to_string()]).unwrap();
+            let peak: f32 = lr.parse().unwrap();
+            assert!(s.warmup_steps <= steps / 4 && s.min_lr <= peak, "{lr} {steps}: {s:?}");
+            let rates: Vec<f32> = (0..steps).map(|step| s.lr(step)).collect();
+            assert!((rates[s.warmup_steps as usize] - peak).abs() <= 1e-6 * peak, "{lr} {steps}: {rates:?}");
+            assert!(rates[s.warmup_steps as usize..].windows(2).all(|w| w[1] <= w[0]), "{lr} {steps}: {rates:?}");
+        }
+    }
+    assert_eq!(schedule(&["--steps", "1000"]).unwrap().warmup_steps, 100);
+    // Explicit values are kept; a final rate above the peak is refused.
+    let s = schedule(&["--lr", "1e-3", "--min-lr", "1e-3", "--warmup", "50", "--steps", "40"]).unwrap();
+    assert_eq!((s.min_lr, s.warmup_steps), (1e-3, 50));
+    let err = schedule(&["--lr", "1e-4", "--min-lr", "2e-4"]).unwrap_err().to_string();
+    assert!(err.contains("--min-lr 0.0002 is above --lr 0.0001"), "{err}");
 }

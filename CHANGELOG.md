@@ -56,6 +56,8 @@ and older are in [docs/changelog/0.2.md](docs/changelog/0.2.md). The format foll
   note, one beyond it is an error (both exited silently). `train --resume` refuses `--preset`,
   `--config`, `--dense`, `--no-act-quant`, `--dropout`, `--ctx` and `--tokenizer`, which it
   ignored, and a run with dropout resumes bit for bit (its masks come from the seed and step).
+- **Learning-rate schedule**: `--min-lr` defaults to a tenth of `--lr` (a fixed 2e-4 made the
+  rate rise below it) and the default warm-up is at most a quarter of `--steps`.
 - **Empty special tokens**: a tokenizer file with `"specials": [""]` made encoding loop until
   memory ran out; such a file is refused when it is read.
 - **Closed pipes on macOS**: a print that met the closed pipe could still report a

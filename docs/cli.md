@@ -51,6 +51,11 @@ checkpoint, so `--preset`, `--config`, `--tokenizer`, `--ctx`, `--dense`, `--no-
 `--dropout` cannot be given with `--resume`. With dropout, the masks of every step are drawn
 from `--seed` and the step, so a resumed run trains exactly as an uninterrupted one.
 
+The learning rate warms up over `--warmup` steps (default 100, at most a quarter of
+`--steps`; an explicit value that is not below `--steps` gets a warning), then decays along a
+cosine from `--lr` to `--min-lr` (default a tenth of `--lr`; an explicit one above `--lr` is
+refused). `--grad-accum` takes 1 to 4096 micro-batches per step.
+
 `--config cfg.json` takes the model configuration from a file instead of `--preset` (such as
 the `config` that `trit info` prints). `--ctx` (1 to 1048576 positions) and `--dropout` (at
 least 0, below 1) are checked as they are parsed, and an invalid configuration, in a

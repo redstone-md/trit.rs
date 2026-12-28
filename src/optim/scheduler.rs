@@ -37,6 +37,14 @@ pub struct CosineWithWarmup {
     pub total_steps: u64,
 }
 
+impl CosineWithWarmup {
+    /// `warmup` steps, at most a quarter of `total`: a short run reaches its
+    /// peak learning rate and spends most of its steps decaying from it.
+    pub fn capped_warmup(warmup: u64, total: u64) -> u64 {
+        warmup.min(total / 4)
+    }
+}
+
 impl LrScheduler for CosineWithWarmup {
     fn lr(&self, step: u64) -> f32 {
         if let Some(f) = warmup_factor(step, self.warmup_steps) {
