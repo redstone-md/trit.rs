@@ -71,6 +71,8 @@ and older are in [docs/changelog/0.2.md](docs/changelog/0.2.md). The format foll
 - **GGUF files of `llama` models** came out scrambled: llama.cpp stores the q and k rows of that
   architecture in another order, which the import now undoes. Convert again any `.trit` file made
   from such a GGUF file (Llama, Falcon-E and others) before this change.
+- **Crafted GGUF headers**: a layer count of 2^40 no longer hangs every command, and an overflowing
+  shared-expert size is an error.
 - **Closed pipes on macOS**: a print that met the closed pipe could still report a
   "Broken pipe" panic when the process was already ending from the signal; it no longer does.
 - **Streaming with stop strings**: only text that a stop string really starts with is held back, not

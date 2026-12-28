@@ -11,6 +11,11 @@ pub fn kv_u32(out: &mut Vec<u8>, k: &str, v: u32) {
     out.extend_from_slice(&4u32.to_le_bytes());
     out.extend_from_slice(&v.to_le_bytes());
 }
+pub fn kv_u64(out: &mut Vec<u8>, k: &str, v: u64) {
+    s(out, k);
+    out.extend_from_slice(&10u32.to_le_bytes());
+    out.extend_from_slice(&v.to_le_bytes());
+}
 pub fn kv_str(out: &mut Vec<u8>, k: &str, v: &str) {
     s(out, k);
     out.extend_from_slice(&8u32.to_le_bytes());

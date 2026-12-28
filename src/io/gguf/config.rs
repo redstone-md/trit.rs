@@ -143,10 +143,8 @@ impl GgufModel {
                 // The rotary share of the compressed projection is what remains
                 // after the latent rows: derivable from the tensor shape itself,
                 // which never lies about what the writer stored.
-                let rope_dim = match (0..self.need_u64("block_count")?)
-                    .find_map(|i| self.tensors.get(&format!("blk.{i}.attn_kv_a_mqa.weight")))
-                    .and_then(|t| t.matrix_shape().ok())
-                {
+                let kv_a = self.tensors.iter().find(|(name, _)| name.ends_with(".attn_kv_a_mqa.weight"));
+                let rope_dim = match kv_a.and_then(|(_, t)| t.matrix_shape().ok()) {
                     Some((rows, _)) => rows
                         .checked_sub(kv_lora)
                         .ok_or_else(|| self.file.error(format!("attn_kv_a_mqa has {rows} rows, fewer than kv_lora_rank {kv_lora}")))?,
@@ -189,13 +187,20 @@ impl GgufModel {
             moe: if moe_arch {
                 use crate::models::{MoeConfig, Routing};
                 let sigmoid = self.opt_u64("expert_gating_func").is_some_and(|g| g == 2);
-                let shared = self.opt_u64("expert_shared_feed_forward_length").unwrap_or_else(|| {
-                    self.opt_u64("expert_shared_count").unwrap_or(0) * self.opt_u64("expert_feed_forward_length").unwrap_or(0)
-                });
+                let expert_width = self.need_u64("expert_feed_forward_length")?;
+                let shared = match self.opt_u64("expert_shared_feed_forward_length") {
+                    Some(width) => width,
+                    None => {
+                        let count = self.opt_u64("expert_shared_count").unwrap_or(0);
+                        count
+                            .checked_mul(expert_width)
+                            .ok_or_else(|| self.file.error(format!("{count} shared experts of width {expert_width} overflow")))?
+                    }
+                };
                 Some(MoeConfig {
                     num_experts: self.need_u64("expert_count")?,
                     experts_per_token: self.need_u64("expert_used_count")?,
-                    expert_intermediate_size: self.need_u64("expert_feed_forward_length")?,
+                    expert_intermediate_size: expert_width,
                     dense_layers: self.opt_u64("leading_dense_block_count").unwrap_or(0),
                     shared_intermediate_size: shared,
                     routing: if sigmoid { Routing::Sigmoid } else { Routing::Softmax },

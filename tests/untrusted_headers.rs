@@ -9,6 +9,7 @@ use std::path::Path;
 
 use common::adapters::{self, arg, finetune_args};
 use common::cli::{failure, trit, trit_ok};
+use common::gguf::{kv_u32, kv_u64, Crafted};
 use common::models::tiny_config;
 use serde_json::{json, Value};
 use trit::data::write_token_file;
@@ -237,4 +238,39 @@ fn infinite_lora_alphas_of_adapters_and_resumed_fine_tunes_are_refused() {
         assert!(failed && err.contains(&format!("{}: {ALPHA_ERROR}", file.display())), "{flag}: {err}");
         assert!(!stdout.lines().any(|line| line.starts_with("step")), "{flag} trained: {stdout}");
     }
+}
+
+/// A GGUF header of an MLA architecture whose block count is 2^40, without
+/// the tensor its layers were searched for: every command walked the layers
+/// (effectively forever) before the count was checked. And one whose shared
+/// expert size overflows.
+#[test]
+fn huge_gguf_layer_counts_and_products_are_errors() {
+    let mla = |arch: &str| {
+        let keys = [
+            ("embedding_length", 64),
+            ("feed_forward_length", 128),
+            ("attention.head_count", 4),
+            ("context_length", 2048),
+            ("vocab_size", 100),
+            ("attention.key_length", 192),
+            ("attention.kv_lora_rank", 512),
+            ("attention.rope_head_dim", 64),
+        ];
+        Crafted::arch(arch, &keys)
+    };
+    for arch in ["deepseek2", "glm4moe"] {
+        let err = mla(arch).kv(|b| kv_u64(b, &format!("{arch}.block_count"), 1 << 40)).open_error(&format!("blocks-{arch}"), 0);
+        assert!(err.contains("num_layers 1099511627776 must be between 1 and"), "{err}");
+    }
+    let experts = ["expert_count", "expert_used_count", "block_count"].map(|k| format!("deepseek2.{k}"));
+    let mut gguf = mla("deepseek2");
+    for key in &experts {
+        gguf = gguf.kv(|b| kv_u32(b, key, 1));
+    }
+    for key in ["expert_shared_count", "expert_feed_forward_length"] {
+        gguf = gguf.kv(|b| kv_u64(b, &format!("deepseek2.{key}"), 1 << 40));
+    }
+    let err = gguf.open_error("shared-experts", 0);
+    assert!(err.contains("1099511627776 shared experts of width 1099511627776"), "{err}");
 }
