@@ -14,6 +14,8 @@ and older are in [docs/changelog/0.2.md](docs/changelog/0.2.md). The format foll
 - **[Error codes][u-disconnects]**: `context_length_exceeded` with a message LangChain and agents
   recognise, `invalid_api_key`, `Retry-After` with 503.
 - **Library**: `Generator::set_prefill_hook` watches and cancels the processing of a prompt.
+- **`trit generate --chat`** and `--system TEXT` ask the prompt as one chat message and print only the
+  answer, with the reasoning on stderr (also with `--image`); the prompt may be a plain argument.
 - **`--temperature`** is accepted for `--temp`.
 
 ### Performance
@@ -40,6 +42,8 @@ and older are in [docs/changelog/0.2.md](docs/changelog/0.2.md). The format foll
 - **Behaviour change in `trit serve`**: constraints that are not enforced (`grammar`, `json_schema`,
   `guided_*`, `structured_outputs`, and `response_format` on the text endpoints) are answered with a
   400 naming them; the reply used to ignore them with status 200.
+- **Prompt of `trit generate`**: piped input is read, `-f -` too; `-p` next to `-f` and a missing or empty
+  prompt are errors instead of being dropped or continued from nothing.
 
 ## [0.3.0] — 2026-12-20
 

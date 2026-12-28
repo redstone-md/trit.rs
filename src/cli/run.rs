@@ -3,24 +3,29 @@
 use std::io::Write;
 use std::path::PathBuf;
 
-use clap::Args;
+use clap::{ArgGroup, Args};
 
 use super::common::{describe, describe_speculation, print_stats, CacheArgs, ModelArgs, SamplingArgs, SpeculationArgs};
 use super::images::{with_images, ImageArgs};
+use super::input::PromptArgs;
 use super::parse::positive;
 use super::template::TemplateArgs;
 use trit::data::{DataLoader, Dataset, TokenDataset};
-use trit::inference::{ChatMessage, Generation, GenerationConfig, Generator, MultimodalPrompt, Role, IMAGE_PLACEHOLDER};
+use trit::inference::{GenerationConfig, MultimodalPrompt, ReasoningSplitter, ReplyParts, IMAGE_PLACEHOLDER};
 use trit::models::{Transformer, TransformerConfig};
 use trit::storage::read_text;
 use trit::tokenizer::{AnyTokenizer, Tokenizer};
 use trit::{bail, Result, TritError};
 
 #[derive(Args)]
-// The chat template flags only apply with `--image`: the group derived for
+// The chat template flags only apply to a chat turn: the group derived for
 // `LayoutArgs`, and `--no-think` (clap derives an empty group for
 // `TemplateArgs`, which nests `LayoutArgs`).
-#[command(mut_group("LayoutArgs", |g| g.requires("images")), mut_arg("no_think", |a| a.requires("images")))]
+#[command(
+    group(ArgGroup::new("chat_turn").args(["chat", "system", "images"]).multiple(true)),
+    mut_group("LayoutArgs", |g| g.requires("chat_turn")),
+    mut_arg("no_think", |a| a.requires("chat_turn"))
+)]
 pub struct GenerateArgs {
     #[command(flatten)]
     pub model: ModelArgs,
@@ -30,19 +35,24 @@ pub struct GenerateArgs {
     pub cache: CacheArgs,
     #[command(flatten)]
     pub speculation: SpeculationArgs,
-    /// Prompt text.
-    #[arg(short, long, default_value = "")]
-    pub prompt: String,
-    /// Read the prompt from a file.
-    #[arg(short = 'f', long)]
-    pub file: Option<PathBuf>,
+    #[command(flatten)]
+    pub prompt: PromptArgs,
+    /// Ask the prompt as the one message of a chat and print the answer
+    /// (without this, --system or --image, the model continues the prompt as
+    /// text). The prompt is not repeated, and reasoning goes to stderr.
+    #[arg(long)]
+    pub chat: bool,
+    /// Text placed before the message of the chat (implies --chat).
+    #[arg(long, value_name = "TEXT")]
+    pub system: Option<String>,
     /// Tokens to generate.
     #[arg(short = 'n', long = "n-predict", default_value_t = 128)]
     pub n_predict: usize,
     /// Context size (default: the model's maximum).
     #[arg(short = 'c', long, value_parser = positive)]
     pub ctx: Option<usize>,
-    /// Keep generating after the end-of-text token.
+    /// Keep generating after the end-of-text token (in a chat turn: after
+    /// the end of the answer too).
     #[arg(long)]
     pub ignore_eos: bool,
     /// Print model information before generating.
@@ -50,20 +60,18 @@ pub struct GenerateArgs {
     pub verbose: bool,
     #[command(flatten)]
     pub images: ImageArgs,
-    /// With `--image`, the prompt becomes one chat turn laid out by this
-    /// template, the images before the text. A prompt that places them
-    /// itself with `<|vision_start|><|image_pad|><|vision_end|>` is used as it
-    /// is, as is any prompt without `--image`, and these flags are refused.
-    #[command(flatten, next_help_heading = "Chat template (with --image only)")]
+    /// With `--chat`, `--system` or `--image`, the prompt becomes one chat
+    /// turn laid out by this template, the images before the text. With
+    /// `--image` alone, a prompt that places the images itself with
+    /// `<|vision_start|><|image_pad|><|vision_end|>` is used as it is, as is
+    /// any prompt without these flags; the template flags are then refused.
+    #[command(flatten, next_help_heading = "Chat template (with --chat, --system or --image)")]
     pub template: TemplateArgs,
 }
 
 pub fn generate(a: GenerateArgs) -> Result<()> {
     let sampling = a.sampling.config()?;
-    let prompt = match &a.file {
-        Some(f) => read_text(f)?,
-        None => a.prompt.clone(),
-    };
+    let prompt = a.prompt.read()?;
     let chat_turn = lays_out_chat_turn(&a, &prompt)?;
     let (model, tok, draft) = a.speculation.load_with(&a.model)?;
     if a.verbose {
@@ -71,11 +79,15 @@ pub fn generate(a: GenerateArgs) -> Result<()> {
     }
     let images = a.images.load_all(&model)?;
     let mut cfg = GenerationConfig::for_tokenizer(a.n_predict, sampling, &tok, a.ignore_eos);
-    let (mut text, mut stops) = (prompt.clone(), Vec::new());
+    let (mut text, mut stops, mut splitter) = (prompt.clone(), Vec::new(), ReasoningSplitter::new(false));
     if chat_turn {
         let template = a.template.resolve(&tok);
-        text = template.render(&[ChatMessage::new(Role::User, with_images(images.len(), &prompt))]);
-        (cfg.stop_tokens, stops) = (template.stop_tokens(&tok), template.stop_strings());
+        let unplaced = if prompt.contains(IMAGE_PLACEHOLDER) { 0 } else { images.len() };
+        text = template.turn(a.system.as_deref().unwrap_or(""), true, false, &with_images(unplaced, &prompt));
+        splitter = template.splitter();
+        if !a.ignore_eos {
+            (cfg.stop_tokens, stops) = (template.stop_tokens(&tok), template.stop_strings());
+        }
     }
     let prompt_ids = MultimodalPrompt::from_text(&tok, &text, &images, model.vision().map(|v| v.config()))?;
     let ids = &prompt_ids.ids;
@@ -86,19 +98,26 @@ pub fn generate(a: GenerateArgs) -> Result<()> {
     }
     gen.resume_with_images(ids, &prompt_ids.images);
 
-    if images.is_empty() {
+    if images.is_empty() && !chat_turn {
         print!("{prompt}");
     }
-    let out = stream(&mut gen, &tok, ids, &cfg, &stops)?;
+    let mut reply = ReplyPrinter::new(splitter, std::io::stdout(), std::io::stderr());
+    let out = gen.generate_text(&tok, ids, &cfg, &stops, |piece| reply.push(piece))?;
+    if reply.finish() {
+        eprint!("\n(the reply ended inside its reasoning: raise -n, or pass --no-think)");
+    }
     println!();
-    print_stats(&out.stats);
+    print_stats(&out.generation.stats);
     Ok(())
 }
 
-/// Whether `generate` lays out `prompt` as a chat turn: only with `--image`,
-/// and not when the prompt places the images itself; it is then used as it
-/// is, so the chat template flags are refused.
+/// Whether `generate` lays out `prompt` as a chat turn: with `--chat` or
+/// `--system`, and with `--image` unless the prompt places the images itself;
+/// it is then used as it is, so the chat template flags are refused.
 fn lays_out_chat_turn(a: &GenerateArgs, prompt: &str) -> Result<bool> {
+    if a.chat || a.system.is_some() {
+        return Ok(true);
+    }
     if a.images.images.is_empty() {
         return Ok(false);
     }
@@ -112,17 +131,56 @@ fn lays_out_chat_turn(a: &GenerateArgs, prompt: &str) -> Result<bool> {
     Ok(!placed)
 }
 
-/// Generate while printing decoded text to stdout as it arrives; generation
-/// ends at any of `stops`, which are never printed.
-fn stream(gen: &mut Generator<'_>, tok: &AnyTokenizer, prompt: &[u32], cfg: &GenerationConfig, stops: &[String]) -> Result<Generation> {
-    Ok(gen.generate_text(tok, prompt, cfg, stops, print_piece)?.generation)
-}
-
 /// Print generated text as it arrives.
 pub(super) fn print_piece(piece: &str) {
-    let mut stdout = std::io::stdout().lock();
-    let _ = write!(stdout, "{piece}");
-    let _ = stdout.flush();
+    write_piece(&mut std::io::stdout(), piece);
+}
+
+fn write_piece(out: &mut impl Write, piece: &str) {
+    let _ = out.write_all(piece.as_bytes());
+    let _ = out.flush();
+}
+
+/// Prints a reply as it arrives: the answer to `answer`, the reasoning
+/// before it to `reasoning`, without the markers around it.
+struct ReplyPrinter<A, R> {
+    splitter: ReasoningSplitter,
+    answer: A,
+    reasoning: R,
+    /// Reasoning was printed, and nothing of the answer yet.
+    in_reasoning: bool,
+}
+
+impl<A: Write, R: Write> ReplyPrinter<A, R> {
+    fn new(splitter: ReasoningSplitter, answer: A, reasoning: R) -> Self {
+        Self { splitter, answer, reasoning, in_reasoning: false }
+    }
+
+    fn push(&mut self, piece: &str) {
+        let parts = self.splitter.push(piece);
+        self.print(&parts);
+    }
+
+    /// Print what was held back; whether the reply ended without an answer
+    /// after its reasoning.
+    fn finish(&mut self) -> bool {
+        let parts = self.splitter.finish();
+        self.print(&parts);
+        self.in_reasoning
+    }
+
+    fn print(&mut self, parts: &ReplyParts) {
+        if !parts.reasoning.is_empty() {
+            write_piece(&mut self.reasoning, &parts.reasoning);
+            self.in_reasoning = true;
+        }
+        if !parts.content.is_empty() {
+            if std::mem::take(&mut self.in_reasoning) {
+                write_piece(&mut self.reasoning, "\n\n");
+            }
+            write_piece(&mut self.answer, &parts.content);
+        }
+    }
 }
 
 #[derive(Args)]
@@ -201,12 +259,14 @@ mod tests {
     }
 
     #[test]
-    fn chat_template_flags_of_generate_need_an_image() {
+    fn chat_template_flags_of_generate_need_a_chat_turn() {
         assert!(parse("generate -m m.trit -p hi").is_ok());
         for flag in ["--no-think", "--template plain", "--user-prefix Q:", "--assistant-prefix A:"] {
             let err = parse(&format!("generate -m m.trit -p hi {flag}")).err().expect(flag);
             assert_eq!(err.kind(), ErrorKind::MissingRequiredArgument, "{flag}");
-            assert!(parse(&format!("generate -m m.trit -p hi {flag} --image a.png")).is_ok(), "{flag}");
+            for turn in ["--image a.png", "--chat", "--system S", "--chat --system S --image a.png"] {
+                assert!(parse(&format!("generate -m m.trit -p hi {flag} {turn}")).is_ok(), "{flag} {turn}");
+            }
             assert!(parse(&format!("chat -m m.trit {flag}")).is_ok(), "{flag}");
         }
     }
@@ -215,16 +275,32 @@ mod tests {
     fn chat_template_flags_are_refused_when_the_prompt_places_its_images() {
         let turn = |args: &str| {
             let Command::Generate(a) = parse(&format!("generate -m m.trit {args}")).unwrap().command else { unreachable!() };
-            lays_out_chat_turn(&a, &a.prompt)
+            lays_out_chat_turn(&a, a.prompt.prompt.as_deref().unwrap())
         };
         assert!(!turn("-p hi").unwrap());
         assert!(turn("-p hi --image a.png --no-think").unwrap());
+        assert!(turn("-p hi --chat").unwrap() && turn("-p hi --system S").unwrap());
         let placed = format!("-p {IMAGE_PLACEHOLDER}hi --image a.png");
+        assert!(turn(&format!("{placed} --chat --no-think")).unwrap(), "asked for, the turn keeps the images where they are");
         assert!(!turn(&placed).unwrap());
         for flag in ["--no-think", "--template plain", "--user-prefix Q:", "--assistant-prefix A:"] {
             let err = turn(&format!("{placed} {flag}")).unwrap_err().to_string();
             assert!(err.contains("places its images itself"), "{flag}: {err}");
         }
+    }
+
+    #[test]
+    fn a_reply_prints_its_answer_apart_from_its_reasoning() {
+        let print = |pieces: &[&str], splitter: ReasoningSplitter| {
+            let mut reply = ReplyPrinter::new(splitter, Vec::new(), Vec::new());
+            pieces.iter().for_each(|p| reply.push(p));
+            let unanswered = reply.finish();
+            (String::from_utf8(reply.answer).unwrap(), String::from_utf8(reply.reasoning).unwrap(), unanswered)
+        };
+        let split = |answer: &str, reasoning: &str, unanswered| (answer.to_string(), reasoning.to_string(), unanswered);
+        assert_eq!(print(&["Hm", ".\n</thi", "nk>\n\n4", "2"], ReasoningSplitter::opened()), split("42", "Hm.\n\n", false));
+        assert_eq!(print(&["Hm", "."], ReasoningSplitter::opened()), split("", "Hm.", true));
+        assert_eq!(print(&["4", "2"], ReasoningSplitter::new(false)), split("42", "", false));
     }
 
     #[test]

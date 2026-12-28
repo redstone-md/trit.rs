@@ -7,6 +7,7 @@ mod eval_tasks;
 mod images;
 mod improve;
 mod improve_args;
+mod input;
 mod loaders;
 mod model;
 mod parse;

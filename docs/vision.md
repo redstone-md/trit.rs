@@ -26,9 +26,11 @@ trit run -m bonsai2-2b.trit --image photo.jpg -p "What is in the picture?" --no-
 
 `trit run` is `trit generate`: with `--image` (repeatable) the prompt becomes one chat
 turn, laid out by the chat template flags (`--template`, `--no-think`, …), with the images
-before the text. A prompt that places them itself with
-`<|vision_start|><|image_pad|><|vision_end|>` is used as written, and the template flags are
-refused with it; without `--image` they are a usage error. In `trit chat`, `--image` images
+before the text; only the answer goes to standard output, reasoning to standard error. A
+prompt that places the images itself with `<|vision_start|><|image_pad|><|vision_end|>` is
+used as written, and the template flags are refused with it, unless `--chat` or `--system`
+asks for the chat turn all the same; without any of the three flags they are a usage error.
+In `trit chat`, `--image` images
 go with the first message and the `/image <path>` command attaches one to the next; a
 message that cannot be sent (it does not fit the context) keeps its images attached.
 

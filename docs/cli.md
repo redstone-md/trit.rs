@@ -71,6 +71,27 @@ trit perplexity -m runs/tiny/model.trit -d data.bin
 trit perplexity -m runs/tiny/model.trit --text valid.txt
 ```
 
+`generate` continues the prompt as text, which it prints first. The prompt is one of: `-p TEXT`,
+the same text as a plain argument, `-f FILE` (`-f -` is standard input), or, with none of them,
+whatever is piped in, less its last line end. An empty file or input, or no prompt at a
+terminal, is an error; `-p ""` asks for text from nothing.
+
+To ask a question instead, use `--chat` (or `--system TEXT`, which implies it): the prompt
+becomes the one message of a chat, laid out by the chat template flags (`--template`,
+`--no-think`, …). Only the answer goes to standard output: the prompt is not repeated, and
+the reasoning of models that reason goes to standard error without its markers. With
+`--ignore-eos` the model goes on after the end of its answer.
+
+```bash
+trit generate -m bonsai.trit --chat --no-think "What is the capital of France?"
+git diff | trit generate -m bonsai.trit --system "Summarise the diff." -n 200
+```
+
+`--temp` (or `--temperature`), `--top-k`, `--top-p`, `--min-p`, `--repeat-penalty`,
+`--presence-penalty` and `--frequency-penalty` set the sampling. The three penalties look at the
+last `--repeat-last-n` tokens (64), the prompt's included; see [Server](server.md) for what
+each does.
+
 The KV cache is stored in f16 by default (where the 16-bit kernels are vectorised: x86-64
 with AVX2, FMA and F16C, or AArch64); `--cache-type f32|bf16|f16` changes it for
 `generate`, `chat`, `serve`, `bench` and `eval-tasks`. Speculative decoding (`--draft`,

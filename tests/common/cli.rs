@@ -36,10 +36,20 @@ pub fn trit_ok(threads: usize, args: &[&str]) -> String {
 /// Run `trit -t <threads> <args>` with `input` as its standard input, which
 /// must succeed; its standard output.
 pub fn trit_ok_with_input(threads: usize, args: &[&str], input: &str) -> String {
-    let mut child = command(threads, args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    succeeded(trit_with_input(threads, args, input.as_bytes()))
+}
+
+/// Run `trit -t <threads> <args>` with `input` as its standard input.
+pub fn trit_with_input(threads: usize, args: &[&str], input: &[u8]) -> Output {
+    let mut child = spawn(threads, args);
     // A run that fails before reading its input reports why on its stderr.
-    child.stdin.take().unwrap().write_all(input.as_bytes()).ok();
-    succeeded(child.wait_with_output().unwrap())
+    child.stdin.take().unwrap().write_all(input).ok();
+    child.wait_with_output().unwrap()
+}
+
+/// Start `trit -t <threads> <args>` with its standard streams piped.
+pub fn spawn(threads: usize, args: &[&str]) -> Child {
+    command(threads, args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()
 }
 
 /// Whether a run failed, and its standard error.
