@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use super::super::chat::{THINK_CLOSE, TOOL_CALL_CLOSE, TOOL_CALL_OPEN};
-use super::super::grammar::{is_ws, Constraint, JsonMachine};
+use super::super::grammar::{is_ws, Constraint, JsonMachine, Schema, FILLER};
 use super::{Body, ReplySpec, MAX_GAP};
 
 /// Where a reply is.
@@ -68,13 +68,15 @@ pub struct ReplyConstraint {
     tail: Vec<u8>,
     /// A stop string ended the reply; later bytes do not matter.
     ended: bool,
+    /// What the schemas of `spec` fill strings with.
+    filler: u8,
 }
 
 impl ReplyConstraint {
     pub fn new(spec: ReplySpec) -> Self {
         let spec = Arc::new(spec);
         let phase = if spec.reasoning { Phase::Think { matched: 0, call: 0 } } else { Self::body_start(&spec) };
-        Self { spec, phase, tail: Vec::new(), ended: false }
+        Self { spec, phase, tail: Vec::new(), ended: false, filler: FILLER }
     }
 
     fn body_start(spec: &ReplySpec) -> Phase {
@@ -285,6 +287,22 @@ impl Constraint for ReplyConstraint {
     fn completion_after(&self, bytes: &[u8]) -> Option<Vec<u8>> {
         let mut c = self.clone();
         bytes.iter().all(|&b| c.feed_byte(b)).then(|| c.completion()).flatten()
+    }
+
+    fn fill_with(&mut self, filler: u8) {
+        if std::mem::replace(&mut self.filler, filler) == filler {
+            return;
+        }
+        let spec = Arc::make_mut(&mut self.spec);
+        if let Some(calls) = &mut spec.calls {
+            Schema::fill_with(calls, filler);
+        }
+        if let Body::Json(schema) = &mut spec.body {
+            Schema::fill_with(schema, filler);
+        }
+        if let Phase::Call(m) | Phase::Json(m) = &mut self.phase {
+            m.fill_with(filler);
+        }
     }
 
     fn fork(&self) -> Option<Box<dyn Constraint>> {

@@ -207,7 +207,7 @@ impl Schema {
                     types::BOOLEAN => out.extend_from_slice(b"true"),
                     types::STRING => {
                         out.push(b'"');
-                        Text::new(spec.limits.chars).end(out);
+                        Text::new(spec.limits.chars).end(self.filler, out);
                     }
                     types::ARRAY => {
                         out.push(b'[');
@@ -295,7 +295,7 @@ impl Schema {
                     out.extend_from_slice(rest);
                     self.write(call.into_iter().flat_map(rest_of_call).collect(), &mut out);
                 }
-                Frame::Str(text) => text.end(&mut out),
+                Frame::Str(text) => text.end(self.filler, &mut out),
                 Frame::Key { s, raw } => {
                     let Some(Frame::Object(o)) = frames.next() else { unreachable!("keys belong to objects") };
                     self.end_key(o, *s, raw, &mut out);
@@ -374,12 +374,12 @@ impl Schema {
     fn free_ending(&self, o: &Obj, s: StrState, raw: &[u8]) -> Vec<u8> {
         let mut key = raw.to_vec();
         s.end(&mut key);
-        // The numbers of underscores that would make it a key in use.
+        // The numbers of fillers that would make it a key in use.
         let used = self.spec(o.node).props.iter().map(|p| &p.key).chain(&o.extra);
         let rests = used.filter_map(|k| k.strip_prefix(key.as_slice()));
-        let taken: BTreeSet<usize> = rests.filter(|rest| rest.iter().all(|&b| b == b'_')).map(<[u8]>::len).collect();
+        let taken: BTreeSet<usize> = rests.filter(|rest| rest.iter().all(|&b| b == self.filler)).map(<[u8]>::len).collect();
         let free = (0..).find(|n| !taken.contains(n)).expect("numbers do not end");
-        key.resize(key.len() + free, b'_');
+        key.resize(key.len() + free, self.filler);
         key.split_off(raw.len())
     }
 }

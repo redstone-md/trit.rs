@@ -62,6 +62,7 @@ impl Guide<'_> {
         closing: &mut Closing,
         is_stop: impl Fn(u32) -> bool,
     ) -> Option<u32> {
+        self.constraint.fill_with(closing.spelling.filler(self.tokenizer));
         let (constraint, tokenizer) = (&*self.constraint, self.tokenizer);
         let Closing { spelling, cut } = closing;
         let allows = |t: u32| match is_stop(t) {

@@ -320,11 +320,14 @@ impl<'m> Server<'m> {
     /// cannot be completed and ended within its token limit, so that it never
     /// ends cut off.
     fn check_room(&self, job: &Job) -> std::result::Result<(), Failure> {
-        let Some(completion) = job.constraint.as_ref().and_then(Constraint::completion) else { return Ok(()) };
+        let Some(mut constraint) = job.constraint.clone() else { return Ok(()) };
+        let spelling = Spelling::new(&job.cfg.sampling);
+        constraint.fill_with(spelling.filler(self.tokenizer));
+        let Some(completion) = constraint.completion() else { return Ok(()) };
         // The shortest completion, then the end-of-turn token. Bans may leave
         // no way to write that one: another may do, but none in less room.
-        let count = |sampling: &SamplingConfig| Spelling::new(sampling).whole(self.tokenizer, &completion);
-        let Some(tokens) = count(&job.cfg.sampling).or_else(|| count(&SamplingConfig::DEFAULT)) else { return Ok(()) };
+        let count = |spelling: &Spelling| spelling.whole(self.tokenizer, &completion);
+        let Some(tokens) = count(&spelling).or_else(|| count(&Spelling::new(&SamplingConfig::DEFAULT))) else { return Ok(()) };
         let needed = tokens + 1;
         let room = self.generator.context_capacity() - job.ids.len();
         let what = format!("the reply must be a tool call or JSON value of at least {needed} tokens");

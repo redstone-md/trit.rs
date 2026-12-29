@@ -225,6 +225,18 @@ fn completions_find_new_free_keys() {
 }
 
 #[test]
+fn completions_fill_strings_with_the_character_asked_for() {
+    let mut m = machine(&json!({ "type": "object", "properties": { "a": { "type": "string", "minLength": 3 } }, "required": ["a"] }));
+    let completed = |m: &JsonMachine| String::from_utf8(m.completion()).unwrap();
+    assert_eq!(completed(&m), r#"{"a":"___"}"#);
+    m.fill_with(b'x');
+    assert_eq!(completed(&m), r#"{"a":"xxx"}"#);
+    // Also keys, which must be new.
+    assert!(m.feed(br#"{"a":"abc","b":1,"b"#));
+    assert_eq!(completed(&m), r#"x":0}"#);
+}
+
+#[test]
 fn tool_call_objects() {
     let weather = weather();
     let empty = json!({ "type": "object", "properties": {} });

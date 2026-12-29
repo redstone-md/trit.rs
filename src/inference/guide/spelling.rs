@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
+use super::super::grammar::FILLER;
 use super::super::SamplingConfig;
 use crate::tokenizer::Tokenizer;
 
@@ -11,6 +12,8 @@ const PART: usize = 64;
 /// Longest part, in bytes: a text without a place to split it (see
 /// [`splits`]) for longer than that is split anywhere.
 const LONGEST_PART: usize = 512;
+/// Longest token looked for in the place of a banned one, in bytes.
+const LONGEST_PIECE: usize = 32;
 
 /// Spells text without the tokens that logit biases ban.
 ///
@@ -20,14 +23,24 @@ pub(in crate::inference) struct Spelling {
     banned: HashSet<u32>,
     /// The tokens of the parts seen so far (`None`: they need a banned one).
     parts: HashMap<String, Option<Vec<u32>>>,
-    /// The token of every byte that has one which is not banned.
-    bytes: OnceLock<Vec<Option<u32>>>,
+    /// The tokens not banned, by their text.
+    pieces: OnceLock<HashMap<Vec<u8>, u32>>,
+    filler: OnceLock<u8>,
 }
 
 impl Spelling {
     /// Without the tokens that `sampling` bans.
     pub fn new(sampling: &SamplingConfig) -> Self {
-        Self { banned: sampling.banned().collect(), parts: HashMap::new(), bytes: OnceLock::new() }
+        Self { banned: sampling.banned().collect(), parts: HashMap::new(), pieces: OnceLock::new(), filler: OnceLock::new() }
+    }
+
+    /// A character that can be written, for [`fill_with`](super::Constraint::fill_with):
+    /// [`FILLER`] if that is one, or if none is.
+    pub fn filler(&self, tokenizer: &dyn Tokenizer) -> u8 {
+        *self.filler.get_or_init(|| {
+            let mut fillers = [FILLER].into_iter().chain(b'a'..=b'z').chain(b' '..=b'~').filter(|b| !matches!(b, b'"' | b'\\'));
+            fillers.find(|&b| self.spell(tokenizer, char::from(b).encode_utf8(&mut [0; 4])).is_some()).unwrap_or(FILLER)
+        })
     }
 
     /// Whether `text` can be written in fewer than `room` tokens, i.e. with
@@ -46,7 +59,7 @@ impl Spelling {
         // The rest of a character that was begun takes at most a token a byte.
         let begun = text.iter().take_while(|&&b| b & 0xC0 == 0x80).count();
         if !self.banned.is_empty() {
-            self.by_bytes(tokenizer, &text[..begun])?;
+            self.respell(tokenizer, &text[..begun])?;
         }
         let text = std::str::from_utf8(&text[begun..]).ok()?;
         parts(text).try_fold(begun, |sum, part| Some(sum + self.part(tokenizer, part)?.len()))
@@ -77,61 +90,59 @@ impl Spelling {
         self.parts[part].as_deref()
     }
 
-    /// `text` as the tokenizer spells it, but with others where it would
-    /// take a banned token; `None` if there are none.
+    /// `text` as the tokenizer spells it, but with others where it would take
+    /// a banned token: those of its text, or else of all of `text`, as a
+    /// token there is may also hold the text around the banned one (`{"`
+    /// without `{`). `None` if there are none.
     fn spell(&self, tokenizer: &dyn Tokenizer, text: &str) -> Option<Vec<u32>> {
         let mut spelled = Vec::new();
         for token in tokenizer.encode(text) {
             if !self.banned.contains(&token) {
                 spelled.push(token);
-                continue;
+            } else if let Some(others) = self.respell(tokenizer, &tokenizer.decode_bytes(&[token])) {
+                spelled.extend(others);
+            } else {
+                return self.respell(tokenizer, text.as_bytes());
             }
-            let bytes = tokenizer.decode_bytes(&[token]);
-            spelled.extend(match std::str::from_utf8(&bytes) {
-                Ok(text) => self.respell(tokenizer, text),
-                Err(_) => self.by_bytes(tokenizer, &bytes),
-            }?);
         }
         Some(spelled)
     }
 
-    /// The fewest tokens not banned that write `text`, the text of a token:
-    /// each one the spelling of a piece of it, or of one character with
-    /// others, those of its bytes if need be.
-    fn respell(&self, tokenizer: &dyn Tokenizer, text: &str) -> Option<Vec<u32>> {
-        // The best spelling of the text before every character and before the end.
-        let mut best: Vec<(usize, Option<Vec<u32>>)> = vec![(0, Some(Vec::new()))];
-        for (at, c) in text.char_indices() {
-            let end = at + c.len_utf8();
-            let spellings = best.iter().filter_map(|(start, before)| {
-                let before = before.as_ref()?;
-                let mut piece = tokenizer.encode(&text[*start..end]);
-                if piece.iter().any(|t| self.banned.contains(t)) {
-                    piece = (*start == at).then(|| self.by_bytes(tokenizer, c.encode_utf8(&mut [0; 4]).as_bytes()))??;
-                }
-                (piece.len() == 1 || *start == at).then(|| [before.as_slice(), &piece].concat())
-            });
-            let shortest = spellings.min_by_key(Vec::len);
-            best.push((end, shortest));
-        }
-        best.pop()?.1
-    }
-
-    /// `bytes` as tokens of a byte each, none of them banned.
-    fn by_bytes(&self, tokenizer: &dyn Tokenizer, bytes: &[u8]) -> Option<Vec<u32>> {
+    /// The fewest tokens not banned that write `bytes`.
+    fn respell(&self, tokenizer: &dyn Tokenizer, bytes: &[u8]) -> Option<Vec<u32>> {
         if bytes.is_empty() {
             return Some(Vec::new());
         }
-        let tokens = self.bytes.get_or_init(|| {
-            let mut tokens = vec![None; 256];
+        let pieces = self.pieces.get_or_init(|| {
+            let mut pieces = HashMap::with_capacity(tokenizer.vocab_size());
             for token in (0..tokenizer.vocab_size() as u32).filter(|t| !self.banned.contains(t)) {
-                if let [byte] = tokenizer.decode_bytes(&[token])[..] {
-                    tokens[usize::from(byte)].get_or_insert(token);
+                let bytes = tokenizer.decode_bytes(&[token]);
+                if (1..=LONGEST_PIECE).contains(&bytes.len()) {
+                    pieces.entry(bytes).or_insert(token);
                 }
             }
-            tokens
+            pieces
         });
-        bytes.iter().map(|&b| tokens[usize::from(b)]).collect()
+        // For every length, the fewest tokens that write as many bytes: how
+        // many, the last one and where that starts.
+        let mut best = vec![Some((0, 0, 0))];
+        for end in 1..=bytes.len() {
+            let spellings = (end.saturating_sub(LONGEST_PIECE)..end).filter_map(|start| {
+                let (before, ..) = best[start]?;
+                Some((before + 1, *pieces.get(&bytes[start..end])?, start))
+            });
+            let shortest = spellings.min_by_key(|(count, ..)| *count);
+            best.push(shortest);
+        }
+        let mut spelled = Vec::new();
+        let mut end = bytes.len();
+        while end > 0 {
+            let (_, token, start) = best[end]?;
+            spelled.push(token);
+            end = start;
+        }
+        spelled.reverse();
+        Some(spelled)
     }
 }
 

@@ -57,6 +57,13 @@ pub trait Constraint {
         None
     }
 
+    /// Fill strings that a completion must make longer with `filler`, a
+    /// printable ASCII character that needs no escape, instead of `_`
+    /// (which the output may not be able to hold).
+    fn fill_with(&mut self, filler: u8) {
+        let _ = filler;
+    }
+
     /// An independent copy of the current state (speculative decoding checks
     /// draft tokens on it); `None` if the constraint cannot be copied.
     fn fork(&self) -> Option<Box<dyn Constraint>> {
@@ -81,6 +88,9 @@ const MAX_NUMBER: u8 = 32;
 const MAX_EXPONENT: u8 = 2;
 /// Parse states kept alive at once (alternatives of `anyOf`).
 const MAX_STATES: usize = 128;
+
+/// What completions fill strings with, unless told otherwise.
+pub(in crate::inference) const FILLER: u8 = b'_';
 
 /// Longest completion, in bytes. A value that needs more is never started.
 const MAX_COMPLETION: usize = 1 << 16;
@@ -171,6 +181,10 @@ impl Constraint for JsonMachine {
     fn completion_after(&self, bytes: &[u8]) -> Option<Vec<u8>> {
         let mut m = self.clone();
         m.feed(bytes).then(|| JsonMachine::completion(&m))
+    }
+
+    fn fill_with(&mut self, filler: u8) {
+        Schema::fill_with(&mut self.schema, filler);
     }
 
     fn fork(&self) -> Option<Box<dyn Constraint>> {

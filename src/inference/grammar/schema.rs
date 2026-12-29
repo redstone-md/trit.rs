@@ -1,11 +1,13 @@
 //! The compiled form of JSON Schemas: the node arena the validator walks.
 
+use std::sync::Arc;
+
 use serde_json::Value;
 
 use super::closing::ENDLESS;
 use super::compile::Compiler;
 use super::limits::Limits;
-use super::{NodeId, ANY, MAX_COMPLETION, MAX_STATES};
+use super::{NodeId, ANY, FILLER, MAX_COMPLETION, MAX_STATES};
 use crate::inference::json::Json;
 use crate::{bail, Result};
 
@@ -89,6 +91,8 @@ pub struct Schema {
     pub(super) root: NodeId,
     /// Steps compiling it took so far.
     pub(super) work: usize,
+    /// What completions fill strings with that must be longer.
+    pub(super) filler: u8,
 }
 
 /// Bytes of a tool call besides the name and what follows it.
@@ -97,7 +101,7 @@ const CALL: usize = r#"{"name":}"#.len();
 impl Schema {
     fn base() -> Self {
         let nodes = vec![Node::Spec(Spec::of_types(types::ALL)), Node::AnyOf(Vec::new())];
-        let mut s = Self { nodes, costs: Vec::new(), root: ANY, work: 0 };
+        let mut s = Self { nodes, costs: Vec::new(), root: ANY, work: 0, filler: FILLER };
         s.settle(0);
         s
     }
@@ -156,6 +160,13 @@ impl Schema {
         s.root = s.push(object("name", names));
         s.settle(names);
         Ok(s)
+    }
+
+    /// Have completions fill strings with `filler`.
+    pub(in crate::inference) fn fill_with(schema: &mut Arc<Self>, filler: u8) {
+        if schema.filler != filler {
+            Arc::make_mut(schema).filler = filler;
+        }
     }
 
     pub(super) fn push(&mut self, node: Node) -> NodeId {

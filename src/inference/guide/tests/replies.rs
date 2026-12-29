@@ -173,6 +173,50 @@ fn a_ban_on_the_newline_leaves_tool_calls_alone() {
     }
 }
 
+/// A tool with a required and an optional string, neither of them empty.
+fn note() -> Tool {
+    let text = json!({ "type": "string", "minLength": 1 });
+    let parameters =
+        json!({ "type": "object", "properties": { "city": text, "note": text }, "required": ["city"], "additionalProperties": false });
+    Tool { name: "now".into(), parameters, rendered: String::new() }
+}
+
+/// The reply of a model that wants to write `script`, a call of [`note`], if it likes.
+fn calling(tok: &dyn Tokenizer, bans: &[u32], budget: usize, script: &str) -> Run {
+    let spec = ReplySpec::new(&[note()], &ToolChoice::Auto, true, &ResponseFormat::Text, false, vec![]).unwrap().unwrap();
+    run(&mut ReplyConstraint::new(spec), tok, bans, budget, wants(tok, script))
+}
+
+#[test]
+fn a_ban_on_the_filler_leaves_strings_with_a_least_length_alone() {
+    let tok = tokenizer();
+    let bans = [one(&tok, '_') as u32, one(&tok, 'a') as u32];
+    let full = r#"{"city": "x", "note": "y"}"#;
+    let r = run(&mut following(&note().parameters), &tok, &bans, 4000, wants(&tok, full));
+    assert_eq!((r.text.as_str(), r.cut, r.end), (full, false, End::Stop));
+    // Near the limit they are filled with a character that can be written.
+    for start in ["{\"", r#"{"city":"x","note"#] {
+        let r = run(&mut following(&note().parameters), &tok, &bans, tok.encode(start).len() + 12, wants(&tok, start));
+        let v: Value = serde_json::from_str(&r.text).unwrap_or_else(|e| panic!("{e}: {r:?}"));
+        assert!(r.cut && v.as_object().unwrap().values().all(|s| !s.as_str().unwrap().is_empty()), "{r:?}");
+    }
+}
+
+#[test]
+fn a_banned_brace_is_written_with_what_follows_it() {
+    let tok = tokenizer();
+    let brace = one(&tok, '{') as u32;
+    // The braces of the call come with the quote after them.
+    let call = r#"<tool_call>{"name": "now", "arguments": {"city": "x"}}</tool_call>"#;
+    for budget in [4000, tok.encode(call).len() + 1] {
+        let r = calling(&tok, &[brace], budget, call);
+        assert_eq!((r.text.as_str(), r.end), (call, End::Stop), "{budget}");
+    }
+    // Without that token no call can be written, nor started.
+    let r = calling(&tok, &[brace, tok.encode("{\"")[0]], 4000, call);
+    assert!(!r.text.contains("<tool_call>"), "{r:?}");
+}
+
 #[test]
 fn a_stop_string_in_the_shortest_completion_rules_out_nothing_else() {
     let tok = tokenizer();
@@ -341,8 +385,10 @@ fn random_models_and_bans_keep_the_rules() {
         json!({ "type": "object", "additionalProperties": { "type": ["string", "null"] } }),
         json!({ "anyOf": [{ "enum": ["abcd", "bcd"] }, { "type": "array", "items": { "type": "integer" } },
                 { "type": "object", "properties": { "ab": { "const": "bc" } }, "required": ["ab"] }] }),
+        json!({ "type": "object", "properties": { "a": { "type": "string", "minLength": 3 }, "b": { "type": "string", "minLength": 1 } },
+                "required": ["a"] }),
     ];
-    let mut useful: Vec<u32> = "\"{}[]:,0123abcdetrufalsnx".chars().map(|c| one(&tok, c) as u32).collect();
+    let mut useful: Vec<u32> = "\"{}[]:,0123abcdetrufalsnx_".chars().map(|c| one(&tok, c) as u32).collect();
     useful.extend(MERGED);
     let seeds = std::env::var("SEEDS").map_or(2000, |s| s.parse().unwrap());
     let (mut cuts, mut early) = (0, 0);

@@ -167,9 +167,10 @@ impl Text {
     }
 
     /// Write the shortest rest of the string, its closing quote included.
-    pub(super) fn end(&self, out: &mut Vec<u8>) {
+    /// Characters it lacks are `filler`.
+    pub(super) fn end(&self, filler: u8, out: &mut Vec<u8>) {
         self.s.end(out);
-        out.resize(out.len() + self.lacks(), FILLER);
+        out.resize(out.len() + self.lacks(), filler);
         out.push(b'"');
     }
 
@@ -185,9 +186,6 @@ impl Text {
         self.allowed.min.saturating_sub(self.chars + usize::from(!self.s.clean()))
     }
 }
-
-/// What strings that must be longer are filled with.
-const FILLER: u8 = b'_';
 
 /// Continuation bytes after a UTF-8 lead byte and the range of the first one.
 fn utf8_lead(b: u8) -> Option<(u8, u8, u8)> {
