@@ -175,6 +175,11 @@ fn parses_calls_out_of_replies() {
     assert_eq!((r.content.as_str(), r.calls.len()), ("a<tool_call>oops</tool_call>b", 0));
     let r = parse("  plain text\n", false);
     assert_eq!((r.content.as_str(), r.calls.len()), ("  plain text\n", 0));
+    // Nor is the start of a tag that the model never finished.
+    for (text, content) in [("Hi <tool_call", "Hi"), ("Hi <tool_", "Hi"), ("Hi <tool", "Hi <tool"), ("Hi <tool_call x", "Hi <tool_call x")]
+    {
+        assert_eq!(parse(text, false).content, content);
+    }
     // A call cut off (by the token limit) before its name is complete is
     // dropped, not shown with a closing tag the model never wrote.
     for cut in ["<tool_call>\n", "Hi <tool_call>\n{\"name", "Hi\n<tool_call>\n{\"name\": \"f\", \"argu"] {
@@ -201,35 +206,84 @@ fn a_call_written_inside_the_reasoning_is_a_call() {
 }
 
 #[test]
+fn a_closing_tag_in_an_argument_does_not_end_the_call() {
+    let html = r#"{"html":"a </tool_call> b","n":{"x":"}\\\"</tool_call>"}}"#;
+    let call = format!("<tool_call>\n{{\"name\": \"f\", \"arguments\": {html}}}\n</tool_call>");
+    let r = parse(&format!("Hi\n{call}\n{call}"), false);
+    assert_eq!((calls(&r), r.content.as_str()), (vec![("f", html), ("f", html)], "Hi"));
+    // Cut off after its JSON or within the tag, too.
+    for cut in [1, 12, 13] {
+        assert_eq!(calls(&parse(&call[..call.len() - cut], false)), [("f", html)], "{cut}");
+    }
+    let r = parse("<tool_call>{\"arguments\":{\"x\":\"</tool_call>\"},\"name\":\"f\"}</tool_call> ok", false);
+    assert_eq!((calls(&r), r.content.as_str()), (vec![("f", r#"{"x": "</tool_call>"}"#)], "ok"));
+    // Where the JSON is broken or never ends, the first tag closes the call.
+    for (args, after) in
+        [(r#"{"a":"x"#, " and </tool_call>"), (r#"{"a":"x"#, " \"b\" more </tool_call>"), (r#"{"a" "x"#, "\"}}</tool_call>")]
+    {
+        let r = parse(&format!("<tool_call>{{\"name\":\"f\",\"arguments\":{args}</tool_call>{after}"), false);
+        assert_eq!((calls(&r), r.content.as_str()), (vec![("f", args)], after.trim_start()));
+    }
+}
+
+#[test]
+fn the_text_after_a_call_with_a_closing_tag_in_it_is_located() {
+    let call = r#"<tool_call>{"name":"f","arguments":{"a":"</tool_call> b"}}</tool_call>"#;
+    let text = format!("b {call}{call} b");
+    let mut parser = ReplyParser::new(ReasoningSplitter::new(false), true);
+    let mut cursor = parser.cursor();
+    let mut events = parser.push(&text);
+    events.extend(parser.finish());
+    let found: Vec<_> = events.iter().filter_map(|e| cursor.locate(&text, e)).collect();
+    assert_eq!(found, [0..1, text.len() - 1..text.len()]);
+}
+
+#[test]
 fn streaming_matches_whole_parse() {
-    let texts = [
+    let mut texts = vec![
         format!("Checking now.\n\n{CALL}\n{CALL}\n"),
         "<tool_call>\n{\"name\": \"f\", \"arguments\": {\"a\": {\"b\": [1, 2]} , \"c\": \"}\"} }\n</tool_call>".to_string(),
         "Ok </tool <tool_call x".to_string(),
         "<tool_call>{\"name\": \"é\", \"arguments\": {\"t\": \"ü\"}}".to_string(),
         "Cut <tool_call>\n{\"name\": \"f".to_string(),
+        "<tool_call>{\"name\":\"f\",\"arguments\":{\"a\":\"x </tool_call> }\"}}</tool_call> <tool_call>{\"name\":\"g\",\"arguments\":{}}</tool_call> y".to_string(),
+        "<tool_call>{\"name\":\"f\",\"arguments\":{\"a\":\"x</tool_call> y <tool_call>{\"name\":\"g\",\"arguments\":{}}</tool_call> z".to_string(),
+        "<tool_call>{\"name\":\"f\",\"arguments\":{\"a\":\"x</tool_call> y <tool_".to_string(),
+        "<tool_call>[\"</tool_call>\"] <tool_call>{\"x\":\"</tool_call>\"} </tool_call>".to_string(),
     ];
+    // Numbers cut off are not broken JSON yet; the last two are.
+    for n in ["-5", "12.5", "1e5", "1E-5", "-0.5e+10", "5", "true", "-", "1.e"] {
+        texts.push(format!("<tool_call>{{\"name\":\"f\",\"arguments\":{{\"a\":\"x </tool_call> y\",\"n\":{n}}}}}</tool_call> z"));
+    }
     for text in &texts {
         let whole = parse(text, false);
-        for step in 1..=7 {
-            let mut parser = ReplyParser::new(ReasoningSplitter::new(false), true);
-            let chars: Vec<char> = text.chars().collect();
-            let mut events: Vec<ReplyEvent> = chars.chunks(step).flat_map(|c| parser.push(&c.iter().collect::<String>())).collect();
-            events.extend(parser.finish());
-            assert!(!events.iter().any(|e| matches!(e, ReplyEvent::Text(t) if t.contains('<') && t.contains("tool_call>"))));
-            let mut streamed = ParsedReply::default();
-            for e in events {
-                match e {
-                    ReplyEvent::Reasoning(r) => streamed.reasoning.push_str(&r),
-                    ReplyEvent::Text(t) => streamed.content.push_str(&t),
-                    ReplyEvent::CallStart { id, name, index } => {
-                        assert_eq!(index, streamed.calls.len());
-                        streamed.calls.push((id, name, String::new()));
-                    }
-                    ReplyEvent::CallArguments { index, text } => streamed.calls[index].2.push_str(&text),
-                }
+        let check = |pieces: Vec<String>| {
+            let streamed = streamed(&pieces);
+            assert!(whole.content.contains("tool_call>") || !streamed.content.contains("tool_call>"));
+            assert_eq!((&streamed.content, calls(&streamed)), (&whole.content, calls(&whole)), "{pieces:?}");
+        };
+        let chars: Vec<char> = text.chars().collect();
+        (1..=7).for_each(|step| check(chars.chunks(step).map(String::from_iter).collect()));
+        (0..chars.len()).for_each(|at| check(vec![String::from_iter(&chars[..at]), String::from_iter(&chars[at..])]));
+    }
+}
+
+/// The reply that comes in `pieces`.
+fn streamed(pieces: &[String]) -> ParsedReply {
+    let mut parser = ReplyParser::new(ReasoningSplitter::new(false), true);
+    let mut events: Vec<ReplyEvent> = pieces.iter().flat_map(|piece| parser.push(piece)).collect();
+    events.extend(parser.finish());
+    let mut reply = ParsedReply::default();
+    for e in events {
+        match e {
+            ReplyEvent::Reasoning(r) => reply.reasoning.push_str(&r),
+            ReplyEvent::Text(t) => reply.content.push_str(&t),
+            ReplyEvent::CallStart { id, name, index } => {
+                assert_eq!(index, reply.calls.len());
+                reply.calls.push((id, name, String::new()));
             }
-            assert_eq!((&streamed.content, calls(&streamed)), (&whole.content, calls(&whole)), "{text:?} in pieces of {step}");
+            ReplyEvent::CallArguments { index, text } => reply.calls[index].2.push_str(&text),
         }
     }
+    reply
 }

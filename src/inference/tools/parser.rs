@@ -5,6 +5,7 @@ use std::ops::Range;
 
 use rand::distributions::Alphanumeric;
 use rand::Rng;
+use serde::de::IgnoredAny;
 
 use super::super::chat::{partial_suffix, THINK_CLOSE, THINK_OPEN, TOOL_CALL_CLOSE, TOOL_CALL_OPEN};
 use super::super::json::Json;
@@ -61,6 +62,48 @@ fn arguments_end(body: &str, start: usize) -> usize {
     end.max(start)
 }
 
+/// Where a call ends.
+enum CallEnd {
+    /// At its closing tag, which starts here.
+    Closed(usize),
+    /// Not yet. Its text goes up to here at least.
+    Open(usize),
+    /// At the closing tag that starts here, unless that turns out to be in a
+    /// string of its JSON.
+    Unsure(usize),
+}
+
+/// Whether the JSON text `body` may only lack its end. A number at its end
+/// is left out: serde_json takes one cut off (`-`, `1.`, `1e`) for an error.
+fn is_cut_off(body: &str) -> bool {
+    let body = body.trim_end_matches(|c: char| c.is_ascii_digit() || "+-.eE".contains(c));
+    serde_json::from_str::<IgnoredAny>(body).is_err_and(|e| e.is_eof())
+}
+
+/// Where the call ends whose text after the opening tag is `body`: at the
+/// first closing tag after its JSON object, or at the first one of all if it
+/// is not an object.
+fn call_end(body: &str) -> CallEnd {
+    let Some(first) = body.find(TOOL_CALL_CLOSE) else {
+        return CallEnd::Open(body.len() - partial_suffix(body, TOOL_CALL_CLOSE));
+    };
+    if !body.trim_start().starts_with('{') {
+        return CallEnd::Closed(first);
+    }
+    let mut values = serde_json::Deserializer::from_str(body).into_iter::<IgnoredAny>();
+    match values.next() {
+        Some(Ok(_)) => {
+            let end = values.byte_offset();
+            match body[end..].find(TOOL_CALL_CLOSE) {
+                Some(tag) => CallEnd::Closed(end + tag),
+                None => CallEnd::Open(body.len() - partial_suffix(&body[end..], TOOL_CALL_CLOSE)),
+            }
+        }
+        Some(Err(_)) if is_cut_off(body) => CallEnd::Unsure(first),
+        _ => CallEnd::Closed(first),
+    }
+}
+
 /// A call being read: its index and, once the head was read, where its
 /// arguments start and how much of them was passed on.
 #[derive(Debug, Clone)]
@@ -109,14 +152,13 @@ impl ToolCallSplitter {
                 self.pending.drain(..cut);
                 return;
             };
-            if let Some(end) = self.pending.find(TOOL_CALL_CLOSE) {
-                let call = call.clone();
-                self.finish_call(&call, end, true, out);
-                self.pending.drain(..end + TOOL_CALL_CLOSE.len());
-                self.call = None;
-                self.trim_start = true;
-                continue;
-            }
+            let safe = match call_end(&self.pending) {
+                CallEnd::Closed(end) => {
+                    self.close_call(end, out);
+                    continue;
+                }
+                CallEnd::Open(safe) | CallEnd::Unsure(safe) => safe,
+            };
             if call.args.is_none() {
                 if let Some((name, start)) = call_head(&self.pending) {
                     out.push(ReplyEvent::CallStart { index: call.index, id: call_id(), name });
@@ -124,7 +166,6 @@ impl ToolCallSplitter {
                 }
             }
             if let Some((start, sent)) = &mut call.args {
-                let safe = self.pending.len() - partial_suffix(&self.pending, TOOL_CALL_CLOSE);
                 let end = arguments_end(&self.pending[..safe], *start);
                 if end > *sent {
                     out.push(ReplyEvent::CallArguments { index: call.index, text: self.pending[*sent..end].to_string() });
@@ -133,6 +174,15 @@ impl ToolCallSplitter {
             }
             return;
         }
+    }
+
+    /// End the open call at its closing tag, which starts at `end`.
+    fn close_call(&mut self, end: usize, out: &mut Vec<ReplyEvent>) {
+        if let Some(call) = self.call.take() {
+            self.finish_call(&call, end, true, out);
+        }
+        self.pending.drain(..end + TOOL_CALL_CLOSE.len());
+        self.trim_start = true;
     }
 
     /// Pass on the rest of `call`, whose JSON text is `pending[..end]`, and
@@ -178,10 +228,28 @@ impl ToolCallSplitter {
     }
 
     fn finish(&mut self, out: &mut Vec<ReplyEvent>) {
-        if let Some(call) = self.call.take() {
-            // A call that ended before its closing tag or within it.
-            let end = self.pending.len() - partial_suffix(&self.pending, TOOL_CALL_CLOSE);
-            self.finish_call(&call, end, false, out);
+        while self.call.is_some() {
+            match call_end(&self.pending) {
+                // Its JSON never ended: what follows the tag is another part of the reply.
+                CallEnd::Closed(end) | CallEnd::Unsure(end) => {
+                    self.close_call(end, out);
+                    self.push("", out);
+                }
+                // A call that ended before its closing tag or within it.
+                CallEnd::Open(end) => {
+                    if let Some(call) = self.call.take() {
+                        self.finish_call(&call, end, false, out);
+                    }
+                    self.pending.clear();
+                    return;
+                }
+            }
+        }
+        // The start of a tag that the model did not (or could not) finish is markup too.
+        let tag = partial_suffix(&self.pending, TOOL_CALL_OPEN);
+        if tag > "<tool".len() {
+            self.pending.truncate(self.pending.len() - tag);
+            push_text(out, self.pending.trim_end());
         } else if self.calls > 0 {
             push_text(out, self.pending.trim_end());
         } else if !self.trim_start {
@@ -321,7 +389,10 @@ impl ReplyCursor {
             }
             // A call ends with its closing tag.
             (Block::Call, _) => {
-                self.skip(text, |rest| rest.find(TOOL_CALL_CLOSE).map(|end| &rest[end + TOOL_CALL_CLOSE.len()..]));
+                self.skip(text, |rest| match rest.split_once(TOOL_CALL_OPEN).map(|(_, body)| (body, call_end(body)))? {
+                    (body, CallEnd::Closed(end) | CallEnd::Unsure(end)) => Some(&body[end + TOOL_CALL_CLOSE.len()..]),
+                    (_, CallEnd::Open(_)) => None,
+                });
             }
             _ => {}
         }
