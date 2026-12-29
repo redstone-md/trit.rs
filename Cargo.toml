@@ -1,6 +1,6 @@
 [package]
 name = "tritlm"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 rust-version = "1.91"
 description = "Ternary deep learning framework and LLM engine: tensors with autograd, BitNet-style training, 2-bit packed inference"

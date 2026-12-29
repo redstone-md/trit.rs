@@ -7,6 +7,12 @@ and older are in [docs/changelog/0.2.md](docs/changelog/0.2.md). The format foll
 
 ## [Unreleased]
 
+## [0.4.0] — 2026-12-29
+
+Convert again `.trit` files made from GGUF files of `llama` models, from BitNet b1.58 models, from
+GLM-4.5 checkpoints and from Falcon3 GGUF files: older versions converted them wrongly (see Fixed and
+Added). Other files keep working.
+
 ### Added
 
 - **[Long prompts in `trit serve`][u-disconnects]**: streams carry `: prefill 1280/3686` comments
@@ -258,5 +264,6 @@ The figures against llama.cpp are medians of 10 runs on a shared 4-vCPU Xeon VM 
 [c-errors]: docs/changelog/0.3-changed.md#errors
 [c-library]: docs/changelog/0.3-changed.md#library-api
 
-[Unreleased]: https://github.com/redstone-md/trit.rs/compare/v0.3.0...main
+[Unreleased]: https://github.com/redstone-md/trit.rs/compare/v0.4.0...main
+[0.4.0]: https://github.com/redstone-md/trit.rs/releases/tag/v0.4.0
 [0.3.0]: https://github.com/redstone-md/trit.rs/releases/tag/v0.3.0
