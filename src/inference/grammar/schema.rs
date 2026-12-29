@@ -69,6 +69,12 @@ pub(super) enum Node {
     Spec(Spec),
     /// One of these exact serialisations (`enum` / `const`).
     Literal(Vec<Vec<u8>>),
+    /// The name of a tool call, and the object that each one makes of the
+    /// call after it. All tools are read as one value, however many there are.
+    Names {
+        names: Vec<Vec<u8>>,
+        calls: Vec<NodeId>,
+    },
     /// Any of these nodes, none of which is an `AnyOf` itself (once settled,
     /// those with the shortest values come first).
     AnyOf(Vec<NodeId>),
@@ -84,6 +90,9 @@ pub struct Schema {
     /// Steps compiling it took so far.
     pub(super) work: usize,
 }
+
+/// Bytes of a tool call besides the name and what follows it.
+const CALL: usize = r#"{"name":}"#.len();
 
 impl Schema {
     fn base() -> Self {
@@ -124,23 +133,28 @@ impl Schema {
     }
 
     /// Objects `{"name": <one of the names>, "arguments": <its schema>}` in
-    /// that key order: the JSON of a Hermes-style tool call.
+    /// that key order: the JSON of a Hermes-style tool call. No two tools
+    /// may have the same name.
     pub fn tool_calls<'a>(tools: impl IntoIterator<Item = (&'a str, &'a Value)>) -> Result<Self> {
         let mut s = Self::base();
-        let mut alternatives = Vec::new();
+        let object = |key: &str, node: NodeId| {
+            let props = vec![Prop { key: key.into(), node, required: true }];
+            Node::Spec(Spec { props, additional: None, ordered: true, ..Spec::of_types(types::OBJECT) })
+        };
+        let (mut names, mut calls) = (Vec::new(), Vec::new());
         for (name, parameters) in tools {
             let arguments = s.add(&Json::from_value(parameters), false)?;
-            let name = s.push(Node::Literal(vec![serde_json::to_vec(name)?]));
-            let props = [("name", name), ("arguments", arguments)]
-                .iter()
-                .map(|(key, node)| Prop { key: key.as_bytes().to_vec(), node: *node, required: true })
-                .collect();
-            let call = Spec { props, additional: None, ordered: true, ..Spec::of_types(types::OBJECT) };
-            alternatives.push(s.push(Node::Spec(call)));
-            s.settle(name);
+            let call = s.push(object("arguments", arguments));
+            s.settle(call);
+            names.push(serde_json::to_vec(name)?);
+            if CALL + names[calls.len()].len() + s.spec(call).owed > MAX_COMPLETION {
+                bail!(Config, "no call of '{name}' has at most {MAX_COMPLETION} bytes");
+            }
+            calls.push(call);
         }
-        s.root = s.push(Node::AnyOf(alternatives));
-        s.settle(s.root);
+        let names = s.push(Node::Names { names, calls });
+        s.root = s.push(object("name", names));
+        s.settle(names);
         Ok(s)
     }
 
@@ -189,7 +203,7 @@ impl Schema {
 
     pub(super) fn literals(&self, node: NodeId) -> &[Vec<u8>] {
         match &self.nodes[node] {
-            Node::Literal(c) => c,
+            Node::Literal(c) | Node::Names { names: c, .. } => c,
             _ => unreachable!("literal frames come from literal nodes"),
         }
     }

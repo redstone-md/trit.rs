@@ -66,7 +66,8 @@ impl Schema {
                 }
             };
             match &self.nodes[id] {
-                Node::Literal(_) => {}
+                // (Calls were settled before their names.)
+                Node::Literal(_) | Node::Names { .. } => {}
                 Node::AnyOf(alternatives) => alternatives.iter().for_each(|&a| needs(a, Use::Alternative)),
                 Node::Spec(spec) => {
                     spec.props.iter().filter(|p| p.required).for_each(|p| needs(p.node, Use::Member));
@@ -102,7 +103,7 @@ impl Schema {
             let mut node = std::mem::replace(&mut self.nodes[id], Node::AnyOf(Vec::new()));
             let finite = |n: NodeId| self.costs[n] != ENDLESS;
             match &mut node {
-                Node::Literal(_) => {}
+                Node::Literal(_) | Node::Names { .. } => {}
                 Node::AnyOf(alternatives) => {
                     alternatives.retain(|&a| finite(a));
                     // (See `Schema::start_value`.)
@@ -129,6 +130,9 @@ impl Schema {
     fn shortest(&self, id: NodeId) -> usize {
         match &self.nodes[id] {
             Node::Literal(values) => values.iter().map(Vec::len).min().unwrap_or(ENDLESS),
+            Node::Names { names, calls } => {
+                names.iter().zip(calls).map(|(name, &call)| name.len() + self.spec(call).owed).min().unwrap_or(ENDLESS)
+            }
             Node::AnyOf(alternatives) => alternatives.iter().map(|&a| self.costs[a]).min().unwrap_or(ENDLESS),
             Node::Spec(spec) => self.shortest_type(spec).1,
         }
@@ -193,7 +197,11 @@ impl Schema {
             };
             let leaf = self.leaves(&node).iter().min_by_key(|&&l| self.costs[l]).expect("nodes in use have a value");
             match &self.nodes[*leaf] {
-                Node::Literal(values) => out.extend(values.iter().min_by_key(|v| v.len()).expect("a literal")),
+                Node::Literal(_) | Node::Names { .. } => {
+                    let (literal, call) = self.literal_rest(*leaf, 0, 0);
+                    out.extend_from_slice(literal);
+                    todo.extend(call.into_iter().flat_map(rest_of_call));
+                }
                 Node::Spec(spec) => match self.shortest_type(spec).0 {
                     types::NULL => out.extend_from_slice(b"null"),
                     types::BOOLEAN => out.extend_from_slice(b"true"),
@@ -211,7 +219,7 @@ impl Schema {
                         todo.push(Piece::Bytes(b"}"));
                         let required: Vec<&Prop> = spec.props.iter().filter(|p| p.required).collect();
                         for (i, p) in required.into_iter().enumerate().rev() {
-                            todo.extend([Piece::Value(p.node), Piece::Bytes(b"\":"), Piece::Bytes(&p.key), Piece::Bytes(b"\"")]);
+                            todo.extend(member(p));
                             todo.extend((i > 0).then_some(Piece::Bytes(b",")));
                         }
                     }
@@ -240,7 +248,10 @@ impl Schema {
             Frame::Value(node) => self.costs[*node],
             Frame::Number(n) => n.rest().map_or(ENDLESS, |rest| rest.len()),
             Frame::Word { word, pos } => word.len() - pos,
-            Frame::Literal { node, pick, pos } => self.literal_rest(*node, *pick, *pos).len(),
+            Frame::Literal { node, pick, pos } => {
+                let (rest, call) = self.literal_rest(*node, *pick, *pos);
+                rest.len() + call.map_or(0, |call| call.owed)
+            }
             Frame::Str(text) => text.ending_size(),
             Frame::Object(o) => match o.at {
                 ObjAt::Open => o.owed.max(1),
@@ -257,11 +268,17 @@ impl Schema {
         }
     }
 
-    /// The shortest rest of a literal of which `literals[pick][..pos]` was read.
-    fn literal_rest(&self, node: NodeId, pick: usize, pos: usize) -> &[u8] {
+    /// The shortest rest of a literal of which `literals[pick][..pos]` was
+    /// read. The name of a call also brings the rest of the call.
+    fn literal_rest(&self, node: NodeId, pick: usize, pos: usize) -> (&[u8], Option<&Spec>) {
         let values = self.literals(node);
-        let shortest = values.iter().filter(|v| v.starts_with(&values[pick][..pos])).min_by_key(|v| v.len());
-        &shortest.expect("the literal read")[pos..]
+        let call = |i: usize| match &self.nodes[node] {
+            Node::Names { calls, .. } => Some(self.spec(calls[i])),
+            _ => None,
+        };
+        let possible = values.iter().enumerate().filter(|(_, v)| v.starts_with(&values[pick][..pos]));
+        let rests = possible.map(|(i, v)| (&v[pos..], call(i)));
+        rests.min_by_key(|(rest, call)| rest.len() + call.map_or(0, |call| call.owed)).expect("the literal read")
     }
 
     /// The shortest bytes that complete `st` (none if it is complete).
@@ -273,7 +290,11 @@ impl Schema {
                 Frame::Value(node) => self.write_value(*node, &mut out),
                 Frame::Number(n) => out.extend(n.rest().expect("a number that can end").bytes()),
                 Frame::Word { word, pos } => out.extend_from_slice(&word[*pos..]),
-                Frame::Literal { node, pick, pos } => out.extend_from_slice(self.literal_rest(*node, *pick, *pos)),
+                Frame::Literal { node, pick, pos } => {
+                    let (rest, call) = self.literal_rest(*node, *pick, *pos);
+                    out.extend_from_slice(rest);
+                    self.write(call.into_iter().flat_map(rest_of_call).collect(), &mut out);
+                }
                 Frame::Str(text) => text.end(&mut out),
                 Frame::Key { s, raw } => {
                     let Some(Frame::Object(o)) = frames.next() else { unreachable!("keys belong to objects") };
@@ -361,6 +382,16 @@ impl Schema {
         key.resize(key.len() + free, b'_');
         key.split_off(raw.len())
     }
+}
+
+/// The pieces of the member `p` of an object with its shortest value.
+fn member(p: &Prop) -> [Piece<'_>; 4] {
+    [Piece::Value(p.node), Piece::Bytes(b"\":"), Piece::Bytes(&p.key), Piece::Bytes(b"\"")]
+}
+
+/// The pieces of the members of a call after its name.
+fn rest_of_call(call: &Spec) -> impl Iterator<Item = Piece<'_>> {
+    call.props.iter().rev().flat_map(|p| member(p).into_iter().chain([Piece::Bytes(b",")]))
 }
 
 /// The pieces of `count` shortest values of `node`, commas between, when

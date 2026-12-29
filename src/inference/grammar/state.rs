@@ -38,6 +38,13 @@ pub(super) struct Obj {
     pub(super) value: NodeId,
 }
 
+impl Obj {
+    /// An object of `spec` (the node `node`) without members yet.
+    fn new(node: NodeId, spec: &Spec) -> Self {
+        Self { node, at: ObjAt::Open, used: vec![false; spec.props.len()], extra: Vec::new(), owed: spec.owed, value: ANY }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum ArrAt {
     Open,
@@ -259,7 +266,12 @@ impl Schema {
                         let prefix = &cands[i][..*pos];
                         let longer = cands.iter().any(|c| c.len() > *pos && c.starts_with(prefix));
                         if cands[i].len() == *pos && !longer {
+                            let node = *node;
                             st.pop();
+                            if let (Node::Names { calls, .. }, Some(Frame::Object(o))) = (&self.nodes[node], &mut st.top) {
+                                // What follows is up to the tool named.
+                                *o = Obj { at: ObjAt::Comma, ..Obj::new(calls[i], self.spec(calls[i])) };
+                            }
                         }
                         break;
                     }
@@ -357,7 +369,7 @@ impl Schema {
                 break;
             }
             match &self.nodes[leaf] {
-                Node::Literal(values) => {
+                Node::Literal(values) | Node::Names { names: values, .. } => {
                     if let Some(pick) = values.iter().position(|v| v.first() == Some(&b)) {
                         self.step(with(Frame::Literal { node: leaf, pick, pos: 0 }), b, out);
                     }
@@ -377,10 +389,7 @@ impl Schema {
 fn start_typed(node: NodeId, spec: &Spec, b: u8) -> Option<Frame> {
     let is = |mask: u8| spec.types & mask != 0;
     Some(match b {
-        b'{' if is(types::OBJECT) => {
-            let used = vec![false; spec.props.len()];
-            Frame::Object(Obj { node, at: ObjAt::Open, used, extra: Vec::new(), owed: spec.owed, value: ANY })
-        }
+        b'{' if is(types::OBJECT) => Frame::Object(Obj::new(node, spec)),
         b'[' if is(types::ARRAY) => Frame::Array(Arr { items: spec.items, at: ArrAt::Open, given: 0, allowed: spec.limits.items }),
         b'"' if is(types::STRING) => Frame::Str(Text::new(spec.limits.chars)),
         b'-' | b'0'..=b'9' if is(types::NUMBER | types::INTEGER) => {

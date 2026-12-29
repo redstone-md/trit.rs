@@ -79,8 +79,7 @@ const MAX_WS: u8 = 24;
 const MAX_NUMBER: u8 = 32;
 /// Most exponent digits of a number.
 const MAX_EXPONENT: u8 = 2;
-/// Parse states kept alive at once (alternatives of `anyOf`, the tools of a
-/// request: OpenAI allows 128).
+/// Parse states kept alive at once (alternatives of `anyOf`).
 const MAX_STATES: usize = 128;
 
 /// Longest completion, in bytes. A value that needs more is never started.

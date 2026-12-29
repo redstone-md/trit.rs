@@ -94,6 +94,36 @@ fn sizes_are_those_of_the_endings() {
 }
 
 #[test]
+fn every_tool_of_many_can_be_called() {
+    let schemas =
+        [json!({ "type": "object", "properties": { "q": { "type": "string" } }, "required": ["q"] }), json!({ "type": "object" })];
+    // Names with common beginnings, some of them the beginning of others.
+    let names: Vec<String> = (0..1000).map(|i| format!("get_{}{i}", ["", "user_", "é"][i % 3])).collect();
+    let tools = names.iter().enumerate().map(|(i, name)| (name.as_str(), &schemas[i % 2]));
+    let m = JsonMachine::new(Arc::new(Schema::tool_calls(tools).unwrap()));
+    for (i, name) in names.iter().enumerate() {
+        let call = |arguments: &str| format!(r#"{{ "name": "{name}" , "arguments": {arguments}}}"#);
+        // Tools are told apart by their names, in one state.
+        let (called, most) = looks(&m, &call(r#"{"q": "x"}"#));
+        assert!(called.is_complete() && most == 1, "{name}: {most}");
+        assert_eq!(complete(&m, &call("{}")), i % 2 == 1, "{name}");
+        assert!(!complete(&m, &format!(r#"{{"name":"{name}"}}"#)));
+    }
+    assert!(!m.accepts(br#"{"name":"get_1000"#) && !m.accepts(br#"{"name":"get_","#));
+    // The shortest call, not the one with the shortest name.
+    assert_eq!(String::from_utf8(m.completion()).unwrap(), r#"{"name":"get_3","arguments":{}}"#);
+}
+
+#[test]
+fn a_tool_without_a_call_of_a_valid_size_is_refused() {
+    let schema = |n: usize| json!({ "type": "object", "properties": { "a": { "type": "string", "minLength": n } }, "required": ["a"] });
+    let call = |n: usize| Schema::tool_calls([("f", &schema(n))]).map(|s| JsonMachine::new(Arc::new(s)).completion().len());
+    let rest = r#"{"name":"f","arguments":{"a":""}}"#.len();
+    assert_eq!(call(MAX_COMPLETION - rest - 1).unwrap(), MAX_COMPLETION - 1);
+    assert!(call(MAX_COMPLETION - rest + 1).unwrap_err().to_string().contains("'f'"));
+}
+
+#[test]
 fn a_large_definition_is_read_once() {
     // Every use used to search all of its keywords: a quadratic cost.
     let mut large: serde_json::Map<String, Value> = (0..200_000).map(|i| (format!("x{i}"), json!(i))).collect();
