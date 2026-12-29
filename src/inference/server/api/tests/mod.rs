@@ -320,14 +320,16 @@ fn chat_requests_with_tools() {
 }
 
 #[test]
-fn the_format_instruction_keeps_the_key_order_of_the_schema() {
+fn the_format_instruction_shows_the_schema_compactly_in_its_key_order() {
     let schema = r#"{"type": "object", "properties": {"reasoning": {"type": "string"}, "answer": {"type": "integer"}}, "additionalProperties": false}"#;
     let format = format!(r#"{{"type": "json_schema", "json_schema": {{"name": "x", "schema": {schema}}}}}"#);
     let raw = format!(r#"{{"messages": [{{"role": "user", "content": "hi"}}], "response_format": {format}}}"#);
     let mut r = ChatRequest::parse(raw.as_bytes(), &serde_json::from_str(&raw).unwrap()).unwrap();
     r.add_format_instruction();
     assert_eq!(r.messages[0].role, Role::System);
-    assert_eq!(r.messages[0].content, format!("Respond with a JSON object only. It must match this JSON schema:\n{schema}"));
+    let shown =
+        r#"{"type":"object","properties":{"reasoning":{"type":"string"},"answer":{"type":"integer"}},"additionalProperties":false}"#;
+    assert_eq!(r.messages[0].content, format!("Respond with a JSON object only. It must match this JSON schema:\n{shown}"));
 }
 
 #[test]
@@ -388,7 +390,7 @@ fn format_instructions_go_into_the_system_prompt() {
     r.add_format_instruction();
     assert_eq!(
         r.messages[0].content,
-        "Be brief.\n\nRespond with a JSON object only. It must match this JSON schema:\n{\"type\": \"object\"}"
+        "Be brief.\n\nRespond with a JSON object only. It must match this JSON schema:\n{\"type\":\"object\"}"
     );
     assert_eq!(r.messages.len(), 2);
 }

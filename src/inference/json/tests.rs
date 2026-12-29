@@ -5,6 +5,7 @@ fn keeps_key_order_and_writes_python_style() {
     let text = r#"{"type":"function","function":{"name":"f","parameters":{"z":1,"a":[true,null,"é\n\"x\u0001"]}}}"#;
     let v = Json::parse(text).unwrap();
     assert_eq!(v.python(), r#"{"type": "function", "function": {"name": "f", "parameters": {"z": 1, "a": [true, null, "é\n\"x\u0001"]}}}"#);
+    assert_eq!(v.compact(), text);
     assert_eq!(v.get("type").and_then(Json::as_str), Some("function"));
     assert_eq!(v.to_value(), serde_json::from_str::<Value>(text).unwrap());
     assert_eq!(Json::parse("{}").unwrap().python(), "{}");

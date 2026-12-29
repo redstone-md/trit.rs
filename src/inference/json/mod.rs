@@ -6,6 +6,7 @@
 //! in Python's `repr` form. `serde_json::Value` sorts object keys (its
 //! `preserve_order` feature needs another crate), so the tools and the response
 //! schema of a request are parsed again into [`Json`], which keeps the order.
+//! The schema is shown to the model without the spaces ([`Json::compact`]).
 
 use std::collections::HashMap;
 
@@ -119,12 +120,21 @@ impl Json {
 
     /// Text of `json.dumps(self, ensure_ascii=False)` (Jinja's `tojson` in HF chat templates).
     pub fn python(&self) -> String {
+        self.written(", ", ": ")
+    }
+
+    /// [`Json::python`] without the spaces between tokens.
+    pub fn compact(&self) -> String {
+        self.written(",", ":")
+    }
+
+    fn written(&self, comma: &str, colon: &str) -> String {
         let mut out = String::new();
-        self.write_python(&mut out);
+        self.write(comma, colon, &mut out);
         out
     }
 
-    fn write_python(&self, out: &mut String) {
+    fn write(&self, comma: &str, colon: &str, out: &mut String) {
         match self {
             Self::Null => out.push_str("null"),
             Self::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
@@ -134,9 +144,9 @@ impl Json {
                 out.push('[');
                 for (i, item) in items.iter().enumerate() {
                     if i > 0 {
-                        out.push_str(", ");
+                        out.push_str(comma);
                     }
-                    item.write_python(out);
+                    item.write(comma, colon, out);
                 }
                 out.push(']');
             }
@@ -144,11 +154,11 @@ impl Json {
                 out.push('{');
                 for (i, (key, value)) in self.members().into_iter().enumerate() {
                     if i > 0 {
-                        out.push_str(", ");
+                        out.push_str(comma);
                     }
                     write_python_string(key, out);
-                    out.push_str(": ");
-                    value.write_python(out);
+                    out.push_str(colon);
+                    value.write(comma, colon, out);
                 }
                 out.push('}');
             }

@@ -74,7 +74,7 @@ impl ChatRequest {
         }
         let mut note = "Respond with a JSON object only.".to_string();
         if let Some(schema) = schema {
-            note.push_str(&format!(" It must match this JSON schema:\n{}", schema.python()));
+            note.push_str(&format!(" It must match this JSON schema:\n{}", schema.compact()));
         }
         match self.messages.first_mut() {
             Some(m) if m.role == Role::System && !m.content.is_empty() => m.content = format!("{}\n\n{note}", m.content),
