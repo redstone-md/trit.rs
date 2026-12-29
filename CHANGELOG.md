@@ -122,6 +122,15 @@ and older are in [docs/changelog/0.2.md](docs/changelog/0.2.md). The format foll
   long reply cost a new look at all that is left to write.
 - **`</tool_call>` as a stop string** ends the reply after a whole call; its arguments used to end
   in `</tool_call`.
+- **`</tool_call>` in a string argument** no longer ends the call, which came back cut with the rest of it
+  in `content`, streamed or not.
+- **More than 128 tools** in a request: all of them can be called. Some could not, and another one was
+  called without a word.
+- **Bans on `_` or `{`**: strings with a `minLength` can be written without `_`, and calls and JSON with the
+  merged tokens that hold a banned character (`{"`). The reply was cut short, lacked optional members or
+  ended in an unfinished `<tool_call`, which is never shown now.
+- **Schemas of `response_format`** are shown to the model without spaces again: 20-35% fewer prompt tokens
+  than with them.
 - **Closed pipes on macOS**: a print that met the closed pipe could still report a
   "Broken pipe" panic when the process was already ending from the signal; it no longer does.
 - **Streaming with stop strings**: only text that a stop string really starts with is held back, not
