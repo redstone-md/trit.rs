@@ -189,10 +189,15 @@ fn failures_of_started_replies_are_reported_inside_them() {
         let mut body = request("ab", stream);
         body["n"] = json!(2);
         assert_eq!(post(addr, "/v1/completions", &body).status, 400);
-        let s = send_only(addr, &body);
-        s.shutdown(Shutdown::Write).unwrap();
-        let reply = read_reply(s);
-        assert_eq!(reply.status, 200);
+        // A reply is started early for a client seen to be half-closed; one
+        // refused before its closing arrived gets the plain 400 too.
+        let half_closed = || {
+            let s = send_only(addr, &body);
+            s.shutdown(Shutdown::Write).unwrap();
+            read_reply(s)
+        };
+        let mut replies = std::iter::repeat_with(half_closed).take(100).inspect(|r| assert!([200, 400].contains(&r.status), "{r:?}"));
+        let reply = replies.find(|r| r.status == 200).expect("a reply started before it failed");
         let error = if stream { stream_chunks(&reply).pop().unwrap() } else { reply.json() };
         assert!(error["error"]["message"].as_str().unwrap().contains("'n'"), "{error}");
     }
