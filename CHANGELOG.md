@@ -7,6 +7,13 @@ and older are in [docs/changelog/0.2.md](docs/changelog/0.2.md). The format foll
 
 ## [Unreleased]
 
+### Added
+
+- **Programming tasks** for `trit eval-tasks` and `trit improve`: `python` runs the function a model
+  writes in a container of its own, and `manual` asks for programs in a made-up language with a page of
+  its manual, all of it or none, which measures whether a model works from documentation.
+- **Library**: `TaskFamily::check` and `TaskFamily::ready` for families that need something outside of trit.
+
 ## [0.4.0] — 2026-12-29
 
 Convert again `.trit` files made from GGUF files of `llama` models, from BitNet b1.58 models, from

@@ -73,6 +73,20 @@ pub trait TaskFamily: Send + Sync {
     /// Check a reply (the visible answer, without reasoning) to `task`.
     fn verify(&self, task: &Task, reply: &str) -> Verdict;
 
+    /// [`TaskFamily::verify`], or an error where replies cannot be checked:
+    /// for families that need something outside of trit. The
+    /// self-improvement loop stops at one, as a reply not checked is not a
+    /// wrong reply.
+    fn check(&self, task: &Task, reply: &str) -> Result<Verdict> {
+        Ok(self.verify(task, reply))
+    }
+
+    /// Fails if [`TaskFamily::check`] would for every reply: asked before a
+    /// run, so that it does not end at its first reply.
+    fn ready(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// A reply to `task` that passes, if the family can write one: for
     /// tests and examples. The self-improvement loop never uses it.
     fn reference_reply(&self, task: &Task) -> Option<String> {

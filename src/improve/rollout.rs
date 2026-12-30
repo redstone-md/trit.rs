@@ -221,7 +221,7 @@ impl<'m> RolloutSampler<'m> {
         let mut replies = Vec::with_capacity(seeds.len());
         for group in seeds.chunks(rows) {
             for (out, &seed) in self.decode(&ids, group)?.into_iter().zip(group) {
-                replies.push(self.judged(family, task, seed, out));
+                replies.push(self.judged(family, task, seed, out)?);
             }
         }
         let mut replies = replies.into_iter();
@@ -291,10 +291,10 @@ impl<'m> RolloutSampler<'m> {
 
     /// The reply `out` to `task`, drawn with `seed`, with `family`'s
     /// verdict (failed when truncated).
-    fn judged(&self, family: &dyn TaskFamily, task: &Task, seed: Option<u64>, out: TextGeneration) -> Rollout {
+    fn judged(&self, family: &dyn TaskFamily, task: &Task, seed: Option<u64>, out: TextGeneration) -> Result<Rollout> {
         let Reply { text, tokens, truncated } = out.into();
-        let verdict = judge(family, task, &self.template, &text, truncated);
-        Rollout { seed, text, tokens, truncated, verdict }
+        let verdict = judge(family, task, &self.template, &text, truncated)?;
+        Ok(Rollout { seed, text, tokens, truncated, verdict })
     }
 
     /// The generator, with room for a `prompt_len`-token prompt and a reply
@@ -321,16 +321,12 @@ pub(super) fn prompt_ids(tokenizer: &dyn Tokenizer, template: &ChatTemplate, mes
 /// What `family` makes of `reply` to `task` prompted with `template`: only
 /// the visible answer is verified (what follows the reasoning, when the
 /// template opens a reasoning block), and a `truncated` reply fails.
-fn judge(family: &dyn TaskFamily, task: &Task, template: &ChatTemplate, reply: &str, truncated: bool) -> Verdict {
+fn judge(family: &dyn TaskFamily, task: &Task, template: &ChatTemplate, reply: &str, truncated: bool) -> Result<Verdict> {
     let mut splitter = template.splitter();
     let mut parts = splitter.push(reply);
     parts.extend(splitter.finish());
-    let verdict = family.verify(task, &parts.content);
-    if truncated {
-        verdict.truncated()
-    } else {
-        verdict
-    }
+    let verdict = family.check(task, &parts.content)?;
+    Ok(if truncated { verdict.truncated() } else { verdict })
 }
 
 #[cfg(test)]
@@ -345,21 +341,21 @@ mod tests {
         let gold = task.gold.as_u64().unwrap();
         let thinking = ChatTemplate::ChatMl { think: Thinking::Open };
         let reply = format!("x Answer: 1</think>\nwork\nAnswer: {gold}");
-        let verdict = judge(&Arith, &task, &thinking, &reply, false);
+        let verdict = judge(&Arith, &task, &thinking, &reply, false).unwrap();
         assert!(verdict.passed, "{verdict:?}");
         assert_eq!(verdict, Arith.verify(&task, &format!("work\nAnswer: {gold}")));
         // Without an opened reasoning block, the marker in it counts too.
         let plain = ChatTemplate::Plain { user: "User: ".into(), assistant: "Assistant:".into() };
         for template in [ChatTemplate::ChatMl { think: Thinking::Skip }, ChatTemplate::ChatMl { think: Thinking::Unsupported }, plain] {
-            assert!(!judge(&Arith, &task, &template, &reply, false).well_formed, "{template:?}");
+            assert!(!judge(&Arith, &task, &template, &reply, false).unwrap().well_formed, "{template:?}");
         }
         // A reply that never leaves its reasoning has no answer, cut or not.
         for truncated in [false, true] {
-            let verdict = judge(&Arith, &task, &thinking, &format!("so Answer: {gold}"), truncated);
+            let verdict = judge(&Arith, &task, &thinking, &format!("so Answer: {gold}"), truncated).unwrap();
             assert_eq!(verdict, Verdict::default(), "truncated: {truncated}");
         }
         // A cut reply fails even when its answer is right.
-        let verdict = judge(&Arith, &task, &thinking, &format!("x</think>\nAnswer: {gold}"), true);
+        let verdict = judge(&Arith, &task, &thinking, &format!("x</think>\nAnswer: {gold}"), true).unwrap();
         assert!(!verdict.passed && !verdict.well_formed && verdict.lenient, "{verdict:?}");
     }
 

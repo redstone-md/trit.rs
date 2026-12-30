@@ -71,7 +71,9 @@ models learn in seconds, on which the tests of [`trit improve`](improve.md) run)
 `countdown` asks for an expression that makes a target from 2 to 4 given numbers, each used
 once (`countdown:2` to `countdown:4`); `extract` asks for the fields of a short note as a
 JSON object (`extract:json2` to `json6`) or as a call of an offered tool (`extract:call2` to
-`call6`). Each task (`--n`, 100 per level) is answered greedily and with `--samples` seeded
+`call6`); `python` asks for a function, which is run in a container (`python:1` to
+`python:4` steps), and `manual` for a program in a made-up language with a page of its
+manual, all of it or none ([both](improve.md#task-families-and-levels)). Each task (`--n`, 100 per level) is answered greedily and with `--samples` seeded
 samples (4, at `--temp 0.7`), its replies decoded together (`TRIT_ROWS=off`: one after
 another, the same replies, more slowly); the tasks and the samples' seeds derive from
 `--seed`, so the same command gives the same replies, verdicts and metrics (only the timings

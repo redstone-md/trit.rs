@@ -80,6 +80,8 @@ those of [`trit eval-tasks`](training.md):
 | `repeat` | `1` to `12` (digits) | `Repeat exactly: 30418` | the reply is the digits alone (surrounding whitespace aside) |
 | `countdown` | `2` to `4` (how many numbers: 2 from 1–100 with a target from 10 to 200, 3 or 4 from 1–25 with a target from 10 to 100) | `Write an expression that equals 43 using each of the numbers 6, 15, 22 exactly once, with +, -, *, / and parentheses. Think step by step briefly. The last line of your reply must be 'Answer: ' followed by the expression alone, in plain text: no bold, no result, no period.` | the last line is `Answer:` and an expression that uses every given number exactly once, with `+ - * /` (also `−`, `×`, `÷`) and parentheses, and equals the target exactly (fractions along the way are fine); it may be followed by `= <number>`, which must then be the target; the marker appears nowhere else |
 | `extract` | `json2`, `json3`, `json4`, `json6` (a JSON object of 2 to 6 fields), `call2`, `call3`, `call4`, `call6` (a tool call with as many arguments), with more distractors and freer wording at each level | `Extract these fields from the note below and reply with only a JSON object:` then the fields with their types and descriptions, then the note (at `call` levels the tool is offered instead) | the reply is that object alone (a fence around it is fine), or one `<tool_call>` of the offered tool alone; it has exactly the asked keys, of the asked types; every value equals the note's (text ignoring case and spacing, codes ignoring case, numbers by value, dates as `YYYY-MM-DD`, times as `HH:MM`, `null` for what the note does not give); a call after reasoning comes after `</think>` |
+| `python` | `1` to `4` (steps) | `Write a Python function `solve(xs)` that takes a list of integers and does this, in order:` then the steps, one per line (`keep only the even numbers`, `square every number`, maybe at last `return the sum of the numbers`), then an example | the reply holds one Markdown code block, whose `solve` gives the right result for each of 8 lists, whatever it looks like |
+| `manual` | `page1` to `page3`, `book1` to `book3`, `bare2` (steps) | the same steps, to be written in a language made up for the task: its manual stands before the question, a page of it (`page`), all of it (`book`) or none (`bare`) | the reply holds one Markdown code block, a program of that language that gives the right result for each of 8 lists |
 
 `--family` names one or more families, separated by commas, each with its levels: `arith`
 (all of them), `arith:4x3` (levels by name or number), `arith:2x2-4x3` (a range),
@@ -97,6 +99,20 @@ what they teach carries over. Replies that search take more tokens: for `countdo
 is well-formed when it has the expected shape, right or not (a last line `Answer:` with an
 integer, or with an expression and any `= <number>` after it, digits alone, one JSON object
 or tool call with the asked keys and types): the gate watches that share too.
+
+`python` replies are run, each in a new container without network, writable files or
+privileges, with at most 256 MB, 32 processes and 5 seconds of processor time; the expected
+results stay outside. This needs `docker` and its image (`docker pull python:3-alpine`), or
+another engine with the same command line: `TRIT_SANDBOX=podman`, `TRIT_SANDBOX_IMAGE` for
+the image. Where no container starts, the commands stop before they load the model. A
+container is as strong as the kernel it shares: give models you do not trust a machine of
+their own.
+
+`manual` measures whether a model works from documentation. The words and the syntax of the
+language are drawn anew for every task, so nothing can be known beforehand, and an
+interpreter built into trit runs the programs. `page2`, `book2` and `bare2` ask for the same
+programs (as `page1` and `book1` do), so their results compare what a page, the whole manual
+and guessing are worth. Its levels go by name only.
 
 A level holds a finite number of distinct prompts (`repeat:1` has 10, `repeat:2` 100,
 `countdown:2` about 9,700), and the sets below need distinct ones. A level with too few for
@@ -367,8 +383,8 @@ evaluation on the confirm set, with their output, speeds and times.
 - **Headroom, not knowledge.** The loop sharpens what the model can already do sometimes; a
   level it never solves gives no example to learn from, and a level it always solves has
   nothing left to gain. The go criteria check this before any round runs.
-- **Verifiers only.** The built-in families are `arith`, `countdown`, `extract` and
-  `repeat`; other skills need a verifier of their own, written in Rust as a `TaskFamily`. A
+- **Verifiers only.** The built-in families are `arith`, `countdown`, `extract`, `manual`,
+  `python` and `repeat`; other skills need a verifier of their own, written in Rust as a `TaskFamily`. A
   run of such a family is started with `SelfTrainer::init_with` and reopened with
   `SelfTrainer::open_with`, as the `trit improve` commands know only the built-in families
   ([Library](library.md)).

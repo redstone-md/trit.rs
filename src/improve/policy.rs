@@ -38,6 +38,7 @@ pub struct Policies {
 impl Policies {
     /// The policies of the run configured by `cfg`, whose tasks `specs` verify.
     pub fn new(cfg: &ImproveConfig, specs: Vec<TaskSpec>) -> Result<Self> {
+        specs.iter().try_for_each(|s| s.family.ready())?;
         let opts = LoadOptions { no_vision: true, ..LoadOptions::default() };
         let (loaded, tokenizer) = load_with_tokenizer(&cfg.model, cfg.tokenizer.as_deref(), &opts)?;
         let tokenizer = tokenizer.ok_or_else(|| TritError::config("no tokenizer embedded in the model; set one"))?;

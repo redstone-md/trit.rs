@@ -26,10 +26,13 @@ pub struct EvalTasksArgs {
     /// several separated by commas. Families: `arith` (products, levels
     /// `2x1` to `5x5` digits per factor), `repeat` (writing back 1 to 12
     /// digits, levels by their number), `countdown` (an expression that
-    /// makes a target from 2 to 4 given numbers, levels by their count) and
+    /// makes a target from 2 to 4 given numbers, levels by their count),
     /// `extract` (the fields of a note as a JSON object, levels `json2` to
     /// `json6`, or as a call of an offered tool, `call2` to `call6`; levels
-    /// by name only).
+    /// by name only), `python` (a function of 1 to 4 steps, run in a
+    /// container: needs docker or podman) and `manual` (a program in a
+    /// made-up language, with the manual's page, `page1` to `page3` steps,
+    /// the whole manual, `book1` to `book3`, or none, `bare2`).
     #[arg(long, value_delimiter = ',', required = true)]
     pub family: Vec<String>,
     /// Tasks per level.
@@ -94,6 +97,7 @@ pub fn eval_tasks(a: EvalTasksArgs) -> Result<()> {
     if let Some(path) = &a.json {
         check_writable(path)?;
     }
+    eval.specs.iter().try_for_each(|s| s.family.ready())?;
     let (model, tok) = a.model.load_for_inference()?;
     let template = a.layout.resolve(&tok, a.think);
     let mut sampler = RolloutSampler::new(&model, &tok, template, rollout).with_cache(a.cache.cache_type)?;
