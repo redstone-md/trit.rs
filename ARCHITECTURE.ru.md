@@ -36,7 +36,7 @@ src/
 
 ```
  CLI: tokenizer · tokenize · train · finetune · convert · generate · chat · serve
-      perplexity · eval-tasks · improve · plan · info · bench
+      perplexity · eval-tasks · make-tasks · improve · plan · info · bench
    │
    ├── train::Trainer ── inference::Generator ── io (форматы) ── tokenizer ── memory
    │                                              TensorSource → SourceBuilder

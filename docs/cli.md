@@ -14,6 +14,7 @@ them; `trit <command> --help` lists every flag.
 | `plan` | find the largest model that can be trained in a memory budget | [How much can be trained](how-it-works.md#how-much-can-be-trained) |
 | `finetune` | train LoRA adapters on frozen ternary weights | [Fine-tuning and evaluation](training.md) |
 | `eval-tasks` | measure accuracy on machine-checked tasks (pass@1, pass@k, maj@k) | [Fine-tuning and evaluation](training.md) |
+| `make-tasks` | write machine-checked tasks with right replies, to fine-tune on | [Fine-tuning and evaluation](training.md) |
 | `improve` | improve a model on machine-checked tasks: rounds of verified samples, a fresh LoRA adapter and a statistical gate | [Self-improvement](improve.md) |
 | `convert` | GGUF, HuggingFace directories and checkpoints to `.trit` (the last two also to a training checkpoint), `.trit` to `.trit` | [Converting models](conversion.md) |
 | `generate` (alias `run`), `chat` | generate text from a prompt (and images); interactive chat | [Generation](#generation-chat-and-perplexity), [Images](vision.md) |

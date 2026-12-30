@@ -91,6 +91,19 @@ columns with fewer than 2 samples). With the ChatML layout, models whose tokeniz
 so they reason first, except for models whose own chat template always pre-fills an empty
 block (Ternary-Bonsai). `--json` saves every reply with its tokens and verdict.
 
+`trit make-tasks` writes such tasks with right replies (the families' reference replies) as
+supervised examples, for a skill the model lacks: where it hardly ever answers right,
+[`trit improve`](improve.md) has nothing to learn from. Take another `--seed` than the
+evaluation's. The replies are bare (an `arith` one is only its `Answer:` line, without the
+work), so they suit families whose replies need no reasoning, such as `manual`, `python` and
+`extract`:
+
+```bash
+trit make-tasks --family manual:page1-page3 --n 200 --seed 1 -o manual.jsonl
+trit finetune -m model.trit --sft manual.jsonl --seq-len 2048 -b 1 --grad-accum 8 --steps 75 --lr 3e-4 --targets all --rank 16 --adapter-out manual.safetensors
+trit eval-tasks -m model.trit --adapter manual.safetensors --family manual --seed 0
+```
+
 ## Adapter files
 
 `--adapter-out FILE` saves the trained adapter alone, every `--save-every` steps and at the

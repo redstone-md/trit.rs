@@ -93,6 +93,19 @@ k сэмплов верен) для k = 2, 4, 8, … меньше `--samples` и
 всегда подставляет пустой блок (Ternary-Bonsai). `--json` сохраняет каждый ответ с токенами
 и вердиктом.
 
+`trit make-tasks` записывает такие задачи с верными ответами (эталонными ответами семейств)
+как размеченные примеры — для навыка, которого у модели нет: там, где она почти никогда не
+отвечает верно, [`trit improve`](improve.md) не на чем учиться. Берите не тот `--seed`, что
+в оценке. Ответы голые (у `arith` это только строка `Answer:`, без вычислений), так что
+подходят они семействам, где рассуждать в ответе не нужно, например `manual`, `python` и
+`extract`:
+
+```bash
+trit make-tasks --family manual:page1-page3 --n 200 --seed 1 -o manual.jsonl
+trit finetune -m model.trit --sft manual.jsonl --seq-len 2048 -b 1 --grad-accum 8 --steps 75 --lr 3e-4 --targets all --rank 16 --adapter-out manual.safetensors
+trit eval-tasks -m model.trit --adapter manual.safetensors --family manual --seed 0
+```
+
 ## Файлы адаптеров
 
 `--adapter-out FILE` сохраняет обученный адаптер отдельно, каждые `--save-every` шагов и в

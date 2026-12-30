@@ -12,6 +12,8 @@ and older are in [docs/changelog/0.2.md](docs/changelog/0.2.md). The format foll
 - **Programming tasks** for `trit eval-tasks` and `trit improve`: `python` runs the function a model
   writes in a container of its own, and `manual` asks for programs in a made-up language with a page of
   its manual, all of it or none, which measures whether a model works from documentation.
+- **`trit make-tasks`** writes such tasks with right replies as supervised examples, to teach a skill that
+  a model lacks.
 - **Library**: `TaskFamily::check` and `TaskFamily::ready` for families that need something outside of trit.
 
 ## [0.4.0] — 2026-12-29

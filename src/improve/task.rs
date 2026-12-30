@@ -55,6 +55,19 @@ impl Task {
     pub fn question(&self) -> &str {
         self.messages.last().map_or("", |m| m.content.as_str())
     }
+
+    /// The task answered with `reply` as a line of a supervised data set
+    /// (`trit finetune --sft`): `{"messages": [...]}`.
+    pub fn example(&self, reply: &str) -> Result<String> {
+        #[derive(Serialize)]
+        struct Example {
+            #[serde(with = "messages")]
+            messages: Vec<ChatMessage>,
+        }
+        let answer = ChatMessage::new(Role::Assistant, reply);
+        let messages = self.messages.iter().cloned().chain([answer]).collect();
+        Ok(serde_json::to_string(&Example { messages })?)
+    }
 }
 
 /// A family of generated problems whose replies a deterministic verifier

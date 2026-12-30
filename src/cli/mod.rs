@@ -9,6 +9,7 @@ mod improve;
 mod improve_args;
 mod input;
 mod loaders;
+mod make_tasks;
 mod model;
 mod parse;
 mod plan;
@@ -60,6 +61,8 @@ pub enum Command {
     Perplexity(run::PerplexityArgs),
     /// Measure accuracy on machine-checked tasks: pass@1, pass@k, maj@k, format.
     EvalTasks(eval_tasks::EvalTasksArgs),
+    /// Write machine-checked tasks with right replies, to fine-tune on.
+    MakeTasks(make_tasks::MakeTasksArgs),
     /// Improve a model on task families by verified self-training: sample,
     /// verify, train a LoRA adapter, keep it only if a paired test says it is better.
     Improve(improve_args::ImproveArgs),
@@ -102,6 +105,7 @@ pub fn run(cli: Cli) -> Result<()> {
         Command::Serve(a) => serve::serve(a),
         Command::Perplexity(a) => run::perplexity(a),
         Command::EvalTasks(a) => eval_tasks::eval_tasks(a),
+        Command::MakeTasks(a) => make_tasks::make_tasks(a),
         Command::Improve(a) => improve::improve(a),
         Command::Plan(a) => plan::plan(a),
         Command::Info(a) => model::info(a),
