@@ -318,6 +318,10 @@ pub struct LoadOptions {
     /// Leave out the vision tower of a vision-language model (it is never
     /// loaded for training, nor is a multi-token prediction head).
     pub no_vision: bool,
+    /// Keep the attention projections that a GGUF model stores in 4 to 6 bits
+    /// in 3 (`q3_K`): every token reads all of them, so models that memory
+    /// slows down decode faster, though a little less exactly.
+    pub light_attention: bool,
 }
 
 /// A model together with what was stored alongside it.
@@ -415,7 +419,7 @@ pub fn load_model(path: impl AsRef<Path>, opts: &LoadOptions) -> Result<LoadedMo
         }
 
         ModelFormat::Gguf => {
-            let gguf = GgufModel::open(path)?;
+            let gguf = GgufModel::open(path)?.light_attention(opts.light_attention);
             let mode = if opts.latent { TernaryMode::Latent } else { TernaryMode::Pack };
             let model = build(&gguf, gguf.config().clone(), mode)?;
             // Like the HuggingFace path, an unsupported embedded tokenizer must

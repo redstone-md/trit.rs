@@ -20,6 +20,8 @@ and older are in [docs/changelog/0.2.md](docs/changelog/0.2.md). The format foll
   indexer over groups of tokens, from GGUF (`glm5-next`) and HuggingFace checkpoints, with its
   tokenizer and its chat layout.
 - **Split GGUF files** (`…-00001-of-00004.gguf`) open as one model from the first.
+- **`--light-attention`** keeps the attention weights of a GGUF model in 3 bits, for models that memory
+  slows down.
 - **Library**: `TaskFamily::check` and `TaskFamily::ready` for families that need something outside of trit.
 
 ### Changed
@@ -36,7 +38,8 @@ and older are in [docs/changelog/0.2.md](docs/changelog/0.2.md). The format foll
 - Experts that are in memory, and the shared one, are computed while others are read from the SSD.
 - A decoded token of models with latent attention (MLA), delta attention (KDA) or hyper-connections
   spreads its small steps over all threads, and `iq2_xxs`, `iq2_s` and `iq3_xxs` weights are
-  computed 10 to 20 % faster with AVX2, `iq2_xxs` and `iq3_xxs` 25 to 40 %.
+  computed 10 to 20 % faster with AVX2, `iq2_xxs` and `iq3_xxs` 35 to 70 %.
+- `q3_K` matrices are computed with as they are stored, like `q4_K`, `q5_K` and `q6_K`.
 - Chosen experts and the shared one are computed together, and quantised latent attention (MLA) keeps
   its key and value map in 8 bits: GLM-5.3-Flash decodes 1.1 times as fast from an SSD.
 

@@ -145,6 +145,7 @@ pub(super) fn codebook_of(ty: u32) -> Option<Codebook> {
         22 => Some(Codebook::Iq2S),
         18 => Some(Codebook::Iq3Xxs),
         23 => Some(Codebook::Iq4Xs),
+        11 => Some(Codebook::Q3K),
         12 => Some(Codebook::Q4K),
         13 => Some(Codebook::Q5K),
         14 => Some(Codebook::Q6K),

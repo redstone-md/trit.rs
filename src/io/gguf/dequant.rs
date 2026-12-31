@@ -36,7 +36,7 @@ pub fn dequantize_row(ty: u32, row: &[u8], out: &mut [f32]) -> Result<()> {
             }
         }
         2 | 3 | 6 | 7 | 8 | 9 | 20 => dequantize_legacy(ty, row, out),
-        10 | 11 | 12 | 13 | 14 | 34 | 35 => {
+        10 | 34 | 35 => {
             for (rb, ob) in row.chunks_exact(block_bytes).zip(out.as_chunks_mut::<256>().0) {
                 dequantize_superblock(ty, rb, ob);
             }
@@ -89,7 +89,6 @@ pub(super) fn dequantize_i2_s(row: &[u8], scale: f32, out: &mut [f32]) {
 fn dequantize_superblock(ty: u32, row: &[u8], out: &mut [f32; 256]) {
     match ty {
         10 => dequantize_q2_k(row, out),
-        11 => dequantize_q3_k(row, out),
         34 => dequantize_tq1(row, out),
         35 => dequantize_tq2(row, out),
         _ => unreachable!(),
@@ -173,44 +172,6 @@ fn dequantize_q2_k(row: &[u8], out: &mut [f32; 256]) {
                 pos += 1;
             }
             shift += 2;
-        }
-    }
-}
-
-fn dequantize_q3_k(row: &[u8], out: &mut [f32; 256]) {
-    let hm = &row[..32];
-    let qbase = &row[32..96];
-    let packed = &row[96..108];
-    let d_all = h16(&row[108..110]);
-    let kmask1 = 0x0303_0303u32;
-    let kmask2 = 0x0f0f_0f0fu32;
-    let mut aux = [0u32; 4];
-    for i in 0..3 {
-        aux[i] = u32::from_le_bytes(packed[i * 4..i * 4 + 4].try_into().expect("4 bytes"));
-    }
-    let tmp = aux[2];
-    aux[2] = ((aux[0] >> 4) & kmask2) | (((tmp >> 4) & kmask1) << 4);
-    aux[3] = ((aux[1] >> 4) & kmask2) | (((tmp >> 6) & kmask1) << 4);
-    aux[0] = (aux[0] & kmask2) | ((tmp & kmask1) << 4);
-    aux[1] = (aux[1] & kmask2) | (((tmp >> 2) & kmask1) << 4);
-    let scales: Vec<i8> = aux.iter().flat_map(|x| x.to_le_bytes()).map(|b| b as i8).collect();
-    let mut is = 0;
-    let mut m = 1u8;
-    let mut pos = 0;
-    for q in qbase.as_chunks::<32>().0 {
-        let mut shift = 0;
-        for _ in 0..4 {
-            for half in [0usize, 16] {
-                let dl = d_all * (scales[is] as f32 - 32.0);
-                is += 1;
-                for l in 0..16 {
-                    let high = if hm[l + half] & m != 0 { 0 } else { 4 };
-                    out[pos] = dl * (((q[l + half] >> shift) & 3) as i32 - high) as f32;
-                    pos += 1;
-                }
-            }
-            shift += 2;
-            m = m.wrapping_shl(1);
         }
     }
 }

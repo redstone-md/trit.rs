@@ -37,12 +37,17 @@ pub struct ModelArgs {
     /// on instead: `trit convert <that model> out.trit --adapter <file>`.
     #[arg(long, value_name = "FILE")]
     pub adapter: Option<PathBuf>,
+    /// Keep the attention weights of a GGUF model in 3 bits instead of the 4
+    /// to 6 they are stored in: a little less exact, but faster and smaller,
+    /// for models that memory slows down.
+    #[arg(long)]
+    pub light_attention: bool,
 }
 
 impl ModelArgs {
     /// Load with `opts` and the `--adapter`, if any.
     pub fn load(&self, opts: &LoadOptions) -> Result<(LoadedModel, Option<AnyTokenizer>)> {
-        let opts = LoadOptions { adapter: self.adapter.clone(), ..opts.clone() };
+        let opts = LoadOptions { adapter: self.adapter.clone(), light_attention: self.light_attention, ..opts.clone() };
         load_with_tokenizer(&self.model, self.tokenizer.as_deref(), &opts)
     }
 

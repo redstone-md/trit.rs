@@ -15,13 +15,18 @@ const TYPES: [u32; 4] = [16, 22, 18, 23];
 
 /// `rows` rows of `WIDTH` weights of arbitrary bits, with scales near `1/64`.
 fn arbitrary(codebook: Codebook, rows: usize, seed: u32) -> Vec<u8> {
+    arbitrary_blocks(codebook.block_bytes(), rows, seed)
+}
+
+/// `count` blocks of `block` arbitrary bytes that start with such a scale.
+fn arbitrary_blocks(block: usize, count: usize, seed: u32) -> Vec<u8> {
     let mut x = seed;
     let mut next = || {
         x = x.wrapping_mul(1_103_515_245).wrapping_add(12345) & 0x7fff_ffff;
         (x >> 16) as u8
     };
-    let mut bytes: Vec<u8> = (0..rows * codebook.block_bytes()).map(|_| next()).collect();
-    bytes.chunks_exact_mut(codebook.block_bytes()).for_each(|b| b[1] = 0x10);
+    let mut bytes: Vec<u8> = (0..count * block).map(|_| next()).collect();
+    bytes.chunks_exact_mut(block).for_each(|b| b[1] = 0x10);
     bytes
 }
 
@@ -117,11 +122,8 @@ fn experts_run_from_the_file() {
     std::fs::remove_dir_all(dir).ok();
 }
 
-/// ggml permutes the query rows of `llama` models: they are put back.
-#[test]
-fn reordered_rows_are_restored() {
-    let dir = temp_dir("codebook-order");
-    let path = dir.join("llama.gguf");
+/// A one-layer LLaMA with a token table only.
+fn llama() -> Crafted {
     let keys = [
         ("embedding_length", WIDTH as u32),
         ("block_count", 1),
@@ -130,9 +132,39 @@ fn reordered_rows_are_restored() {
         ("context_length", 128),
         ("vocab_size", 40),
     ];
+    Crafted::arch("llama", &keys).stored("token_embd.weight", &[256, 40], 0, &floats(40 * WIDTH, 1))
+}
+
+/// Attention projections of more than 4 bits are kept in 3 on request, others
+/// as they are.
+#[test]
+fn light_attention_takes_3_bits() {
+    let dir = temp_dir("codebook-light");
+    let path = dir.join("light.gguf");
+    let q8_0 = arbitrary_blocks(34, WIDTH * WIDTH / 32, 2);
+    let g = llama().stored("blk.0.attn_k.weight", &[256, 256], 8, &q8_0).stored("blk.0.ffn_up.weight", &[256, 256], 8, &q8_0);
+    g.stored("blk.0.attn_q.weight", &[256, 256], TYPES[2], &arbitrary(Codebook::Iq3Xxs, WIDTH, 3)).write(&path, 0);
+    let gguf = GgufModel::open(&path).unwrap().light_attention(true);
+    let stored = |name: &str| gguf.codebook(&format!("layers.0.{name}.weight")).map(|w| w.unwrap());
+    assert_eq!(stored("self_attn.q_proj").unwrap().codebook(), Codebook::Iq3Xxs);
+    assert!(stored("mlp.up_proj").is_none());
+    let light = stored("self_attn.k_proj").unwrap();
+    assert_eq!(light.codebook(), Codebook::Q3K);
+    let want = gguf.dense("layers.0.self_attn.k_proj.weight").unwrap().unwrap().to_vec();
+    let mut got = vec![0.0; want.len()];
+    got.as_chunks_mut::<WIDTH>().0.iter_mut().enumerate().for_each(|(r, row)| light.row_f32(r, row));
+    let error: f32 = want.iter().zip(&got).map(|(a, b)| (a - b).powi(2)).sum();
+    assert!(error < 0.06 * want.iter().map(|v| v * v).sum::<f32>());
+    std::fs::remove_dir_all(dir).ok();
+}
+
+/// ggml permutes the query rows of `llama` models: they are put back.
+#[test]
+fn reordered_rows_are_restored() {
+    let dir = temp_dir("codebook-order");
+    let path = dir.join("llama.gguf");
     let q = arbitrary(Codebook::Iq3Xxs, WIDTH, 5);
-    let g = Crafted::arch("llama", &keys).stored("token_embd.weight", &[256, 40], 0, &floats(40 * WIDTH, 1));
-    g.stored("blk.0.attn_q.weight", &[256, 256], TYPES[2], &q).write(&path, 0);
+    llama().stored("blk.0.attn_q.weight", &[256, 256], TYPES[2], &q).write(&path, 0);
     assert_stored_as_dense(&GgufModel::open(&path).unwrap(), "layers.0.self_attn.q_proj.weight", Codebook::Iq3Xxs);
     std::fs::remove_dir_all(dir).ok();
 }

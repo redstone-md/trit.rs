@@ -94,6 +94,12 @@ ggml's codebook types `iq2_xxs`, `iq2_s`, `iq3_xxs` and `iq4_xs` (2 to 4 bits pe
 ternary: trit computes with such matrices as they are stored, in place in the mapped file. A `.trit` file
 does not hold them, so run the GGUF itself.
 
+Every token reads all attention weights of a model, but only a few experts of a mixture, so where
+memory limits the speed, attention may take a large part of the time although it is a small part of
+the model. `--light-attention` keeps these weights in 3 bits (`q3_K`) instead of the 5 to 8 that such
+files give them: faster and smaller, though a little less exact (the perplexity of GLM-5.3-Flash rises
+by 2 to 4 %).
+
 | Ternary and 1-bit types | Files |
 |---|---|
 | `tq1_0`, `tq2_0` | ggml's own, blocks of 256 weights |

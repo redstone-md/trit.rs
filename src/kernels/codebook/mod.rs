@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use super::par::grouped_outputs;
 use super::ternary::{isa, Isa, QuantizedRows};
+use crate::dtype::Half;
 use crate::quant::{ActQuant, CodebookMatrix, Levels, Scales, Unpack, CODEBOOK_BLOCK, FACTOR_GROUP, GROUPS, PLANAR_BLOCK};
 
 /// Activation scales per superblock.
@@ -62,15 +63,24 @@ impl<'a> Input<'a> {
         Self { rows, sums: (0..tokens).flat_map(|t| rows.padded_row(t).as_chunks().0).map(sum).collect() }
     }
 
-    /// Superblock `b` of token `t`.
     #[inline(always)]
-    fn block(&self, t: usize, b: usize) -> InputBlock<'_> {
-        let sums = self.sums.as_chunks().0.get(t * (self.rows.width / CODEBOOK_BLOCK) + b);
-        InputBlock {
-            x: &self.rows.padded_row(t).as_chunks().0[b],
-            scales: &self.rows.scales_of(t).as_chunks().0[b],
-            sums: sums.unwrap_or(&[0; GROUPS]),
-        }
+    fn token(&self, t: usize) -> InputToken<'_> {
+        let sums = self.sums.as_chunks().0.get(t * (self.rows.width / CODEBOOK_BLOCK)..).unwrap_or(&[]);
+        InputToken { x: self.rows.padded_row(t).as_chunks().0, scales: self.rows.scales_of(t).as_chunks().0, sums }
+    }
+}
+
+/// The parts of an [`InputBlock`] for every superblock.
+struct InputToken<'a> {
+    x: &'a [[i8; CODEBOOK_BLOCK]],
+    scales: &'a [[f32; ACT_SCALES]],
+    sums: &'a [[i16; GROUPS]],
+}
+
+impl<'a> InputToken<'a> {
+    #[inline(always)]
+    fn block(&self, b: usize) -> InputBlock<'a> {
+        InputBlock { x: &self.x[b], scales: &self.scales[b], sums: self.sums.get(b).unwrap_or(&[0; GROUPS]) }
     }
 }
 
@@ -103,14 +113,16 @@ fn row_with<L: Unpack>(
     for (b, block) in w.row(j).chunks_exact(codebook.block_bytes()).enumerate() {
         let scales = codebook.decode(block, &mut levels);
         for (t, y) in col.iter_mut().enumerate() {
-            *y += dot(&levels, scales, x.block(t, b));
+            *y += dot(&levels, scales, x.token(t).block(b));
         }
     }
+    col.iter_mut().for_each(|y| *y *= codebook.unit());
 }
 
-/// `Σ scale · Σ (factor · level + offset) · x` over a superblock.
+/// `Σ scale · Σ (factor · level - offset) · x` over a superblock, in
+/// [`Codebook::unit`](crate::quant::Codebook::unit)s.
 #[inline(always)]
-fn dot_scalar(w: &Levels, unit: Scales, x: InputBlock<'_>) -> f32 {
+fn dot_scalar(w: &Levels, scales: Scales, x: InputBlock<'_>) -> f32 {
     const PER_SCALE: usize = PLANAR_BLOCK / FACTOR_GROUP;
     let groups = w.levels.as_chunks::<{ FACTOR_GROUP / 8 }>().0.iter().zip(x.x.as_chunks::<FACTOR_GROUP>().0);
     let (mut sums, mut offsets) = ([0i32; ACT_SCALES], [0i32; ACT_SCALES]);
@@ -122,7 +134,8 @@ fn dot_scalar(w: &Levels, unit: Scales, x: InputBlock<'_>) -> f32 {
     for (g, (&offset, &sum)) in w.offsets.iter().zip(x.sums).enumerate() {
         offsets[g / (GROUPS / ACT_SCALES)] += i32::from(offset) * i32::from(sum);
     }
-    sums.iter().zip(&offsets).zip(x.scales).map(|((&s, &o), scale)| (s as f32 * unit.levels + o as f32 * unit.offsets) * scale).sum()
+    let (level, offset) = (Half::F16.decode(scales.levels), Half::F16.decode(scales.offsets));
+    sums.iter().zip(&offsets).zip(x.scales).map(|((&s, &o), scale)| (s as f32 * level - o as f32 * offset) * scale).sum()
 }
 
 /// `dx += dy · W`.
@@ -150,8 +163,8 @@ mod tests {
             })
             .collect();
         let inputs: Vec<QuantizedRows> =
-            (1..=4).map(|t| QuantizedRows::quantize_with(&randn_vec(t * cols, t as u64), cols, ACTIVATIONS)).collect();
-        let pairs: Vec<_> = inputs.iter().zip(&matrices).collect();
+            (1..=2).map(|t| QuantizedRows::quantize_with(&randn_vec(t * cols, t as u64), cols, ACTIVATIONS)).collect();
+        let pairs: Vec<_> = matrices.iter().flat_map(|w| inputs.iter().map(move |x| (x, w))).collect();
         for isa in Isa::available() {
             for ((x, w), y) in pairs.iter().zip(matmul_grouped_with(isa, &pairs)) {
                 let mut row = vec![0.0; cols];

@@ -21,13 +21,14 @@ pub(super) unsafe fn row(x: &Input<'_>, w: &CodebookMatrix, j: usize, col: &mut 
     let [y] = col else {
         return row_with(x, w, j, col, Stored(Levels::ZERO), Stored::dot);
     };
-    let codebook = w.codebook();
-    *y = 0.0;
+    let (codebook, x) = (w.codebook(), x.token(0));
+    let mut total = Total::ZERO;
     for (b, block) in w.row(j).chunks_exact(codebook.block_bytes()).enumerate() {
-        let mut products = Products::of(x.block(0, b));
-        let unit = codebook.decode(block, &mut products);
-        *y += products.total(unit);
+        let mut products = Products::of(x.block(b));
+        let scales = codebook.decode(block, &mut products);
+        total.add(&products, scales, codebook.has_offsets());
     }
+    *y = total.sum() * codebook.unit();
 }
 
 /// The parts of [`Unpack`] in vectors. Only functions that enable AVX2 may
@@ -66,16 +67,21 @@ mod vectors {
                     let byte_of = _mm256_set_epi64x(0x0303_0303_0303_0303, 0x0202_0202_0202_0202, 0x0101_0101_0101_0101, 0);
                     _mm256_shuffle_epi8(_mm256_set1_epi32(i32::from_le_bytes(bits)), byte_of)
                 }
-                Signs::Even(word) => {
-                    // Every quadword gets its 7 bits; their parity is that of
-                    // the 4 low ones after adding the others to them.
-                    let shifted = _mm256_srlv_epi64(_mm256_set1_epi32(word as i32), _mm256_set_epi64x(21, 14, 7, 0));
-                    let stored = _mm256_and_si256(shifted, _mm256_set1_epi64x(127));
-                    let folded = _mm256_xor_si256(stored, _mm256_srli_epi64::<4>(stored));
+                Signs::Even(words, i) => {
+                    // Every doubleword gets its 7 bits, those of the second
+                    // group between those of the first: but for the last
+                    // step, the work is the same for both and done once.
+                    // The parity of the bits is that of the 4 low ones after
+                    // adding the others to them.
+                    let words = _mm256_set1_epi64x((u64::from(words[0]) | u64::from(words[1]) << 32) as i64);
+                    let shifted = _mm256_srlv_epi64(words, _mm256_set_epi64x(21, 14, 7, 0));
+                    let stored = _mm256_and_si256(shifted, _mm256_set1_epi32(127));
+                    let folded = _mm256_xor_si256(stored, _mm256_srli_epi32::<4>(stored));
                     let odd = _mm_set_epi8(0, -128, -128, 0, -128, 0, 0, -128, -128, 0, 0, -128, 0, -128, -128, 0);
                     let eighth = _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(odd), folded);
-                    let first_of = _mm256_broadcastsi128_si256(_mm_set_epi64x(0x0808_0808_0808_0808, 0));
-                    _mm256_shuffle_epi8(_mm256_or_si256(stored, eighth), first_of)
+                    let first_of = _mm_set_epi64x(0x0808_0808_0808_0808, 0);
+                    let byte_of = if i == 0 { first_of } else { _mm_set_epi64x(0x0c0c_0c0c_0c0c_0c0c, 0x0404_0404_0404_0404) };
+                    _mm256_shuffle_epi8(_mm256_or_si256(stored, eighth), _mm256_broadcastsi128_si256(byte_of))
                 }
             };
             let bit = _mm256_set1_epi64x(0x8040_2010_0804_0201_u64 as i64);
@@ -112,11 +118,11 @@ mod vectors {
                 let words = _mm256_srl_epi16(_mm256_loadu_si256(bytes.as_ptr().cast()), _mm_cvtsi32_si128(shift as i32));
                 _mm256_and_si256(words, _mm256_set1_epi8(mask as i8))
             };
-            let low = plane(p.low, p.low_shift, 15);
+            let low = plane(p.low, p.low_shift, p.low_mask());
             if p.high_mask == 0 {
                 return low;
             }
-            let high = _mm256_slli_epi16::<4>(plane(p.high, p.high_shift, p.high_mask));
+            let high = _mm256_sll_epi16(plane(p.high, p.high_shift, p.high_mask), _mm_cvtsi32_si128(p.low_bits as i32));
             _mm256_sub_epi8(_mm256_or_si256(low, high), _mm256_set1_epi8(p.center))
         }
     }
@@ -168,31 +174,41 @@ impl<'a> Products<'a> {
         let (magnitudes, x) = unsafe { (_mm256_abs_epi8(levels), _mm256_sign_epi8(self.activations(i), levels)) };
         self.add(i, magnitudes, x, factors);
     }
+}
 
-    /// The products of the offsets with the sums of the activations.
+/// The sum of the products of superblocks, spread over the lanes.
+#[derive(Clone, Copy)]
+struct Total(__m256);
+
+impl Total {
+    // SAFETY: only `row`, which enables AVX2, FMA and F16C, uses `Total`.
+    const ZERO: Self = Self(unsafe { std::mem::zeroed() });
+
     #[inline(always)]
-    fn offset_products(&self) -> __m128 {
+    fn add(&mut self, products: &Products<'_>, scales: Scales, has_offsets: bool) {
+        let x = products.x;
         // SAFETY: as above; the offsets have 8 bytes and the sums 16.
         unsafe {
-            let offsets = _mm_cvtepu8_epi16(_mm_cvtsi64_si128(i64::from_le_bytes(self.offsets)));
-            let products = _mm_madd_epi16(offsets, _mm_loadu_si128(self.x.sums.as_ptr().cast()));
-            let [low, high] = self.x.scales;
-            _mm_mul_ps(_mm_cvtepi32_ps(products), _mm_set_ps(*high, *high, *low, *low))
+            let scales = _mm_cvtph_ps(_mm_cvtsi32_si128(i32::from(scales.levels) | i32::from(scales.offsets) << 16));
+            let level = _mm256_broadcastss_ps(scales);
+            for (sums, scale) in products.sums.iter().zip(x.scales) {
+                self.0 = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(*sums), _mm256_set1_ps(*scale)), level, self.0);
+            }
+            if has_offsets {
+                let offsets = _mm_cvtepu8_epi16(_mm_cvtsi64_si128(i64::from_le_bytes(products.offsets)));
+                let sums = _mm_cvtepi32_ps(_mm_madd_epi16(offsets, _mm_loadu_si128(x.sums.as_ptr().cast())));
+                let [low, high] = *x.scales;
+                let sums = _mm_mul_ps(sums, _mm_set_ps(high, high, low, low));
+                self.0 = _mm256_fnmadd_ps(_mm256_zextps128_ps256(sums), _mm256_broadcastss_ps(_mm_movehdup_ps(scales)), self.0);
+            }
         }
     }
 
     #[inline(always)]
-    fn total(&self, unit: Scales) -> f32 {
-        // SAFETY: as above, and `row` enables FMA.
+    fn sum(self) -> f32 {
+        // SAFETY: as above.
         unsafe {
-            let mut total = _mm256_setzero_ps();
-            for half in 0..ACT_SCALES {
-                total = _mm256_fmadd_ps(_mm256_cvtepi32_ps(self.sums[half]), _mm256_set1_ps(unit.levels * self.x.scales[half]), total);
-            }
-            let mut s = _mm_add_ps(_mm256_castps256_ps128(total), _mm256_extractf128_ps(total, 1));
-            if unit.offsets != 0.0 {
-                s = _mm_fmadd_ps(self.offset_products(), _mm_set1_ps(unit.offsets), s);
-            }
+            let s = _mm_add_ps(_mm256_castps256_ps128(self.0), _mm256_extractf128_ps(self.0, 1));
             let s = _mm_add_ps(s, _mm_movehl_ps(s, s));
             _mm_cvtss_f32(_mm_add_ss(s, _mm_shuffle_ps::<1>(s, s)))
         }
@@ -248,7 +264,7 @@ impl Stored {
 
     /// The products with one token.
     #[inline(always)]
-    fn dot(&self, unit: Scales, x: InputBlock<'_>) -> f32 {
+    fn dot(&self, scales: Scales, x: InputBlock<'_>) -> f32 {
         let mut products = Products::of(x);
         products.offsets = self.0.offsets;
         let ((levels, _), (factors, _)) = (self.0.levels.as_chunks::<4>(), self.0.factors.as_chunks::<2>());
@@ -257,7 +273,10 @@ impl Stored {
             let levels = unsafe { _mm256_loadu_si256(levels[i].as_ptr().cast()) };
             products.add_levels(i, levels, factors[i]);
         }
-        products.total(unit)
+        let mut total = Total::ZERO;
+        // Offsets are zero in encodings without them.
+        total.add(&products, scales, true);
+        total.sum()
     }
 }
 

@@ -1,6 +1,5 @@
 //! Frozen matrices in ggml's encodings of 2 to 6 bits per weight (`iq2_xxs`,
-//! `iq2_s`, `iq3_xxs`, `iq4_xs`, `q4_K`, `q5_K`, `q6_K`), used as they are
-//! stored.
+//! `iq2_s`, `iq3_xxs`, `iq4_xs`, `q3_K` to `q6_K`), used as they are stored.
 //!
 //! All of them split a row into superblocks of [`CODEBOOK_BLOCK`] weights
 //! with one `f16` scale, whose weights are
@@ -10,20 +9,43 @@
 //! how they pack levels and factors, so [`Codebook::decode`] unpacks a
 //! superblock to any [`Unpack`] and the kernels need not tell them apart.
 
-mod grids;
-mod linear;
-
 use crate::dtype::Half;
 use crate::quant::check_size;
 use crate::storage::ByteStorage;
 use crate::Result;
 
-pub use linear::Packed;
-
 /// Weights per superblock.
 pub const CODEBOOK_BLOCK: usize = 256;
 /// Weights that share a factor in [`Levels`].
 pub const FACTOR_GROUP: usize = 16;
+
+/// Groups of 32 weights in a superblock. The loops over them index and use
+/// `from_fn`, since iterators and `map` are not inlined into the kernels.
+pub const GROUPS: usize = CODEBOOK_BLOCK / 32;
+
+/// Runs the body once per group, unrolled: with a constant place for every
+/// group, kernels keep their sums in registers instead of waiting for each to
+/// come back from the cache.
+macro_rules! each_group {
+    ($i:ident => $body:block) => {
+        each_group!($i => $body, 0, 1, 2, 3, 4, 5, 6, 7)
+    };
+    ($i:ident => $body:block, $($group:literal),+) => {
+        const { assert!([$($group),+].len() == GROUPS) };
+        $({
+            let $i: usize = $group;
+            $body
+        })+
+    };
+}
+
+mod encode;
+mod grids;
+mod linear;
+mod signs;
+
+pub use linear::Packed;
+pub use signs::Signs;
 
 /// Levels of ggml's non-linear 4-bit codes (`iq4_nl`, `iq4_xs`).
 pub const NONLINEAR_LEVELS: [i8; 16] = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113];
@@ -35,18 +57,20 @@ pub enum Codebook {
     Iq2S,
     Iq3Xxs,
     Iq4Xs,
+    Q3K,
     Q4K,
     Q5K,
     Q6K,
 }
 
-/// What the parts of an unpacked superblock stand for.
+/// What the parts of an unpacked superblock stand for, in half precision as
+/// they are stored.
 #[derive(Debug, Clone, Copy)]
 pub struct Scales {
-    /// A factor and a level of one.
-    pub levels: f32,
-    /// An offset of one, added to the weights; zero for encodings without.
-    pub offsets: f32,
+    /// A factor and a level of one, in [`Codebook::unit`]s.
+    pub levels: u16,
+    /// An offset of one, taken from the weights; zero for encodings without.
+    pub offsets: u16,
 }
 
 /// An unpacked superblock, but for its scales.
@@ -60,27 +84,6 @@ pub struct Levels {
     pub factors: [i16; CODEBOOK_BLOCK / FACTOR_GROUP],
     /// The offset of every 32 weights, if the encoding has them.
     pub offsets: [u8; GROUPS],
-}
-
-/// The signs of 32 weights, a set bit for a negative one.
-#[derive(Clone, Copy)]
-pub enum Signs {
-    /// A byte per 8 weights.
-    Stored([u8; 4]),
-    /// The low 7 bits per 8 weights: the eighth makes the number of set bits
-    /// even.
-    Even(u32),
-}
-
-impl Signs {
-    /// A byte per weight, `0xff` for the negative ones.
-    #[inline(always)]
-    pub fn masks(self) -> [u64; 4] {
-        match self {
-            Self::Stored(bits) => std::array::from_fn(|k| SIGNS[usize::from(bits[k])]),
-            Self::Even(word) => std::array::from_fn(|k| EVEN_SIGNS[(word >> (7 * k) & 127) as usize]),
-        }
-    }
 }
 
 /// Takes a superblock as [`Codebook::decode`] unpacks it, 32 weights at a
@@ -158,38 +161,6 @@ impl Unpack for Levels {
 /// One bit in every byte.
 const ONES: u64 = 0x0101_0101_0101_0101;
 
-/// `0xff` in the bytes whose bit is set in `bits`.
-const fn mask_of(bits: u8) -> u64 {
-    let (mut mask, mut i) = (0, 0);
-    while i < 8 {
-        if bits >> i & 1 == 1 {
-            mask |= 0xff << (8 * i);
-        }
-        i += 1;
-    }
-    mask
-}
-
-/// The sign masks of 8 weights by their sign bits.
-const SIGNS: [u64; 256] = {
-    let (mut out, mut i) = ([0; 256], 0);
-    while i < 256 {
-        out[i] = mask_of(i as u8);
-        i += 1;
-    }
-    out
-};
-
-/// [`SIGNS`] for 7 stored bits: the eighth makes the number of set bits even.
-const EVEN_SIGNS: [u64; 128] = {
-    let (mut out, mut i) = ([0; 128], 0);
-    while i < 128 {
-        out[i] = mask_of(i as u8 | ((i as u8).count_ones() as u8 & 1) << 7);
-        i += 1;
-    }
-    out
-};
-
 /// The entries of a codebook with one byte per weight, `bits` per index.
 const fn unpack<const N: usize>(packed: &[u16; N], levels: &[u8], bits: u32, weights: u32) -> [u64; N] {
     let (mut out, mut i) = ([0; N], 0);
@@ -217,7 +188,7 @@ static IQ3_XXS: [u32; 256] = {
 };
 
 impl Codebook {
-    pub const ALL: [Self; 7] = [Self::Iq2Xxs, Self::Iq2S, Self::Iq3Xxs, Self::Iq4Xs, Self::Q4K, Self::Q5K, Self::Q6K];
+    pub const ALL: [Self; 8] = [Self::Iq2Xxs, Self::Iq2S, Self::Iq3Xxs, Self::Iq4Xs, Self::Q3K, Self::Q4K, Self::Q5K, Self::Q6K];
 
     /// Bytes per superblock.
     pub const fn block_bytes(self) -> usize {
@@ -226,6 +197,7 @@ impl Codebook {
             Self::Iq2S => 82,
             Self::Iq3Xxs => 98,
             Self::Iq4Xs => 136,
+            Self::Q3K => 110,
             Self::Q4K => 144,
             Self::Q5K => 176,
             Self::Q6K => 210,
@@ -240,16 +212,17 @@ impl Codebook {
     /// Whether the levels are linear in the stored numbers, so that weights
     /// of any origin have this encoding, not only those of small models.
     pub const fn is_linear(self) -> bool {
-        matches!(self, Self::Q4K | Self::Q5K | Self::Q6K)
+        matches!(self, Self::Q3K | Self::Q4K | Self::Q5K | Self::Q6K)
     }
 
-    /// What a factor and a level of one stand for, in superblock scales.
+    /// What a factor and a level of one stand for, in superblock scales; one
+    /// for encodings with offsets.
     #[inline(always)]
-    const fn unit(self) -> f32 {
+    pub const fn unit(self) -> f32 {
         match self {
             Self::Iq2Xxs | Self::Iq2S => 0.125,
             Self::Iq3Xxs => 0.25,
-            Self::Iq4Xs | Self::Q4K | Self::Q5K | Self::Q6K => 1.0,
+            Self::Iq4Xs | Self::Q3K | Self::Q4K | Self::Q5K | Self::Q6K => 1.0,
         }
     }
 
@@ -260,18 +233,22 @@ impl Codebook {
     #[inline(always)]
     pub fn decode(self, block: &[u8], out: &mut impl Unpack) -> Scales {
         let block = &block[..self.block_bytes()];
-        let (scale, rest) = if self == Self::Q6K { (&block[208..], block) } else { block.split_at(2) };
-        let offsets = if self.has_offsets() { -Half::F16.get(rest, 0) } else { 0.0 };
+        let (scale, rest) = match self {
+            Self::Q3K | Self::Q6K => (&block[self.block_bytes() - 2..], block),
+            _ => block.split_at(2),
+        };
+        let offsets = if self.has_offsets() { u16::from_le_bytes([rest[0], rest[1]]) } else { 0 };
         match self {
             Self::Iq2Xxs => decode_iq2_xxs(rest, out),
             Self::Iq2S => decode_iq2_s(rest, out),
             Self::Iq3Xxs => decode_iq3_xxs(rest, out),
             Self::Iq4Xs => decode_iq4_xs(rest, out),
+            Self::Q3K => linear::decode_q3(rest, out),
             Self::Q4K => linear::decode_q45::<false>(&rest[2..], out),
             Self::Q5K => linear::decode_q45::<true>(&rest[2..], out),
             Self::Q6K => linear::decode_q6(rest, out),
         }
-        Scales { levels: Half::F16.get(scale, 0) * self.unit(), offsets }
+        Scales { levels: u16::from_le_bytes([scale[0], scale[1]]), offsets }
     }
 
     /// Dequantise whole superblocks.
@@ -279,12 +256,13 @@ impl Codebook {
         let mut levels = Levels::ZERO;
         for (block, out) in row.chunks_exact(self.block_bytes()).zip(out.as_chunks_mut::<CODEBOOK_BLOCK>().0) {
             let scales = self.decode(block, &mut levels);
+            let (unit, offset) = (Half::F16.decode(scales.levels) * self.unit(), Half::F16.decode(scales.offsets));
             let values = levels.levels.iter().flat_map(|word| word.to_le_bytes());
             for (i, (o, level)) in out.iter_mut().zip(values).enumerate() {
                 let product = i32::from(level as i8) * i32::from(levels.factors[i / FACTOR_GROUP]);
-                *o = scales.levels * product as f32;
-                if scales.offsets != 0.0 {
-                    *o += scales.offsets * f32::from(levels.offsets[i / 32]);
+                *o = unit * product as f32;
+                if self.has_offsets() {
+                    *o -= offset * f32::from(levels.offsets[i / 32]);
                 }
             }
         }
@@ -294,30 +272,12 @@ impl Codebook {
 /// The factors by their 4 stored bits, in a table for vectors to load.
 static FACTORS: [i16; 16] = [1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31];
 
-/// The factor (in the 4 high bits) and signs of 32 weights.
+/// The factor (in the 4 high bits) and signs of the 32 weights of group `i`,
+/// where `word(i)` holds them.
 #[inline(always)]
-fn factor_and_signs(word: &[u8; 4]) -> (i16, Signs) {
-    (FACTORS[usize::from(word[3] >> 4)], Signs::Even(u32::from_le_bytes(*word)))
-}
-
-/// Groups of 32 weights in a superblock. The loops over them index and use
-/// `from_fn`, since iterators and `map` are not inlined into the kernels.
-pub const GROUPS: usize = CODEBOOK_BLOCK / 32;
-
-/// Runs the body once per group, unrolled: with a constant place for every
-/// group, kernels keep their sums in registers instead of waiting for each to
-/// come back from the cache.
-macro_rules! each_group {
-    ($i:ident => $body:block) => {
-        each_group!($i => $body, 0, 1, 2, 3, 4, 5, 6, 7)
-    };
-    ($i:ident => $body:block, $($group:literal),+) => {
-        const { assert!([$($group),+].len() == GROUPS) };
-        $({
-            let $i: usize = $group;
-            $body
-        })+
-    };
+fn factor_and_signs<'a>(i: usize, word: impl Fn(usize) -> &'a [u8; 4]) -> (i16, Signs) {
+    let pair = [word(i & !1), word(i | 1)].map(|w| u32::from_le_bytes(*w));
+    (FACTORS[usize::from(word(i)[3] >> 4)], Signs::Even(pair, i % 2))
 }
 
 /// Per 32 weights: 4 codebook indices, then their factor and signs.
@@ -326,7 +286,7 @@ fn decode_iq2_xxs(bytes: &[u8], out: &mut impl Unpack) {
     let (words, _) = bytes.as_chunks::<4>();
     each_group!(i => {
         let indices = &words[2 * i];
-        let (factor, signs) = factor_and_signs(&words[2 * i + 1]);
+        let (factor, signs) = factor_and_signs(i, |i| &words[2 * i + 1]);
         out.signed(i, std::array::from_fn(|k| &IQ2_XXS[usize::from(indices[k])]), signs, [factor; 2]);
     });
 }
@@ -337,7 +297,7 @@ fn decode_iq3_xxs(bytes: &[u8], out: &mut impl Unpack) {
     let (indices, words) = bytes.split_at(CODEBOOK_BLOCK / 4);
     let ((indices, _), (words, _)) = (indices.as_chunks::<8>(), words.as_chunks::<4>());
     each_group!(i => {
-        let (factor, signs) = factor_and_signs(&words[i]);
+        let (factor, signs) = factor_and_signs(i, |i| &words[i]);
         out.signed_halves(i, std::array::from_fn(|k| &IQ3_XXS[usize::from(indices[i][k])]), signs, [factor; 2]);
     });
 }
@@ -459,6 +419,7 @@ pub(crate) mod tests {
             .collect();
         let scales = match codebook {
             Codebook::Q4K | Codebook::Q5K => 0..4,
+            Codebook::Q3K => 108..110,
             Codebook::Q6K => 208..210,
             _ => 0..2,
         };
@@ -469,9 +430,16 @@ pub(crate) mod tests {
     /// Checksums of what ggml's Python package decodes from the same bytes.
     #[test]
     fn superblocks_decode_as_in_ggml() {
-        for (codebook, crc) in
-            Codebook::ALL.into_iter().zip([0x24a5_f818, 0x0375_c04f, 0x2e50_dbaf, 0x9bae_8fd4, 0xb780_6788, 0x6089_fe21, 0x1c56_de62])
-        {
+        for (codebook, crc) in Codebook::ALL.into_iter().zip([
+            0x24a5_f818,
+            0x0375_c04f,
+            0x2e50_dbaf,
+            0x9bae_8fd4,
+            0x5ce3_3386,
+            0xb780_6788,
+            0x6089_fe21,
+            0x1c56_de62,
+        ]) {
             let mut out = vec![0.0f32; 64 * CODEBOOK_BLOCK];
             codebook.dequantize(&arbitrary_codebook_bytes(codebook, 64), &mut out);
             let bytes: Vec<u8> = out.iter().flat_map(|v| (v + 0.0).to_le_bytes()).collect();

@@ -23,7 +23,7 @@ use crate::dtype::DType;
 use crate::kernels;
 use crate::models::{GatedDeltaNet, KimiDeltaAttention, Mla, TransformerConfig};
 use crate::nn::ProjectionKind;
-use crate::quant::{CodebookMatrix, HalfMatrix, PackedTernary, Q8Matrix, TernaryLayout};
+use crate::quant::{CodebookMatrix, HalfMatrix, PackedTernary, Q8Matrix, TernaryLayout, CODEBOOK_BLOCK};
 use crate::storage::ByteStorage;
 use crate::tensor::Tensor;
 use crate::tokenizer::AnyTokenizer;
@@ -53,6 +53,8 @@ pub struct GgufModel {
     tensors: BTreeMap<String, TensorInfo>,
     config: TransformerConfig,
     arch: String,
+    /// See [`LoadOptions::light_attention`](super::LoadOptions::light_attention).
+    light_attention: bool,
     /// Input rotations folded into the weights (PrismML).
     hadamard: Option<Hadamard>,
 }
@@ -62,12 +64,16 @@ impl GgufModel {
         let path = path.as_ref().to_path_buf();
         let Shards { files, metadata, tensors } = Shards::open(&path)?;
         let config = TransformerConfig::DEFAULTS;
-        let mut model = Self { files, path, metadata, tensors, config, arch: String::new(), hadamard: None };
+        let mut model = Self { files, path, metadata, tensors, config, arch: String::new(), light_attention: false, hadamard: None };
         model.validate_tensors()?;
         model.arch = model.metadata.get("general.architecture").and_then(MetaValue::as_str).unwrap_or_default().to_ascii_lowercase();
         model.hadamard = Hadamard::read(&model)?;
         model.config = model.read_config()?;
         Ok(model)
+    }
+
+    pub fn light_attention(self, light_attention: bool) -> Self {
+        Self { light_attention, ..self }
     }
 
     /// Check every tensor, whatever its rank (fused expert tensors are 3-D),
@@ -204,6 +210,22 @@ impl GgufModel {
         self.tensors.get(&name)?.split_view(first_rows, second).ok()
     }
 
+    /// The attention projection `name` in 3 bits, if it is to be and `t` holds
+    /// it in more than 4.
+    fn light(&self, name: &str, t: &TensorInfo) -> Option<Result<CodebookMatrix>> {
+        let attention = name.contains(".self_attn.") && name.ends_with("_proj.weight");
+        let (values, bytes, _) = type_spec(t.ty)?;
+        let quantised = values > 1 && 8 * bytes > 4 * values;
+        let (rows, cols) = t.matrix_shape().ok()?;
+        if !(self.light_attention && attention && quantised && rows > 1 && cols.is_multiple_of(CODEBOOK_BLOCK)) {
+            return None;
+        }
+        Some(self.rows(name, t).map(|stored| {
+            let (rows, cols) = stored.shape();
+            CodebookMatrix::quantize_q3(rows, cols, |r, out| stored.read(r, out))
+        }))
+    }
+
     fn storage(&self, t: &TensorInfo) -> ByteStorage {
         let Shard { file, data_start } = &self.files[t.shard];
         let start = data_start + t.offset;
@@ -337,6 +359,9 @@ impl TensorSource for GgufModel {
 
     fn codebook(&self, name: &str) -> Option<Result<CodebookMatrix>> {
         let (t, _) = self.locate(name)?;
+        if let Some(light) = self.light(name, &t) {
+            return Some(light);
+        }
         let codebook = codebook_of(t.ty)?;
         let stored = match self.rows(name, &t) {
             Ok(stored) => stored,
