@@ -65,12 +65,7 @@ impl Embedding {
     }
 
     fn shape(&self) -> (usize, usize) {
-        match &self.table {
-            Matrix::Tensor(t) => (t.size(0), t.size(1)),
-            Matrix::Half(h) => h.shape(),
-            Matrix::Q8(q) => q.shape(),
-            Matrix::Packed(p) => p.shape(),
-        }
+        self.table.shape()
     }
 
     /// Embed `ids` arranged as `dims` (e.g. `[batch, seq]`).
@@ -110,16 +105,11 @@ impl Embedding {
 impl Module for Embedding {
     fn own_params(&self) -> Vec<Param> {
         let signs = self.rotation.as_ref().map(|r| Param::dense(super::SIGNS, r.signs()));
-        self.weight().map(|w| Param::dense(WEIGHT, w)).into_iter().chain(signs).collect()
+        self.table.param(WEIGHT).into_iter().chain(signs).collect()
     }
 
     fn own_buffers(&self) -> Vec<(String, Buffer)> {
-        match &self.table {
-            Matrix::Half(h) => vec![(WEIGHT.into(), Buffer::Half(h.clone()))],
-            Matrix::Q8(q) => vec![(WEIGHT.into(), Buffer::Q8(q.clone()))],
-            Matrix::Packed(p) => vec![(WEIGHT.into(), Buffer::Packed(p.clone()))],
-            Matrix::Tensor(_) => Vec::new(),
-        }
+        self.table.buffer(WEIGHT).into_iter().collect()
     }
 }
 

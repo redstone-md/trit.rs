@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use super::{TensorEntry, TensorSource, Unread};
 use crate::dtype::DType;
 use crate::kernels;
-use crate::models::{GatedDeltaNet, KimiDeltaAttention, TransformerConfig};
+use crate::models::{GatedDeltaNet, KimiDeltaAttention, Mla, TransformerConfig};
 use crate::nn::ProjectionKind;
 use crate::quant::{CodebookMatrix, HalfMatrix, PackedTernary, Q8Matrix, TernaryLayout};
 use crate::storage::ByteStorage;
@@ -281,9 +281,10 @@ impl TensorSource for GgufModel {
     }
 
     fn packed(&self, name: &str) -> Option<Result<PackedTernary>> {
-        // KDA's low-rank gates and β stay dense, as Gated DeltaNet's `in_proj_a` and `in_proj_b`.
-        let gate = KimiDeltaAttention::DENSE_PROJECTIONS.iter().any(|p| name.ends_with(&format!(".{p}.weight")));
-        let projection = !gate
+        // KDA's low-rank gates and β stay dense, as Gated DeltaNet's `in_proj_a`
+        // and `in_proj_b`, and so does what latent attention takes apart.
+        let mut unpacked = KimiDeltaAttention::DENSE_PROJECTIONS.iter().chain(&Mla::DENSE_PROJECTIONS);
+        let projection = !unpacked.any(|p| name.ends_with(&format!(".{p}.weight")))
             && (name.contains(".self_attn.") && name.ends_with("_proj.weight")
                 || name.contains(".mlp.") && name.ends_with("_proj.weight")
                 || name
@@ -319,9 +320,13 @@ impl TensorSource for GgufModel {
         if self.config.projection != ProjectionKind::Dense {
             return None;
         }
-        let (t, _) = self.locate(name)?;
-        let quantised = type_spec(t.ty).is_some_and(|(values, ..)| values > 1);
-        if !quantised || t.matrix_shape().ok()?.0 <= 1 {
+        let quantised = |t: &TensorInfo| type_spec(t.ty).is_some_and(|(values, ..)| values > 1);
+        let Some((t, _)) = self.locate(name) else {
+            let [k_b, _] = names::split_kv_b(name)?;
+            self.tensors.get(&k_b).filter(|t| quantised(t))?;
+            return self.joined_kv_b(name).map(|t| t.and_then(|t| Q8Matrix::quantize(&t.data(), t.size(0), t.size(1))));
+        };
+        if !quantised(&t) || t.matrix_shape().ok()?.0 <= 1 {
             return None;
         }
         Some(self.rows(name, &t).map(|stored| {

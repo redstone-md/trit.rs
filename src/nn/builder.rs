@@ -10,7 +10,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use super::names::WEIGHT;
-use super::{join_path, BitLinear, HalfLinear, Linear, PackedBitLinear, Projection, Q8Linear};
+use super::{join_path, BitLinear, Buffer, HalfLinear, Linear, PackedBitLinear, Param, Projection, Q8Linear};
 use crate::quant::{ActQuant, HalfMatrix, PackedTernary, Q8Matrix};
 use crate::tensor::Tensor;
 use crate::Result;
@@ -110,6 +110,36 @@ pub enum Matrix {
     Half(Arc<HalfMatrix>),
     Q8(Arc<Q8Matrix>),
     Packed(Arc<PackedTernary>),
+}
+
+impl Matrix {
+    pub fn shape(&self) -> (usize, usize) {
+        match self {
+            Self::Tensor(t) => (t.size(0), t.size(1)),
+            Self::Half(h) => h.shape(),
+            Self::Q8(q) => q.shape(),
+            Self::Packed(p) => p.shape(),
+        }
+    }
+
+    /// The matrix as the parameter `name` of its module, unless it is frozen.
+    pub fn param(&self, name: &str) -> Option<Param> {
+        match self {
+            Self::Tensor(t) => Some(Param::dense(name, t)),
+            Self::Half(_) | Self::Q8(_) | Self::Packed(_) => None,
+        }
+    }
+
+    /// The matrix as the buffer `name` of its module, if it is frozen.
+    pub fn buffer(&self, name: &str) -> Option<(String, Buffer)> {
+        let buffer = match self {
+            Self::Tensor(_) => return None,
+            Self::Half(h) => Buffer::Half(h.clone()),
+            Self::Q8(q) => Buffer::Q8(q.clone()),
+            Self::Packed(p) => Buffer::Packed(p.clone()),
+        };
+        Some((name.to_string(), buffer))
+    }
 }
 
 /// Source of parameters while a model is being constructed.

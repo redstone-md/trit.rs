@@ -85,9 +85,10 @@ impl KimiDeltaAttention {
         // Rows of the convolution input: queries, keys, values.
         let (q, k, v) = (q.to_vec(), k.to_vec(), v.to_vec());
         let (kw, vw) = (self.core.cfg.key_size(), self.core.cfg.value_size());
-        let qkv: Vec<f32> = (0..batch * seq)
-            .flat_map(|r| [&q[r * kw..(r + 1) * kw], &k[r * kw..(r + 1) * kw], &v[r * vw..(r + 1) * vw]].concat())
-            .collect();
+        let mut qkv = Vec::with_capacity(q.len() + k.len() + v.len());
+        for r in 0..batch * seq {
+            [(&q, kw), (&k, kw), (&v, vw)].iter().for_each(|(x, width)| qkv.extend_from_slice(&x[r * width..(r + 1) * width]));
+        }
         let out = self.core.run(Pass { qkv: &qkv, decay: &decay, beta: &b.to_vec(), gate: &gate, batch, seq }, state);
         self.o_proj.forward(&out).reshape([batch, seq, hidden])
     }

@@ -52,20 +52,11 @@ impl DenseLayer {
 
 impl Module for DenseLayer {
     fn own_params(&self) -> Vec<Param> {
-        let weight = match &self.weight {
-            Matrix::Tensor(t) => Some(Param::dense(WEIGHT, t)),
-            _ => None,
-        };
-        weight.into_iter().chain([Param::dense(BIAS, &self.bias)]).collect()
+        self.weight.param(WEIGHT).into_iter().chain([Param::dense(BIAS, &self.bias)]).collect()
     }
 
     fn own_buffers(&self) -> Vec<(String, Buffer)> {
-        match &self.weight {
-            Matrix::Half(h) => vec![(WEIGHT.into(), Buffer::Half(h.clone()))],
-            Matrix::Q8(q) => vec![(WEIGHT.into(), Buffer::Q8(q.clone()))],
-            Matrix::Packed(p) => vec![(WEIGHT.into(), Buffer::Packed(p.clone()))],
-            Matrix::Tensor(_) => Vec::new(),
-        }
+        self.weight.buffer(WEIGHT).into_iter().collect()
     }
 }
 

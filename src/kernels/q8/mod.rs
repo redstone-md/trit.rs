@@ -28,6 +28,42 @@ pub fn dot(x: &[f32], codes: &[i8], scales: &[u8]) -> f32 {
     dot_scalar(x, codes, scales)
 }
 
+/// `y += alpha · w` for one row, given as in [`dot`].
+#[inline]
+pub fn axpy(alpha: f32, codes: &[i8], scales: &[u8], y: &mut [f32]) {
+    assert!(codes.len() >= y.len(), "q8 row shorter than its output");
+    #[cfg(target_arch = "x86_64")]
+    if super::half::has_simd() {
+        // SAFETY: AVX2 and FMA were detected.
+        return unsafe { axpy_avx2(alpha, codes, scales, y) };
+    }
+    axpy_blocks(alpha, codes, scales, y)
+}
+
+/// [`axpy_blocks`] in vectors.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn axpy_avx2(alpha: f32, codes: &[i8], scales: &[u8], y: &mut [f32]) {
+    axpy_blocks(alpha, codes, scales, y)
+}
+
+/// The loops index, since iterators are not inlined into [`axpy_avx2`].
+#[inline(always)]
+fn axpy_blocks(alpha: f32, codes: &[i8], scales: &[u8], y: &mut [f32]) {
+    let (blocks, rest) = y.as_chunks_mut::<Q8_BLOCK>();
+    let (whole, last) = codes.split_at(blocks.len() * Q8_BLOCK);
+    let whole = whole.as_chunks::<Q8_BLOCK>().0;
+    for b in 0..blocks.len() {
+        let factor = alpha * Half::F16.get(scales, b);
+        for i in 0..Q8_BLOCK {
+            blocks[b][i] += factor * f32::from(whole[b][i]);
+        }
+    }
+    if !rest.is_empty() {
+        super::vector::axpy_with(alpha * Half::F16.get(scales, blocks.len()), last, rest);
+    }
+}
+
 pub fn dot_scalar(x: &[f32], codes: &[i8], scales: &[u8]) -> f32 {
     x.chunks(Q8_BLOCK)
         .zip(codes.chunks(Q8_BLOCK))

@@ -24,14 +24,16 @@
 
 mod forward;
 mod indexer;
+mod latent;
 
 pub use indexer::Indexer;
+use latent::LatentMap;
 
 use super::config::{LayerAttention, MlaConfig};
 use super::transformer::LayerFactory;
-use crate::nn::{join_path, Init, Module, Projection, RMSNorm, RotaryEmbedding};
-use crate::tensor::Tensor;
-use crate::Result;
+use crate::nn::names::WEIGHT;
+use crate::nn::{join_path, Buffer, Init, Matrix, Module, Projection, RMSNorm, RotaryEmbedding};
+use crate::{bail, Result};
 
 /// HuggingFace module names inside `self_attn`.
 pub const Q_A_PROJ: &str = "q_a_proj";
@@ -42,9 +44,9 @@ pub const KV_A_NORM: &str = "kv_a_layernorm";
 pub const KV_B_PROJ: &str = "kv_b_proj";
 pub const O_PROJ: &str = "o_proj";
 
-/// One MLA attention layer. `kv_b` stays dense: its rows are read directly by
-/// the per-head absorption/expansion matvecs, while every other projection is
-/// an ordinary (possibly packed ternary) matmul.
+/// One MLA attention layer. The rows of `kv_b` are read directly by the
+/// per-head absorption/expansion matvecs, while every other projection is an
+/// ordinary (possibly packed ternary) matmul.
 pub struct Mla {
     /// Query low-rank path (absent entirely when `q_lora_rank == 0`,
     /// e.g. DeepSeek-V2 projecting queries directly).
@@ -54,8 +56,7 @@ pub struct Mla {
     q_proj: Option<Box<dyn Projection>>,
     kv_a_proj: Box<dyn Projection>,
     kv_a_norm: RMSNorm,
-    /// `[heads * (nope + v), kv_lora]` dense weight of the joint K/V up-projection.
-    kv_b: Tensor,
+    kv_b: LatentMap,
     o_proj: Box<dyn Projection>,
     indexer: Option<Indexer>,
     /// GLM-5.2/5.3 shared-indexer layer: no own indexer, reuses the indices
@@ -70,6 +71,9 @@ pub struct Mla {
 }
 
 impl Mla {
+    /// Projections that are never packed: their rows are taken as numbers.
+    pub const DENSE_PROJECTIONS: [&str; 1] = [KV_B_PROJ];
+
     pub(super) fn build(f: &mut LayerFactory<'_>, path: &str, cfg: &MlaConfig, layer: usize) -> Result<Self> {
         let c = f.cfg;
         let (h, heads) = (c.hidden_size, c.num_heads);
@@ -86,11 +90,13 @@ impl Mla {
         };
         let kv_a_proj = f.projection(&join_path(path, KV_A_PROJ), h, cfg.cache_width(), crate::nn::ProjectionKind::Dense, 0.02)?;
         let kv_a_norm = f.norm_of(&join_path(path, KV_A_NORM), cfg.kv_lora_rank)?;
-        let kv_b = f.builder.tensor(
-            &join_path(&join_path(path, KV_B_PROJ), "weight"),
-            &[heads * (cfg.qk_nope_head_dim + cfg.v_head_dim), cfg.kv_lora_rank],
-            Init::Normal { mean: 0.0, std: 0.02 },
-        )?;
+        let (name, nope, values) = (join_path(&join_path(path, KV_B_PROJ), WEIGHT), cfg.qk_nope_head_dim, cfg.v_head_dim);
+        let init = Init::Normal { mean: 0.0, std: 0.02 };
+        let weight = f.builder.matrix(&name, [heads * (nope + values), cfg.kv_lora_rank], init)?;
+        if matches!(weight, Matrix::Packed(_)) {
+            bail!(Format, "'{name}' is packed: latent attention takes its rows as numbers");
+        }
+        let kv_b = LatentMap { weight, nope, values };
         let o_proj = f.block_projection(&join_path(path, O_PROJ), heads * cfg.v_head_dim, h, true)?;
         // Shared-indexer layers (GLM-5.2/5.3) carry no indexer weights at all —
         // they reuse the indices threaded from the last full-indexer layer.
@@ -146,6 +152,10 @@ impl Module for Mla {
     }
 
     fn own_params(&self) -> Vec<crate::nn::Param> {
-        vec![crate::nn::Param::dense(&join_path(KV_B_PROJ, "weight"), &self.kv_b)]
+        self.kv_b.weight.param(&join_path(KV_B_PROJ, WEIGHT)).into_iter().collect()
+    }
+
+    fn own_buffers(&self) -> Vec<(String, Buffer)> {
+        self.kv_b.weight.buffer(&join_path(KV_B_PROJ, WEIGHT)).into_iter().collect()
     }
 }

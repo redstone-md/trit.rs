@@ -8,7 +8,6 @@
 //! round trips per layer however many experts it activates (with the `gpu`
 //! feature, experts large enough for the GPU take one submission per pass).
 
-use std::cell::LazyCell;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -16,9 +15,9 @@ use rayon::prelude::*;
 
 use super::config::MoeConfig;
 use super::transformer::{LayerFactory, Mlp};
-use crate::kernels::codebook;
 use crate::kernels::softmax::softmax_inplace;
 use crate::kernels::ternary::{matmul_i8_routed, QuantizedRows};
+use crate::kernels::{codebook, pool};
 use crate::nn::{join_path, Forward, Init, Module, Projection, ProjectionKind};
 use crate::quant::{ActQuant, CodebookMatrix, PackedTernary};
 use crate::storage::{ByteStorage, Load};
@@ -242,32 +241,34 @@ impl MoeMlp {
         }
     }
 
+    /// Expert `e`; the one after the last is the shared one.
+    fn expert(&self, e: usize) -> &Mlp {
+        self.experts.get(e).or(self.shared.as_ref()).expect("routes lead to experts")
+    }
+
     /// Rows `rows` of the `[tokens, h]` buffer `x`.
     fn gather(x: &[f32], h: usize, rows: &[usize]) -> Vec<f32> {
         rows.iter().flat_map(|&r| &x[r * h..(r + 1) * h]).copied().collect()
     }
 
-    /// Outputs of every expert with tokens, `[tokens_e, h]` each, through
-    /// grouped kernels; `None` unless all experts are stored alike. Calls
-    /// `meanwhile` once experts are being loaded.
-    fn grouped_outputs(&self, x: (&[f32], usize), routes: &[Assignment], meanwhile: &dyn Fn()) -> Option<Vec<(usize, Vec<f32>)>> {
-        let active: Vec<usize> = (0..self.experts.len()).filter(|&e| !routes[e].rows.is_empty()).collect();
-        if let Some(weights) = active.iter().map(|&e| self.experts[e].codebooks()).collect::<Option<Vec<_>>>() {
-            return Some(self.outputs_of(x, routes, &active, &weights, codebook::ACTIVATIONS, meanwhile));
+    /// Outputs of the experts `active`, `[tokens_e, h]` each, through grouped
+    /// kernels; `None` unless all of them are stored alike.
+    fn grouped_outputs(&self, x: (&[f32], usize), routes: &[Assignment], active: &[usize]) -> Option<Vec<(usize, Vec<f32>)>> {
+        if let Some(weights) = active.iter().map(|&e| self.expert(e).codebooks()).collect::<Option<Vec<_>>>() {
+            return Some(self.outputs_of(x, routes, active, &weights, codebook::ACTIVATIONS));
         }
-        let packed: Vec<[(&Arc<PackedTernary>, ActQuant); 3]> = active.iter().map(|&e| self.experts[e].packed()).collect::<Option<_>>()?;
+        let packed: Vec<[(&Arc<PackedTernary>, ActQuant); 3]> = active.iter().map(|&e| self.expert(e).packed()).collect::<Option<_>>()?;
         let mode = packed.first()?[0].1;
         if packed.iter().any(|p| p[0].1 != mode) {
             return None;
         }
         let weights: Vec<_> = packed.iter().map(|p| p.map(|(w, _)| w)).collect();
-        Some(self.outputs_of(x, routes, &active, &weights, mode, meanwhile))
+        Some(self.outputs_of(x, routes, active, &weights, mode))
     }
 
     /// Outputs of the experts `active` with the given gate, up and down
     /// weights, on activations quantised as `mode`. Those of a model that
-    /// does not fit in memory are loaded for it, a limited number at a time;
-    /// `meanwhile` is called when the first are on their way.
+    /// does not fit in memory are loaded for it, a limited number at a time.
     fn outputs_of<W: ExpertWeight>(
         &self,
         (x, h): (&[f32], usize),
@@ -275,7 +276,6 @@ impl MoeMlp {
         active: &[usize],
         weights: &[[&Arc<W>; 3]],
         mode: ActQuant,
-        meanwhile: &dyn Fn(),
     ) -> Vec<(usize, Vec<f32>)> {
         let load = weights.first().is_some_and(|w| w[0].bytes().outgrows_memory());
         let at_once = if load { LOADED_AT_ONCE } else { weights.len().max(1) };
@@ -285,7 +285,6 @@ impl MoeMlp {
                 // The down projections are read while the others are computed with.
                 let order: Vec<&Arc<W>> = weights.iter().flat_map(|w| [w[0], w[1]]).chain(weights.iter().map(|w| w[2])).collect();
                 let loads = if load { W::load(&order) } else { order.iter().map(|w| Load::in_place(w.bytes())).collect() };
-                meanwhile();
                 let mut arriving = order.into_iter().zip(loads);
                 let mut take = |n: usize| Arriving { weights: arriving.by_ref().take(n).collect() };
                 let gate_up: Vec<_> = active.iter().map(|_| take(2)).collect();
@@ -318,18 +317,22 @@ impl MoeMlp {
             let now: Vec<Vec<Arc<W>>> = ready.iter_mut().map(|run| run.passes.pop_front().expect("a pass is left").wait()).collect();
             let pairs: Vec<_> = ready.iter().zip(&now).flat_map(|(run, weights)| weights.iter().map(|w| (&run.input, w))).collect();
             let mut products = W::products(&pairs).into_iter();
-            for (mut run, weights) in ready.into_iter().zip(&now) {
-                let mut next = || products.next().expect("one product per pair");
-                if let [_, _] = weights[..] {
-                    let mlp = &self.experts[run.expert];
-                    let act: Vec<f32> =
-                        next().iter().zip(&next()).map(|(&g, &u)| Mlp::activate_as(mlp.activation(), mlp.clamp(), g, u)).collect();
-                    run.input = QuantizedRows::quantize_with(&act, act.len() / run.input.tokens(), mode);
-                    waiting.push(run);
-                } else {
-                    outputs.push((run.expert, next()));
+            // The next input of a run, computed in place of its gate product.
+            let mut hidden = Vec::new();
+            for (run, weights) in ready.into_iter().zip(&now) {
+                let product = products.next().expect("one product per pair");
+                match weights[..] {
+                    [_, _] => hidden.push((run, product, products.next().expect("one product per pair"), None)),
+                    _ => outputs.push((run.expert, product)),
                 }
             }
+            pool::for_each_chunk(&mut hidden, 1, |_, hidden| {
+                let (run, gate, up, input) = &mut hidden[0];
+                let mlp = self.expert(run.expert);
+                gate.iter_mut().zip(up.iter()).for_each(|(g, &u)| *g = Mlp::activate_as(mlp.activation(), mlp.clamp(), *g, u));
+                *input = Some(QuantizedRows::quantize_with(gate, gate.len() / run.input.tokens(), mode));
+            });
+            waiting.extend(hidden.into_iter().map(|(run, _, _, input)| Run { input: input.expect("computed above"), ..run }));
             runs = waiting;
         }
         outputs.sort_by_key(|&(expert, _)| expert);
@@ -361,28 +364,29 @@ impl Forward for MoeMlp {
         assert!(!will_record([x]), "mixture-of-experts layers support inference only");
         let h = x.size(-1);
         let xd = x.to_vec();
-        let routes = self.route(x);
-        let shared = LazyCell::new(|| {
-            let shared = self.shared.as_ref()?;
-            Some(shared.forward(&Tensor::from_vec(xd.clone(), [xd.len() / h, h])).to_vec())
-        });
-        let outputs = self.grouped_outputs((&xd, h), &routes, &|| _ = LazyCell::force(&shared)).unwrap_or_else(|| {
-            (0..self.experts.len())
-                .filter(|&e| !routes[e].rows.is_empty())
-                .map(|e| {
-                    let rows = Self::gather(&xd, h, &routes[e].rows);
-                    (e, self.experts[e].forward(&Tensor::from_vec(rows, [routes[e].rows.len(), h])).to_vec())
-                })
-                .collect()
-        });
+        let mut routes = self.route(x);
+        // The shared expert takes every token, in the same passes as the
+        // others if it can.
+        let tokens = xd.len() / h;
+        routes.extend(self.shared.iter().map(|_| Assignment { rows: (0..tokens).collect(), weights: vec![1.0; tokens] }));
+        let active: Vec<usize> = (0..routes.len()).filter(|&e| !routes[e].rows.is_empty()).collect();
+        let alone = |active: &[usize]| -> Vec<(usize, Vec<f32>)> {
+            let output = |e: usize| {
+                let rows = Self::gather(&xd, h, &routes[e].rows);
+                self.expert(e).forward(&Tensor::from_vec(rows, [routes[e].rows.len(), h])).to_vec()
+            };
+            active.iter().map(|&e| (e, output(e))).collect()
+        };
+        let (routed, shared) = active.split_at(active.len() - usize::from(self.shared.is_some()));
+        let grouped = |active: &[usize]| self.grouped_outputs((&xd, h), &routes, active);
+        let outputs = grouped(&active)
+            .or_else(|| (!shared.is_empty()).then(|| grouped(routed)).flatten().map(|y| [y, alone(shared)].concat()))
+            .unwrap_or_else(|| alone(&active));
         let mut out = vec![0.0; xd.len()];
         for (e, y) in outputs {
             for ((&row, &w), yr) in routes[e].rows.iter().zip(&routes[e].weights).zip(y.chunks(h)) {
                 out[row * h..(row + 1) * h].iter_mut().zip(yr).for_each(|(o, &v)| *o += w * v);
             }
-        }
-        if let Some(y) = &*shared {
-            out.iter_mut().zip(y).for_each(|(o, &v)| *o += v);
         }
         Tensor::from_vec(out, x.shape().clone())
     }

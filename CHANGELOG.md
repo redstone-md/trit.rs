@@ -36,7 +36,9 @@ and older are in [docs/changelog/0.2.md](docs/changelog/0.2.md). The format foll
 - Experts that are in memory, and the shared one, are computed while others are read from the SSD.
 - A decoded token of models with latent attention (MLA), delta attention (KDA) or hyper-connections
   spreads its small steps over all threads, and `iq2_xxs`, `iq2_s` and `iq3_xxs` weights are
-  computed 10 to 20 % faster with AVX2.
+  computed 10 to 20 % faster with AVX2, `iq2_xxs` and `iq3_xxs` 25 to 40 %.
+- Chosen experts and the shared one are computed together, and quantised latent attention (MLA) keeps
+  its key and value map in 8 bits: GLM-5.3-Flash decodes 1.1 times as fast from an SSD.
 
 ### Fixed
 

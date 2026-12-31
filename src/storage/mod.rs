@@ -99,15 +99,11 @@ impl ByteStorage {
             Self::Mapped { map, range } => map.direct.as_ref().map(|file| (file, range.clone())),
             _ => None,
         };
-        let mut loading = match wanted.iter().map(|w| direct(w)).collect::<Option<Vec<_>>>() {
-            Some(places) => DirectFile::load(&places),
-            None => {
-                wanted.par_iter().for_each(|w| w.read_ahead());
-                Vec::new()
-            }
-        }
-        .into_iter();
-        wanted.iter().map(|source| Load { source, loading: loading.next() }).collect()
+        let places: Vec<_> = wanted.iter().map(|w| direct(w)).collect();
+        wanted.par_iter().zip(&places).filter(|(_, place)| place.is_none()).for_each(|(w, _)| w.read_ahead());
+        let mut loading = DirectFile::load(&places.iter().flatten().cloned().collect::<Vec<_>>()).into_iter();
+        let mut next = |place: &Option<_>| place.as_ref().and_then(|_| loading.next());
+        wanted.iter().zip(&places).map(|(source, place)| Load { source, loading: next(place) }).collect()
     }
 
     /// The bytes in memory of their own if their file does not fit there:

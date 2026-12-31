@@ -36,15 +36,23 @@ mod vectors {
     use super::*;
 
     #[inline(always)]
-    pub fn words([a, b, c, d]: [u64; 4]) -> __m256i {
-        // SAFETY: AVX2 is enabled, see above.
-        unsafe { _mm256_set_epi64x(d as i64, c as i64, b as i64, a as i64) }
+    pub fn words(words: [&u64; 4]) -> __m256i {
+        // SAFETY: AVX2 is enabled, see above; the loads are of a word each.
+        unsafe {
+            let pair = |low: &u64, high: &u64| _mm_loadh_pd(_mm_load_sd(std::ptr::from_ref(low).cast()), std::ptr::from_ref(high).cast());
+            _mm256_castpd_si256(_mm256_set_m128d(pair(words[2], words[3]), pair(words[0], words[1])))
+        }
     }
 
     #[inline(always)]
-    pub fn halves([a, b, c, d, e, f, g, h]: [u32; 8]) -> __m256i {
+    pub fn halves(halves: [&u32; 8]) -> __m256i {
         // SAFETY: as above.
-        unsafe { _mm256_set_epi32(h as i32, g as i32, f as i32, e as i32, d as i32, c as i32, b as i32, a as i32) }
+        unsafe {
+            let half = |k: usize| _mm_load_ss(std::ptr::from_ref(halves[k]).cast());
+            let pair = |k: usize| _mm_castps_pd(_mm_unpacklo_ps(half(k), half(k + 1)));
+            let four = |k: usize| _mm_unpacklo_pd(pair(k), pair(k + 2));
+            _mm256_castpd_si256(_mm256_set_m128d(four(4), four(0)))
+        }
     }
 
     /// [`Signs::masks`].
@@ -193,13 +201,13 @@ impl<'a> Products<'a> {
 
 impl Unpack for Products<'_> {
     #[inline(always)]
-    fn signed(&mut self, i: usize, magnitudes: [u64; 4], signs: Signs, factors: [i16; 2]) {
+    fn signed(&mut self, i: usize, magnitudes: [&u64; 4], signs: Signs, factors: [i16; 2]) {
         let x = vectors::negated(self.activations(i), vectors::masks(signs));
         self.add(i, vectors::words(magnitudes), x, factors);
     }
 
     #[inline(always)]
-    fn signed_halves(&mut self, i: usize, magnitudes: [u32; 8], signs: Signs, factors: [i16; 2]) {
+    fn signed_halves(&mut self, i: usize, magnitudes: [&u32; 8], signs: Signs, factors: [i16; 2]) {
         let x = vectors::negated(self.activations(i), vectors::masks(signs));
         self.add(i, vectors::halves(magnitudes), x, factors);
     }
@@ -255,12 +263,12 @@ impl Stored {
 
 impl Unpack for Stored {
     #[inline(always)]
-    fn signed(&mut self, i: usize, magnitudes: [u64; 4], signs: Signs, factors: [i16; 2]) {
+    fn signed(&mut self, i: usize, magnitudes: [&u64; 4], signs: Signs, factors: [i16; 2]) {
         self.store(i, vectors::negated(vectors::words(magnitudes), vectors::masks(signs)), factors);
     }
 
     #[inline(always)]
-    fn signed_halves(&mut self, i: usize, magnitudes: [u32; 8], signs: Signs, factors: [i16; 2]) {
+    fn signed_halves(&mut self, i: usize, magnitudes: [&u32; 8], signs: Signs, factors: [i16; 2]) {
         self.store(i, vectors::negated(vectors::halves(magnitudes), vectors::masks(signs)), factors);
     }
 

@@ -186,8 +186,9 @@ impl ResidentCache {
 /// One matrix to read, and where to send it.
 struct Request {
     file: Arc<File>,
-    /// Place of `pages` in the file.
+    /// Place of the pages in the file.
     start: usize,
+    /// Memory for them, if there is some to reuse.
     pages: Vec<Page>,
     range: Range<usize>,
     done: Sender<io::Result<Block>>,
@@ -195,6 +196,8 @@ struct Request {
 
 impl Request {
     fn run(mut self) {
+        // Here, since new memory costs the thread that first writes to it.
+        self.pages.resize(pages_of(&self.range), Page([0; PAGE]));
         let result = read_pages(&self.file, self.start, &mut self.pages, self.range.end);
         // Nobody waits for it any more if this fails.
         let _ = self.done.send(result.map(|()| Block { pages: self.pages, range: self.range }));
@@ -237,8 +240,7 @@ impl DirectFile {
     /// Have `range` read, into memory of `spare` if there is some of its size.
     fn read(&self, range: &Range<usize>, spare: &mut Vec<Vec<Page>>) -> Loading<'_> {
         let pages = pages_of(range);
-        let reused = spare.iter().position(|p| p.len() == pages).map(|i| spare.swap_remove(i));
-        let pages = reused.unwrap_or_else(|| vec![Page([0; PAGE]); pages]);
+        let pages = spare.iter().position(|p| p.len() == pages).map(|i| spare.swap_remove(i)).unwrap_or_default();
         let (done, receiver) = channel();
         let start = range.start / PAGE * PAGE;
         let request = Request { file: self.file.clone(), start, pages, range: range.start - start..range.end - start, done };

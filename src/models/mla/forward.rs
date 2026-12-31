@@ -4,7 +4,6 @@ use super::indexer::IndexerQueries;
 use super::Mla;
 use crate::kernels::attention::{self, AttentionShape};
 use crate::kernels::pool;
-use crate::kernels::vector::{axpy, dot};
 use crate::models::kv_cache::LayerCache;
 use crate::nn::{Forward, Positions};
 use crate::tensor::Tensor;
@@ -74,14 +73,11 @@ impl Mla {
         }
 
         // ── absorbed queries: qa[h] = W_k[h]ᵀ q_nope[h], then cat(qa, q_rot) ──
-        let kv_b = self.kv_b.data();
-        let stride = nope + cfg.v_head_dim;
         let mut queries = vec![0.0f32; rows * heads * width];
         // One task per token and head: a decoded token has work for all threads.
         pool::for_each_chunk(&mut queries, width, |i, query| {
             let (latent, rotary) = query.split_at_mut(vl);
-            let wk = &kv_b[i % heads * stride * vl..][..nope * vl];
-            q[i * (nope + rd)..].iter().zip(wk.chunks_exact(vl)).for_each(|(&q, w)| axpy(q, w, latent));
+            self.kv_b.absorb(i % heads, &q[i * (nope + rd)..][..nope], latent);
             rotary.copy_from_slice(&q_rot[i * rd..(i + 1) * rd]);
         });
 
@@ -145,9 +141,7 @@ impl Mla {
         let vd = cfg.v_head_dim;
         let mut expanded = vec![0.0f32; rows * heads * vd];
         pool::for_each_chunk(&mut expanded, vd, |i, values| {
-            let latent = &attn[i * width..][..vl];
-            let wv = &kv_b[(i % heads * stride + nope) * vl..][..vd * vl];
-            values.iter_mut().zip(wv.chunks_exact(vl)).for_each(|(v, w)| *v = dot(w, latent));
+            self.kv_b.expand(i % heads, &attn[i * width..][..vl], values);
         });
 
         let merged = Tensor::from_vec(expanded, [b, t, heads * vd]);
