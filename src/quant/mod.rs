@@ -202,19 +202,29 @@ pub fn fake_quantize_absmean(w: &[f32]) -> (Vec<f32>, f32) {
     (par_map(w, |x| fake_quantize(x, scale)), scale)
 }
 
+/// The int8 level nearest to `x`, halves away from zero. `f32::round` is a
+/// call where the target has no instruction for it, as baseline x86-64;
+/// this vectorises.
+#[inline(always)]
+pub(crate) fn nearest_level(x: f32) -> i32 {
+    /// The number before one half: adding one half itself would round it up too.
+    const HALF: f32 = 0.5f32.next_down();
+    (x + HALF.copysign(x)).clamp(-ACT_QMAX, ACT_QMAX) as i32
+}
+
 /// Symmetric absmax int8 quantisation of one row. `emit(level, scale)` turns
 /// each rounded level into the output element; returns the dequantisation
 /// scale (`x ≈ level * scale`).
 #[inline]
-fn absmax_quantize_row<T>(x: &[f32], out: &mut [T], emit: impl Fn(f32, f32) -> T) -> f32 {
+fn absmax_quantize_row<T>(x: &[f32], out: &mut [T], emit: impl Fn(i32, f32) -> T) -> f32 {
     let absmax = abs_max(x);
     if absmax == 0.0 {
-        out.iter_mut().for_each(|o| *o = emit(0.0, 0.0));
+        out.iter_mut().for_each(|o| *o = emit(0, 0.0));
         return 0.0;
     }
     let (inv, scale) = (ACT_QMAX / absmax, absmax / ACT_QMAX);
     for (o, &v) in out.iter_mut().zip(x) {
-        *o = emit((v * inv).round().clamp(-ACT_QMAX, ACT_QMAX), scale);
+        *o = emit(nearest_level(v * inv), scale);
     }
     scale
 }
@@ -228,7 +238,7 @@ pub fn quantize_row_i8(x: &[f32], out: &mut [i8]) -> f32 {
 /// Fake-quantise a row to int8 precision (`round(x · 127 / absmax) · absmax / 127`).
 #[inline]
 pub fn fake_quantize_row_i8(x: &[f32], out: &mut [f32]) {
-    absmax_quantize_row(x, out, |q, s| q * s);
+    absmax_quantize_row(x, out, |q, s| q as f32 * s);
 }
 
 /// Relative spread of non-zero magnitudes tolerated in a ternary group.
@@ -266,6 +276,15 @@ pub fn ternary_group(values: &[f32], levels: &mut [i8]) -> Option<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nearest_level_rounds_halves_away_from_zero() {
+        let near = |x: f32| [x.next_down(), x, x.next_up()];
+        let halves = (-260..=260).flat_map(|i| near(i as f32 / 2.0));
+        for x in halves.chain((-140_000..140_000).map(|i| i as f32 * 1.0007e-3)) {
+            assert_eq!(nearest_level(x), x.round().clamp(-ACT_QMAX, ACT_QMAX) as i32, "{x:?}");
+        }
+    }
 
     #[test]
     fn ternary_conversions() {

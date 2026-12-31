@@ -10,7 +10,7 @@
 
 use std::arch::x86_64::*;
 
-use crate::quant::{ACT_QMAX, Q8_BLOCK};
+use crate::quant::{quantize_row_i8, Q8_BLOCK};
 
 /// One token's activations as int8 codes with an `f32` scale per block.
 pub struct Q8Activations {
@@ -26,12 +26,7 @@ impl Q8Activations {
         let mut codes = vec![0i8; blocks * Q8_BLOCK];
         let mut scales = vec![0.0f32; blocks];
         for ((block, out), s) in x.as_chunks::<Q8_BLOCK>().0.iter().zip(codes.as_chunks_mut::<Q8_BLOCK>().0).zip(&mut scales) {
-            let absmax = block.iter().fold(0.0f32, |m, v| m.max(v.abs()));
-            *s = absmax / ACT_QMAX;
-            let inv = if absmax > 0.0 { ACT_QMAX / absmax } else { 0.0 };
-            for (o, &v) in out.iter_mut().zip(block) {
-                *o = (v * inv).round().clamp(-ACT_QMAX, ACT_QMAX) as i8;
-            }
+            *s = quantize_row_i8(block, out);
         }
         Self { codes, scales }
     }

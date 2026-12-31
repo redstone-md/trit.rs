@@ -8,7 +8,7 @@
 use rayon::prelude::*;
 
 use crate::dtype::{Half, HALF_BYTES};
-use crate::quant::{alloc_len, check_size, matrix_len, ACT_QMAX};
+use crate::quant::{alloc_len, check_size, matrix_len, nearest_level, ACT_QMAX};
 use crate::storage::ByteStorage;
 use crate::Result;
 
@@ -58,7 +58,7 @@ impl Q8Matrix {
                     let scale = Half::F16.decode(Half::F16.encode(absmax / ACT_QMAX));
                     let inv = if scale > 0.0 { 1.0 / scale } else { 0.0 };
                     for (o, &v) in out.iter_mut().zip(block) {
-                        *o = (v * inv).round().clamp(-ACT_QMAX, ACT_QMAX) as i8 as u8;
+                        *o = nearest_level(v * inv) as u8;
                     }
                     *s = Half::F16.encode(scale).to_le_bytes();
                 }
