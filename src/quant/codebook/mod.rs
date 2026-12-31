@@ -6,7 +6,7 @@
 //! `scale · unit · factor · level`: a signed 8-bit level per weight and a
 //! small integer factor per 16 or 32 of them. The encodings differ only in
 //! how they pack levels and factors, so [`Codebook::decode`] unpacks a
-//! superblock to [`Levels`] and one kernel serves them all.
+//! superblock to any [`Unpack`] and the kernels need not tell them apart.
 
 mod grids;
 
@@ -43,8 +43,55 @@ pub struct Levels {
     pub factors: [i16; CODEBOOK_BLOCK / FACTOR_GROUP],
 }
 
+/// Takes a superblock as [`Codebook::decode`] unpacks it, 32 weights at a
+/// time: group `i` holds the weights from `32 · i` on, and `factors` those of
+/// its two halves.
+pub trait Unpack {
+    /// Levels of `magnitudes`, none of them zero, negated where `masks` are set.
+    fn signed(&mut self, i: usize, magnitudes: [u64; 4], masks: [u64; 4], factors: [i16; 2]);
+
+    /// [`Self::signed`] with 4 magnitudes to a word.
+    fn signed_halves(&mut self, i: usize, magnitudes: [u32; 8], masks: [u64; 4], factors: [i16; 2]);
+
+    /// The [`NONLINEAR_LEVELS`] of the 16 low halves of `codes`, then of the
+    /// high ones.
+    fn nonlinear(&mut self, i: usize, codes: &[u8; 16], factors: [i16; 2]);
+}
+
 impl Levels {
     pub const ZERO: Self = Self { levels: [0; CODEBOOK_BLOCK / 8], factors: [0; CODEBOOK_BLOCK / FACTOR_GROUP] };
+
+    /// The levels and factors of group `i`.
+    #[inline(always)]
+    pub fn group_mut(&mut self, i: usize) -> (&mut [u64; 4], &mut [i16; 2]) {
+        (&mut self.levels.as_chunks_mut().0[i], &mut self.factors.as_chunks_mut().0[i])
+    }
+}
+
+/// Unpacking on any CPU.
+impl Unpack for Levels {
+    #[inline(always)]
+    fn signed(&mut self, i: usize, magnitudes: [u64; 4], masks: [u64; 4], factors: [i16; 2]) {
+        // Two's complement of the masked bytes; without zeros no byte carries.
+        let levels = std::array::from_fn(|k| (magnitudes[k] ^ masks[k]).wrapping_add(masks[k] & ONES));
+        let (l, f) = self.group_mut(i);
+        (*l, *f) = (levels, factors);
+    }
+
+    #[inline(always)]
+    fn signed_halves(&mut self, i: usize, magnitudes: [u32; 8], masks: [u64; 4], factors: [i16; 2]) {
+        let word = |k: usize| u64::from(magnitudes[2 * k]) | u64::from(magnitudes[2 * k + 1]) << 32;
+        self.signed(i, std::array::from_fn(word), masks, factors);
+    }
+
+    #[inline(always)]
+    fn nonlinear(&mut self, i: usize, codes: &[u8; 16], factors: [i16; 2]) {
+        let word = |k: usize, shift: u32| {
+            (0..8).fold(0, |word, i| word | u64::from(NONLINEAR_LEVELS[usize::from(codes[8 * k + i] >> shift & 15)] as u8) << (8 * i))
+        };
+        let (l, f) = self.group_mut(i);
+        (*l, *f) = ([word(0, 0), word(1, 0), word(0, 4), word(1, 4)], factors);
+    }
 }
 
 /// One bit in every byte.
@@ -101,19 +148,6 @@ static IQ2_XXS: [u64; 256] = unpack(&grids::IQ2_XXS, &grids::LEVELS_2, 2, 8);
 static IQ2_S: [u64; 1024] = unpack(&grids::IQ2_S, &grids::LEVELS_2, 2, 8);
 static IQ3_XXS: [u64; 256] = unpack(&grids::IQ3_XXS, &grids::LEVELS_3, 3, 4);
 
-/// 32 magnitudes, none of them zero, negated where `masks` are set. Stored
-/// as one value, so that the kernels read what a single instruction wrote.
-#[inline(always)]
-fn signed(magnitudes: [u64; 4], masks: [u64; 4]) -> [u64; 4] {
-    // Two's complement of the masked bytes; without zeros no byte carries.
-    std::array::from_fn(|k| (magnitudes[k] ^ masks[k]).wrapping_add(masks[k] & ONES))
-}
-
-#[inline(always)]
-fn word(bytes: &[u8], i: usize) -> u32 {
-    u32::from_le_bytes([bytes[4 * i], bytes[4 * i + 1], bytes[4 * i + 2], bytes[4 * i + 3]])
-}
-
 impl Codebook {
     pub const ALL: [Self; 4] = [Self::Iq2Xxs, Self::Iq2S, Self::Iq3Xxs, Self::Iq4Xs];
 
@@ -142,7 +176,7 @@ impl Codebook {
     /// # Panics
     /// If `block` is shorter than [`Self::block_bytes`].
     #[inline(always)]
-    pub fn decode(self, block: &[u8], out: &mut Levels) -> f32 {
+    pub fn decode(self, block: &[u8], out: &mut impl Unpack) -> f32 {
         let block = &block[..self.block_bytes()];
         let (scale, rest) = block.split_at(2);
         match self {
@@ -174,67 +208,58 @@ fn factor_and_signs(word: u32) -> (i16, [u64; 4]) {
     (2 * (word >> 28) as i16 + 1, [sign(0), sign(1), sign(2), sign(3)])
 }
 
+/// Groups of 32 weights in a superblock. The loops over them index and use
+/// `from_fn`, since iterators and `map` are not inlined into the kernels.
+const GROUPS: usize = CODEBOOK_BLOCK / 32;
+
 /// Per 32 weights: 4 codebook indices, then their factor and signs.
 #[inline(always)]
-fn decode_iq2_xxs(bytes: &[u8], out: &mut Levels) {
-    for (i, levels) in out.levels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-        let (factor, signs) = factor_and_signs(word(bytes, 2 * i + 1));
-        let indices = &bytes[8 * i..8 * i + 4];
-        *levels = signed(std::array::from_fn(|k| IQ2_XXS[indices[k] as usize]), signs);
-        out.factors[2 * i..2 * i + 2].fill(factor);
+fn decode_iq2_xxs(bytes: &[u8], out: &mut impl Unpack) {
+    let (words, _) = bytes.as_chunks::<4>();
+    for i in 0..GROUPS {
+        let indices = words[2 * i];
+        let (factor, signs) = factor_and_signs(u32::from_le_bytes(words[2 * i + 1]));
+        out.signed(i, std::array::from_fn(|k| IQ2_XXS[usize::from(indices[k])]), signs, [factor; 2]);
     }
 }
 
 /// 64 codebook indices, then per 32 weights their factor and signs.
 #[inline(always)]
-fn decode_iq3_xxs(bytes: &[u8], out: &mut Levels) {
+fn decode_iq3_xxs(bytes: &[u8], out: &mut impl Unpack) {
     let (indices, words) = bytes.split_at(CODEBOOK_BLOCK / 4);
-    for (i, levels) in out.levels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-        let (factor, signs) = factor_and_signs(word(words, i));
-        let indices = &indices[8 * i..8 * i + 8];
-        let pair = |k: usize| IQ3_XXS[indices[2 * k] as usize] | IQ3_XXS[indices[2 * k + 1] as usize] << 32;
-        *levels = signed(std::array::from_fn(pair), signs);
-        out.factors[2 * i..2 * i + 2].fill(factor);
+    let ((indices, _), (words, _)) = (indices.as_chunks::<8>(), words.as_chunks::<4>());
+    for i in 0..GROUPS {
+        let (factor, signs) = factor_and_signs(u32::from_le_bytes(words[i]));
+        out.signed_halves(i, std::array::from_fn(|k| IQ3_XXS[usize::from(indices[i][k])] as u32), signs, [factor; 2]);
     }
 }
 
 /// The low 8 bits of 32 codebook indices, their signs, the 2 high bits of the
 /// indices and a 4-bit factor per 16 weights.
 #[inline(always)]
-fn decode_iq2_s(bytes: &[u8], out: &mut Levels) {
+fn decode_iq2_s(bytes: &[u8], out: &mut impl Unpack) {
     let (indices, rest) = bytes.split_at(CODEBOOK_BLOCK / 8);
     let (signs, rest) = rest.split_at(CODEBOOK_BLOCK / 8);
-    let (high, factors) = rest.split_at(CODEBOOK_BLOCK / 32);
-    for (i, levels) in out.levels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-        let (indices, signs) = (&indices[4 * i..4 * i + 4], &signs[4 * i..4 * i + 4]);
-        let entry = |k: usize| IQ2_S[usize::from(indices[k]) | usize::from(high[i] >> (2 * k) & 3) << 8];
-        *levels = signed(std::array::from_fn(entry), std::array::from_fn(|k| SIGNS[signs[k] as usize]));
-    }
-    for (k, factor) in out.factors.iter_mut().enumerate() {
-        *factor = 2 * i16::from(factors[k / 2] >> (4 * (k % 2)) & 15) + 1;
+    let (high, factors) = rest.split_at(GROUPS);
+    for i in 0..GROUPS {
+        let entry = |k: usize| IQ2_S[usize::from(indices[4 * i + k]) | usize::from(high[i] >> (2 * k) & 3) << 8];
+        let sign = |k: usize| SIGNS[usize::from(signs[4 * i + k])];
+        let factor = |bits: u8| 2 * i16::from(bits & 15) + 1;
+        out.signed(i, std::array::from_fn(entry), std::array::from_fn(sign), [factor(factors[i]), factor(factors[i] >> 4)]);
     }
 }
 
 /// The 2 high and 4 low bits of a signed factor per 32 weights, then 4-bit
 /// indices of [`NONLINEAR_LEVELS`], 16 low halves before 16 high ones.
 #[inline(always)]
-fn decode_iq4_xs(bytes: &[u8], out: &mut Levels) {
+fn decode_iq4_xs(bytes: &[u8], out: &mut impl Unpack) {
     let high = u16::from_le_bytes([bytes[0], bytes[1]]);
     let (low, codes) = bytes[2..].split_at(CODEBOOK_BLOCK / 64);
-    for (i, (levels, codes)) in out.levels.as_chunks_mut::<4>().0.iter_mut().zip(codes.as_chunks::<16>().0).enumerate() {
+    let (codes, _) = codes.as_chunks::<16>();
+    for i in 0..GROUPS {
         let factor = i16::from(low[i / 2] >> (4 * (i % 2)) & 15) | ((high >> (2 * i) & 3) as i16) << 4;
-        out.factors[2 * i..2 * i + 2].fill(factor - 32);
-        *levels = nonlinear(codes);
+        out.nonlinear(i, &codes[i], [factor - 32; 2]);
     }
-}
-
-/// The levels of 32 non-linear codes.
-#[inline(always)]
-fn nonlinear(codes: &[u8; 16]) -> [u64; 4] {
-    let word = |k: usize, shift: u32| {
-        (0..8).fold(0, |word, i| word | u64::from(NONLINEAR_LEVELS[usize::from(codes[8 * k + i] >> shift & 15)] as u8) << (8 * i))
-    };
-    [word(0, 0), word(1, 0), word(0, 4), word(1, 4)]
 }
 
 /// A row-major `[rows, cols]` matrix in one of the [`Codebook`] encodings.

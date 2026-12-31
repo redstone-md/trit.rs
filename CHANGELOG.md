@@ -28,6 +28,8 @@ and older are in [docs/changelog/0.2.md](docs/changelog/0.2.md). The format foll
   SSD: the chosen experts are read ahead instead of by page faults (Linux, macOS).
 - Experts in the codebook types are read past the page cache on Linux, while others are computed with,
   and those in the most demand stay in memory.
+- **Codebook weights** (`iq2_xxs`, `iq2_s`, `iq3_xxs`, `iq4_xs`) stay in registers between unpacking and
+  the product with AVX2: a decoded token computes 1.3 to 1.5 times as fast, with `iq4_xs` 6 times.
 
 ### Fixed
 

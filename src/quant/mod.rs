@@ -13,7 +13,7 @@ mod q8;
 
 #[cfg(test)]
 pub(crate) use codebook::tests::arbitrary_codebook_bytes;
-pub use codebook::{Codebook, CodebookMatrix, Levels, CODEBOOK_BLOCK, FACTOR_GROUP, NONLINEAR_LEVELS};
+pub use codebook::{Codebook, CodebookMatrix, Levels, Unpack, CODEBOOK_BLOCK, FACTOR_GROUP, NONLINEAR_LEVELS};
 pub use half::HalfMatrix;
 pub use layout::{TernaryLayout, CODE_NEG, CODE_POS, CODE_ZERO, PLANAR_BLOCK, PLANAR_BLOCK_BYTES};
 pub use packed::{PackedTernary, SCALE_BLOCK};
