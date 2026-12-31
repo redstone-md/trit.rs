@@ -45,6 +45,7 @@ and older are in [docs/changelog/0.2.md](docs/changelog/0.2.md). The format foll
 - The experts a token is likely to choose are read while its attention is computed, and dropped experts
   leave their memory to new ones: GLM-5.3-Flash waits half as long for the SSD.
 - `f32` matrices of GGUF models that only hold bf16 values take half the memory.
+- `q3_K` and `q6_K` weights are computed 1.4 times as fast by a thread with AVX2, where memory keeps up.
 
 ### Fixed
 

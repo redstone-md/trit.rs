@@ -5,7 +5,7 @@
 use std::arch::x86_64::*;
 
 use super::{row_with, Input, InputBlock, ACT_SCALES};
-use crate::quant::{CodebookMatrix, Levels, Packed, Scales, Signs, Unpack, CODEBOOK_BLOCK, GROUPS, NONLINEAR_LEVELS};
+use crate::quant::{CodebookMatrix, Factors, Levels, Packed, Scales, Signs, Unpack, CODEBOOK_BLOCK, GROUPS, NONLINEAR_LEVELS};
 
 /// Weights to a vector.
 const LANE: usize = 32;
@@ -109,22 +109,50 @@ mod vectors {
         }
     }
 
+    /// The levels as they are stored.
     #[inline(always)]
     pub fn packed(p: &Packed<'_>) -> __m256i {
         // SAFETY: as above; `low` and `high` have the size of a vector. The
         // shifts carry bits between bytes, which the masks remove.
         unsafe {
-            let plane = |bytes: &[u8; LANE], shift: u32, mask: u8| {
-                let words = _mm256_srl_epi16(_mm256_loadu_si256(bytes.as_ptr().cast()), _mm_cvtsi32_si128(shift as i32));
-                _mm256_and_si256(words, _mm256_set1_epi8(mask as i8))
+            // The bits `mask` of all bytes, moved by `right - left`.
+            let plane = |bytes: &[u8; LANE], [right, left]: [u32; 2], mask: u8| {
+                let words = _mm256_loadu_si256(bytes.as_ptr().cast());
+                let by = |shift: u32| _mm_cvtsi32_si128(shift as i32);
+                let moved =
+                    if right >= left { _mm256_srl_epi16(words, by(right - left)) } else { _mm256_sll_epi16(words, by(left - right)) };
+                _mm256_and_si256(moved, _mm256_set1_epi8(mask as i8))
             };
-            let low = plane(p.low, p.low_shift, p.low_mask());
+            let low = plane(p.low, [p.low_shift, 0], p.low_mask());
             if p.high_mask == 0 {
                 return low;
             }
-            let high = _mm256_sll_epi16(plane(p.high, p.high_shift, p.high_mask), _mm_cvtsi32_si128(p.low_bits as i32));
-            _mm256_sub_epi8(_mm256_or_si256(low, high), _mm256_set1_epi8(p.center))
+            _mm256_or_si256(low, plane(p.high, [p.high_shift, p.low_bits], p.high_mask << p.low_bits))
         }
+    }
+
+    /// The factor of every 16 weights.
+    #[inline(always)]
+    pub fn all_factors(factors: Factors) -> __m256i {
+        // SAFETY: as above.
+        unsafe {
+            _mm256_cvtepi8_epi16(match factors {
+                Factors::By16([low, high]) => _mm_set_epi64x(high as i64, low as i64),
+                Factors::By32(word) => {
+                    let bytes = _mm_cvtsi64_si128(word as i64);
+                    _mm_unpacklo_epi8(bytes, bytes)
+                }
+            })
+        }
+    }
+
+    /// The factors `2 · i` and `2 · i + 1` of a half's 8, which are in both
+    /// lanes, all over a lane each.
+    #[inline(always)]
+    pub fn spread(half: __m256i, i: usize) -> __m256i {
+        let place = |k: usize| (0x0100 + 0x0202 * k) as i16;
+        // SAFETY: as above.
+        unsafe { _mm256_shuffle_epi8(half, _mm256_set_m128i(_mm_set1_epi16(place(2 * i + 1)), _mm_set1_epi16(place(2 * i)))) }
     }
 
     #[inline(always)]
@@ -138,6 +166,8 @@ mod vectors {
 struct Products<'a> {
     x: InputBlock<'a>,
     sums: [__m256i; ACT_SCALES],
+    /// The factors of packed levels under every scale, in both lanes.
+    factors: [__m256i; ACT_SCALES],
     offsets: [u8; GROUPS],
 }
 
@@ -145,7 +175,8 @@ impl<'a> Products<'a> {
     #[inline(always)]
     fn of(x: InputBlock<'a>) -> Self {
         // SAFETY: only `row`, which enables AVX2, uses `Products`.
-        Self { x, sums: unsafe { [_mm256_setzero_si256(); ACT_SCALES] }, offsets: [0; GROUPS] }
+        let zero = unsafe { [_mm256_setzero_si256(); ACT_SCALES] };
+        Self { x, sums: zero, factors: zero, offsets: [0; GROUPS] }
     }
 
     /// The activations of group `i`.
@@ -157,13 +188,13 @@ impl<'a> Products<'a> {
 
     /// Add `factors · magnitudes · x`, the signs of the levels being in `x`.
     #[inline(always)]
-    fn add(&mut self, i: usize, magnitudes: __m256i, x: __m256i, factors: [i16; 2]) {
+    fn add(&mut self, i: usize, magnitudes: __m256i, x: __m256i, factors: __m256i) {
         let sum = &mut self.sums[i / PER_SCALE];
         // Neither side holds -128, so a pair sums to at most 2 · 127².
         // SAFETY: as above.
         unsafe {
             let pairs = _mm256_maddubs_epi16(magnitudes, x);
-            *sum = _mm256_add_epi32(*sum, _mm256_madd_epi16(pairs, vectors::factors(factors)));
+            *sum = _mm256_add_epi32(*sum, _mm256_madd_epi16(pairs, factors));
         }
     }
 
@@ -172,7 +203,7 @@ impl<'a> Products<'a> {
     fn add_levels(&mut self, i: usize, levels: __m256i, factors: [i16; 2]) {
         // SAFETY: as above.
         let (magnitudes, x) = unsafe { (_mm256_abs_epi8(levels), _mm256_sign_epi8(self.activations(i), levels)) };
-        self.add(i, magnitudes, x, factors);
+        self.add(i, magnitudes, x, vectors::factors(factors));
     }
 }
 
@@ -187,7 +218,7 @@ impl Total {
     #[inline(always)]
     fn add(&mut self, products: &Products<'_>, scales: Scales, has_offsets: bool) {
         let x = products.x;
-        // SAFETY: as above; the offsets have 8 bytes and the sums 16.
+        // SAFETY: as above; the offsets have 8 bytes and the sums 32.
         unsafe {
             let scales = _mm_cvtph_ps(_mm_cvtsi32_si128(i32::from(scales.levels) | i32::from(scales.offsets) << 16));
             let level = _mm256_broadcastss_ps(scales);
@@ -195,11 +226,12 @@ impl Total {
                 self.0 = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(*sums), _mm256_set1_ps(*scale)), level, self.0);
             }
             if has_offsets {
-                let offsets = _mm_cvtepu8_epi16(_mm_cvtsi64_si128(i64::from_le_bytes(products.offsets)));
-                let sums = _mm_cvtepi32_ps(_mm_madd_epi16(offsets, _mm_loadu_si128(x.sums.as_ptr().cast())));
-                let [low, high] = *x.scales;
-                let sums = _mm_mul_ps(sums, _mm_set_ps(high, high, low, low));
-                self.0 = _mm256_fnmadd_ps(_mm256_zextps128_ps256(sums), _mm256_broadcastss_ps(_mm_movehdup_ps(scales)), self.0);
+                let offsets = _mm_cvtsi64_si128(i64::from_le_bytes(products.offsets));
+                let offsets = _mm256_cvtepu8_epi16(_mm_unpacklo_epi8(offsets, offsets));
+                let sums = _mm256_cvtepi32_ps(_mm256_madd_epi16(offsets, _mm256_loadu_si256(x.sums.as_ptr().cast())));
+                let [low, high] = x.scales.map(|scale| _mm_set1_ps(scale));
+                let sums = _mm256_mul_ps(sums, _mm256_set_m128(high, low));
+                self.0 = _mm256_fnmadd_ps(sums, _mm256_broadcastss_ps(_mm_movehdup_ps(scales)), self.0);
             }
         }
     }
@@ -219,13 +251,13 @@ impl Unpack for Products<'_> {
     #[inline(always)]
     fn signed(&mut self, i: usize, magnitudes: [&u64; 4], signs: Signs, factors: [i16; 2]) {
         let x = vectors::negated(self.activations(i), vectors::masks(signs));
-        self.add(i, vectors::words(magnitudes), x, factors);
+        self.add(i, vectors::words(magnitudes), x, vectors::factors(factors));
     }
 
     #[inline(always)]
     fn signed_halves(&mut self, i: usize, magnitudes: [&u32; 8], signs: Signs, factors: [i16; 2]) {
         let x = vectors::negated(self.activations(i), vectors::masks(signs));
-        self.add(i, vectors::halves(magnitudes), x, factors);
+        self.add(i, vectors::halves(magnitudes), x, vectors::factors(factors));
     }
 
     #[inline(always)]
@@ -234,13 +266,25 @@ impl Unpack for Products<'_> {
     }
 
     #[inline(always)]
-    fn packed(&mut self, i: usize, packed: &Packed<'_>, factors: [i16; 2]) {
-        let levels = vectors::packed(packed);
-        if packed.center == 0 {
-            self.add(i, levels, self.activations(i), factors);
-        } else {
-            self.add_levels(i, levels, factors);
+    fn factors(&mut self, factors: Factors, center: i8) {
+        let factors = vectors::all_factors(factors);
+        // SAFETY: as above; the sums have the size of a vector.
+        unsafe {
+            self.factors = [_mm256_permute2x128_si256::<0>(factors, factors), _mm256_permute2x128_si256::<0x11>(factors, factors)];
+            if center != 0 {
+                // The products of the stored levels, which have no signs,
+                // are too large by those of the center.
+                let products = _mm256_madd_epi16(factors, _mm256_loadu_si256(self.x.sums.as_ptr().cast()));
+                let excess = _mm256_mullo_epi32(products, _mm256_set1_epi32(-i32::from(center)));
+                self.sums = [_mm256_castsi256_si128(excess), _mm256_extracti128_si256::<1>(excess)].map(|s| _mm256_zextsi128_si256(s));
+            }
         }
+    }
+
+    #[inline(always)]
+    fn packed(&mut self, i: usize, packed: &Packed<'_>) {
+        let factors = vectors::spread(self.factors[i / PER_SCALE], i % PER_SCALE);
+        self.add(i, vectors::packed(packed), self.activations(i), factors);
     }
 
     #[inline(always)]
@@ -297,8 +341,19 @@ impl Unpack for Stored {
     }
 
     #[inline(always)]
-    fn packed(&mut self, i: usize, packed: &Packed<'_>, factors: [i16; 2]) {
-        self.store(i, vectors::packed(packed), factors);
+    fn factors(&mut self, factors: Factors, center: i8) {
+        self.0.center = center;
+        // SAFETY: as in `store`.
+        unsafe { _mm256_storeu_si256(self.0.factors.as_mut_ptr().cast(), vectors::all_factors(factors)) };
+    }
+
+    #[inline(always)]
+    fn packed(&mut self, i: usize, packed: &Packed<'_>) {
+        // SAFETY: as in `store`.
+        unsafe {
+            let levels = _mm256_sub_epi8(vectors::packed(packed), _mm256_set1_epi8(self.0.center));
+            _mm256_storeu_si256(self.0.group_mut(i).0.as_mut_ptr().cast(), levels);
+        }
     }
 
     #[inline(always)]

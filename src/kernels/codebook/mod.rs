@@ -15,6 +15,8 @@ use crate::quant::{ActQuant, CodebookMatrix, Levels, Scales, Unpack, CODEBOOK_BL
 
 /// Activation scales per superblock.
 const ACT_SCALES: usize = CODEBOOK_BLOCK / PLANAR_BLOCK;
+/// Sums of activations per superblock.
+const SUMS: usize = CODEBOOK_BLOCK / FACTOR_GROUP;
 /// How [`QuantizedRows`] are quantised for these products.
 pub const ACTIVATIONS: ActQuant = ActQuant::Block;
 
@@ -41,10 +43,11 @@ fn matmul_grouped_with(isa: Isa, pairs: &[(&QuantizedRows, &Arc<CodebookMatrix>)
     })
 }
 
-/// Activations and what the products with the offsets of the weights take.
+/// Activations and what the products with the offsets and centers of the
+/// weights take.
 struct Input<'a> {
     rows: &'a QuantizedRows,
-    /// The sum of every 32 activations, if the weights have offsets.
+    /// The sum of every 16 activations, for linear weights.
     sums: Vec<i16>,
 }
 
@@ -53,13 +56,13 @@ struct Input<'a> {
 struct InputBlock<'a> {
     x: &'a [i8; CODEBOOK_BLOCK],
     scales: &'a [f32; ACT_SCALES],
-    sums: &'a [i16; GROUPS],
+    sums: &'a [i16; SUMS],
 }
 
 impl<'a> Input<'a> {
     fn new(rows: &'a QuantizedRows, w: &CodebookMatrix) -> Self {
-        let tokens = if w.codebook().has_offsets() { rows.tokens() } else { 0 };
-        let sum = |group: &[i8; CODEBOOK_BLOCK / GROUPS]| group.iter().map(|&x| i16::from(x)).sum();
+        let tokens = if w.codebook().is_linear() { rows.tokens() } else { 0 };
+        let sum = |group: &[i8; FACTOR_GROUP]| group.iter().map(|&x| i16::from(x)).sum();
         Self { rows, sums: (0..tokens).flat_map(|t| rows.padded_row(t).as_chunks().0).map(sum).collect() }
     }
 
@@ -74,13 +77,13 @@ impl<'a> Input<'a> {
 struct InputToken<'a> {
     x: &'a [[i8; CODEBOOK_BLOCK]],
     scales: &'a [[f32; ACT_SCALES]],
-    sums: &'a [[i16; GROUPS]],
+    sums: &'a [[i16; SUMS]],
 }
 
 impl<'a> InputToken<'a> {
     #[inline(always)]
     fn block(&self, b: usize) -> InputBlock<'a> {
-        InputBlock { x: &self.x[b], scales: &self.scales[b], sums: self.sums.get(b).unwrap_or(&[0; GROUPS]) }
+        InputBlock { x: &self.x[b], scales: &self.scales[b], sums: self.sums.get(b).unwrap_or(&[0; SUMS]) }
     }
 }
 
@@ -131,8 +134,8 @@ fn dot_scalar(w: &Levels, scales: Scales, x: InputBlock<'_>) -> f32 {
         let sum: i32 = w8.zip(x8).map(|(w, &x)| i32::from(i16::from(w as i8) * i16::from(x))).sum();
         sums[g / PER_SCALE] += sum * i32::from(factor);
     }
-    for (g, (&offset, &sum)) in w.offsets.iter().zip(x.sums).enumerate() {
-        offsets[g / (GROUPS / ACT_SCALES)] += i32::from(offset) * i32::from(sum);
+    for (g, (&offset, &sum)) in w.offsets.iter().zip(x.sums.as_chunks::<2>().0).enumerate() {
+        offsets[g / (GROUPS / ACT_SCALES)] += i32::from(offset) * sum.iter().map(|&s| i32::from(s)).sum::<i32>();
     }
     let (level, offset) = (Half::F16.decode(scales.levels), Half::F16.decode(scales.offsets));
     sums.iter().zip(&offsets).zip(x.scales).map(|((&s, &o), scale)| (s as f32 * level - o as f32 * offset) * scale).sum()

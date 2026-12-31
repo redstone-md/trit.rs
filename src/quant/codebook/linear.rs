@@ -1,10 +1,36 @@
 //! Unpacking of ggml's K-quants of 3 to 6 bits (`q3_K` to `q6_K`),
 //! whose levels are the stored numbers themselves.
 
-use super::{Unpack, CODEBOOK_BLOCK, GROUPS};
+use super::{Unpack, CODEBOOK_BLOCK, FACTOR_GROUP, GROUPS};
+
+/// The signed factors of a superblock, a byte each.
+#[derive(Clone, Copy)]
+pub enum Factors {
+    /// Of every 16 weights.
+    By16([u64; 2]),
+    /// Of every 32 weights.
+    By32(u64),
+}
+
+impl Factors {
+    /// The factor of the weights from `16 · i` on.
+    #[inline(always)]
+    pub fn of(self, i: usize) -> i8 {
+        match self {
+            Self::By16(words) => (words[i / 8] >> (8 * (i % 8))) as i8,
+            Self::By32(word) => (word >> (8 * (i / 2))) as i8,
+        }
+    }
+
+    #[inline(always)]
+    fn from_bytes(bytes: &[u8; CODEBOOK_BLOCK / FACTOR_GROUP]) -> Self {
+        let (words, _) = bytes.as_chunks();
+        Self::By16([u64::from_le_bytes(words[0]), u64::from_le_bytes(words[1])])
+    }
+}
 
 /// 32 levels of up to 6 bits: `low_bits` from the bytes of `low`, the others
-/// from the bits `high_mask << high_shift` of `high`, less `center`.
+/// from the bits `high_mask << high_shift` of `high`.
 pub struct Packed<'a> {
     pub low: &'a [u8; 32],
     pub low_shift: u32,
@@ -12,7 +38,6 @@ pub struct Packed<'a> {
     pub high: &'a [u8; 32],
     pub high_shift: u32,
     pub high_mask: u8,
-    pub center: i8,
 }
 
 impl Packed<'_> {
@@ -21,10 +46,11 @@ impl Packed<'_> {
         (1 << self.low_bits) - 1
     }
 
+    /// Level `i` as it is stored, with `center`.
     #[inline(always)]
     pub fn level(&self, i: usize) -> i8 {
         let high = self.high[i] >> self.high_shift & self.high_mask;
-        (self.low[i] >> self.low_shift & self.low_mask() | high << self.low_bits) as i8 - self.center
+        (self.low[i] >> self.low_shift & self.low_mask() | high << self.low_bits) as i8
     }
 }
 
@@ -41,17 +67,30 @@ fn factors_and_offsets(bytes: &[u8]) -> [u64; 2] {
     [join(a, c & LOW_4 | (a >> 6 & LOW_2) << 4), join(b, c >> 4 & LOW_4 | (b >> 6 & LOW_2) << 4)]
 }
 
+/// The 4 low bits of 16 factors, then their 2 high bits, both spread over the
+/// bytes, less 32.
+#[inline(always)]
+fn q3_factors(bytes: &[u8]) -> Factors {
+    const EVERY: u64 = 0x0101_0101_0101_0101;
+    const HIGHEST: u64 = 0x80 * EVERY;
+    let low = u64::from_le_bytes(std::array::from_fn(|i| bytes[i]));
+    let high = u64::from(u32::from_le_bytes(std::array::from_fn(|i| bytes[8 + i])));
+    let word = |i: u32| {
+        let high = high >> (4 * i) | high >> (4 * i + 2) << 32;
+        let biased = low >> (4 * i) & (15 * EVERY) | (high & (3 * EVERY)) << 4;
+        // No byte borrows from the next with its highest bit set.
+        ((biased | HIGHEST) - 32 * EVERY) ^ HIGHEST
+    };
+    Factors::By16([word(0), word(1)])
+}
+
 /// The high bits of the levels, a bit of every byte per group, their 2 low
 /// bits per 128 weights, then the 4 low and 2 high bits of a signed factor per
 /// 16 weights.
 #[inline(always)]
 pub(super) fn decode_q3(bytes: &[u8], out: &mut impl Unpack) {
     let (planes, _) = bytes.as_chunks::<32>();
-    let factors = &bytes[CODEBOOK_BLOCK * 3 / 8..];
-    let factor = |g: usize| {
-        let (low, high) = (factors[g % 8] >> (4 * (g / 8)) & 15, factors[8 + g % 4] >> (2 * (g / 4)) & 3);
-        i16::from(low | high << 4) - 32
-    };
+    out.factors(q3_factors(&bytes[CODEBOOK_BLOCK * 3 / 8..]), 4);
     each_group!(i => {
         let levels = Packed {
             low: &planes[1 + i / 4],
@@ -60,9 +99,8 @@ pub(super) fn decode_q3(bytes: &[u8], out: &mut impl Unpack) {
             high: &planes[0],
             high_shift: i as u32,
             high_mask: 1,
-            center: 4,
         };
-        out.packed(i, &levels, [factor(2 * i), factor(2 * i + 1)]);
+        out.packed(i, &levels);
     });
 }
 
@@ -72,6 +110,7 @@ pub(super) fn decode_q3(bytes: &[u8], out: &mut impl Unpack) {
 pub(super) fn decode_q45<const HIGH: bool>(bytes: &[u8], out: &mut impl Unpack) {
     let (header, rest) = bytes.split_at(12);
     let [factors, offsets] = factors_and_offsets(header);
+    out.factors(Factors::By32(factors), 0);
     out.offsets(offsets.to_le_bytes());
     let (planes, _) = rest.as_chunks::<32>();
     each_group!(i => {
@@ -82,9 +121,8 @@ pub(super) fn decode_q45<const HIGH: bool>(bytes: &[u8], out: &mut impl Unpack) 
             high: &planes[0],
             high_shift: i as u32,
             high_mask: u8::from(HIGH),
-            center: 0,
         };
-        out.packed(i, &levels, [(factors >> (8 * i)) as i16 & 63; 2]);
+        out.packed(i, &levels);
     });
 }
 
@@ -93,7 +131,7 @@ pub(super) fn decode_q45<const HIGH: bool>(bytes: &[u8], out: &mut impl Unpack) 
 #[inline(always)]
 pub(super) fn decode_q6(bytes: &[u8], out: &mut impl Unpack) {
     let (planes, _) = bytes.as_chunks::<32>();
-    let factors = &bytes[CODEBOOK_BLOCK * 3 / 4..];
+    out.factors(Factors::from_bytes(&bytes[CODEBOOK_BLOCK * 3 / 4..].as_chunks().0[0]), 32);
     each_group!(i => {
         let (half, quarter) = (i / 4, i % 4);
         let levels = Packed {
@@ -103,8 +141,7 @@ pub(super) fn decode_q6(bytes: &[u8], out: &mut impl Unpack) {
             high: &planes[4 + half],
             high_shift: 2 * quarter as u32,
             high_mask: 3,
-            center: 32,
         };
-        out.packed(i, &levels, [i16::from(factors[2 * i] as i8), i16::from(factors[2 * i + 1] as i8)]);
+        out.packed(i, &levels);
     });
 }

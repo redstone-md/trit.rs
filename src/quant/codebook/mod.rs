@@ -44,7 +44,7 @@ mod grids;
 mod linear;
 mod signs;
 
-pub use linear::Packed;
+pub use linear::{Factors, Packed};
 pub use signs::Signs;
 
 /// Levels of ggml's non-linear 4-bit codes (`iq4_nl`, `iq4_xs`).
@@ -84,6 +84,8 @@ pub struct Levels {
     pub factors: [i16; CODEBOOK_BLOCK / FACTOR_GROUP],
     /// The offset of every 32 weights, if the encoding has them.
     pub offsets: [u8; GROUPS],
+    /// What to take from the stored levels of an encoding.
+    pub center: i8,
 }
 
 /// Takes a superblock as [`Codebook::decode`] unpacks it, 32 weights at a
@@ -101,15 +103,20 @@ pub trait Unpack {
     /// high ones.
     fn nonlinear(&mut self, i: usize, codes: &[u8; 16], factors: [i16; 2]);
 
+    /// The factors of all [`Self::packed`] levels, before any of these.
+    /// The levels are the stored ones less `center`.
+    fn factors(&mut self, factors: Factors, center: i8);
+
     /// The levels `packed`.
-    fn packed(&mut self, i: usize, packed: &Packed<'_>, factors: [i16; 2]);
+    fn packed(&mut self, i: usize, packed: &Packed<'_>);
 
     /// The offsets of all groups, for encodings with [`Scales::offsets`].
     fn offsets(&mut self, offsets: [u8; GROUPS]);
 }
 
 impl Levels {
-    pub const ZERO: Self = Self { levels: [0; CODEBOOK_BLOCK / 8], factors: [0; CODEBOOK_BLOCK / FACTOR_GROUP], offsets: [0; GROUPS] };
+    pub const ZERO: Self =
+        Self { levels: [0; CODEBOOK_BLOCK / 8], factors: [0; CODEBOOK_BLOCK / FACTOR_GROUP], offsets: [0; GROUPS], center: 0 };
 
     /// The levels and factors of group `i`.
     #[inline(always)]
@@ -146,10 +153,16 @@ impl Unpack for Levels {
     }
 
     #[inline(always)]
-    fn packed(&mut self, i: usize, packed: &Packed<'_>, factors: [i16; 2]) {
-        let word = |w: usize| u64::from_le_bytes(std::array::from_fn(|k| packed.level(8 * w + k) as u8));
-        let (l, f) = self.group_mut(i);
-        (*l, *f) = (std::array::from_fn(word), factors);
+    fn factors(&mut self, factors: Factors, center: i8) {
+        self.factors = std::array::from_fn(|i| factors.of(i).into());
+        self.center = center;
+    }
+
+    #[inline(always)]
+    fn packed(&mut self, i: usize, packed: &Packed<'_>) {
+        let level = |i: usize| (packed.level(i) - self.center) as u8;
+        let levels = std::array::from_fn(|w| u64::from_le_bytes(std::array::from_fn(|k| level(8 * w + k))));
+        *self.group_mut(i).0 = levels;
     }
 
     #[inline(always)]
