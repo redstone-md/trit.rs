@@ -62,6 +62,24 @@ fn dsa_cached_decode_matches_prefill() {
 }
 
 #[test]
+fn dsa_decode_from_a_restored_cache_matches_prefill() {
+    // The indexer scores the restored positions with the keys saved for them.
+    let model = build_fixture();
+    let reference = no_grad(|| model.forward(&Tokens::single(&TOKENS), None)).to_vec();
+    let cache = || KvCache::new(model.config(), 1, 64, trit::dtype::DType::F32).unwrap();
+    let mut original = cache();
+    no_grad(|| model.forward(&Tokens::single(&TOKENS[..4]), Some(&mut original)));
+    original.checkpoint();
+    let saved = original.save();
+    assert_eq!(saved.rows(0..4).len(), 4 * saved.shape().row_bytes());
+    let mut restored = cache();
+    assert_eq!(restored.restore(&saved, 4).unwrap(), 4);
+    let out = no_grad(|| model.forward(&Tokens::single(&TOKENS[4..]), Some(&mut restored))).to_vec();
+    let max = out.iter().zip(&reference[reference.len() - out.len()..]).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+    assert!(max < 1e-4, "restored cache diverges from prefill by {max}");
+}
+
+#[test]
 fn dsa_cached_decode_of_a_batch_matches_each_sequence() {
     // Every batch entry attends over its own cache rows: a batch of two
     // sequences decodes each exactly as a cache of one.

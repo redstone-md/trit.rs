@@ -23,6 +23,11 @@ and older are in [docs/changelog/0.2.md](docs/changelog/0.2.md). The format foll
 - Mixture-of-experts models larger than the available memory decode 1.8 to 2.5 times faster from an NVMe
   SSD: the chosen experts are read ahead instead of by page faults (Linux, macOS).
 
+### Fixed
+
+- A prompt cache restored for a model with a DSA indexer (GLM-5.x, DeepSeek-V3.2) lost the indexer's
+  keys, so that long prompts attended to the wrong positions. Saved caches of such models are not reused.
+
 ## [0.4.0] — 2026-12-29
 
 Convert again `.trit` files made from GGUF files of `llama` models, from BitNet b1.58 models, from

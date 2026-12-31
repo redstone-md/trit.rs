@@ -131,7 +131,7 @@ pub struct LayerCache {
     capacity: usize,
     pub(super) batch: usize,
     pub(super) kv_dim: usize,
-    indexer_dim: usize,
+    pub(super) indexer_dim: usize,
 }
 
 impl LayerCache {

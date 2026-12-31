@@ -3,8 +3,8 @@
 //!
 //! A [`CacheState`] holds only the positions it saved (not the cache's
 //! capacity), keys and values in the cache's own type (only the keys where
-//! they are the values too, as MLA's latent rows), and the checkpoints
-//! of the recurrent layers, which it shares with the cache it came from.
+//! they are the values too, as MLA's latent rows) and the rows of DSA
+//! indexers, and the checkpoints of the recurrent layers, which it shares with the cache it came from.
 //! Its parts can be written out as byte blocks ([`CacheState::rows`],
 //! [`CacheState::checkpoint_bytes`]) and read back in pieces
 //! ([`CacheState::push_rows`], [`CacheState::push_checkpoint`]), so that a
@@ -18,6 +18,9 @@ use serde::{Deserialize, Serialize};
 use super::{reachable, Checkpoint, KvCache, LayerState, Snapshot};
 use crate::dtype::{DType, F32_BYTES};
 use crate::{bail, Result, TritError};
+
+/// Tensors stored per attention layer: keys, values and indexer rows.
+const LAYER_PARTS: usize = 3;
 
 /// What a saved state must agree on with the cache it is restored into.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,6 +37,10 @@ pub struct CacheShape {
     /// The values are the keys (MLA latent rows): only the keys are stored.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub shared_values: bool,
+    /// Floats (`f32`) of the DSA indexer rows of one position per attention
+    /// layer; empty when no layer has an indexer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub indexer_dims: Vec<usize>,
     pub linear_layers: usize,
     /// Floats of a recurrent layer's convolution history and of its state.
     pub conv_floats: usize,
@@ -41,23 +48,17 @@ pub struct CacheShape {
 }
 
 impl CacheShape {
-    /// Bytes of the keys (or of the values) of one position in attention layer `l`.
-    fn layer_row_bytes(&self, l: usize) -> usize {
-        self.kv_dims.get(l).copied().unwrap_or(self.kv_dim) * self.dtype.float_size().expect("KV cache dtype is a float type")
+    /// Bytes of one position in attention layer `l`: of its keys, of its
+    /// values (0 when shared) and of its indexer rows.
+    fn layer_row_bytes(&self, l: usize) -> [usize; LAYER_PARTS] {
+        let size = self.dtype.float_size().expect("KV cache dtype is a float type");
+        let keys = self.kv_dims.get(l).copied().unwrap_or(self.kv_dim) * size;
+        [keys, if self.shared_values { 0 } else { keys }, self.indexer_dims.get(l).map_or(0, |d| d * F32_BYTES)]
     }
 
-    /// Tensors stored per attention layer: the keys, and the values unless shared.
-    fn tensors_per_layer(&self) -> usize {
-        if self.shared_values {
-            1
-        } else {
-            2
-        }
-    }
-
-    /// Bytes of the keys and values of one position in all attention layers.
+    /// Bytes of one position in all attention layers.
     pub fn row_bytes(&self) -> usize {
-        self.tensors_per_layer() * (0..self.attention_layers).map(|l| self.layer_row_bytes(l)).sum::<usize>()
+        (0..self.attention_layers).flat_map(|l| self.layer_row_bytes(l)).sum()
     }
 
     /// Bytes of the recurrent states of one checkpoint.
@@ -94,9 +95,9 @@ impl StateLayout {
 pub struct CacheState {
     shape: CacheShape,
     len: usize,
-    /// Per attention layer: keys and values of the `len` positions, `[len, kv_dim]` as stored.
-    keys: Vec<Vec<u8>>,
-    values: Vec<Vec<u8>>,
+    /// Per attention layer: keys, values and indexer rows of the `len`
+    /// positions as stored, `[len, …]` each (see [`CacheShape::layer_row_bytes`]).
+    layers: Vec<[Vec<u8>; LAYER_PARTS]>,
     checkpoints: Vec<Checkpoint>,
     rope_marks: Vec<(usize, usize)>,
 }
@@ -105,8 +106,8 @@ impl CacheState {
     /// A state of `shape` without positions, to be filled with
     /// [`CacheState::push_rows`] and [`CacheState::push_checkpoint`].
     pub fn empty(shape: CacheShape) -> Self {
-        let n = shape.attention_layers;
-        Self { shape, len: 0, keys: vec![Vec::new(); n], values: vec![Vec::new(); n], checkpoints: Vec::new(), rope_marks: Vec::new() }
+        let layers = vec![Default::default(); shape.attention_layers];
+        Self { shape, len: 0, layers, checkpoints: Vec::new(), rope_marks: Vec::new() }
     }
 
     pub fn shape(&self) -> &CacheShape {
@@ -135,22 +136,20 @@ impl CacheState {
         reachable(self.len, self.shape.linear_layers > 0, self.checkpoints.iter().map(|c| c.at), len)
     }
 
-    /// Bytes held: keys and values, and the checkpoints not in `seen`
+    /// Bytes held: the positions, and the checkpoints not in `seen`
     /// (checkpoints are shared between states; `seen` collects them).
     pub fn bytes(&self, seen: &mut HashSet<usize>) -> usize {
         let checkpoints = self.checkpoints.iter().filter(|c| seen.insert(Arc::as_ptr(&c.states) as usize)).count();
         self.shape.state_bytes(self.len, checkpoints)
     }
 
-    /// Keys and values of the positions `range`: for every attention layer
-    /// its keys, then its values unless shared, `[range.len(), kv_dim]` each.
+    /// The positions `range`: for every attention layer its keys, then its
+    /// values unless shared and its indexer rows if any, `[range.len(), …]` each.
     pub fn rows(&self, range: std::ops::Range<usize>) -> Vec<u8> {
         let mut out = Vec::with_capacity(range.len() * self.shape.row_bytes());
-        for (l, (k, v)) in self.keys.iter().zip(&self.values).enumerate() {
-            let row = self.shape.layer_row_bytes(l);
-            out.extend_from_slice(&k[range.start * row..range.end * row]);
-            if !self.shape.shared_values {
-                out.extend_from_slice(&v[range.start * row..range.end * row]);
+        for (l, parts) in self.layers.iter().enumerate() {
+            for (part, row) in parts.iter().zip(self.shape.layer_row_bytes(l)) {
+                out.extend_from_slice(&part[range.start * row..range.end * row]);
             }
         }
         out
@@ -161,12 +160,12 @@ impl CacheState {
         if bytes.len() != count * self.shape.row_bytes() || take > count {
             bail!(Format, "{} bytes do not hold {count} cached positions", bytes.len());
         }
-        let (per, mut at) = (self.shape.tensors_per_layer(), 0);
-        for l in 0..per * self.shape.attention_layers {
-            let row = self.shape.layer_row_bytes(l / per);
-            let dst = if l % per == 0 { &mut self.keys[l / per] } else { &mut self.values[l / per] };
-            dst.extend_from_slice(&bytes[at..at + take * row]);
-            at += count * row;
+        let mut at = 0;
+        for (l, parts) in self.layers.iter_mut().enumerate() {
+            for (part, row) in parts.iter_mut().zip(self.shape.layer_row_bytes(l)) {
+                part.extend_from_slice(&bytes[at..at + take * row]);
+                at += count * row;
+            }
         }
         self.len += take;
         Ok(())
@@ -221,6 +220,7 @@ impl KvCache {
             kv_dim: 0,
             kv_dims: Vec::new(),
             shared_values: false,
+            indexer_dims: Vec::new(),
             linear_layers: 0,
             conv_floats: 0,
             state_floats: 0,
@@ -233,6 +233,7 @@ impl KvCache {
                     shape.kv_dim = c.kv_dim;
                     shape.kv_dims.push(c.kv_dim);
                     shape.shared_values = c.shared();
+                    shape.indexer_dims.push(c.indexer_dim);
                 }
                 LayerState::Linear(s) => {
                     assert_eq!(s.batch, 1, "only single-sequence caches are saved");
@@ -245,6 +246,9 @@ impl KvCache {
         }
         if shape.kv_dims.iter().all(|&d| d == shape.kv_dim) {
             shape.kv_dims.clear();
+        }
+        if shape.indexer_dims.iter().all(|&d| d == 0) {
+            shape.indexer_dims.clear();
         }
         shape
     }
@@ -267,10 +271,8 @@ impl KvCache {
         let len = self.saved_len();
         let mut state = CacheState::empty(self.shape());
         for (i, c) in self.attention().enumerate() {
-            state.keys[i] = c.keys.raw(0..len * c.kv_dim);
-            if !c.shared() {
-                state.values[i] = c.values.raw(0..len * c.kv_dim);
-            }
+            let values = if c.shared() { Vec::new() } else { c.values.raw(0..len * c.kv_dim) };
+            state.layers[i] = [c.keys.raw(0..len * c.kv_dim), values, c.indexer.raw(0..len * c.indexer_dim)];
         }
         state.len = len;
         state.checkpoints = self.checkpoints.clone();
@@ -291,10 +293,9 @@ impl KvCache {
         }
         self.clear();
         for (i, c) in self.attention_mut().enumerate() {
-            let n = keep * state.shape.layer_row_bytes(i);
-            c.keys.write_raw(0, &state.keys[i][..n]);
-            if !c.shared() {
-                c.values.write_raw(0, &state.values[i][..n]);
+            let parts = state.layers[i].iter().zip(state.shape.layer_row_bytes(i));
+            for (store, (part, row)) in [&mut c.keys, &mut c.values, &mut c.indexer].into_iter().zip(parts) {
+                store.write_raw(0, &part[..keep * row]);
             }
             c.len = keep;
         }
