@@ -9,13 +9,55 @@ use std::sync::Arc;
 
 use memmap2::Mmap;
 
+use crate::memory::MemoryBudget;
 use crate::{bail, Result, TritError};
+
+/// A read-only `mmap` of a file.
+pub struct Mapping {
+    map: Mmap,
+    /// The file was larger than the memory available when it was opened, so
+    /// its bytes will be read from the disk again and again.
+    outgrows_memory: bool,
+}
+
+impl Mapping {
+    fn new(map: Mmap, available: u64) -> Self {
+        Self { outgrows_memory: map.len() as u64 > available, map }
+    }
+
+    /// Have the operating system start to read `range`, without waiting.
+    #[cfg(unix)]
+    fn read_ahead(&self, range: Range<usize>) {
+        for start in range.clone().step_by(READ_AHEAD) {
+            // Only a hint: what it fails for is read when it is used.
+            if self.map.advise_range(memmap2::Advice::WillNeed, start, READ_AHEAD.min(range.end - start)).is_err() {
+                return;
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn read_ahead(&self, _: Range<usize>) {}
+}
+
+impl Deref for Mapping {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.map
+    }
+}
+
+/// Bytes asked for at once by [`ByteStorage::read_ahead`]: Linux cuts longer
+/// requests short at the read-ahead size of the device, 128 KiB by default.
+#[cfg(unix)]
+const READ_AHEAD: usize = 128 << 10;
 
 /// Immutable bytes, either heap-owned or a zero-copy window into an `mmap`.
 #[derive(Clone)]
 pub enum ByteStorage {
     Owned(Arc<Vec<u8>>),
-    Mapped { map: Arc<Mmap>, range: Range<usize> },
+    Mapped { map: Arc<Mapping>, range: Range<usize> },
 }
 
 impl ByteStorage {
@@ -23,12 +65,30 @@ impl ByteStorage {
         Self::Owned(Arc::new(bytes))
     }
 
-    pub fn mapped(map: Arc<Mmap>, range: Range<usize>) -> Self {
+    pub fn mapped(map: Arc<Mapping>, range: Range<usize>) -> Self {
         Self::Mapped { map, range }
     }
 
     pub fn is_mapped(&self) -> bool {
         matches!(self, Self::Mapped { .. })
+    }
+
+    /// Whether these are bytes of a file larger than the available memory,
+    /// for which [`ByteStorage::read_ahead`] pays off.
+    pub fn outgrows_memory(&self) -> bool {
+        matches!(self, Self::Mapped { map, .. } if map.outgrows_memory)
+    }
+
+    /// Have the operating system start to read bytes that will be used soon,
+    /// if their file does not fit in memory. An SSD delivers many large
+    /// reads at once much faster than the page faults of a few threads, each
+    /// of which waits for a little.
+    pub fn read_ahead(&self) {
+        if let Self::Mapped { map, range } = self {
+            if map.outgrows_memory {
+                map.read_ahead(range.clone());
+            }
+        }
     }
 }
 
@@ -52,7 +112,7 @@ impl std::fmt::Debug for ByteStorage {
 
 /// A read-only memory-mapped file whose errors name the file.
 pub struct MappedFile {
-    map: Arc<Mmap>,
+    map: Arc<Mapping>,
     path: PathBuf,
 }
 
@@ -63,10 +123,10 @@ impl MappedFile {
         let file = File::open(&path).map_err(at)?;
         // SAFETY: the mapping is read-only and files are not modified while open.
         let map = unsafe { Mmap::map(&file).map_err(at)? };
-        Ok(Self { map: Arc::new(map), path })
+        Ok(Self { map: Arc::new(Mapping::new(map, MemoryBudget::detect().available)), path })
     }
 
-    pub fn map(&self) -> &Arc<Mmap> {
+    pub fn map(&self) -> &Arc<Mapping> {
         &self.map
     }
 
@@ -254,6 +314,22 @@ mod tests {
         let long: Vec<u8> = (0..1000u32).map(|i| (i * 31) as u8).collect();
         let bytewise = long.iter().fold(!0u32, |c, &b| CRC_TABLES[0][((c ^ b as u32) & 0xFF) as usize] ^ (c >> 8));
         assert_eq!(crc32(&long), !bytewise);
+    }
+
+    #[test]
+    fn files_larger_than_the_memory_are_read_ahead() {
+        let dir = crate::testing::TempDir::new("storage-ahead");
+        let bytes: Vec<u8> = (0..300_000u32).map(|i| i as u8).collect();
+        std::fs::write(dir.file("w.bin"), &bytes).unwrap();
+        for (available, outgrows) in [(bytes.len() as u64 - 1, true), (bytes.len() as u64, false)] {
+            // SAFETY: nothing changes the file.
+            let map = unsafe { Mmap::map(&File::open(dir.file("w.bin")).unwrap()).unwrap() };
+            // Neither end of the range is that of a page or of a request.
+            let s = ByteStorage::mapped(Arc::new(Mapping::new(map, available)), 5000..299_999);
+            s.read_ahead();
+            assert_eq!((s.outgrows_memory(), &s[..]), (outgrows, &bytes[5000..299_999]));
+        }
+        assert!(!ByteStorage::owned(bytes).outgrows_memory());
     }
 
     #[test]

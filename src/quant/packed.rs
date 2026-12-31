@@ -302,6 +302,12 @@ impl PackedTernary {
         &self.data
     }
 
+    /// [`ByteStorage::read_ahead`] of the whole matrix.
+    pub fn read_ahead(&self) {
+        self.data.read_ahead();
+        self.block_scales.iter().for_each(ByteStorage::read_ahead);
+    }
+
     /// Packed bytes of one row.
     #[inline]
     pub fn row(&self, row: usize) -> &[u8] {

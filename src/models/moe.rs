@@ -10,6 +10,8 @@
 
 use std::sync::Arc;
 
+use rayon::prelude::*;
+
 use super::config::MoeConfig;
 use super::transformer::{LayerFactory, Mlp};
 use crate::kernels::softmax::softmax_inplace;
@@ -169,6 +171,10 @@ impl MoeMlp {
         let mode = packed.first()?[0].1;
         if packed.iter().any(|p| p[0].1 != mode) {
             return None;
+        }
+        // Of a model that does not fit in memory, most chosen experts are on the disk.
+        if packed[0][0].0.storage().outgrows_memory() {
+            packed.par_iter().flatten().for_each(|(w, _)| w.read_ahead());
         }
         let inputs: Vec<QuantizedRows> =
             active.iter().map(|&e| QuantizedRows::quantize_with(&Self::gather(x, h, &routes[e].rows), h, mode)).collect();

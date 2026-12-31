@@ -4,10 +4,8 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
 
-use memmap2::Mmap;
-
 use super::Dataset;
-use crate::storage::{write_atomic, MappedFile};
+use crate::storage::{write_atomic, MappedFile, Mapping};
 use crate::{bail, Result};
 
 /// Bytes per stored token id.
@@ -15,7 +13,7 @@ const TOKEN_BYTES: usize = std::mem::size_of::<u32>();
 
 #[derive(Clone)]
 enum Source {
-    Mapped(Arc<Mmap>),
+    Mapped(Arc<Mapping>),
     Owned(Arc<Vec<u32>>),
 }
 

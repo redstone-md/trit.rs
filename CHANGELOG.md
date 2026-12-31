@@ -16,6 +16,11 @@ and older are in [docs/changelog/0.2.md](docs/changelog/0.2.md). The format foll
   a model lacks.
 - **Library**: `TaskFamily::check` and `TaskFamily::ready` for families that need something outside of trit.
 
+### Changed
+
+- Mixture-of-experts models larger than the available memory decode 1.8 to 2.5 times faster from an NVMe
+  SSD: the chosen experts are read ahead instead of by page faults (Linux, macOS).
+
 ## [0.4.0] — 2026-12-29
 
 Convert again `.trit` files made from GGUF files of `llama` models, from BitNet b1.58 models, from

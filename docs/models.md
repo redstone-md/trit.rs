@@ -132,6 +132,19 @@ trit convert path/to/maple-preview maple.trit --head-dtype q8
 
 The first four layers of Maple match an independent torch implementation of its
 `modeling_maple.py` to within 3·10⁻⁵ in the logits (f32 activations, 645 tokens).
+**Larger than the memory.** The weights are mapped from the file, so a mixture of experts also runs when
+it does not fit in RAM: the chosen experts come from the disk, and the system keeps recently used ones.
+On Linux and macOS trit has the experts of a layer read as soon as they are chosen, if the file is larger
+than the available memory. Maple (5.5 GiB) under a memory limit, on a Ryzen 5 3600X with 6 threads and two
+NVMe SSDs in RAID 1, 48 tokens for 2 GB and the last row, 96 for the others:
+
+| Memory limit | Page faults only | Read ahead |
+|---|---|---|
+| 0.9 GB | 4.4 tok/s | 11.2 tok/s |
+| 1.3 GB | 6.7 tok/s | 15.4 tok/s |
+| 2 GB | 11.7 tok/s | 20.6 tok/s |
+| fits | 40.0 tok/s | not used |
+
 Qwen3-MoE (`Qwen3MoeForCausalLM`) imports the same way but only makes sense for ternary
 checkpoints: ternarising a regular bf16 model without further training destroys its
 quality. MoE training is not supported (inference only). The routing schemes of other
