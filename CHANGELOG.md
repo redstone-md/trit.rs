@@ -16,6 +16,9 @@ and older are in [docs/changelog/0.2.md](docs/changelog/0.2.md). The format foll
   a model lacks.
 - **GGUF files in `iq2_xxs`, `iq2_s`, `iq3_xxs` and `iq4_xs`** run directly, computing with the 2- to 4-bit
   weights as they are stored instead of refusing them.
+- **[GLM-5.3-Flash](docs/architectures.md)**: hyper-connected residual streams, bounded KDA and a DSA
+  indexer over groups of tokens, from GGUF (`glm5-next`) and HuggingFace checkpoints.
+- **Split GGUF files** (`…-00001-of-00004.gguf`) open as one model from the first.
 - **Library**: `TaskFamily::check` and `TaskFamily::ready` for families that need something outside of trit.
 
 ### Changed

@@ -6,6 +6,10 @@ pub(super) const BITNET: &str = "bitnet";
 pub(super) const BITNET_B158: &str = "bitnet-b1.58";
 /// Architecture of Qwen3.5: Gated DeltaNet layers between full attention.
 pub(super) const QWEN35: &str = "qwen35";
+/// Architectures of Kimi Linear and GLM-5.3-Flash: Kimi Delta Attention
+/// layers between MLA layers without positional encoding.
+pub(super) const KIMI_LINEAR: &str = "kimi-linear";
+pub(super) const GLM5_NEXT: &str = "glm5-next";
 
 /// GGUF tensor for a trit parameter name, with fused expert tensors
 /// resolved down to the rows of their expert, in files of architecture `arch`.
@@ -94,6 +98,15 @@ fn gguf_name(arch: &str, name: &str) -> Option<String> {
         "self_attn.indexer.weights_proj.weight" => "indexer.proj.weight",
         "self_attn.indexer.k_norm.weight" => "indexer.k_norm.weight",
         "self_attn.indexer.k_norm.bias" => "indexer.k_norm.bias",
+        // Its token groups, and hyper-connections (glm5-next naming).
+        "self_attn.indexer.index_kpool_compress_gate" => "indexer_compressor_gate.weight",
+        "self_attn.indexer.index_kpool_compress_ape" => "indexer_compressor_ape.weight",
+        "hc_attn_fn" => "hc_attn_fn.weight",
+        "hc_attn_base" => "hc_attn_base.weight",
+        "hc_attn_scale" => "hc_attn_scale.weight",
+        "hc_ffn_fn" => "hc_ffn_fn.weight",
+        "hc_ffn_base" => "hc_ffn_base.weight",
+        "hc_ffn_scale" => "hc_ffn_scale.weight",
         // Kimi Delta Attention (llama.cpp kimi-linear naming); `ssm_a`
         // holds -exp(A_log), inverted in `dense`.
         "self_attn.q_conv1d.weight" => "ssm_conv1d_q.weight",

@@ -56,8 +56,15 @@ fn kv_sharing_sources_and_validation() {
     c.kv_shared_layers = 6;
     assert!(c.validate().is_err());
     (c.layer_types, c.kv_shared_layers) = (vec![LayerAttention::Linear, f, s, f, s, f], 2);
-    c.linear_attention =
-        Some(LinearAttentionConfig { key_heads: 2, value_heads: 2, key_dim: 8, value_dim: 8, conv_kernel: 4, kind: Default::default() });
+    c.linear_attention = Some(LinearAttentionConfig {
+        key_heads: 2,
+        value_heads: 2,
+        key_dim: 8,
+        value_dim: 8,
+        conv_kernel: 4,
+        kind: Default::default(),
+        gate_lower_bound: None,
+    });
     assert!(c.validate().unwrap_err().to_string().contains("softmax attention"));
 }
 
@@ -72,7 +79,7 @@ fn cache_estimates_match_the_allocation() {
     let mut c = TransformerConfig::new(20, 32, 3, 2, 2, 64);
     c.mla = Some(mla);
     configs.push(c.clone());
-    (c.indexer, c.indexer_types) = (Some(IndexerConfig { heads: 2, head_dim: 6, topk: 4 }), Some(vec![true, false, true]));
+    (c.indexer, c.indexer_types) = (Some(IndexerConfig { heads: 2, head_dim: 6, topk: 4, pool: 1 }), Some(vec![true, false, true]));
     configs.push(c);
     // Kimi Linear: MLA layers between Kimi Delta Attention layers.
     let mut kimi = crate::testing::tiny_hybrid_config(20, 64);

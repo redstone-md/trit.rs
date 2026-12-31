@@ -10,7 +10,9 @@ pub(super) struct TensorInfo {
     /// GGML dimensions (`ne[0]` is contiguous); matrices are exposed reversed.
     pub(super) dims: Vec<usize>,
     pub(super) ty: u32,
+    /// Of its data within that of its file, the `shard`-th of the model.
     pub(super) offset: usize,
+    pub(super) shard: usize,
 }
 
 impl TensorInfo {
@@ -77,7 +79,7 @@ impl TensorInfo {
         let offset = self.encoded_row_bytes(cols)?.checked_mul(first).and_then(|n| n.checked_add(self.offset));
         let offset =
             offset.ok_or_else(|| TritError::format(format!("row {first} of a {:?} tensor overflows the file offset", self.dims)))?;
-        Ok(Self { dims: vec![cols, rows], ty: self.ty, offset })
+        Ok(Self { dims: vec![cols, rows], ty: self.ty, offset, shard: self.shard })
     }
 
     /// The first `rows` rows of a matrix, or those after them if `rest`.

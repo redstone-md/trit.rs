@@ -30,7 +30,15 @@ fn tiny_hybrid(kind: LinearKind) -> TransformerConfig {
     let mut c = TransformerConfig::new(17, 32, 4, 4, 2, 32);
     c.head_dim = 16;
     c.layer_types = vec![LayerAttention::Linear, LayerAttention::Linear, LayerAttention::Full, LayerAttention::Linear];
-    c.linear_attention = Some(LinearAttentionConfig { key_heads: 2, value_heads: 4, key_dim: 8, value_dim: 6, conv_kernel: 4, kind });
+    c.linear_attention = Some(LinearAttentionConfig {
+        key_heads: 2,
+        value_heads: 4,
+        key_dim: 8,
+        value_dim: 6,
+        conv_kernel: 4,
+        kind,
+        gate_lower_bound: None,
+    });
     (c.attn_output_gate, c.qk_norm, c.rotary_fraction) = (true, true, 0.5);
     c
 }

@@ -2,6 +2,7 @@
 
 use super::attention::Attention;
 use super::factory::LayerFactory;
+use super::hyper::{self, HyperConnection, ATTENTION_HC, MLP_HC};
 use super::mlp::{FeedForward, Mlp};
 use super::names::*;
 use super::per_layer::LayerInput;
@@ -42,6 +43,9 @@ pub struct Block {
     layer_scalar: Option<Tensor>,
     /// Adds the layer's per-layer input (Gemma 4 E2B/E4B).
     per_layer_input: Option<LayerInput>,
+    /// Connections of the attention and the MLP to several residual streams
+    /// (GLM-5.3-Flash) instead of additions to a single one.
+    hyper: Option<[HyperConnection; 2]>,
     /// Index of the layer in its stack (and its cache).
     index: usize,
 }
@@ -92,6 +96,16 @@ impl Block {
             post_mlp_norm: sandwich.then(|| f.norm(&join_path(path, POST_FFN_NORM))).transpose()?,
             layer_scalar: f.cfg.layer_scalar.then(|| f.builder.tensor(&join_path(path, LAYER_SCALAR), &[1], Init::Ones)).transpose()?,
             per_layer_input: f.cfg.per_layer_inputs.map(|p| LayerInput::build(f, path, layer, p.width)).transpose()?,
+            hyper: f
+                .cfg
+                .hyper_connections
+                .map(|c| {
+                    Ok::<_, crate::TritError>([
+                        HyperConnection::build(f, path, ATTENTION_HC, c)?,
+                        HyperConnection::build(f, path, MLP_HC, c)?,
+                    ])
+                })
+                .transpose()?,
             index: layer,
         })
     }
@@ -104,26 +118,29 @@ impl Block {
         cache: Option<&mut KvCache>,
         pass: &mut Pass<'_>,
     ) -> Tensor {
-        let normed = self.input_layernorm.forward(x);
         let rope = ropes.for_layer(self.span);
         let i = self.index;
-        let attn = match (&self.mixer, cache) {
-            (Mixer::Attention(a), Some(c)) => a.forward(&normed, rope, positions, c.attention_kv(i)),
-            (Mixer::Attention(a), None) => a.forward(&normed, rope, positions, AttentionKv::Pass(&mut pass.kv)),
-            (Mixer::Linear(l), c) => l.forward(&normed, c.map(|c| c.linear_state(i))),
-            (Mixer::Mla(m), c) => m.forward(&normed, positions, c.map(|c| c.attention_cache(i)), &mut pass.link),
+        let mix = |x: &Tensor| {
+            let normed = self.input_layernorm.forward(x);
+            let attn = match (&self.mixer, cache) {
+                (Mixer::Attention(a), Some(c)) => a.forward(&normed, rope, positions, c.attention_kv(i)),
+                (Mixer::Attention(a), None) => a.forward(&normed, rope, positions, AttentionKv::Pass(&mut pass.kv)),
+                (Mixer::Linear(l), c) => l.forward(&normed, c.map(|c| c.linear_state(i))),
+                (Mixer::Mla(m), c) => m.forward(&normed, positions, c.map(|c| c.attention_cache(i)), &mut pass.link),
+            };
+            self.post(&self.post_mixer_norm, attn)
         };
-        let attn = match &self.post_mixer_norm {
-            Some(norm) => norm.forward(&attn),
-            None => attn,
+        let feed_forward = |x: &Tensor| {
+            let mlp = self.mlp.forward(&self.post_attention_layernorm.forward(x));
+            self.post(&self.post_mlp_norm, mlp)
         };
-        let x = x.add(&self.dropout.forward(&attn));
-        let mlp = self.mlp.forward(&self.post_attention_layernorm.forward(&x));
-        let mlp = match &self.post_mlp_norm {
-            Some(norm) => norm.forward(&mlp),
-            None => mlp,
+        let out = match &self.hyper {
+            Some([attention, mlp]) => mlp.around(&attention.around(x, mix), feed_forward),
+            None => {
+                let x = x.add(&mix(x));
+                x.add(&feed_forward(&x))
+            }
         };
-        let out = x.add(&self.dropout.forward(&mlp));
         let out = match &self.per_layer_input {
             Some(input) => input.forward(&out, pass.per_layer.expect("per-layer inputs of the pass")),
             None => out,
@@ -132,6 +149,17 @@ impl Block {
             Some(scalar) => out.mul(scalar),
             None => out,
         }
+    }
+}
+
+impl Block {
+    /// What a part of the block adds to the residual stream: its `output`,
+    /// normalised by `norm` if it has one, with dropout.
+    fn post(&self, norm: &Option<RMSNorm>, output: Tensor) -> Tensor {
+        self.dropout.forward(&match norm {
+            Some(norm) => norm.forward(&output),
+            None => output,
+        })
     }
 }
 
@@ -162,18 +190,18 @@ impl Module for Block {
     }
 
     fn own_params(&self) -> Vec<crate::nn::Param> {
-        match &self.layer_scalar {
-            Some(scalar) => vec![crate::nn::Param::dense(LAYER_SCALAR, scalar)],
-            None => Vec::new(),
-        }
+        let scalar = self.layer_scalar.iter().map(|scalar| crate::nn::Param::dense(LAYER_SCALAR, scalar));
+        scalar.chain(self.hyper.iter().flatten().flat_map(HyperConnection::params)).collect()
     }
 }
 
 /// Run `x` through `layers` (and their caches) with the per-layer inputs
-/// `per_layer`, recording the new positions in `cache`. The layers reuse the
+/// `per_layer`, split into `streams` residual streams on the way, recording
+/// the new positions in `cache`. The layers reuse the
 /// storage of each other's activations (see [`Recycling`]).
 pub(in crate::models) fn forward_blocks(
     layers: &ModuleList<Block>,
+    streams: usize,
     mut x: Tensor,
     ropes: Ropes<'_>,
     positions: &Positions<'_>,
@@ -183,11 +211,12 @@ pub(in crate::models) fn forward_blocks(
     let _buffers = Recycling::enter();
     let seq = x.size(1);
     let mut pass = Pass { per_layer, ..Pass::default() };
+    x = hyper::split(x, streams);
     for layer in layers.iter() {
         x = layer.forward(&x, ropes, positions, cache.as_deref_mut(), &mut pass);
     }
     if let Some(c) = cache {
         c.advance(seq);
     }
-    x
+    hyper::merge(x, streams)
 }

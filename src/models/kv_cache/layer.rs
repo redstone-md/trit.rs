@@ -123,7 +123,8 @@ impl Store {
 pub struct LayerCache {
     pub(super) keys: Store,
     pub(super) values: Store,
-    /// DSA indexer keys `[batch, capacity, indexer_dim]`, always f32: the
+    /// DSA indexer rows (keys, and the gates to pool them with)
+    /// `[batch, capacity, indexer_dim]`, always f32: the
     /// top-k selection is discrete, so the keys must not be quantized less
     /// exactly than the reference (unlike the attention operands themselves).
     pub(super) indexer: Store,
@@ -207,10 +208,16 @@ impl LayerCache {
         }
     }
 
-    /// Indexer keys of batch entry `b`, positions `0..len` (`[len, indexer_dim]`).
-    pub fn indexer_keys(&self, b: usize) -> &[f32] {
-        let Store::F32(data) = &self.indexer else { unreachable!("indexer keys are f32") };
-        &data[b * self.capacity * self.indexer_dim..b * self.capacity * self.indexer_dim + self.len * self.indexer_dim]
+    /// Indexer rows of batch entry `b`, positions `0..len` (`[len, indexer_dim]`).
+    pub fn indexer_rows(&self, b: usize) -> &[f32] {
+        let Store::F32(data) = &self.indexer else { unreachable!("indexer rows are f32") };
+        &data[b * self.capacity * self.indexer_dim..][..self.len * self.indexer_dim]
+    }
+
+    /// [`Self::indexer_rows`], to be changed.
+    pub fn indexer_rows_mut(&mut self, b: usize) -> &mut [f32] {
+        let Store::F32(data) = &mut self.indexer else { unreachable!("indexer rows are f32") };
+        &mut data[b * self.capacity * self.indexer_dim..][..self.len * self.indexer_dim]
     }
 
     pub fn len(&self) -> usize {
@@ -227,7 +234,7 @@ impl LayerCache {
     }
 
     /// Elements per position of the keys, the values (0 when they are the
-    /// keys) and the indexer keys.
+    /// keys) and the indexer rows.
     fn widths(&self) -> [usize; 3] {
         [self.kv_dim, if self.shared() { 0 } else { self.kv_dim }, self.indexer_dim]
     }

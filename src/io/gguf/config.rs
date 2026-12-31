@@ -1,11 +1,11 @@
 //! Typed metadata accessors and the architecture-to-config mapping.
 
 use super::meta::MetaValue;
-use super::names::{block, BITNET, BITNET_B158, QWEN35};
+use super::names::{block, BITNET, BITNET_B158, GLM5_NEXT, KIMI_LINEAR, QWEN35};
 use super::tensor::I2_S;
 use super::{GgufModel, MAX_IMPORTED_CONTEXT};
-use crate::models::{ActivationKind, LayerAttention, LinearAttentionConfig, LinearKind, TransformerConfig};
-use crate::nn::RopeScaling;
+use crate::models::{ActivationKind, HyperConnectionConfig, LayerAttention, LinearAttentionConfig, LinearKind, TransformerConfig};
+use crate::nn::{ProjectionKind, RopeScaling};
 use crate::{Result, TritError};
 
 impl GgufModel {
@@ -17,17 +17,22 @@ impl GgufModel {
         self.meta(suffix)
             .and_then(MetaValue::as_u64)
             .map(|x| x as usize)
-            .ok_or_else(|| self.file.error(format!("missing metadata {}.{suffix}", self.arch)))
+            .ok_or_else(|| self.error(format!("missing metadata {}.{suffix}", self.arch)))
     }
 
     /// A configuration error about the metadata, naming the file (as
-    /// `self.file.error` does format errors).
+    /// `self.error` does format errors).
     fn config_error(&self, msg: String) -> TritError {
         TritError::config(msg).at(&self.path)
     }
 
     pub(super) fn opt_u64(&self, suffix: &str) -> Option<usize> {
         self.meta(suffix).and_then(MetaValue::as_u64).map(|x| x as usize)
+    }
+
+    /// A flag, stored as such or as a number.
+    fn opt_bool(&self, suffix: &str) -> Option<bool> {
+        self.meta(suffix).and_then(MetaValue::as_bool)
     }
 
     pub(super) fn opt_f64(&self, suffix: &str) -> Option<f64> {
@@ -44,24 +49,29 @@ impl GgufModel {
 
     /// A bool array metadata entry (`indexer.types` of GLM-5.2/5.3 GGUF).
     pub(super) fn opt_bools(&self, suffix: &str) -> Option<Vec<bool>> {
-        self.opt_array(suffix, |v| match v {
-            MetaValue::Bool(b) => Some(*b),
-            MetaValue::U64(x) => Some(*x != 0),
-            _ => None,
-        })
+        self.opt_array(suffix, MetaValue::as_bool)
     }
 
-    /// Kimi Linear's layer pattern: llama.cpp marks the KDA layers by a
-    /// per-layer `attention.head_count_kv` of zero.
-    fn kimi_layers(&self, heads: usize) -> Result<(Vec<LayerAttention>, LinearAttentionConfig)> {
+    /// The pattern of the first `layers` layers of Kimi Linear and
+    /// GLM-5.3-Flash: llama.cpp marks the KDA layers by a per-layer
+    /// `attention.head_count_kv` of zero.
+    fn kimi_layers(&self, layers: usize, heads: usize) -> Result<(Vec<LayerAttention>, LinearAttentionConfig)> {
         let kv = self
             .opt_array("attention.head_count_kv", MetaValue::as_u64)
-            .ok_or_else(|| self.file.error("missing per-layer attention.head_count_kv"))?;
-        let types = kv.iter().map(|&n| if n == 0 { LayerAttention::Linear } else { LayerAttention::Full }).collect();
+            .ok_or_else(|| self.error("missing per-layer attention.head_count_kv"))?;
+        let types = kv.iter().take(layers).map(|&n| if n == 0 { LayerAttention::Linear } else { LayerAttention::Full }).collect();
         let dim = self.need_u64("kda.head_dim")?;
         let conv_kernel = self.need_u64("ssm.conv_kernel")?;
-        let kind = LinearKind::Kda;
-        Ok((types, LinearAttentionConfig { key_heads: heads, key_dim: dim, value_heads: heads, value_dim: dim, conv_kernel, kind }))
+        let shape = LinearAttentionConfig {
+            key_heads: heads,
+            key_dim: dim,
+            value_heads: heads,
+            value_dim: dim,
+            conv_kernel,
+            kind: LinearKind::Kda,
+            gate_lower_bound: self.opt_f64("kda.gate_lower_bound").map(|b| b as f32),
+        };
+        Ok((types, shape))
     }
 
     /// Qwen3.5's layer pattern: Gated DeltaNet, with full attention at every
@@ -70,7 +80,7 @@ impl GgufModel {
         let interval = self.opt_u64("full_attention_interval").unwrap_or(4);
         let recurrent = self.opt_bools("attention.recurrent_layers");
         if recurrent.as_ref().is_some_and(|r| r.len() < layers) {
-            return Err(self.file.error("attention.recurrent_layers has fewer entries than the model layers"));
+            return Err(self.error("attention.recurrent_layers has fewer entries than the model layers"));
         }
         let linear = |i: usize| recurrent.as_ref().map_or(!(i + 1).is_multiple_of(interval), |r| r[i]);
         // A count beyond the limit is refused with the configuration.
@@ -84,12 +94,36 @@ impl GgufModel {
             value_dim: dim,
             conv_kernel: self.need_u64("ssm.conv_kernel")?,
             kind: LinearKind::GatedDeltaNet,
+            gate_lower_bound: None,
         };
         Ok((types, shape))
     }
 
+    /// The hyper-connections of GLM-5.3-Flash, if the model has any.
+    fn hyper_connections(&self) -> Option<HyperConnectionConfig> {
+        Some(HyperConnectionConfig {
+            streams: self.opt_u64("hyper_connection.count")?,
+            sinkhorn_iterations: self.opt_u64("hyper_connection.sinkhorn_iterations").unwrap_or(20),
+            epsilon: self.opt_f64("hyper_connection.epsilon").map_or(1e-6, |e| e as f32),
+        })
+    }
+
+    /// The bound of the gate and up projections of every MLP, if there is
+    /// one: per layer, but only one for all is supported.
+    fn swiglu_clamp(&self) -> Result<Option<f32>> {
+        let mut bounds = Vec::new();
+        for key in ["swiglu_clamp_exp", "swiglu_clamp_shexp"] {
+            bounds.extend(self.opt_array(key, MetaValue::as_f64).unwrap_or_default());
+        }
+        let Some(&bound) = bounds.first() else { return Ok(None) };
+        if bounds.iter().any(|&b| b != bound) {
+            return Err(self.config_error("SwiGLU bounds that differ between layers are not supported".into()));
+        }
+        Ok((bound > 0.0).then_some(bound as f32))
+    }
+
     pub(super) fn read_config(&self) -> Result<TransformerConfig> {
-        const MLA_ARCHS: &[&str] = &["deepseek2", "deepseek32", "glm4moe", "kimi-linear"];
+        const MLA_ARCHS: &[&str] = &["deepseek2", "deepseek32", "glm4moe", KIMI_LINEAR, GLM5_NEXT];
         if !matches!(
             self.arch.as_str(),
             "llama"
@@ -102,15 +136,17 @@ impl GgufModel {
                 | "glm4moe"
                 | "deepseek2"
                 | "deepseek32"
-                | "kimi-linear"
+                | KIMI_LINEAR
+                | GLM5_NEXT
                 | QWEN35
         ) {
-            return Err(self.config_error(format!("GGUF architecture '{}' is not supported yet (supported: llama, mistral, qwen2, qwen3, bitnet, bitnet-b1.58, glm4, glm4moe, deepseek2, deepseek32, kimi-linear, qwen35)", self.arch)));
+            return Err(self.config_error(format!("GGUF architecture '{}' is not supported yet (supported: llama, mistral, qwen2, qwen3, bitnet, bitnet-b1.58, glm4, glm4moe, deepseek2, deepseek32, kimi-linear, glm5-next, qwen35)", self.arch)));
         }
         let moe_arch = self.opt_u64("expert_count").is_some_and(|n| n > 0);
         let mla_arch = MLA_ARCHS.contains(&self.arch.as_str());
-        // Kimi Linear: KDA layers between MLA layers without positional encoding.
-        let kimi = self.arch == "kimi-linear";
+        let glm5_next = self.arch == GLM5_NEXT;
+        // KDA layers between MLA layers without positional encoding.
+        let kimi = self.arch == KIMI_LINEAR || glm5_next;
         let hidden = self.need_u64("embedding_length")?;
         let heads = self.need_u64("attention.head_count")?;
         // Per layer (Kimi Linear: zero on the KDA layers), take the largest.
@@ -125,12 +161,12 @@ impl GgufModel {
         let bitnet_weights = bitnet || self.tensors.iter().any(|(name, t)| t.ty == I2_S && block(name).is_some());
         let mut layers = self.need_u64("block_count")?;
         // The blocks of the multi-token prediction head follow the model's.
-        if let Some(mtp) = self.opt_u64("nextn_predict_layers").filter(|&n| qwen35 && n > 0) {
-            layers = layers.checked_sub(mtp).ok_or_else(|| self.file.error(format!("{mtp} prediction layers of {layers} blocks")))?;
+        if let Some(mtp) = self.opt_u64("nextn_predict_layers").filter(|&n| (qwen35 || glm5_next) && n > 0) {
+            layers = layers.checked_sub(mtp).ok_or_else(|| self.error(format!("{mtp} prediction layers of {layers} blocks")))?;
             eprintln!("note: skipping the multi-token prediction head of {} (text model only)", self.path.display());
         }
         let (layer_types, linear_attention) = match () {
-            _ if kimi => self.kimi_layers(heads).map(|(t, l)| (t, Some(l)))?,
+            _ if kimi => self.kimi_layers(layers, heads).map(|(t, l)| (t, Some(l)))?,
             _ if qwen35 => self.qwen35_layers(layers).map(|(t, l)| (t, Some(l)))?,
             _ => (Vec::new(), None),
         };
@@ -141,7 +177,7 @@ impl GgufModel {
         let vocab = self
             .opt_u64("vocab_size")
             .or_else(|| self.tensors.get("token_embd.weight").and_then(|t| t.matrix_shape().ok()).map(|(rows, _)| rows))
-            .ok_or_else(|| self.file.error("missing vocabulary size"))?;
+            .ok_or_else(|| self.error("missing vocabulary size"))?;
         let rope_scaling = match self.meta("rope.scaling.type").and_then(MetaValue::as_str) {
             None | Some("none" | "default") => None,
             // llama.cpp's converter writes this for BitNet models.
@@ -151,7 +187,7 @@ impl GgufModel {
             Some("yarn") => {
                 let original = self
                     .opt_u64("rope.scaling.original_context_length")
-                    .ok_or_else(|| self.file.error("YaRN scaling needs rope.scaling.original_context_length"))?;
+                    .ok_or_else(|| self.error("YaRN scaling needs rope.scaling.original_context_length"))?;
                 let factor = self.meta("rope.scaling.factor").and_then(MetaValue::as_f64).map(|f| f as f32).unwrap_or(1.0);
                 let RopeScaling::Yarn { mut attention_factor, .. } = RopeScaling::yarn(factor, original);
                 // llama.cpp stores the multiplier already scaled by 0.1, so the
@@ -175,7 +211,8 @@ impl GgufModel {
             }
             Some(other) => return Err(self.config_error(format!("GGUF RoPE scaling '{other}' is not supported"))),
         };
-        let rope_dim = self.opt_u64("rope.dimension_count").unwrap_or(head_dim);
+        // GLM-5.3-Flash rotates nothing, and says so with a zero.
+        let rope_dim = self.opt_u64("rope.dimension_count").filter(|&d| d > 0).unwrap_or(head_dim);
         let cfg = TransformerConfig {
             vocab_size: vocab,
             hidden_size: hidden,
@@ -190,6 +227,11 @@ impl GgufModel {
             qk_norm: self.arch == "qwen3" || qwen35,
             attn_output_gate: qwen35,
             hadamard_block: self.hadamard.as_ref().map(|h| h.block),
+            // Not a ternary model: its matrices are used as they are stored.
+            projection: if glm5_next { ProjectionKind::Dense } else { TransformerConfig::DEFAULTS.projection },
+            quantize_activations: !glm5_next && TransformerConfig::DEFAULTS.quantize_activations,
+            hyper_connections: self.hyper_connections(),
+            mlp_clamp: self.swiglu_clamp()?,
             activation: if self.arch == BITNET_B158 { ActivationKind::Relu2 } else { ActivationKind::Silu },
             sub_norms: bitnet,
             activation_blocks: !bitnet_weights,
@@ -205,8 +247,8 @@ impl GgufModel {
                 let rope_dim = match kv_a.and_then(|(_, t)| t.matrix_shape().ok()) {
                     Some((rows, _)) => rows
                         .checked_sub(kv_lora)
-                        .ok_or_else(|| self.file.error(format!("attn_kv_a_mqa has {rows} rows, fewer than kv_lora_rank {kv_lora}")))?,
-                    None => self.opt_u64("attention.rope_head_dim").ok_or_else(|| self.file.error("missing MLA rotary head width"))?,
+                        .ok_or_else(|| self.error(format!("attn_kv_a_mqa has {rows} rows, fewer than kv_lora_rank {kv_lora}")))?,
+                    None => self.opt_u64("attention.rope_head_dim").ok_or_else(|| self.error("missing MLA rotary head width"))?,
                 };
                 // Conversions for llama.cpp's absorbed MLA (split attn_k_b /
                 // attn_v_b) give the per-head widths as *_length_mla and the
@@ -215,9 +257,9 @@ impl GgufModel {
                     Some(k) => (k, self.opt_u64("attention.value_length_mla")),
                     None => (self.need_u64("attention.key_length")?, self.opt_u64("attention.value_length")),
                 };
-                let nope = key_length.checked_sub(rope_dim).ok_or_else(|| {
-                    self.file.error(format!("attention.key_length {key_length} is smaller than the rotary width {rope_dim}"))
-                })?;
+                let nope = key_length
+                    .checked_sub(rope_dim)
+                    .ok_or_else(|| self.error(format!("attention.key_length {key_length} is smaller than the rotary width {rope_dim}")))?;
                 Some(crate::models::MlaConfig {
                     q_lora_rank: self.opt_u64("attention.q_lora_rank").unwrap_or(0),
                     kv_lora_rank: kv_lora,
@@ -239,6 +281,7 @@ impl GgufModel {
                         heads: self.need_u64("attention.indexer.head_count")?,
                         head_dim: self.need_u64("attention.indexer.key_length")?,
                         topk,
+                        pool: self.opt_u64("attention.indexer.kpool").unwrap_or(1),
                     })
                 })
                 .transpose()?,
@@ -252,7 +295,7 @@ impl GgufModel {
                         let count = self.opt_u64("expert_shared_count").unwrap_or(0);
                         count
                             .checked_mul(expert_width)
-                            .ok_or_else(|| self.file.error(format!("{count} shared experts of width {expert_width} overflow")))?
+                            .ok_or_else(|| self.error(format!("{count} shared experts of width {expert_width} overflow")))?
                     }
                 };
                 Some(MoeConfig {
@@ -263,7 +306,7 @@ impl GgufModel {
                     shared_intermediate_size: shared,
                     routing: if sigmoid { Routing::Sigmoid } else { Routing::Softmax },
                     // llama.cpp always renormalises Kimi Linear's expert weights.
-                    normalize_weights: self.opt_u64("expert_weights_norm").map_or(kimi, |n| n != 0),
+                    normalize_weights: self.opt_bool("expert_weights_norm").unwrap_or(kimi),
                     routed_scaling_factor: self.opt_f64("expert_weights_scale").map_or(1.0, |x| x as f32),
                     n_group: self.opt_u64("expert_group_count").unwrap_or(0),
                     topk_group: self.opt_u64("expert_group_used_count").unwrap_or(0),

@@ -168,7 +168,8 @@ impl TransformerConfig {
         let norms = (if self.sandwich_norms { 4 } else { 2 } + usize::from(self.per_layer_inputs.is_some())) * self.hidden_size;
         let sub_norms = if self.sub_norms { self.layer_q_dim(i) + self.layer_intermediate_size(i) } else { 0 };
         let scalar = usize::from(self.layer_scalar);
-        self.layer_projection_shapes(i).iter().map(|(r, c)| r * c).sum::<usize>() + router + qk_norm + norms + sub_norms + scalar
+        let hyper = self.hyper_connections.map_or(0, |c| 2 * c.params(self.hidden_size));
+        self.layer_projection_shapes(i).iter().map(|(r, c)| r * c).sum::<usize>() + router + qk_norm + norms + sub_norms + scalar + hyper
     }
 
     /// Parameters stored as ternary weights.
@@ -235,10 +236,10 @@ impl TransformerConfig {
         (per_token * batch * seq + copies * linear * batch * state) as u64
     }
 
-    /// Width of the DSA indexer key layer `i` caches per token (0 without an
+    /// Width of the DSA indexer row layer `i` caches per token (0 without an
     /// indexer or where the layer reuses another layer's indices).
     pub fn layer_indexer_dim(&self, i: usize) -> usize {
-        self.indexer.map_or(0, |idx| if self.indexer_full(i) { idx.head_dim } else { 0 })
+        self.indexer.map_or(0, |idx| if self.indexer_full(i) { idx.row_width() } else { 0 })
     }
 
     /// Bytes of packed inference weights: ternary projections in the compute

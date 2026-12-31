@@ -77,7 +77,7 @@ trit info model.gguf
 Streaming import of GGUF v2/v3: llama, mistral, qwen2/qwen3, qwen35, bitnet, bitnet-b1.58, glm4, plus the
 MLA/MoE families (deepseek2/deepseek32/glm4moe — fused expert tensors are sliced per expert at
 row granularity, split `attn_k_b`/`attn_v_b` are joined back) and Kimi Linear
-(kimi-linear). Dequantizes `f32/f16/bf16`, `q8_0/q8_1`, `q4_0/q4_1`, `q5_0/q5_1`,
+(kimi-linear) and GLM-5.3-Flash (glm5-next). Dequantizes `f32/f16/bf16`, `q8_0/q8_1`, `q4_0/q4_1`, `q5_0/q5_1`,
 `q2_K`–`q6_K`, the importance-matrix `iq4_nl` and the types below row-by-row without
 materializing the model in memory. Ternary tensors keep their block scales (as f16; the
 exception among `q2_0` files is described below the table), and a token table whose every
@@ -86,6 +86,9 @@ identical to the reference `tokenizer.json` — so conversion needs no extra fla
 rope-scaling metadata maps exactly (attention factor bit-matched against the safetensors
 conversion). A GGUF file also runs directly (`trit generate -m model.gguf`), converted at
 load. Measured: a 15.7B-param MoE GGUF converts in 25 seconds on a 6-core CPU.
+
+A model split into several files (`…-00001-of-00004.gguf`, …) opens from the first, with the others
+beside it.
 
 ggml's codebook types `iq2_xxs`, `iq2_s`, `iq3_xxs` and `iq4_xs` (2 to 4 bits per weight) are not
 ternary: trit computes with such matrices as they are stored, in place in the mapped file. A `.trit` file

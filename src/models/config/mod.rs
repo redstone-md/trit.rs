@@ -9,8 +9,8 @@ mod validate;
 use serde::{Deserialize, Serialize};
 
 pub use parts::{
-    ActivationKind, AttentionOverride, IndexerConfig, LayerAttention, LinearAttentionConfig, LinearKind, MlaConfig, MoeConfig,
-    PerLayerInputs, Routing,
+    ActivationKind, AttentionOverride, HyperConnectionConfig, IndexerConfig, LayerAttention, LinearAttentionConfig, LinearKind, MlaConfig,
+    MoeConfig, PerLayerInputs, Routing,
 };
 
 use super::vision::VisionConfig;
@@ -45,6 +45,14 @@ fn is_one(x: &f32) -> bool {
 
 fn is_zero(x: &usize) -> bool {
     *x == 0
+}
+
+fn is_unit(x: &usize) -> bool {
+    *x == 1
+}
+
+fn default_unit() -> usize {
+    1
 }
 
 fn default_one() -> f32 {
@@ -155,6 +163,9 @@ pub struct TransformerConfig {
     /// `false` reuses the most recent full layer's. Absent: every layer full.
     #[serde(default)]
     pub indexer_types: Option<Vec<bool>>,
+    /// Several hyper-connected residual streams (GLM-5.3-Flash); absent: one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hyper_connections: Option<HyperConnectionConfig>,
     /// Multiply input embeddings by this (Gemma scales by `sqrt(hidden)`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embedding_scale: Option<f32>,
@@ -249,6 +260,7 @@ impl TransformerConfig {
         mla: None,
         indexer: None,
         indexer_types: None,
+        hyper_connections: None,
         embedding_scale: None,
         final_logit_softcap: None,
         attention_scale: None,
@@ -325,6 +337,7 @@ impl TransformerConfig {
             num_layers: self.mtp_layers,
             layer_types: Vec::new(),
             linear_attention: None,
+            hyper_connections: None,
             kv_shared_layers: 0,
             double_wide_shared_mlp: false,
             per_layer_inputs: None,

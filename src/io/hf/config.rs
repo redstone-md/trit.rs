@@ -7,8 +7,8 @@ use serde_json::Value;
 use super::{MAX_IMPORTED_CONTEXT, PREPROCESSOR_CONFIG_FILE};
 use crate::image::ImageProcessorConfig;
 use crate::models::{
-    ActivationKind, AttentionOverride, LayerAttention, LinearAttentionConfig, LinearKind, MoeConfig, PerLayerInputs, Routing,
-    TransformerConfig, VisionActivation, VisionConfig,
+    ActivationKind, AttentionOverride, HyperConnectionConfig, LayerAttention, LinearAttentionConfig, LinearKind, MoeConfig, PerLayerInputs,
+    Routing, TransformerConfig, VisionActivation, VisionConfig,
 };
 use crate::nn::{Mrope, RopeScaling};
 use crate::{bail, Result, TritError};
@@ -35,7 +35,10 @@ pub fn config_from_hf(v: &Value, has_lm_head: bool) -> Result<TransformerConfig>
             .map(|t| match t {
                 "full_attention" => Ok(LayerAttention::Full),
                 "sliding_attention" => Ok(LayerAttention::Sliding),
-                "linear_attention" if v["linear_num_key_heads"].is_u64() => Ok(LayerAttention::Linear),
+                "linear_attention" if v["linear_num_key_heads"].is_u64() || v["linear_attn_config"].is_object() => {
+                    Ok(LayerAttention::Linear)
+                }
+                "deepseek_sparse_attention" if v["index_topk"].is_u64() => Ok(LayerAttention::Full),
                 other => Err(TritError::config(format!("layers of type '{other}' are not supported"))),
             })
             .collect::<Result<Vec<_>>>()?,
@@ -47,6 +50,9 @@ pub fn config_from_hf(v: &Value, has_lm_head: bool) -> Result<TransformerConfig>
     let is = |name: &str| {
         model_type.starts_with(&name.to_lowercase()) || architectures.iter().any(|a| a.starts_with(name) && a.ends_with("ForCausalLM"))
     };
+    if v["index_kpool"].as_u64().is_some_and(|k| k > 1) && v["index_kpool_always_select_tail"].as_bool() == Some(false) {
+        bail!(Config, "a DSA indexer that leaves out the unfinished token group is not supported");
+    }
     let gemma4 = is("Gemma4") || model_type.starts_with("gemma4");
     let glm = model_type.starts_with("glm") || architectures.iter().any(|a| a.starts_with("Glm"));
     if v["attention_bias"].as_bool() == Some(true) && !glm {
@@ -79,7 +85,8 @@ pub fn config_from_hf(v: &Value, has_lm_head: bool) -> Result<TransformerConfig>
         num_layers: req("num_hidden_layers")?,
         num_heads: heads,
         num_kv_heads: kv_heads,
-        head_dim: opt("head_dim").unwrap_or_else(|| TransformerConfig::default_head_dim(hidden, heads)),
+        // GLM-5.3-Flash writes the width of its rotary slice, zero.
+        head_dim: opt("head_dim").filter(|&d| d > 0).unwrap_or_else(|| TransformerConfig::default_head_dim(hidden, heads)),
         // Kimi Linear only gives the tokenizer's `model_max_length`.
         max_seq_len: opt("max_position_embeddings").or(opt("model_max_length")).unwrap_or(2048).min(MAX_IMPORTED_CONTEXT),
         activation: activation_from_hf(v)?,
@@ -92,9 +99,19 @@ pub fn config_from_hf(v: &Value, has_lm_head: bool) -> Result<TransformerConfig>
         indexer_types: v["indexer_types"].as_array().map(|types| types.iter().map(|t| t.as_str() != Some("shared")).collect()),
         indexer: opt("index_topk")
             .map(|topk| -> Result<_> {
-                Ok(crate::models::IndexerConfig { heads: req("index_n_heads")?, head_dim: req("index_head_dim")?, topk })
+                Ok(crate::models::IndexerConfig {
+                    heads: req("index_n_heads")?,
+                    head_dim: req("index_head_dim")?,
+                    topk,
+                    pool: opt("index_kpool").unwrap_or(1),
+                })
             })
             .transpose()?,
+        hyper_connections: opt("hc_mult").filter(|_| v["mhc"].as_bool() != Some(false)).map(|streams| HyperConnectionConfig {
+            streams,
+            sinkhorn_iterations: opt("hc_sinkhorn_iters").unwrap_or(20),
+            epsilon: v["hc_eps"].as_f64().map_or(1e-6, |e| e as f32),
+        }),
         mla: opt("kv_lora_rank")
             .filter(|&r| r > 0)
             .map(|kv_lora_rank| -> Result<_> {
@@ -152,7 +169,7 @@ pub fn config_from_hf(v: &Value, has_lm_head: bool) -> Result<TransformerConfig>
         attn_output_gate: v["attn_output_gate"].as_bool() == Some(true),
         nope_full_attention: v["nope_on_global_attention"].as_bool() == Some(true) || v["mla_use_nope"].as_bool() == Some(true),
         // Maple's experts clamp their gate and up projections to ±7 (fixed in its modelling code).
-        mlp_clamp: is("Maple").then_some(7.0),
+        mlp_clamp: if is("Maple") { Some(7.0) } else { v["swiglu_limit"].as_f64().map(|c| c as f32) },
         moe: moe_from_hf(v)?,
         norm_eps: v["rms_norm_eps"].as_f64().map_or(TransformerConfig::DEFAULTS.norm_eps, |x| x as f32),
         // A checkpoint without an output head can only be used with tied embeddings.
@@ -243,8 +260,12 @@ fn per_layer_inputs_from_hf(v: &Value) -> Option<PerLayerInputs> {
 
 /// Attention of every layer of a Kimi Linear `config.json`: KDA on the
 /// layers listed (counting from one) in `linear_attn_config.kda_layers`,
-/// MLA on the others. `None` for other models.
+/// MLA on the others. `None` for other models (GLM-5.3-Flash has
+/// `layer_types` beside such a list, which counts from zero).
 fn kimi_layer_types(v: &Value) -> Result<Option<Vec<LayerAttention>>> {
+    if v["layer_types"].is_array() {
+        return Ok(None);
+    }
     let Some(kda) = v["linear_attn_config"]["kda_layers"].as_array() else { return Ok(None) };
     let kda: Vec<u64> = kda.iter().filter_map(Value::as_u64).collect();
     let layers = v["num_hidden_layers"].as_u64().ok_or_else(|| TritError::format("missing 'num_hidden_layers'"))?;
@@ -272,6 +293,7 @@ fn linear_attention_from_hf(v: &Value) -> Result<LinearAttentionConfig> {
             value_dim: dim,
             conv_kernel: field(kimi, "short_conv_kernel_size")?,
             kind: LinearKind::Kda,
+            gate_lower_bound: kimi["gate_lower_bound"].as_f64().map(|b| b as f32),
         });
     }
     Ok(LinearAttentionConfig {
@@ -281,6 +303,7 @@ fn linear_attention_from_hf(v: &Value) -> Result<LinearAttentionConfig> {
         value_dim: field(v, "linear_value_head_dim")?,
         conv_kernel: field(v, "linear_conv_kernel_dim")?,
         kind: LinearKind::GatedDeltaNet,
+        gate_lower_bound: None,
     })
 }
 

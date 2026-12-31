@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{default_one, default_true, is_one, is_zero};
+use super::{default_one, default_true, default_unit, is_one, is_unit, is_zero};
 
 /// Mixture-of-experts feed-forward layers (Qwen3-MoE, Maple): a router picks
 /// `experts_per_token` of `num_experts` SwiGLU experts per token.
@@ -91,7 +91,7 @@ impl LinearKind {
 }
 
 /// Delta-rule linear-attention layers of hybrid models.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct LinearAttentionConfig {
     pub key_heads: usize,
     pub value_heads: usize,
@@ -101,6 +101,11 @@ pub struct LinearAttentionConfig {
     pub conv_kernel: usize,
     #[serde(default, skip_serializing_if = "LinearKind::is_default")]
     pub kind: LinearKind,
+    /// Decay rates are `exp(bound · sigmoid(exp(A) · (a + dt_bias)))`, i.e.
+    /// at least `exp(bound)`, instead of `exp(−exp(A) · softplus(a + dt_bias))`
+    /// (GLM-5.3-Flash's KDA, −5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_lower_bound: Option<f32>,
 }
 
 impl LinearAttentionConfig {
@@ -250,6 +255,48 @@ pub struct IndexerConfig {
     pub head_dim: usize,
     /// Positions selected per query (`index_topk`, 2048); longer caches are sparse.
     pub topk: usize,
+    /// Consecutive tokens scored and selected together under one key pooled
+    /// from theirs (`index_kpool`, 4 at GLM-5.3-Flash; 1: every token has its
+    /// own). The tokens of the last, unfinished group are always selected.
+    #[serde(default = "default_unit", skip_serializing_if = "is_unit")]
+    pub pool: usize,
+}
+
+impl IndexerConfig {
+    /// Values cached per token: its key and, to pool it, its gate.
+    pub fn row_width(&self) -> usize {
+        if self.pool > 1 {
+            2 * self.head_dim
+        } else {
+            self.head_dim
+        }
+    }
+}
+
+/// Manifold-constrained hyper-connections (mHC, GLM-5.3-Flash): several
+/// residual streams instead of one. Every attention and MLP reads a gated sum
+/// of them and adds its output to a doubly stochastic mix of them.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct HyperConnectionConfig {
+    /// Residual streams (`hc_mult`).
+    pub streams: usize,
+    /// Rounds of Sinkhorn normalisation of the mix (`hc_sinkhorn_iters`).
+    pub sinkhorn_iterations: usize,
+    /// Floor of the gates and of the sums divided by (`hc_eps`).
+    pub epsilon: f32,
+}
+
+impl HyperConnectionConfig {
+    /// Gates of one token: the weights of the sum read, those of the output
+    /// added to every stream, and the mix of the streams.
+    pub fn gates(&self) -> usize {
+        (2 + self.streams) * self.streams
+    }
+
+    /// Parameters around one attention or MLP of width `hidden`.
+    pub fn params(&self, hidden: usize) -> usize {
+        self.gates() * (self.streams * hidden + 1) + 3
+    }
 }
 
 /// Routing function of mixture-of-experts layers.

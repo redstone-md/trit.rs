@@ -10,6 +10,10 @@ const MAX_MLA_WIDTH: usize = 1 << 16;
 /// Largest head count, head width and kernel of linear-attention layers: the
 /// products of three of them that size their states cannot overflow.
 const MAX_LINEAR_WIDTH: usize = 1 << 16;
+/// Most residual streams and Sinkhorn rounds of hyper-connections (4 and 20
+/// in GLM-5.3-Flash): they multiply the work of every token.
+const MAX_STREAMS: usize = 64;
+const MAX_SINKHORN: usize = 1000;
 
 impl TransformerConfig {
     /// Longest supported context. The rotary tables are built for every
@@ -29,8 +33,14 @@ impl TransformerConfig {
                 bail!(Config, "{name} {value} must be between 1 and {max}");
             }
         }
-        if self.indexer.is_some() {
+        if let Some(i) = &self.indexer {
+            if i.pool == 0 || !i.topk.is_multiple_of(i.pool) {
+                bail!(Config, "the DSA indexer cannot select {} positions in groups of {}", i.topk, i.pool);
+            }
             match &self.mla {
+                Some(m) if i.pool > 1 && m.qk_rope_head_dim > 0 => {
+                    bail!(Config, "the DSA indexer only pools keys without rotary positions")
+                }
                 Some(m) if m.q_lora_rank > 0 => {}
                 Some(_) => bail!(Config, "the DSA indexer scores queries from the low-rank latent: q_lora_rank must be positive"),
                 None => bail!(Config, "the DSA indexer requires MLA attention"),
@@ -38,11 +48,22 @@ impl TransformerConfig {
         }
         if let Some(m) = &self.mla {
             let widths = [m.q_lora_rank, m.kv_lora_rank, m.qk_nope_head_dim, m.qk_rope_head_dim, m.v_head_dim];
-            if m.kv_lora_rank == 0 || m.v_head_dim == 0 || m.qk_rope_head_dim == 0 || !m.qk_rope_head_dim.is_multiple_of(2) {
+            // Without positions the rotary part may be missing, but not the whole key.
+            let rotary = if self.nope_full_attention { m.qk_head_dim() > 0 } else { m.qk_rope_head_dim > 0 };
+            if m.kv_lora_rank == 0 || m.v_head_dim == 0 || !rotary || !m.qk_rope_head_dim.is_multiple_of(2) {
                 bail!(Config, "MLA needs positive kv_lora_rank and v_head_dim and a positive even qk_rope_head_dim: {m:?}");
             }
             if widths.iter().any(|&w| w > MAX_MLA_WIDTH) {
                 bail!(Config, "MLA ranks and head widths must not exceed {MAX_MLA_WIDTH}: {m:?}");
+            }
+        }
+        if let Some(h) = &self.hyper_connections {
+            let sizes = (1..=MAX_STREAMS).contains(&h.streams) && (1..=MAX_SINKHORN).contains(&h.sinkhorn_iterations);
+            if !sizes || !(h.epsilon > 0.0 && h.epsilon < 1.0) {
+                bail!(Config, "invalid hyper-connections: {h:?}");
+            }
+            if self.sandwich_norms || self.layer_scalar || self.per_layer_inputs.is_some() {
+                bail!(Config, "hyper-connections cannot be combined with sandwich norms, layer scalars or per-layer inputs");
             }
         }
         if self.vocab_size == 0 || self.hidden_size == 0 {

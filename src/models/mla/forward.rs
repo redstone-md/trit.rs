@@ -2,7 +2,7 @@
 
 use rayon::prelude::*;
 
-use super::indexer::{dsa_select, rope_indexer_slice};
+use super::indexer::IndexerQueries;
 use super::Mla;
 use crate::kernels::attention::{self, AttentionShape};
 use crate::models::kv_cache::LayerCache;
@@ -49,13 +49,11 @@ impl Mla {
         let c_kv = self.kv_a_norm.forward(&Tensor::from_vec(latents, [rows, vl])).to_vec();
 
         // Rotary: interleaved over the rope slice only (none on NoPE layers). k_rot is one shared head.
-        let mut k_rot = Tensor::from_vec(
-            (0..rows).flat_map(|r| compressed[r * (vl + rd) + vl..(r + 1) * (vl + rd)].to_vec()).collect::<Vec<_>>(),
-            [b, t, 1, rd],
-        );
-        if self.rotary {
-            k_rot = self.rope.apply_interleaved(&k_rot, start);
-        }
+        let rotate = |x: Vec<f32>, heads: usize| match &self.rope {
+            Some(rope) => rope.apply_interleaved(&Tensor::from_vec(x, [b, t, heads, rd]), start).to_vec(),
+            None => x,
+        };
+        let k_rot = rotate((0..rows).flat_map(|r| &compressed[r * (vl + rd) + vl..(r + 1) * (vl + rd)]).copied().collect(), 1);
 
         // q rope slice: per head, after the nope part.
         let mut q_rot = vec![0.0f32; rows * heads * rd];
@@ -65,16 +63,14 @@ impl Mla {
                 q_rot[(r * heads + hh) * rd..(r * heads + hh + 1) * rd].copy_from_slice(&q[src..src + rd]);
             }
         }
-        let q_rot =
-            if self.rotary { self.rope.apply_interleaved(&Tensor::from_vec(q_rot, [b, t, heads, rd]), start).to_vec() } else { q_rot };
+        let q_rot = rotate(q_rot, heads);
 
         // ── cache rows: cat(c_kv, k_rot) ────────────────────────────────
         let width = cfg.cache_width();
         let mut rows_kv = vec![0.0f32; rows * width];
-        let k_rot_v = k_rot.to_vec();
         for r in 0..rows {
             rows_kv[r * width..r * width + vl].copy_from_slice(&c_kv[r * vl..(r + 1) * vl]);
-            rows_kv[r * width + vl..(r + 1) * width].copy_from_slice(&k_rot_v[r * rd..(r + 1) * rd]);
+            rows_kv[r * width + vl..(r + 1) * width].copy_from_slice(&k_rot[r * rd..(r + 1) * rd]);
         }
 
         // ── absorbed queries: qa[h] = W_k[h]ᵀ q_nope[h], then cat(qa, q_rot) ──
@@ -101,18 +97,14 @@ impl Mla {
         // ── DSA indexer keys/queries/weights of the new rows ────────────
         // The keys are position-immutable once written; scoring happens after
         // the cache append below, where all positions are in place.
-        let indexer_rows = self.indexer.as_ref().map(|idx| {
-            let idim = idx.cfg.head_dim;
-            let ih = idx.cfg.heads;
-            let rd2 = cfg.qk_rope_head_dim;
-            let mut ikeys = idx.keys(x); // [rows, idim], rope slice first
-            rope_indexer_slice(&mut ikeys, rows, 1, idim, rd2, &self.rope, b, t, start);
-            let qr = q_resid.as_ref().expect("DSA indexer needs the low-rank query path");
-            let mut iq = idx.wq_b.forward(qr).to_vec(); // [rows, ih*idim]
-            rope_indexer_slice(&mut iq, rows, ih, idim, rd2, &self.rope, b, t, start);
-            let iw = idx.weights(x); // [rows, ih], already scaled
-            (ikeys, iq, iw)
-        });
+        let rope = self.rope.as_ref().map(|rope| (rope, rd));
+        let (mut indexer_rows, indexer_queries) = match &self.indexer {
+            Some(idx) => {
+                let latent = q_resid.as_ref().expect("DSA indexer needs the low-rank query path");
+                (idx.rows(x, rope, start), Some(idx.queries(x, latent, rope, start)))
+            }
+            None => (Vec::new(), None),
+        };
 
         // ── attention over the compressed rows (MQA, one kv head) ───────
         let scale = self.gain_sq / (cfg.qk_head_dim() as f32).sqrt();
@@ -122,9 +114,12 @@ impl Mla {
             None => {
                 // Without a cache every position is a new row; full-indexer
                 // layers score them directly, shared layers reuse the link.
-                let idim = self.indexer.as_ref().map_or(0, |idx| idx.cfg.head_dim);
-                let ikeys = indexer_rows.as_ref().map_or(&[][..], |(ikeys, _, _)| &ikeys[..]);
-                let lists = self.dsa_lists(indexer_rows.as_ref(), b, t, t, |batch| &ikeys[batch * t * idim..(batch + 1) * t * idim], link);
+                let stride = indexer_rows.len() / b;
+                if let Some(idx) = &self.indexer {
+                    indexer_rows.chunks_exact_mut(stride).for_each(|rows| idx.close_groups(rows, 0));
+                }
+                let of = |batch: usize| &indexer_rows[batch * stride..(batch + 1) * stride];
+                let lists = self.dsa_lists(indexer_queries.as_ref(), b, t, t, of, link);
                 for batch in 0..b {
                     let shape = mqa_shape(1, heads, width, t, t, t * width, scale);
                     let (q_off, k_off) = (batch * span, batch * t * width);
@@ -138,13 +133,14 @@ impl Mla {
             }
             Some(cache) => {
                 cache.append(&rows_kv, &rows_kv, t);
-                if let Some((ikeys, _, _)) = &indexer_rows {
-                    cache.append_indexer(ikeys, t);
-                }
                 let kv_len = cache.len();
+                if let Some(idx) = &self.indexer {
+                    cache.append_indexer(&indexer_rows, t);
+                    (0..b).for_each(|batch| idx.close_groups(cache.indexer_rows_mut(batch), kv_len - t));
+                }
                 // Full-indexer layers score the fresh cache and publish the
                 // indices; shared layers reuse the last published selection.
-                let lists = self.dsa_lists(indexer_rows.as_ref(), b, t, kv_len, |batch| cache.indexer_keys(batch), link);
+                let lists = self.dsa_lists(indexer_queries.as_ref(), b, t, kv_len, |batch| cache.indexer_rows(batch), link);
                 // One call for all batch entries, each over its own cache rows.
                 let shape = mqa_shape(b, heads, width, t, kv_len, cache.batch_stride(), scale);
                 match &lists {
@@ -175,27 +171,27 @@ impl Mla {
 
     /// DSA index lists of the `t` query rows of every batch entry, `None`
     /// without an indexer (dense attention). Full-indexer layers score their
-    /// queries against `keys(batch)` (the `kv_len` indexer key rows of one
+    /// queries against `keys(batch)` (the `kv_len` indexer rows of one
     /// batch entry) and publish the lists to `link`; shared-indexer layers
     /// reuse the last published selection.
     fn dsa_lists<'k>(
         &self,
-        rows: Option<&IndexerRows>,
+        queries: Option<&IndexerQueries>,
         b: usize,
         t: usize,
         kv_len: usize,
         keys: impl Fn(usize) -> &'k [f32],
         link: &mut Option<Vec<Vec<u32>>>,
     ) -> Option<Vec<Vec<u32>>> {
-        match (rows, self.shared_indexer) {
-            (Some((_, iq, iw)), _) => {
+        match (queries, self.shared_indexer) {
+            (Some(new), _) => {
                 let idx = self.indexer.as_ref().unwrap();
                 let (ih, idim) = (idx.cfg.heads, idx.cfg.head_dim);
                 let mut all = Vec::new();
                 for batch in 0..b {
                     let bt = batch * t;
-                    let (q, w) = (&iq[bt * ih * idim..(bt + t) * ih * idim], &iw[bt * ih..(bt + t) * ih]);
-                    all.extend(dsa_select(keys(batch), kv_len, q, w, t, ih, idim, idx.cfg.topk));
+                    let (q, w) = (&new.queries[bt * ih * idim..(bt + t) * ih * idim], &new.weights[bt * ih..(bt + t) * ih]);
+                    all.extend(idx.select(keys(batch), kv_len, q, w, t));
                 }
                 *link = Some(all.clone());
                 Some(all)
@@ -205,10 +201,6 @@ impl Mla {
         }
     }
 }
-
-/// DSA indexer keys `[rows, dim]`, rotated queries `[rows, heads·dim]` and
-/// scaled combining weights `[rows, heads]` of the new rows.
-type IndexerRows = (Vec<f32>, Vec<f32>, Vec<f32>);
 
 /// Shape of the attention of `batch` entries' `t` queries over `kv_len`
 /// rows of each entry shared by all `heads` (MQA of width `width`).

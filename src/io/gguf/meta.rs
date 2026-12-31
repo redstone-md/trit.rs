@@ -13,7 +13,6 @@ pub(super) enum MetaValue {
     U64(u64),
     I64(i64),
     F64(f64),
-    #[allow(dead_code)]
     Bool(bool),
     Str(String),
     Array(Vec<MetaValue>),
@@ -25,6 +24,15 @@ impl MetaValue {
             Self::U64(x) => Some(*x),
             Self::I64(x) if *x >= 0 => Some(*x as u64),
             Self::Array(a) => a.first().and_then(Self::as_u64),
+            _ => None,
+        }
+    }
+
+    /// A flag, stored as such or as a number.
+    pub(super) fn as_bool(&self) -> Option<bool> {
+        match self {
+            Self::Bool(b) => Some(*b),
+            Self::U64(x) => Some(*x != 0),
             _ => None,
         }
     }

@@ -9,7 +9,8 @@
 //! and the write strength `β = sigmoid(b)` predicted per token and head.
 //! Gated DeltaNet decays the whole state at one rate (`α` is a scalar); KDA
 //! decays every state row, i.e. every key channel, at its own (`a` comes from
-//! a low-rank projection with one output per head and key channel). The
+//! a low-rank projection with one output per head and key channel), in
+//! GLM-5.3-Flash bounded below as `exp(bound · sigmoid(exp(A)·(a + dt_bias)))`. The
 //! output of each head is RMS-normalised and gated (`silu(z)` in Gated
 //! DeltaNet, `sigmoid(g)` in KDA) before the output projection. The two
 //! layers differ only in their projections ([`GatedDeltaNet`],
@@ -206,7 +207,7 @@ impl Recurrence {
     }
 
     /// Gates `[rows, value_heads, gate_stride]`: the decay rates
-    /// `exp(−exp(A)·softplus(a + dt_bias))` of every head, then `β = sigmoid(b)`.
+    /// of every head (see [`Self::decay_rate`]), then `β = sigmoid(b)`.
     fn gates(&self, decay: &[f32], beta: &[f32]) -> Vec<f32> {
         let (heads, width) = (self.cfg.value_heads, self.cfg.decay_width());
         let (a_log, dt_bias) = (self.a_log.data(), self.dt_bias.data());
@@ -214,10 +215,19 @@ impl Recurrence {
         for (i, &b) in beta.iter().enumerate() {
             let h = i % heads;
             let (rate, logits, bias) = (a_log[h].exp(), &decay[i * width..(i + 1) * width], &dt_bias[h * width..(h + 1) * width]);
-            gates.extend(logits.iter().zip(bias).map(|(&a, &d)| (-rate * softplus(a + d)).exp()));
+            gates.extend(logits.iter().zip(bias).map(|(&a, &d)| self.decay_rate(rate, a + d)));
             gates.push(sigmoid(b));
         }
         gates
+    }
+
+    /// The decay rate of a logit, bias included, at the head's rate `exp(A)`:
+    /// `exp(−rate·softplus(logit))`, or `exp(bound·sigmoid(rate·logit))`.
+    fn decay_rate(&self, rate: f32, logit: f32) -> f32 {
+        match self.cfg.gate_lower_bound {
+            Some(bound) => (bound * sigmoid(rate * logit)).exp(),
+            None => (-rate * softplus(logit)).exp(),
+        }
     }
 
     /// Causal depthwise convolution + SiLU of `[seq, conv_dim]` inputs, with

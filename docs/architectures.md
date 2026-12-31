@@ -21,6 +21,7 @@ models](models.md)). How to convert them: [Converting models](conversion.md).
 | **Qwen3 / Qwen3-MoE / Maple** | GQA, qk-norm, softmax routing, sliding-window and NoPE layers | base support |
 | **Qwen3.5/3.6 (Gated DeltaNet)** | linear attention + hybrid layers, MLX packs, Hadamard-rotated weights, text models from GGUF (`qwen35`) | base support |
 | **Kimi Linear** (48B-A3B) | Kimi Delta Attention: delta-rule linear attention with one decay rate per key channel, low-rank decay and output gates, short convolutions, a fixed-size recurrent state; interleaved with MLA layers without positional encoding; DeepSeek-style MoE | parity-tested vs NumPy port of `modeling_kimi.py` and the FLA KDA kernels (incl. cached decode, rewound speculation and a restored prompt cache), HF and GGUF (`kimi-linear`) import |
+| **GLM-5.3-Flash** (320B-A18B) | KDA layers with a decay bounded below, between MLA layers without positional encoding; a DSA indexer that scores groups of four tokens under one pooled key; four hyper-connected residual streams (mHC, Sinkhorn-normalised mixing); a clamped SwiGLU; 288 experts per layer. Not a ternary model: experts run in the codebook types of the GGUF file, other matrices in 8 bits | parity-tested vs the model code of transformers (incl. cached decode, rewound speculation and a restored prompt cache), HF and split GGUF (`glm5-next`) import |
 
 How the cache handles these layouts (per-layer geometry, MLA latents, KV sharing):
 [Attention and the KV cache](../ARCHITECTURE.md#attention-and-the-kv-cache).

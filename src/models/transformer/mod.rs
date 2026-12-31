@@ -7,6 +7,7 @@ mod attention;
 mod block;
 mod factory;
 mod fingerprint;
+mod hyper;
 mod mlp;
 mod per_layer;
 #[cfg(test)]
@@ -257,7 +258,8 @@ impl Transformer {
 
     /// Final hidden states for input embeddings `x` and per-layer inputs.
     fn run_blocks(&self, x: Tensor, positions: &Positions<'_>, cache: Option<&mut KvCache>, per_layer: Option<&Tensor>) -> Tensor {
-        self.norm.forward(&forward_blocks(&self.layers, x, self.ropes(), positions, cache, per_layer))
+        let streams = self.config.hyper_connections.map_or(1, |c| c.streams);
+        self.norm.forward(&forward_blocks(&self.layers, streams, x, self.ropes(), positions, cache, per_layer))
     }
 
     /// The rotary embeddings, for submodules running blocks of their own (MTP).

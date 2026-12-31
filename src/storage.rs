@@ -15,16 +15,13 @@ use crate::{bail, Result, TritError};
 /// A read-only `mmap` of a file.
 pub struct Mapping {
     map: Mmap,
-    /// The file was larger than the memory available when it was opened, so
-    /// its bytes will be read from the disk again and again.
+    /// The file, with those opened together with it, was larger than the
+    /// memory available when it was opened, so its bytes will be read from
+    /// the disk again and again.
     outgrows_memory: bool,
 }
 
 impl Mapping {
-    fn new(map: Mmap, available: u64) -> Self {
-        Self { outgrows_memory: map.len() as u64 > available, map }
-    }
-
     /// Have the operating system start to read `range`, without waiting.
     #[cfg(unix)]
     fn read_ahead(&self, range: Range<usize>) {
@@ -118,12 +115,21 @@ pub struct MappedFile {
 
 impl MappedFile {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref().to_path_buf();
-        let at = |e| TritError::io_at(&path, e);
-        let file = File::open(&path).map_err(at)?;
-        // SAFETY: the mapping is read-only and files are not modified while open.
-        let map = unsafe { Mmap::map(&file).map_err(at)? };
-        Ok(Self { map: Arc::new(Mapping::new(map, MemoryBudget::detect().available)), path })
+        Ok(Self::open_all(&[path])?.remove(0))
+    }
+
+    /// Open files that are used together, as the parts of one model.
+    pub fn open_all(paths: &[impl AsRef<Path>]) -> Result<Vec<Self>> {
+        let map = |path: &Path| {
+            let at = |e| TritError::io_at(path, e);
+            let file = File::open(path).map_err(at)?;
+            // SAFETY: the mapping is read-only and files are not modified while open.
+            unsafe { Mmap::map(&file) }.map_err(at)
+        };
+        let maps = paths.iter().map(|path| map(path.as_ref())).collect::<Result<Vec<_>>>()?;
+        let outgrows_memory = maps.iter().map(|map| map.len() as u64).sum::<u64>() > MemoryBudget::detect().available;
+        let files = maps.into_iter().zip(paths);
+        Ok(files.map(|(map, path)| Self { map: Arc::new(Mapping { map, outgrows_memory }), path: path.as_ref().to_path_buf() }).collect())
     }
 
     pub fn map(&self) -> &Arc<Mapping> {
@@ -325,7 +331,7 @@ mod tests {
             // SAFETY: nothing changes the file.
             let map = unsafe { Mmap::map(&File::open(dir.file("w.bin")).unwrap()).unwrap() };
             // Neither end of the range is that of a page or of a request.
-            let s = ByteStorage::mapped(Arc::new(Mapping::new(map, available)), 5000..299_999);
+            let s = ByteStorage::mapped(Arc::new(Mapping { outgrows_memory: map.len() as u64 > available, map }), 5000..299_999);
             s.read_ahead();
             assert_eq!((s.outgrows_memory(), &s[..]), (outgrows, &bytes[5000..299_999]));
         }

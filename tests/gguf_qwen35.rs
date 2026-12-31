@@ -22,8 +22,15 @@ fn config(tied: bool) -> TransformerConfig {
     (c.head_dim, c.intermediate_size, c.tie_embeddings) = (32, 256, tied);
     (c.attn_output_gate, c.qk_norm, c.rotary_fraction) = (true, true, 0.5);
     c.layer_types = (1..=4).map(|i| if i % 2 == 0 { LayerAttention::Full } else { LayerAttention::Linear }).collect();
-    c.linear_attention =
-        Some(LinearAttentionConfig { key_heads: 2, value_heads: 4, key_dim: 32, value_dim: 32, conv_kernel: 4, kind: Default::default() });
+    c.linear_attention = Some(LinearAttentionConfig {
+        key_heads: 2,
+        value_heads: 4,
+        key_dim: 32,
+        value_dim: 32,
+        conv_kernel: 4,
+        kind: Default::default(),
+        gate_lower_bound: None,
+    });
     c
 }
 

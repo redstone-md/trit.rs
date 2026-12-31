@@ -10,6 +10,7 @@ mod hadamard;
 mod meta;
 mod names;
 mod rows;
+mod shards;
 mod tensor;
 #[cfg(test)]
 mod tests;
@@ -20,31 +21,31 @@ use std::path::{Path, PathBuf};
 use super::{TensorEntry, TensorSource, Unread};
 use crate::dtype::DType;
 use crate::models::{GatedDeltaNet, KimiDeltaAttention, TransformerConfig};
-use crate::quant::{CodebookMatrix, HalfMatrix, PackedTernary, TernaryLayout};
-use crate::storage::{ByteStorage, MappedFile};
+use crate::nn::ProjectionKind;
+use crate::quant::{CodebookMatrix, HalfMatrix, PackedTernary, Q8Matrix, TernaryLayout};
+use crate::storage::ByteStorage;
 use crate::tensor::Tensor;
 use crate::tokenizer::AnyTokenizer;
-use crate::{bail, Result};
+use crate::{bail, Result, TritError};
 
 pub use dequant::dequantize_row;
 use hadamard::Hadamard;
-use meta::{Cursor, MetaValue};
+use meta::MetaValue;
 use names::{BITNET_B158, QWEN35};
-use tensor::{codebook_of, settle_q2_blocks, supported_types, type_name, type_spec, TensorInfo, I2_S};
+use shards::{Shard, Shards};
+use tensor::{codebook_of, supported_types, type_name, type_spec, TensorInfo, I2_S};
 
 pub const MAGIC: [u8; 4] = *b"GGUF";
-const DEFAULT_ALIGNMENT: usize = 32;
 const MAX_IMPORTED_CONTEXT: usize = 32768;
 /// trit name ending of a delta-rule layer's decay-rate logarithms.
 const A_LOG_SUFFIX: &str = ".A_log";
 
-/// A memory-mapped GGUF file exposing LLaMA-family weights as a tensor source.
+/// A memory-mapped GGUF model (in one or several files) exposing LLaMA-family weights as a tensor source.
 pub struct GgufModel {
-    file: MappedFile,
+    files: Vec<Shard>,
     path: PathBuf,
     metadata: BTreeMap<String, MetaValue>,
     tensors: BTreeMap<String, TensorInfo>,
-    data_start: usize,
     config: TransformerConfig,
     arch: String,
     /// Input rotations folded into the weights (PrismML).
@@ -54,46 +55,9 @@ pub struct GgufModel {
 impl GgufModel {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
-        let file = MappedFile::open(&path)?;
-        let mut c = Cursor::new(&file);
-        if c.take(4)? != MAGIC {
-            return Err(file.error("not a GGUF file"));
-        }
-        let version = c.u32()?;
-        if !(2..=3).contains(&version) {
-            return Err(file.error(format!("unsupported GGUF version {version}")));
-        }
-        let tensor_count = c.u64()? as usize;
-        let kv_count = c.u64()? as usize;
-        let mut metadata = BTreeMap::new();
-        for _ in 0..kv_count {
-            let key = c.string()?;
-            let ty = c.u32()?;
-            metadata.insert(key, c.value(ty)?);
-        }
-        let mut tensors = BTreeMap::new();
-        for _ in 0..tensor_count {
-            let name = c.string()?;
-            let nd = c.u32()? as usize;
-            if nd == 0 || nd > 4 {
-                return Err(file.error(format!("tensor '{name}' has invalid rank {nd}")));
-            }
-            let mut dims = Vec::with_capacity(nd);
-            for _ in 0..nd {
-                dims.push(c.u64()? as usize);
-            }
-            let ty = c.u32()?;
-            let offset = c.u64()? as usize;
-            tensors.insert(name, TensorInfo { dims, ty, offset });
-        }
-        let alignment = metadata.get("general.alignment").and_then(MetaValue::as_u64).map_or(DEFAULT_ALIGNMENT, |x| x as usize);
-        if alignment == 0 || alignment > 4096 {
-            return Err(file.error(format!("invalid GGUF alignment {alignment}")));
-        }
-        let data_start = c.pos.next_multiple_of(alignment);
-        settle_q2_blocks(&mut tensors, file.len().saturating_sub(data_start), alignment).map_err(|e| e.at(&path))?;
-        let mut model =
-            Self { file, path, metadata, tensors, data_start, config: TransformerConfig::DEFAULTS, arch: String::new(), hadamard: None };
+        let Shards { files, metadata, tensors } = Shards::open(&path)?;
+        let config = TransformerConfig::DEFAULTS;
+        let mut model = Self { files, path, metadata, tensors, config, arch: String::new(), hadamard: None };
         model.validate_tensors()?;
         model.arch = model.metadata.get("general.architecture").and_then(MetaValue::as_str).unwrap_or_default().to_ascii_lowercase();
         model.hadamard = Hadamard::read(&model)?;
@@ -106,7 +70,8 @@ impl GgufModel {
     /// dimension and data inside the mapping. Slicing relies on it.
     fn validate_tensors(&self) -> Result<()> {
         for (name, t) in &self.tensors {
-            let fail = |msg: String| Err(self.file.error(format!("tensor '{name}' {msg}")));
+            let Shard { file, data_start } = &self.files[t.shard];
+            let fail = |msg: String| Err(file.error(format!("tensor '{name}' {msg}")));
             let Some((bs, _, ty)) = type_spec(t.ty) else {
                 return fail(format!("uses unsupported type {}; supported: {}", t.ty, supported_types()));
             };
@@ -119,8 +84,8 @@ impl GgufModel {
             if t.ty == I2_S && t.dims.len() > 2 {
                 return fail(format!("({ty}) must be a matrix, not {:?}", t.dims));
             }
-            let end = t.byte_len().and_then(|n| n.checked_add(t.offset)).and_then(|x| x.checked_add(self.data_start));
-            if end.is_none_or(|x| x > self.file.len()) {
+            let end = t.byte_len().and_then(|n| n.checked_add(t.offset)).and_then(|x| x.checked_add(*data_start));
+            if end.is_none_or(|x| x > file.len()) {
                 return fail("is out of bounds".into());
             }
         }
@@ -234,13 +199,15 @@ impl GgufModel {
         self.tensors.get(&name)?.split_view(first_rows, second).ok()
     }
 
-    fn range(&self, t: &TensorInfo) -> std::ops::Range<usize> {
-        let start = self.data_start + t.offset;
-        start..start + t.byte_len().expect("validated")
+    fn storage(&self, t: &TensorInfo) -> ByteStorage {
+        let Shard { file, data_start } = &self.files[t.shard];
+        let start = data_start + t.offset;
+        file.storage(start..start + t.byte_len().expect("validated"))
     }
 
-    fn storage(&self, t: &TensorInfo) -> ByteStorage {
-        self.file.storage(self.range(t))
+    /// A format error about the model, naming its (first) file.
+    fn error(&self, msg: impl std::fmt::Display) -> TritError {
+        self.files[0].file.error(msg)
     }
 
     /// `kv_b_proj` of an MLA layer stored split for llama.cpp's absorbed
@@ -321,7 +288,8 @@ impl TensorSource for GgufModel {
         // model's table stored as q6_K/q8_0): the 2-bit head then reads an
         // eighth of the bytes of an f16 one per decoded token. Others stay dense.
         let table = matches!(name, "embed_tokens.weight" | "lm_head.weight");
-        if !projection && !table {
+        let dense = projection && self.config.projection == ProjectionKind::Dense;
+        if !projection && !table || dense {
             return None;
         }
         let (t, _) = self.locate(name)?;
@@ -338,6 +306,23 @@ impl TensorSource for GgufModel {
             return Some(PackedTernary::from_group_rows(rows, cols, TernaryLayout::COMPUTE, row));
         }
         PackedTernary::from_ternary_group_rows(rows, cols, TernaryLayout::COMPUTE, row).transpose()
+    }
+
+    /// The quantised matrices of a model that is not ternary: 8-bit values
+    /// take a quarter of the memory of the `f32` ones they stand for.
+    fn q8(&self, name: &str) -> Option<Result<Q8Matrix>> {
+        if self.config.projection != ProjectionKind::Dense {
+            return None;
+        }
+        let (t, _) = self.locate(name)?;
+        let quantised = type_spec(t.ty).is_some_and(|(values, ..)| values > 1);
+        if !quantised || t.matrix_shape().ok()?.0 <= 1 {
+            return None;
+        }
+        Some(self.rows(name, &t).map(|stored| {
+            let (rows, cols) = stored.shape();
+            Q8Matrix::quantize_rows(rows, cols, |r, out| stored.read(r, out))
+        }))
     }
 
     fn codebook(&self, name: &str) -> Option<Result<CodebookMatrix>> {
