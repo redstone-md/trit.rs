@@ -285,7 +285,7 @@ impl Pattern {
             "gpt2" | "gpt-2" | "phi-2" => Self::Gpt2,
             "qwen2" | "deepseek-r1-qwen" => Self::Qwen2,
             "qwen35" => Self::Qwen35,
-            "llama3" | "llama-v3" | "llama-bpe" | "dbrx" | "smaug-bpe" => Self::Llama3,
+            "llama3" | "llama-v3" | "llama-bpe" | "dbrx" | "smaug-bpe" | "glm4" | "chatglm-bpe" => Self::Llama3,
             // llama.cpp has Llama 3's pattern for `falcon3`; trit follows the
             // chain of the model's tokenizer.json. `falcon_e` is bitnet.cpp's.
             "falcon3" => Self::Falcon3,
@@ -469,6 +469,7 @@ mod tests {
         assert_eq!(Pattern::from_gguf_pre("qwen2"), Some(Pattern::Qwen2));
         assert_eq!(Pattern::from_gguf_pre("llama-bpe"), Some(Pattern::Llama3));
         assert_eq!(Pattern::from_gguf_pre("gpt-2"), Some(Pattern::Gpt2));
+        assert_eq!(Pattern::from_gguf_pre("glm4"), Some(Pattern::Llama3));
         assert_eq!(Pattern::from_gguf_pre("falcon3"), Some(Pattern::Falcon3));
         assert_eq!(Pattern::from_gguf_pre("falcon_e"), Some(Pattern::FalconE));
         assert_eq!(Pattern::from_gguf_pre("bloom"), None);

@@ -36,6 +36,8 @@ use shards::{Shard, Shards};
 use tensor::{codebook_of, supported_types, type_name, type_spec, TensorInfo, I2_S};
 
 pub const MAGIC: [u8; 4] = *b"GGUF";
+/// Pre-tokeniser of GLM models: words that are tokens are not merged.
+const GLM_PRE: &str = "glm4";
 const MAX_IMPORTED_CONTEXT: usize = 32768;
 /// trit name ending of a delta-rule layer's decay-rate logarithms.
 const A_LOG_SUFFIX: &str = ".A_log";
@@ -132,7 +134,7 @@ impl GgufModel {
         };
         let eos = gmeta("tokenizer.ggml.eos_token_id").and_then(MetaValue::as_u64).map(|x| x as u32);
         let template = gmeta("tokenizer.chat_template").and_then(MetaValue::as_str).map(String::from);
-        let tok = crate::tokenizer::HfBpeTokenizer::from_parts(tokens, &merges, added, pattern, eos)?;
+        let tok = crate::tokenizer::HfBpeTokenizer::from_parts(tokens, &merges, added, pattern, pre == GLM_PRE, eos)?;
         Ok(Some(AnyTokenizer::Hf(tok.with_chat_template(template))))
     }
 

@@ -109,13 +109,15 @@ impl HfBpeTokenizer {
     }
 
     /// Build from the parts a GGUF file carries: byte-level token strings in
-    /// id order, merges as `"left right"` strings in rank order, the special
-    /// tokens and the pre-tokeniser pattern.
+    /// id order, merges as `"left right"` strings in rank order (`ignore_merges`:
+    /// not needed for words that are tokens), the special tokens and the
+    /// pre-tokeniser pattern.
     pub(crate) fn from_parts(
         vocab: Vec<String>,
         merges: &[String],
         added_tokens: Vec<(String, u32)>,
         pre_tokenizer: Pattern,
+        ignore_merges: bool,
         eos: Option<u32>,
     ) -> Result<Self> {
         let ids: HashMap<&str, u32> = vocab.iter().enumerate().map(|(i, t)| (t.as_str(), i as u32)).collect();
@@ -131,7 +133,7 @@ impl HfBpeTokenizer {
         let vocab = vocab.into_iter().map(Some).collect();
         let added_tokens =
             added_tokens.into_iter().map(|(content, id)| AddedToken { content, id, special: true, normalized: false }).collect();
-        Self::from_spec(Spec { vocab, merges, added_tokens, pre_tokenizer, ignore_merges: false, eos, chat_template: None })
+        Self::from_spec(Spec { vocab, merges, added_tokens, pre_tokenizer, ignore_merges, eos, chat_template: None })
     }
 
     /// Whether `json` looks like a HuggingFace `tokenizer.json` (it has a
