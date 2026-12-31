@@ -284,7 +284,7 @@ impl Pattern {
         Some(match pre {
             "gpt2" | "gpt-2" | "phi-2" => Self::Gpt2,
             "qwen2" | "deepseek-r1-qwen" => Self::Qwen2,
-            "qwen35" => Self::Qwen35,
+            "qwen35" | "qwen4" => Self::Qwen35,
             "llama3" | "llama-v3" | "llama-bpe" | "dbrx" | "smaug-bpe" | "glm4" | "chatglm-bpe" => Self::Llama3,
             // llama.cpp has Llama 3's pattern for `falcon3`; trit follows the
             // chain of the model's tokenizer.json. `falcon_e` is bitnet.cpp's.

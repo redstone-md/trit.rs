@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use super::{reachable, Checkpoint, KvCache, LayerState, Snapshot};
+use super::{reachable, Checkpoint, KvCache, LayerState, Recurrent, Snapshot};
 use crate::dtype::{DType, F32_BYTES};
 use crate::{bail, Result, TritError};
 
@@ -45,6 +45,10 @@ pub struct CacheShape {
     /// Floats of a recurrent layer's convolution history and of its state.
     pub conv_floats: usize,
     pub state_floats: usize,
+    /// Floats of the state of the n-gram embeddings, as those of a recurrent
+    /// layer; absent without any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ngram_floats: Option<[usize; 2]>,
 }
 
 impl CacheShape {
@@ -63,7 +67,17 @@ impl CacheShape {
 
     /// Bytes of the recurrent states of one checkpoint.
     pub fn checkpoint_bytes(&self) -> usize {
-        self.linear_layers * (self.conv_floats + self.state_floats) * F32_BYTES
+        self.recurrent_floats().flatten().sum::<usize>() * F32_BYTES
+    }
+
+    /// Floats of the two parts of every recurrent state in a checkpoint.
+    fn recurrent_floats(&self) -> impl Iterator<Item = [usize; 2]> {
+        std::iter::repeat_n([self.conv_floats, self.state_floats], self.linear_layers).chain(self.ngram_floats)
+    }
+
+    /// Whether the cache keeps states that only checkpoints can return to.
+    fn is_recurrent(&self) -> bool {
+        self.recurrent_floats().next().is_some()
     }
 
     /// Bytes of a saved state of `len` positions with `checkpoints` checkpoints.
@@ -86,7 +100,7 @@ pub struct StateLayout {
 impl StateLayout {
     /// Positions of a cache restored from the state to at most `len` ([`KvCache::restore`]).
     pub fn reachable(&self, len: usize) -> usize {
-        reachable(self.len, self.shape.linear_layers > 0, self.checkpoints.iter().copied(), len)
+        reachable(self.len, self.shape.is_recurrent(), self.checkpoints.iter().copied(), len)
     }
 }
 
@@ -133,7 +147,7 @@ impl CacheState {
 
     /// Positions of a cache restored from this state to at most `len`.
     pub fn reachable(&self, len: usize) -> usize {
-        reachable(self.len, self.shape.linear_layers > 0, self.checkpoints.iter().map(|c| c.at), len)
+        reachable(self.len, self.shape.is_recurrent(), self.checkpoints.iter().map(|c| c.at), len)
     }
 
     /// Bytes held: the positions, and the checkpoints not in `seen`
@@ -172,7 +186,8 @@ impl CacheState {
     }
 
     /// Bytes of the recurrent states of checkpoint `i`: per recurrent layer
-    /// its convolution history, then its state (`f32`, little-endian).
+    /// its convolution history, then its state, and those of the n-gram
+    /// embeddings (`f32`, little-endian).
     pub fn checkpoint_bytes(&self, i: usize) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.shape.checkpoint_bytes());
         for s in self.checkpoints[i].states.iter() {
@@ -191,11 +206,9 @@ impl CacheState {
             bail!(Format, "checkpoint at {at} does not fit the saved state");
         }
         let floats = DType::F32.decode_f32(bytes)?;
-        let states = floats
-            .chunks_exact((s.conv_floats + s.state_floats).max(1))
-            .take(s.linear_layers)
-            .map(|layer| Snapshot { conv: layer[..s.conv_floats].to_vec(), recurrent: layer[s.conv_floats..].to_vec() })
-            .collect();
+        let mut rest = floats.as_slice();
+        let mut take = |n: usize| rest.split_off(..n).expect("checked above").to_vec();
+        let states = s.recurrent_floats().map(|[conv, state]| Snapshot { conv: take(conv), recurrent: take(state) }).collect();
         self.checkpoints.push(Checkpoint { at, states: Arc::new(states) });
         Ok(())
     }
@@ -224,6 +237,7 @@ impl KvCache {
             linear_layers: 0,
             conv_floats: 0,
             state_floats: 0,
+            ngram_floats: self.ngrams.as_ref().map(Recurrent::floats),
         };
         for layer in &self.layers {
             match layer {
@@ -238,7 +252,7 @@ impl KvCache {
                 LayerState::Linear(s) => {
                     assert_eq!(s.batch, 1, "only single-sequence caches are saved");
                     shape.linear_layers += 1;
-                    (shape.conv_floats, shape.state_floats) = (s.conv.len(), s.floats() - s.conv.len());
+                    [shape.conv_floats, shape.state_floats] = s.floats();
                 }
                 // KV-shared layers store nothing of their own.
                 LayerState::Shared(_) => {}

@@ -11,6 +11,10 @@ pub(super) const QWEN35: &str = "qwen35";
 pub(super) const KIMI_LINEAR: &str = "kimi-linear";
 pub(super) const GLM5_NEXT: &str = "glm5-next";
 
+/// Architecture of Qwen4 MoE: Qwen3.5's layers between gated residual
+/// streams, sparse attention and hashed n-gram embeddings.
+pub(super) const QWEN4: &str = "qwen4exp";
+
 /// GGUF tensor for a trit parameter name, with fused expert tensors
 /// resolved down to the rows of their expert, in files of architecture `arch`.
 pub(super) fn tensor_name(arch: &str, name: &str) -> Option<(String, Option<usize>)> {
@@ -29,7 +33,7 @@ pub(super) fn tensor_name(arch: &str, name: &str) -> Option<(String, Option<usiz
     gguf_name(arch, name).map(|n| (n, None))
 }
 
-/// Matrices of a Qwen3.5 linear-attention layer that llama.cpp's converter
+/// Matrices of a Qwen3.5 or Qwen4 linear-attention layer that llama.cpp's converter
 /// stores as one, the rows of the first above those of the second.
 const MERGED: [(&str, [&str; 2]); 2] =
     [("attn_qkv_gate.weight", ["attn_qkv.weight", "attn_gate.weight"]), ("ssm_beta_alpha.weight", ["ssm_beta.weight", "ssm_alpha.weight"])];
@@ -63,6 +67,9 @@ fn gguf_name(arch: &str, name: &str) -> Option<String> {
     }
     if name == "lm_head.weight" {
         return Some("output.weight".into());
+    }
+    if let Some(part) = name.strip_prefix("hc_out.") {
+        return Some(format!("output_hc_{part}"));
     }
     let rest = name.strip_prefix("layers.")?;
     let (layer, rest) = rest.split_once('.')?;
@@ -98,7 +105,24 @@ fn gguf_name(arch: &str, name: &str) -> Option<String> {
         "self_attn.indexer.weights_proj.weight" => "indexer.proj.weight",
         "self_attn.indexer.k_norm.weight" => "indexer.k_norm.weight",
         "self_attn.indexer.k_norm.bias" => "indexer.k_norm.bias",
-        // Its token groups, and hyper-connections (glm5-next naming).
+        // Indexer, gated residual streams and n-gram embeddings (qwen4exp naming).
+        "self_attn.indexer.q_proj.weight" => "indexer.q_proj.weight",
+        "self_attn.indexer.k_proj.weight" => "indexer.k_proj.weight",
+        "self_attn.indexer.q_norm.weight" => "indexer.q_norm.weight",
+        "hc_attn.norm.weight" => "hc_attn_norm.weight",
+        "hc_attn.down_inject.weight" => "hc_attn_down_inject.weight",
+        "hc_attn.up.weight" => "hc_attn_up.weight",
+        "hc_ffn.norm.weight" => "hc_ffn_norm.weight",
+        "hc_ffn.down_inject.weight" => "hc_ffn_down_inject.weight",
+        "hc_ffn.up.weight" => "hc_ffn_up.weight",
+        "ngrams.table.weight" => return Some("per_layer_token_embd.weight".into()),
+        "ngrams.key_proj.weight" => "ple_key.weight",
+        "ngrams.value_proj.weight" => "ple_value.weight",
+        "ngrams.norm_key.weight" => "ple_norm_key.weight",
+        "ngrams.norm_query.weight" => "ple_norm_query.weight",
+        "ngrams.norm_conv.weight" => "ple_norm_conv.weight",
+        "ngrams.conv1d.weight" => "ple_conv1d.weight",
+        // The token groups of DSA's indexer, and hyper-connections (glm5-next naming).
         "self_attn.indexer.index_kpool_compress_gate" => "indexer_compressor_gate.weight",
         "self_attn.indexer.index_kpool_compress_ape" => "indexer_compressor_ape.weight",
         "hc_attn_fn" => "hc_attn_fn.weight",
@@ -133,6 +157,7 @@ fn gguf_name(arch: &str, name: &str) -> Option<String> {
         // Mixture-of-experts router, correction bias and shared expert.
         "mlp.gate.weight" => "ffn_gate_inp.weight",
         "mlp.gate.e_score_correction_bias" => "exp_probs_b.bias",
+        "mlp.shared_expert_gate.weight" => "ffn_gate_inp_shexp.weight",
         "mlp.shared_experts.gate_proj.weight" => "ffn_gate_shexp.weight",
         "mlp.shared_experts.up_proj.weight" => "ffn_up_shexp.weight",
         "mlp.shared_experts.down_proj.weight" => "ffn_down_shexp.weight",

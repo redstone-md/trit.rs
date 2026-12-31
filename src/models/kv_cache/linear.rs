@@ -1,5 +1,6 @@
 //! Recurrent state of the delta-rule (linear-attention) layers.
 
+use super::recurrent::{Recurrent, Snapshot};
 use crate::kernels::pool;
 use crate::models::config::LinearAttentionConfig;
 use crate::models::deltanet::scan_head;
@@ -7,12 +8,12 @@ use crate::models::deltanet::scan_head;
 /// Recurrent state of one delta-rule layer, `[batch, ...]`.
 ///
 /// Every value head has two state slots. Normally the recurrence updates the
-/// live slot in place. After [`LinearState::speculate`] the first pass writes
+/// live slot in place. After [`Recurrent::speculate`] the first pass writes
 /// into the other slot instead (reading the starting state from the live
 /// slot at its first step, so the slot is not copied), leaving the starting
 /// state untouched, and
 /// every pass records its per-position inputs (raw and convolved `q`, `k`,
-/// `v`, and the gates): [`LinearState::rewind`] then returns exactly to any
+/// `v`, and the gates): [`Recurrent::rewind`] then returns exactly to any
 /// position since by replaying the kept positions' recurrence from the
 /// starting state, without running any projection again. Keeping a whole
 /// speculation costs nothing but the recording; the spare slots are only
@@ -29,7 +30,7 @@ pub struct LinearState {
     pub(super) batch: usize,
 }
 
-/// Inputs of the positions processed since [`LinearState::speculate`]
+/// Inputs of the positions processed since [`Recurrent::speculate`]
 /// (the buffers are reused by later speculations).
 #[derive(Default)]
 struct Trail {
@@ -43,13 +44,6 @@ struct Trail {
     mixed: Vec<Vec<f32>>,
     /// Per batch entry: gates `[n, value_heads, gate_stride]`.
     gates: Vec<Vec<f32>>,
-}
-
-/// Copy of the current state of a [`LinearState`] (see [`super::KvCache::checkpoint`]).
-pub(super) struct Snapshot {
-    pub(super) conv: Vec<f32>,
-    /// `[batch, value_heads, key_dim, value_dim]`.
-    pub(super) recurrent: Vec<f32>,
 }
 
 impl LinearState {
@@ -126,9 +120,14 @@ impl LinearState {
         }
     }
 
-    /// Make the coming passes revertible with [`LinearState::rewind`],
-    /// keeping everything processed so far.
-    pub fn speculate(&mut self) {
+    /// Positions processed since [`Recurrent::speculate`], if speculating.
+    fn speculated(&self) -> Option<usize> {
+        self.trail.base.map(|_| self.trail.gates.first().map_or(0, |g| g.len() / (self.cfg.value_heads * self.cfg.gate_stride())))
+    }
+}
+
+impl Recurrent for LinearState {
+    fn speculate(&mut self) {
         let t = &mut self.trail;
         t.base = Some(self.live);
         t.conv.clone_from(&self.conv);
@@ -138,23 +137,13 @@ impl LinearState {
         t.inputs.iter_mut().chain(&mut t.mixed).chain(&mut t.gates).for_each(Vec::clear);
     }
 
-    /// Positions processed since [`LinearState::speculate`], if speculating.
-    pub fn speculated(&self) -> Option<usize> {
-        self.trail.base.map(|_| self.trail.gates.first().map_or(0, |g| g.len() / (self.cfg.value_heads * self.cfg.gate_stride())))
-    }
-
-    /// Keep everything processed and stop recording.
-    pub fn commit(&mut self) {
+    fn commit(&mut self) {
         self.trail.base = None;
     }
 
-    /// Keep the first `keep` positions processed since
-    /// [`LinearState::speculate`] and stop recording: the state where the
-    /// speculation started is advanced by their recorded inputs.
-    ///
-    /// # Panics
-    /// When not speculating, or if `keep` exceeds the positions processed since.
-    pub fn rewind(&mut self, keep: usize) {
+    /// The state where the speculation started is advanced by the recorded
+    /// inputs of the positions kept.
+    fn rewind(&mut self, keep: usize) {
         let recorded = self.speculated().expect("rewinding without a speculation");
         assert!(keep <= recorded, "rewinding to {keep} of {recorded} speculated positions");
         let base = self.trail.base.take().expect("speculating");
@@ -183,13 +172,13 @@ impl LinearState {
         self.live = base;
     }
 
-    pub(super) fn snapshot(&self) -> Snapshot {
+    fn snapshot(&self) -> Snapshot {
         let heads = self.batch * self.cfg.value_heads;
         let recurrent = (0..heads).flat_map(|h| &self.slots[self.slot_range(h, self.live)]).copied().collect();
         Snapshot { conv: self.conv.clone(), recurrent }
     }
 
-    pub(super) fn restore(&mut self, saved: &Snapshot) {
+    fn restore(&mut self, saved: &Snapshot) {
         for (h, s) in saved.recurrent.chunks(Self::head_len(&self.cfg)).enumerate() {
             let range = self.slot_range(h, self.live);
             self.slots[range].copy_from_slice(s);
@@ -198,7 +187,7 @@ impl LinearState {
         self.commit();
     }
 
-    pub(super) fn reset(&mut self) {
+    fn reset(&mut self) {
         self.conv.fill(0.0);
         for h in 0..self.batch * self.cfg.value_heads {
             let range = self.slot_range(h, self.live);
@@ -207,13 +196,7 @@ impl LinearState {
         self.commit();
     }
 
-    /// Bytes of one copy of the state.
-    pub(super) fn bytes(&self) -> usize {
-        self.floats() * crate::dtype::F32_BYTES
-    }
-
-    /// Floats of one copy of the state.
-    pub(super) fn floats(&self) -> usize {
-        self.conv.len() + self.slots.len() / 2
+    fn floats(&self) -> [usize; 2] {
+        [self.conv.len(), self.slots.len() / 2]
     }
 }

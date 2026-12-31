@@ -20,6 +20,7 @@ Usage (needs torch, transformers and numpy):
 import functools, json, os, struct, sys
 import numpy as np
 import torch
+from gguf_file import write_gguf
 from transformers.models.glm5_next import modeling_glm5_next as reference
 from transformers.models.glm5_next.configuration_glm5_next import Glm5NextTextConfig
 
@@ -196,31 +197,10 @@ def gguf_tensors():
         else:
             yield b + LEAVES[leaf], x
 
-def write_gguf(path, kv, tensors):
-    """GGUF v3: metadata, tensor infos (dims reversed), 32-byte aligned data."""
-    raw = lambda s: struct.pack("<Q", len(s)) + s.encode()
-    formats = {"u32": (4, "<I"), "f32": (6, "<f"), "bool": (7, "<?"), "u16": (2, "<H")}
-    out = b"GGUF" + struct.pack("<IQQ", 3, len(tensors), len(kv))
-    for key, ty, val in kv:
-        if ty == "str":
-            out += raw(key) + struct.pack("<I", 8) + raw(val)
-        elif isinstance(val, list):
-            code, fmt = formats[ty]
-            out += raw(key) + struct.pack("<IIQ", 9, code, len(val)) + b"".join(struct.pack(fmt, x) for x in val)
-        else:
-            code, fmt = formats[ty]
-            out += raw(key) + struct.pack("<I", code) + struct.pack(fmt, val)
-    offset, data = 0, b""
-    for name, x in tensors:
-        exact = x.ndim == 1 or "norm" in name or "ssm_conv1d" in name or "ffn_gate_inp" in name or "hc_" in name or "compressor" in name
-        x = np.ascontiguousarray(x, np.float32 if exact else np.float16)
-        out += raw(name) + struct.pack("<I", x.ndim) + struct.pack(f"<{x.ndim}Q", *reversed(x.shape))
-        out += struct.pack("<IQ", 0 if exact else 1, offset)
-        data += x.tobytes() + b"\0" * (-x.nbytes % 32)
-        offset = len(data)
-    out += b"\0" * (-len(out) % 32)
-    with open(path, "wb") as f:
-        f.write(out + data)
+def stored(name, x):
+    """The values as the conversion stores them: in 16 bits unless small or sensitive."""
+    exact = x.ndim == 1 or any(part in name for part in ("norm", "ssm_conv1d", "ffn_gate_inp", "hc_", "compressor"))
+    return name, x.astype(np.float32 if exact else np.float16)
 
 arch = "glm5-next"
 metadata = [("general.architecture", "str", arch)] + [(f"{arch}.{k}", t, v) for k, t, v in [
@@ -241,7 +221,7 @@ metadata = [("general.architecture", "str", arch)] + [(f"{arch}.{k}", t, v) for 
     ("expert_weights_scale", "f32", SCALE), ("expert_weights_norm", "bool", True),
     ("swiglu_clamp_exp", "f32", [LIMIT] * NLAYERS), ("swiglu_clamp_shexp", "f32", [LIMIT] * NLAYERS),
 ]]
-tensors = list(gguf_tensors())
+tensors = [stored(name, x) for name, x in gguf_tensors()]
 half = len(tensors) // 2
 for no, part in enumerate([[], tensors[:half], tensors[half:]]):
     split = [("split.no", "u16", no), ("split.tensors.count", "u32", len(tensors)), ("split.count", "u16", 3)]

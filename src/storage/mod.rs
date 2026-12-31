@@ -128,6 +128,14 @@ impl ByteStorage {
         Self::owned(bytes)
     }
 
+    /// Have the operating system start to read the bytes `part` of a file,
+    /// whether or not it fits in memory.
+    pub fn advise(&self, part: Range<usize>) {
+        if let Self::Mapped { map, range } = self {
+            map.read_ahead(range.start + part.start..range.start + part.end);
+        }
+    }
+
     /// Have the operating system start to read bytes that will be used soon,
     /// if their file does not fit in memory. An SSD delivers many large
     /// reads at once much faster than the page faults of a few threads, each

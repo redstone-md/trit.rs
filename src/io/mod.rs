@@ -32,7 +32,7 @@ pub use unread::Unread;
 
 use crate::models::{Transformer, TransformerConfig};
 use crate::nn::names::WEIGHT;
-use crate::nn::{join_path, CodebookLinear, Init, LoraConfig, Matrix, ParamBuilder, Projection, ProjectionKind, ProjectionSpec};
+use crate::nn::{join_path, CodebookLinear, Init, LoraConfig, Matrix, ParamBuilder, Projection, ProjectionKind, ProjectionSpec, RowTable};
 use crate::quant::{CodebookMatrix, HalfMatrix, PackedTernary, Q8Matrix, TernaryLayout};
 use crate::tensor::Tensor;
 use crate::tokenizer::{AnyTokenizer, Tokenizer};
@@ -63,6 +63,11 @@ pub trait TensorSource {
 
     /// A 2-D matrix in a codebook encoding, if stored that way.
     fn codebook(&self, _name: &str) -> Option<Result<CodebookMatrix>> {
+        None
+    }
+
+    /// The rows of a table to be read when they are needed, if present.
+    fn table(&self, _name: &str) -> Option<Result<Arc<dyn RowTable>>> {
         None
     }
 
@@ -187,6 +192,18 @@ impl ParamBuilder for SourceBuilder<'_> {
             }
             None => Ok(None),
         }
+    }
+
+    fn table(&mut self, path: &str, [rows, cols]: [usize; 2]) -> Result<Arc<dyn RowTable>> {
+        if self.trainable {
+            bail!(Config, "'{path}' is read from its file and cannot be made trainable");
+        }
+        let table = self.source.table(path).unwrap_or_else(|| Err(self.missing(path)))?;
+        let stored = table.shape();
+        if stored.0 < rows || stored.1 != cols {
+            bail!(Shape, "'{path}': stored {stored:?} but model expects at least [{rows}, {cols}]");
+        }
+        Ok(table)
     }
 
     fn matrix(&mut self, path: &str, shape: [usize; 2], init: Init) -> Result<Matrix> {

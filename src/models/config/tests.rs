@@ -64,6 +64,7 @@ fn kv_sharing_sources_and_validation() {
         conv_kernel: 4,
         kind: Default::default(),
         gate_lower_bound: None,
+        sigmoid_gate: false,
     });
     assert!(c.validate().unwrap_err().to_string().contains("softmax attention"));
 }

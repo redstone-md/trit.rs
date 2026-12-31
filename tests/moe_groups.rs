@@ -27,6 +27,7 @@ fn grouped_model() -> Transformer {
             dense_layers: 0,
             shared_intermediate_size: 0,
             routed_scaling_factor: 1.0,
+            shared_gate: false,
         }),
         projection: ProjectionKind::Dense,
         quantize_activations: false,

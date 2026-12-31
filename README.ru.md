@@ -167,7 +167,7 @@ Llama-подобные плотные модели, семейства ниже 
 
 | Семейства | Статус |
 |---|---|
-| Gemma 4 · GLM-4.x MoE · MLA: GLM-4.7-Flash, GLM-5.x, DeepSeek-V2/V3, Kimi K2/K3 · DSA: DeepSeek-V3.2 · Kimi Linear · GLM-5.3-Flash | сверка с эталоном: логиты совпадают с эталонными реализациями |
+| Gemma 4 · GLM-4.x MoE · MLA: GLM-4.7-Flash, GLM-5.x, DeepSeek-V2/V3, Kimi K2/K3 · DSA: DeepSeek-V3.2 · Kimi Linear · GLM-5.3-Flash · Qwen4 MoE | сверка с эталоном: логиты совпадают с эталонными реализациями |
 | Qwen3, Qwen3-MoE, Maple · гибриды Qwen3.5/3.6 (Gated DeltaNet) | базовая поддержка: тесты само&shy;согласованности |
 
 Команды, память и скорости: [Тернарные модели](docs/ru/models.md); механизмы, FP8 и

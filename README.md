@@ -165,7 +165,7 @@ models, the families below and the GGUF architectures in
 
 | Families | Status |
 |---|---|
-| Gemma 4 · GLM-4.x MoE · MLA: GLM-4.7-Flash, GLM-5.x, DeepSeek-V2/V3, Kimi K2/K3 · DSA: DeepSeek-V3.2 · Kimi Linear · GLM-5.3-Flash | parity-tested: logits match reference implementations |
+| Gemma 4 · GLM-4.x MoE · MLA: GLM-4.7-Flash, GLM-5.x, DeepSeek-V2/V3, Kimi K2/K3 · DSA: DeepSeek-V3.2 · Kimi Linear · GLM-5.3-Flash · Qwen4 MoE | parity-tested: logits match reference implementations |
 | Qwen3, Qwen3-MoE, Maple · Qwen3.5/3.6 hybrids (Gated DeltaNet) | base support: self-consistency tests |
 
 Commands, memory and speeds: [Ternary models](docs/models.md); mechanics, FP8 and limitations:

@@ -19,6 +19,8 @@ and older are in [docs/changelog/0.2.md](docs/changelog/0.2.md). The format foll
 - **[GLM-5.3-Flash](docs/architectures.md)**: hyper-connected residual streams, bounded KDA and a DSA
   indexer over groups of tokens, from GGUF (`glm5-next`) and HuggingFace checkpoints, with its
   tokenizer and its chat layout.
+- **[Qwen4 MoE](docs/architectures.md)**: gated residual streams, attention over indexed groups of tokens
+  and hashed n-gram embeddings read from the file, from GGUF (`qwen4exp`).
 - **Split GGUF files** (`…-00001-of-00004.gguf`) open as one model from the first.
 - **`--light-attention`** keeps the attention weights of a GGUF model in 3 bits, for models that memory
   slows down.

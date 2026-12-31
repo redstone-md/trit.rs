@@ -72,7 +72,7 @@ fn config_is_imported() {
     assert_eq!(c.mla.map(|m| (m.q_lora_rank, m.kv_lora_rank, m.qk_nope_head_dim, m.qk_rope_head_dim)), Some((24, 16, 8, 0)));
     assert!(c.nope_full_attention, "mla_use_nope");
     assert_eq!(c.indexer.map(|i| (i.heads, i.head_dim, i.topk, i.pool)), Some((2, 8, 8, 4)));
-    assert_eq!(c.hyper_connections, Some(HyperConnectionConfig { streams: 4, sinkhorn_iterations: 20, epsilon: 1e-6 }));
+    assert_eq!(c.hyper_connections, Some(HyperConnectionConfig { streams: 4, sinkhorn_iterations: 20, epsilon: 1e-6, low_rank: 0 }));
     assert_eq!(c.mlp_clamp, Some(0.4));
     let moe = c.moe.expect("experts");
     assert_eq!((moe.num_experts, moe.experts_per_token, moe.shared_intermediate_size, moe.dense_layers), (4, 2, 16, 1));

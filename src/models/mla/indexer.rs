@@ -4,6 +4,7 @@ use rayon::prelude::*;
 
 use crate::kernels::vector::dot;
 use crate::models::config::IndexerConfig;
+use crate::models::selection::{select, Keys};
 use crate::models::transformer::LayerFactory;
 use crate::models::vision::layer_norm_row;
 use crate::nn::{join_path, Forward, Init, Module, Param, Projection, ProjectionKind, RotaryEmbedding};
@@ -134,34 +135,9 @@ impl Indexer {
         }
     }
 
-    /// Positions that each of the `t` query rows of one sequence attends
-    /// over, ascending: those of its `topk / pool` best groups among the
-    /// complete ones (its own position included), then those of the
-    /// unfinished group. `rows` are the sequence's cached rows, `kv_len` of
-    /// them, the queries' own the last.
+    /// [`select`] among the cached `rows` of one sequence.
     pub(super) fn select(&self, rows: &[f32], kv_len: usize, queries: &[f32], weights: &[f32], t: usize) -> Vec<Vec<u32>> {
-        let IndexerConfig { heads, head_dim: dim, topk, pool } = self.cfg;
-        let (width, best) = (self.cfg.row_width(), topk / pool);
-        let inv = 1.0 / (dim as f32).sqrt();
-        let score = |query: &[f32], weights: &[f32], group: usize| -> f32 {
-            let key = &rows[((group + 1) * pool - 1) * width..][..dim];
-            query.chunks_exact(dim).zip(weights).map(|(q, w)| w * (dot(q, key) * inv).max(0.0)).sum()
-        };
-        (0..t)
-            .into_par_iter()
-            .map(|i| {
-                let eligible = kv_len - t + i + 1;
-                let groups = eligible / pool;
-                let chosen: Vec<u32> = if groups <= best {
-                    (0..groups as u32).collect()
-                } else {
-                    let (q, w) = (&queries[i * heads * dim..(i + 1) * heads * dim], &weights[i * heads..(i + 1) * heads]);
-                    topk_positions(&(0..groups).map(|g| score(q, w, g)).collect::<Vec<_>>(), best)
-                };
-                let pool = pool as u32;
-                chosen.into_iter().flat_map(|g| g * pool..(g + 1) * pool).chain(groups as u32 * pool..eligible as u32).collect()
-            })
-            .collect()
+        select(&self.cfg, Keys { rows, width: self.cfg.row_width(), len: kv_len }, queries, Some(weights), t)
     }
 }
 
@@ -172,18 +148,6 @@ fn rope_leading(data: &mut [f32], [b, t, heads, dim]: [usize; 4], rd: usize, rop
     let part: Vec<f32> = data.chunks_exact(dim).flat_map(|head| &head[..rd]).copied().collect();
     let rotated = rope.apply_interleaved(&Tensor::from_vec(part, [b, t, heads, rd]), start).to_vec();
     data.chunks_exact_mut(dim).zip(rotated.chunks_exact(rd)).for_each(|(head, r)| head[..rd].copy_from_slice(r));
-}
-
-/// The `k` best positions of `scores` — by descending score, ties by ascending
-/// position — returned in ascending order, so attention over them iterates the
-/// cache rows in the same order dense attention would (bitwise reproducible,
-/// cache-friendly).
-fn topk_positions(scores: &[f32], k: usize) -> Vec<u32> {
-    let mut order: Vec<u32> = (0..scores.len() as u32).collect();
-    order.sort_by(|&a, &b| scores[b as usize].total_cmp(&scores[a as usize]).then(a.cmp(&b)));
-    order.truncate(k.min(scores.len()));
-    order.sort_unstable();
-    order
 }
 
 impl Module for Indexer {

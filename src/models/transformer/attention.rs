@@ -2,6 +2,8 @@
 
 use super::factory::LayerFactory;
 use super::names::*;
+use super::pooled_indexer::PooledIndexer;
+use crate::dtype::DType;
 use crate::kernels::attention::AttentionShape;
 use crate::models::config::LayerAttention;
 use crate::models::kv_cache::{AttentionKv, LayerCache};
@@ -54,6 +56,8 @@ pub struct Attention {
     /// Projection biases `[out]` of q/k/v (GLM-4.x); absent in most models.
     biases: Option<(Tensor, Tensor, Option<Tensor>)>,
     sharing: Sharing,
+    /// Selects the positions attended over in long contexts (Qwen4).
+    indexer: Option<PooledIndexer>,
 }
 
 impl Attention {
@@ -83,6 +87,7 @@ impl Attention {
             (Some(qb), Some(kb)) => Some((qb, kb, bias(V_PROJ, kv)?)),
             _ => None,
         };
+        let indexer = c.indexer.map(|i| PooledIndexer::build(f, &join_path(path, INDEXER), i)).transpose()?;
         Ok(Self {
             q_proj,
             k_proj,
@@ -101,6 +106,7 @@ impl Attention {
             scale: c.attention_scale,
             biases,
             sharing,
+            indexer,
         })
     }
 
@@ -109,6 +115,13 @@ impl Attention {
     pub fn forward(&self, x: &Tensor, rope: &RotaryEmbedding, positions: &Positions<'_>, kv: AttentionKv<'_>) -> Tensor {
         let (q, gate, own) = self.project(x, rope, positions);
         let out = match (kv, own) {
+            // The indexer keeps its keys beside those of the attention.
+            (AttentionKv::Pass(_), Some((k, v))) if self.indexer.is_some() => {
+                let (batch, seq, kv_dim) = (k.size(0), k.size(1), k.size(2) * k.size(3));
+                let indexer_dim = self.indexer.as_ref().map_or(0, PooledIndexer::key_dim);
+                let mut own = LayerCache::new(batch, seq, kv_dim, DType::F32, indexer_dim);
+                self.extend(&mut own, x, &q, (&k, &v), rope, positions)
+            }
             (AttentionKv::Pass(shared), own) => {
                 let (k, v) = match (self.sharing, own) {
                     (Sharing::Reuse(source), _) => shared.get(&source).cloned().expect("the KV-sharing source runs first"),
@@ -120,12 +133,9 @@ impl Attention {
                 }
                 F::windowed_attention_scaled(&q, &k, &v, true, self.window, self.scale)
             }
-            (AttentionKv::Cache(cache), Some((k, v))) => {
-                cache.append(&k.data(), &v.data(), q.size(1));
-                self.attend_cached(&q, cache)
-            }
+            (AttentionKv::Cache(cache), Some((k, v))) => self.extend(cache, x, &q, (&k, &v), rope, positions),
             // The source layer already appended this pass's positions.
-            (AttentionKv::Shared(cache), None) => self.attend_cached(&q, cache),
+            (AttentionKv::Shared(cache), None) => self.attend_cached(&q, cache, None),
             _ => panic!("cache layout does not match the model's KV sharing"),
         };
         let out = F::merge_heads(&out);
@@ -199,8 +209,29 @@ impl Attention {
         (q, gate, kv)
     }
 
-    /// Inference path: attend over the positions in `cache` in place.
-    fn attend_cached(&self, q: &Tensor, cache: &LayerCache) -> Tensor {
+    /// Append the keys and values `kv` of the inputs `x` to `cache` and let
+    /// the queries `q` attend over it.
+    fn extend(
+        &self,
+        cache: &mut LayerCache,
+        x: &Tensor,
+        q: &Tensor,
+        (k, v): (&Tensor, &Tensor),
+        rope: &RotaryEmbedding,
+        positions: &Positions<'_>,
+    ) -> Tensor {
+        cache.append(&k.data(), &v.data(), q.size(1));
+        let selected = self.indexer.as_ref().and_then(|indexer| {
+            let Positions::From(start) = positions else { panic!("indexed attention supports text only") };
+            indexer.cache_keys(x, rope, *start, cache);
+            indexer.is_needed(cache.len()).then(|| indexer.select(x, rope, positions, cache))
+        });
+        self.attend_cached(q, cache, selected.as_deref())
+    }
+
+    /// Inference path: attend over the positions in `cache` in place, or
+    /// over those `selected` for every query.
+    fn attend_cached(&self, q: &Tensor, cache: &LayerCache, selected: Option<&[Vec<u32>]>) -> Tensor {
         let (b, t) = (q.size(0), q.size(1));
         let mut shape =
             AttentionShape::contiguous(b, t, cache.len(), self.num_heads, self.num_kv_heads, self.head_dim, true).with_window(self.window);
@@ -209,7 +240,10 @@ impl Attention {
         }
         shape.kv_batch_stride = cache.batch_stride();
         let mut out = crate::kernels::buffers::output(q.numel());
-        cache.attend(&shape, &q.data(), &mut out);
+        match selected {
+            Some(lists) => cache.attend_indexed(&shape, &q.data(), &lists.iter().map(Vec::as_slice).collect::<Vec<_>>(), &mut out),
+            None => cache.attend(&shape, &q.data(), &mut out),
+        }
         Tensor::from_vec(out, q.shape().clone())
     }
 }
@@ -228,6 +262,7 @@ impl Module for Attention {
                 children.push((name.into(), n as &dyn Module));
             }
         }
+        children.extend(self.indexer.iter().map(|i| (INDEXER.into(), i as &dyn Module)));
         children
     }
 

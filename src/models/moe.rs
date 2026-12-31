@@ -33,6 +33,8 @@ pub const EXPERTS: &str = "experts";
 pub const CORRECTION_BIAS: &str = "e_score_correction_bias";
 /// Always-on shared expert (DeepSeek/GLM `mlp.shared_experts`).
 pub const SHARED_EXPERTS: &str = "shared_experts";
+/// Gate of its output (Qwen4 `mlp.shared_expert_gate`).
+pub const SHARED_GATE: &str = "shared_expert_gate";
 
 /// Experts of a model that does not fit in memory loaded and computed with at
 /// a time: all of those of a long prompt would take gigabytes.
@@ -52,6 +54,8 @@ pub struct MoeMlp {
     bias: Option<Tensor>,
     experts: Vec<Mlp>,
     shared: Option<Mlp>,
+    /// Logit of the weight of the shared expert's output; absent: 1.
+    shared_gate: Option<Box<dyn Projection>>,
     top_k: usize,
     normalize: bool,
     routing: super::config::Routing,
@@ -157,11 +161,14 @@ impl MoeMlp {
         let shared = (cfg.shared_intermediate_size > 0)
             .then(|| Mlp::build(f, &join_path(path, SHARED_EXPERTS), cfg.shared_intermediate_size))
             .transpose()?;
+        let shared_gate =
+            cfg.shared_gate.then(|| f.projection(&join_path(path, SHARED_GATE), h, 1, ProjectionKind::Dense, 0.02)).transpose()?;
         Ok(Self {
             router,
             bias,
             experts,
             shared,
+            shared_gate,
             top_k: cfg.experts_per_token,
             normalize: cfg.normalize_weights,
             routing: cfg.routing,
@@ -373,6 +380,7 @@ impl Module for MoeMlp {
         if let Some(shared) = &self.shared {
             children.push((SHARED_EXPERTS.to_string(), shared as &dyn Module));
         }
+        children.extend(self.shared_gate.iter().map(|gate| (SHARED_GATE.to_string(), gate.as_ref() as &dyn Module)));
         children
     }
 
@@ -394,7 +402,10 @@ impl Forward for MoeMlp {
         // The shared expert takes every token, in the same passes as the
         // others if it can.
         let tokens = xd.len() / h;
-        routes.extend(self.shared.iter().map(|_| Assignment { rows: (0..tokens).collect(), weights: vec![1.0; tokens] }));
+        routes.extend(self.shared.iter().map(|_| Assignment {
+            rows: (0..tokens).collect(),
+            weights: self.shared_gate.as_ref().map_or_else(|| vec![1.0; tokens], |gate| gate.forward(x).sigmoid().to_vec()),
+        }));
         let active: Vec<usize> = (0..routes.len()).filter(|&e| !routes[e].rows.is_empty()).collect();
         let alone = |active: &[usize]| -> Vec<(usize, Vec<f32>)> {
             let output = |e: usize| {

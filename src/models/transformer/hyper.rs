@@ -22,10 +22,7 @@ use crate::nn::{Buffer, Init, Matrix, Param};
 use crate::tensor::{will_record, Tensor};
 use crate::Result;
 
-/// Checkpoint names of the connections around the attention and the MLP,
-/// each a prefix of [`PARTS`].
-pub const ATTENTION_HC: &str = "hc_attn";
-pub const MLP_HC: &str = "hc_ffn";
+/// Checkpoint names of the parameters, after that of the connection.
 const PARTS: [&str; 3] = ["fn", "base", "scale"];
 
 /// The hyper-connection around one attention or MLP.
@@ -152,28 +149,4 @@ impl HyperConnection {
             }
         }
     }
-}
-
-/// `n` equal streams of the hidden states `[B, T, H]`.
-pub(super) fn split(x: Tensor, n: usize) -> Tensor {
-    if n == 1 {
-        return x;
-    }
-    let (batch, seq, hidden) = (x.size(0), x.size(1), x.size(2));
-    let streams: Vec<f32> = x.to_vec().chunks_exact(hidden.max(1)).flat_map(|row| row.repeat(n)).collect();
-    Tensor::from_vec(streams, [batch, seq, n * hidden])
-}
-
-/// The mean of the `n` streams `[B, T, n·H]`.
-pub(super) fn merge(x: Tensor, n: usize) -> Tensor {
-    if n == 1 {
-        return x;
-    }
-    let (batch, seq, hidden) = (x.size(0), x.size(1), x.size(2) / n);
-    let mut out = vec![0.0f32; batch * seq * hidden];
-    let streams = x.to_vec();
-    for (out, row) in out.chunks_exact_mut(hidden.max(1)).zip(streams.chunks_exact(n * hidden.max(1))) {
-        row.chunks_exact(hidden).for_each(|s| axpy(1.0 / n as f32, s, out));
-    }
-    Tensor::from_vec(out, [batch, seq, hidden])
 }

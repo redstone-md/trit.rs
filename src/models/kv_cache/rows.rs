@@ -44,6 +44,7 @@ impl KvCache {
             .collect();
         Ok(KvCache {
             layers,
+            ngrams: None,
             capacity,
             dtype: self.dtype,
             len: self.len,
@@ -93,7 +94,7 @@ mod tests {
     fn forked_rows_copy_the_prefix_and_rearrange() {
         for dtype in [DType::F32, DType::F16] {
             let kv_dim = 4;
-            let mut one = LayerCache::new(1, 6, kv_dim, dtype);
+            let mut one = LayerCache::new(1, 6, kv_dim, dtype, 0);
             let prefix: Vec<f32> = (0..2 * kv_dim).map(|i| i as f32).collect();
             one.append(&prefix, &prefix, 2);
             let mut rows = one.fork(3, 4);

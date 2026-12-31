@@ -12,7 +12,7 @@
 use super::config::TransformerConfig;
 use super::kv_cache::KvCache;
 use super::transformer::names::{FC, LAYERS, NORM, PRE_FC_NORM_EMBEDDING, PRE_FC_NORM_HIDDEN};
-use super::transformer::{forward_blocks, Block, LayerFactory, INIT_STD};
+use super::transformer::{forward_blocks, Block, LayerFactory, Pass, INIT_STD};
 use crate::nn::{join_path, Forward, Module, ModuleList, ParamBuilder, Positions, Projection, ProjectionKind, RMSNorm};
 use crate::tensor::Tensor;
 use crate::Result;
@@ -56,7 +56,7 @@ impl MtpHead {
         cache: Option<&mut KvCache>,
     ) -> Tensor {
         let x = Tensor::cat(&[self.pre_fc_norm_embedding.forward(embedded), self.pre_fc_norm_hidden.forward(hidden)], -1);
-        self.norm.forward(&forward_blocks(&self.layers, 1, self.fc.forward(&x), ropes, positions, cache, None))
+        self.norm.forward(&forward_blocks(&self.layers, 1, self.fc.forward(&x), ropes, positions, cache, Pass::default()))
     }
 }
 

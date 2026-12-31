@@ -12,7 +12,7 @@
 //! a low-rank projection with one output per head and key channel), in
 //! GLM-5.3-Flash bounded below as `exp(bound · sigmoid(exp(A)·(a + dt_bias)))`. The
 //! output of each head is RMS-normalised and gated (`silu(z)` in Gated
-//! DeltaNet, `sigmoid(g)` in KDA) before the output projection. The two
+//! DeltaNet, `sigmoid(g)` in KDA and in Qwen4) before the output projection. The two
 //! layers differ only in their projections ([`GatedDeltaNet`],
 //! [`KimiDeltaAttention`]); the convolution, the gates, the recurrence and
 //! the output norm are one implementation ([`Recurrence`]). The recurrent
@@ -99,12 +99,12 @@ impl Module for DeltaRule {
 }
 
 #[inline]
-fn silu(x: f32) -> f32 {
+pub(super) fn silu(x: f32) -> f32 {
     x / (1.0 + (-x).exp())
 }
 
 #[inline]
-fn sigmoid(x: f32) -> f32 {
+pub(super) fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
 }
 
@@ -264,10 +264,7 @@ impl Recurrence {
     fn gated_norm(&self, o: &[f32], z: &[f32], out: &mut [f32]) {
         let inv = 1.0 / (dot(o, o) / o.len() as f32 + self.norm.eps()).sqrt();
         let w = self.norm.weight().data();
-        let act = match self.cfg.kind {
-            LinearKind::GatedDeltaNet => silu,
-            LinearKind::Kda => sigmoid,
-        };
+        let act = if self.cfg.sigmoid_gate || self.cfg.kind == LinearKind::Kda { sigmoid } else { silu };
         for (((y, &o), &z), &w) in out.iter_mut().zip(o).zip(z).zip(w.iter()) {
             *y = o * inv * w * act(z);
         }

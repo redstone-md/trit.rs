@@ -9,13 +9,14 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use super::safetensors::{self, RawTensor, SafeTensors};
 use super::{Checkpoint, TensorSource, Unread};
 use crate::dtype::DType;
 use crate::models::{Transformer, TransformerConfig};
 use crate::nn::names::{LORA_A, LORA_B};
-use crate::nn::{join_path, Buffer, LoraConfig, Module, ParamKind};
+use crate::nn::{join_path, Buffer, LoraConfig, Module, ParamKind, RowTable};
 use crate::quant::{CodebookMatrix, HalfMatrix, PackedTernary, Q8Matrix, TernaryLayout};
 use crate::tensor::Tensor;
 use crate::{bail, Result, TritError};
@@ -363,6 +364,10 @@ impl TensorSource for Adapted<'_> {
 
     fn codebook(&self, name: &str) -> Option<Result<CodebookMatrix>> {
         self.base(name, |b| b.codebook(name))
+    }
+
+    fn table(&self, name: &str) -> Option<Result<Arc<dyn RowTable>>> {
+        self.base.table(name)
     }
 
     fn unread(&self, requested: &BTreeSet<String>) -> Vec<Unread> {

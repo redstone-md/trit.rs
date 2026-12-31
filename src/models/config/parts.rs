@@ -37,6 +37,10 @@ pub struct MoeConfig {
     pub n_group: usize,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub topk_group: usize,
+    /// The output of the shared expert is multiplied by a `sigmoid` gate
+    /// predicted for every token (Qwen4).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shared_gate: bool,
 }
 
 impl MoeConfig {
@@ -52,6 +56,7 @@ impl MoeConfig {
         dense_layers: 0,
         shared_intermediate_size: 0,
         routed_scaling_factor: 1.0,
+        shared_gate: false,
     };
 }
 
@@ -106,6 +111,10 @@ pub struct LinearAttentionConfig {
     /// (GLM-5.3-Flash's KDA, −5).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate_lower_bound: Option<f32>,
+    /// Gated DeltaNet gates its outputs with `sigmoid(z)` (Qwen4), as KDA
+    /// always does, instead of `silu(z)`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sigmoid_gate: bool,
 }
 
 impl LinearAttentionConfig {
@@ -246,7 +255,9 @@ impl MlaConfig {
 
 /// DeepSeek Sparse Attention indexer of GLM-5/DeepSeek-V3.2: a small per-layer
 /// network scoring every cached position against the current queries, so that
-/// the (much more expensive) MLA attention runs over the top-k positions only.
+/// the (much more expensive) attention runs over the top-k positions only.
+/// Beside grouped-query attention it is Qwen4's, which averages the keys of
+/// a group without gates and weighs its heads alike.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct IndexerConfig {
     /// Indexer heads (`index_n_heads`, 32 at GLM-5).
@@ -263,7 +274,7 @@ pub struct IndexerConfig {
 }
 
 impl IndexerConfig {
-    /// Values cached per token: its key and, to pool it, its gate.
+    /// Values an MLA layer caches per token: its key and, to pool it, its gate.
     pub fn row_width(&self) -> usize {
         if self.pool > 1 {
             2 * self.head_dim
@@ -273,17 +284,25 @@ impl IndexerConfig {
     }
 }
 
-/// Manifold-constrained hyper-connections (mHC, GLM-5.3-Flash): several
-/// residual streams instead of one. Every attention and MLP reads a gated sum
-/// of them and adds its output to a doubly stochastic mix of them.
+/// Hyper-connections: several residual streams instead of one. Every
+/// attention and MLP reads a gated sum of them and adds its output to a doubly
+/// stochastic mix of them (mHC, GLM-5.3-Flash) or, with [`Self::low_rank`],
+/// to the streams themselves (Qwen4).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct HyperConnectionConfig {
     /// Residual streams (`hc_mult`).
     pub streams: usize,
     /// Rounds of Sinkhorn normalisation of the mix (`hc_sinkhorn_iters`).
+    #[serde(default)]
     pub sinkhorn_iterations: usize,
     /// Floor of the gates and of the sums divided by (`hc_eps`).
+    #[serde(default)]
     pub epsilon: f32,
+    /// Rank of the projection that predicts a gate for every channel of every
+    /// stream (`hc_lowrank` of Qwen4, whose layers have no other norms and
+    /// use neither the mix nor the floor); 0: one gate per stream.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub low_rank: usize,
 }
 
 impl HyperConnectionConfig {
@@ -295,7 +314,82 @@ impl HyperConnectionConfig {
 
     /// Parameters around one attention or MLP of width `hidden`.
     pub fn params(&self, hidden: usize) -> usize {
-        self.gates() * (self.streams * hidden + 1) + 3
+        let width = self.streams * hidden;
+        match self.low_rank {
+            0 => self.gates() * (width + 1) + 3,
+            _ => self.output_params(hidden) + self.streams * width,
+        }
+    }
+
+    /// Parameters of what joins the streams after the last layer: a norm, and
+    /// with [`Self::low_rank`] gates like the layers'.
+    pub fn output_params(&self, hidden: usize) -> usize {
+        match self.low_rank {
+            0 => hidden,
+            rank => (2 * rank + 1) * self.streams * hidden,
+        }
+    }
+}
+
+/// Hashed n-gram embeddings that one layer adds to its residual streams
+/// (`ple` of Qwen4): every token looks up a row per hash of the last two, of
+/// the last three, … tokens in a table far larger than the rest of the model.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NgramConfig {
+    /// The layer that adds them, at its start.
+    pub layer: usize,
+    /// Hashes of the n-grams of each length.
+    pub heads: usize,
+    /// Width of a row of the table.
+    pub width: usize,
+    /// Taps of the depthwise convolution over the gated embeddings, which are
+    /// as many tokens apart as the longest n-gram has.
+    pub conv_kernel: usize,
+    /// Token that n-grams do not reach across (nor beyond the start of the
+    /// text), and that stands for those before it.
+    pub boundary: u32,
+    /// Factors of the tokens in the hash, the latest token's first: as many
+    /// as the longest n-gram has tokens.
+    pub multipliers: Vec<u64>,
+    /// Rows of the table for each hash, those of the shortest n-grams first.
+    pub rows: Vec<u64>,
+}
+
+impl NgramConfig {
+    /// Tokens of the longest n-gram.
+    pub fn longest(&self) -> usize {
+        self.multipliers.len()
+    }
+
+    /// Width of all rows of one token.
+    pub fn embedding(&self) -> usize {
+        self.rows.len() * self.width
+    }
+
+    /// Earlier tokens the hash of a token depends on.
+    pub fn context(&self) -> usize {
+        self.longest() - 1
+    }
+
+    /// Earlier positions the convolution of a position reads.
+    pub fn history(&self) -> usize {
+        (self.conv_kernel - 1) * self.longest()
+    }
+
+    /// Rows of the whole table (those of the hashes one after another).
+    pub fn table_rows(&self) -> usize {
+        self.rows.iter().sum::<u64>() as usize
+    }
+
+    /// Floats of the state of one sequence whose streams are `width` wide:
+    /// the convolution's inputs and the tokens.
+    pub fn state_len(&self, width: usize) -> usize {
+        self.history() * width + self.context()
+    }
+
+    /// Parameters, for streams `width` wide with `hidden` channels each.
+    pub fn params(&self, width: usize, hidden: usize) -> usize {
+        self.table_rows() * self.width + self.embedding() * (width + hidden) + (3 + self.conv_kernel) * width
     }
 }
 

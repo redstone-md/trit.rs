@@ -16,7 +16,7 @@ use crate::kernels::vector::dot;
 use crate::kernels::{half, q8};
 use crate::quant::{ActQuant, HalfMatrix, PackedTernary, Q8Matrix};
 use crate::tensor::Tensor;
-use crate::Result;
+use crate::{bail, Result};
 
 /// Initialisation scheme for a new tensor.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -160,6 +160,17 @@ impl Matrix {
     }
 }
 
+/// A matrix whose rows are read from its file when they are needed.
+pub trait RowTable: Send + Sync {
+    fn shape(&self) -> (usize, usize);
+
+    /// Have the operating system start to read `rows`, without waiting.
+    fn read_ahead(&self, rows: &[usize]);
+
+    /// Row `row` as `f32`.
+    fn read(&self, row: usize, out: &mut [f32]);
+}
+
 /// Source of parameters while a model is being constructed.
 pub trait ParamBuilder {
     /// A dense tensor at `path` (e.g. `layers.0.input_layernorm.weight`).
@@ -181,6 +192,13 @@ pub trait ParamBuilder {
     /// A projection whose weight lives at `{path}.weight`.
     fn projection(&mut self, path: &str, spec: &ProjectionSpec) -> Result<Box<dyn Projection>> {
         Ok(spec.latent(self.tensor(&join_path(path, WEIGHT), &spec.weight_shape(), spec.init)?))
+    }
+
+    /// The rows `[rows, cols]` of a frozen table too large to load, which
+    /// may be followed by unused ones. By default there are none: such
+    /// tables only come with the files of a trained model.
+    fn table(&mut self, path: &str, _shape: [usize; 2]) -> Result<Arc<dyn RowTable>> {
+        bail!(Config, "the table '{path}' can only be read from the file of a trained model")
     }
 
     /// A frozen tensor that only some checkpoints carry (e.g. rotation signs);

@@ -17,12 +17,13 @@ mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use super::{TensorEntry, TensorSource, Unread};
 use crate::dtype::DType;
 use crate::kernels;
 use crate::models::{GatedDeltaNet, KimiDeltaAttention, Mla, TransformerConfig};
-use crate::nn::ProjectionKind;
+use crate::nn::{ProjectionKind, RowTable};
 use crate::quant::{CodebookMatrix, HalfMatrix, PackedTernary, Q8Matrix, TernaryLayout, CODEBOOK_BLOCK};
 use crate::storage::ByteStorage;
 use crate::tensor::Tensor;
@@ -32,7 +33,7 @@ use crate::{bail, Result, TritError};
 pub use dequant::dequantize_row;
 use hadamard::Hadamard;
 use meta::MetaValue;
-use names::{BITNET_B158, QWEN35};
+use names::{BITNET_B158, QWEN35, QWEN4};
 use shards::{Shard, Shards};
 use tensor::{codebook_of, supported_types, type_name, type_spec, TensorInfo, I2_S};
 
@@ -204,7 +205,7 @@ impl GgufModel {
 
     /// The rows of the tensor `gg` within the one it is merged into, if any.
     fn merged_part(&self, gg: &str) -> Option<TensorInfo> {
-        let l = self.config.linear_attention.filter(|_| self.arch == QWEN35)?;
+        let l = self.config.linear_attention.filter(|_| [QWEN35, QWEN4].contains(&self.arch.as_str()))?;
         let (name, second) = names::merged_name(gg)?;
         let first_rows = if name.contains(".ssm_") { l.value_heads } else { 2 * l.key_size() + l.value_size() };
         self.tensors.get(&name)?.split_view(first_rows, second).ok()
@@ -397,6 +398,11 @@ impl TensorSource for GgufModel {
         }
         let matrix = stored.codebook()?;
         Some(if streamed { matrix } else { matrix.map(CodebookMatrix::into_memory) })
+    }
+
+    fn table(&self, name: &str) -> Option<Result<Arc<dyn RowTable>>> {
+        let (t, _) = self.locate(name)?;
+        Some(self.rows(name, &t).map(|rows| Arc::new(rows) as Arc<dyn RowTable>))
     }
 
     fn unread(&self, requested: &BTreeSet<String>) -> Vec<Unread> {

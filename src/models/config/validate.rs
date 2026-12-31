@@ -14,6 +14,10 @@ const MAX_LINEAR_WIDTH: usize = 1 << 16;
 /// in GLM-5.3-Flash): they multiply the work of every token.
 const MAX_STREAMS: usize = 64;
 const MAX_SINKHORN: usize = 1000;
+/// Longest n-gram, and most rows of the table of n-gram embeddings (3 and
+/// 160 or 320 million in Qwen4).
+const MAX_NGRAM: usize = 64;
+const MAX_NGRAM_ROWS: u64 = 1 << 40;
 
 impl TransformerConfig {
     /// Longest supported context. The rotary tables are built for every
@@ -43,7 +47,14 @@ impl TransformerConfig {
                 }
                 Some(m) if m.q_lora_rank > 0 => {}
                 Some(_) => bail!(Config, "the DSA indexer scores queries from the low-rank latent: q_lora_rank must be positive"),
-                None => bail!(Config, "the DSA indexer requires MLA attention"),
+                // Its keys are rotated as those of the attention.
+                None if i.heads == 0 || self.rotary_dim() > i.head_dim => {
+                    bail!(Config, "an indexer with {} heads of {} cannot rotate {} channels", i.heads, i.head_dim, self.rotary_dim())
+                }
+                None if self.indexer_types.is_some() || self.kv_shared_layers > 0 => {
+                    bail!(Config, "only the indexers of MLA layers can be shared")
+                }
+                None => {}
             }
         }
         if let Some(m) = &self.mla {
@@ -58,12 +69,24 @@ impl TransformerConfig {
             }
         }
         if let Some(h) = &self.hyper_connections {
-            let sizes = (1..=MAX_STREAMS).contains(&h.streams) && (1..=MAX_SINKHORN).contains(&h.sinkhorn_iterations);
-            if !sizes || !(h.epsilon > 0.0 && h.epsilon < 1.0) {
+            let mix = (1..=MAX_SINKHORN).contains(&h.sinkhorn_iterations) && h.epsilon > 0.0 && h.epsilon < 1.0;
+            let gates = if h.low_rank > 0 { h.low_rank <= MAX_LINEAR_WIDTH } else { mix };
+            if !(1..=MAX_STREAMS).contains(&h.streams) || !gates {
                 bail!(Config, "invalid hyper-connections: {h:?}");
             }
             if self.sandwich_norms || self.layer_scalar || self.per_layer_inputs.is_some() {
                 bail!(Config, "hyper-connections cannot be combined with sandwich norms, layer scalars or per-layer inputs");
+            }
+        }
+        if let Some(n) = &self.ngrams {
+            let sizes = [n.heads, n.width, n.conv_kernel].iter().all(|n| (1..=MAX_LINEAR_WIDTH).contains(n));
+            let hashes = (2..=MAX_NGRAM).contains(&n.longest()) && n.rows.len() == n.context() * n.heads.min(MAX_LINEAR_WIDTH);
+            let rows = n.rows.iter().try_fold(0u64, |sum, &rows| sum.checked_add(rows).filter(|_| rows > 0));
+            if !sizes || !hashes || rows.is_none_or(|rows| rows > MAX_NGRAM_ROWS) || n.layer >= self.num_layers {
+                bail!(Config, "invalid n-gram embeddings: {n:?}");
+            }
+            if self.hyper_connections.is_none_or(|h| h.low_rank == 0) {
+                bail!(Config, "n-gram embeddings need the residual streams of gated hyper-connections");
             }
         }
         if self.vocab_size == 0 || self.hidden_size == 0 {
@@ -95,6 +118,9 @@ impl TransformerConfig {
             }
         }
         if let Some(m) = &self.moe {
+            if m.shared_gate && m.shared_intermediate_size == 0 {
+                bail!(Config, "a gate needs a shared expert");
+            }
             if m.num_experts == 0 || m.experts_per_token == 0 || m.experts_per_token > m.num_experts || m.expert_intermediate_size == 0 {
                 bail!(
                     Config,

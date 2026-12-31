@@ -162,10 +162,18 @@ impl TransformerConfig {
 
     /// [`Self::block_params`] of layer `i`.
     pub fn layer_block_params(&self, i: usize) -> usize {
-        let router = self.moe.map_or(0, |m| if i < m.dense_layers { 0 } else { m.num_experts * self.hidden_size });
+        let router =
+            self.moe.map_or(0, |m| if i < m.dense_layers { 0 } else { (m.num_experts + usize::from(m.shared_gate)) * self.hidden_size });
         // KV-shared layers normalise queries only.
         let qk_norm = if self.qk_norm { (if self.kv_shared(i) { 1 } else { 2 }) * self.layer_head_dim(i) } else { 0 };
-        let norms = (if self.sandwich_norms { 4 } else { 2 } + usize::from(self.per_layer_inputs.is_some())) * self.hidden_size;
+        // Gated hyper-connections normalise the streams themselves.
+        let own_norms = self.hyper_connections.is_some_and(|c| c.low_rank > 0);
+        let norms = match () {
+            _ if own_norms => 0,
+            _ if self.sandwich_norms => 4,
+            _ => 2,
+        };
+        let norms = (norms + usize::from(self.per_layer_inputs.is_some())) * self.hidden_size;
         let sub_norms = if self.sub_norms { self.layer_q_dim(i) + self.layer_intermediate_size(i) } else { 0 };
         let scalar = usize::from(self.layer_scalar);
         let hyper = self.hyper_connections.map_or(0, |c| 2 * c.params(self.hidden_size));
@@ -188,7 +196,19 @@ impl TransformerConfig {
         let head = if self.tie_embeddings { 0 } else { emb };
         let vision = self.vision.as_ref().map_or(0, VisionConfig::num_params);
         let blocks: usize = (0..self.num_layers).map(|i| self.layer_block_params(i)).sum();
-        emb + head + blocks + self.hidden_size + vision + self.mtp_params() + self.per_layer_params()
+        emb + head + blocks + self.output_params() + vision + self.mtp_params() + self.per_layer_params()
+    }
+
+    /// Parameters between the last layer and the output head, and of the
+    /// n-gram embeddings.
+    fn output_params(&self) -> usize {
+        let h = self.hidden_size;
+        self.hyper_connections.map_or(h, |c| c.output_params(h)) + self.ngrams.as_ref().map_or(0, |n| n.params(self.streams() * h, h))
+    }
+
+    /// Residual streams between the layers.
+    pub fn streams(&self) -> usize {
+        self.hyper_connections.map_or(1, |c| c.streams)
     }
 
     /// Parameters of the per-layer inputs outside the blocks: their embedding
@@ -230,16 +250,21 @@ impl TransformerConfig {
             .filter(|&i| self.layer_attention(i) != LayerAttention::Linear && !self.kv_shared(i))
             .map(|i| match self.mla {
                 Some(_) => self.layer_kv_dim(i) * element + self.layer_indexer_dim(i) * crate::dtype::F32_BYTES,
-                None => 2 * self.layer_kv_dim(i) * element,
+                None => 2 * self.layer_kv_dim(i) * element + self.layer_indexer_dim(i) * crate::dtype::F32_BYTES,
             })
             .sum();
-        (per_token * batch * seq + copies * linear * batch * state) as u64
+        let ngrams = self.ngrams.as_ref().map_or(0, |n| n.state_len(self.streams() * self.hidden_size)) * crate::dtype::F32_BYTES;
+        (per_token * batch * seq + copies * batch * (linear * state + ngrams)) as u64
     }
 
-    /// Width of the DSA indexer row layer `i` caches per token (0 without an
+    /// Width of the indexer row layer `i` caches per token (0 without an
     /// indexer or where the layer reuses another layer's indices).
     pub fn layer_indexer_dim(&self, i: usize) -> usize {
-        self.indexer.map_or(0, |idx| if self.indexer_full(i) { idx.row_width() } else { 0 })
+        match (&self.indexer, &self.mla) {
+            (Some(idx), Some(_)) if self.indexer_full(i) => idx.row_width(),
+            (Some(idx), None) => idx.head_dim,
+            _ => 0,
+        }
     }
 
     /// Bytes of packed inference weights: ternary projections in the compute

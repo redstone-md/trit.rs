@@ -38,6 +38,7 @@ fn tiny_hybrid(kind: LinearKind) -> TransformerConfig {
         conv_kernel: 4,
         kind,
         gate_lower_bound: None,
+        sigmoid_gate: false,
     });
     (c.attn_output_gate, c.qk_norm, c.rotary_fraction) = (true, true, 0.5);
     c

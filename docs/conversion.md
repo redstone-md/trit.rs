@@ -77,7 +77,7 @@ trit info model.gguf
 Streaming import of GGUF v2/v3: llama, mistral, qwen2/qwen3, qwen35, bitnet, bitnet-b1.58, glm4, plus the
 MLA/MoE families (deepseek2/deepseek32/glm4moe — fused expert tensors are sliced per expert at
 row granularity, split `attn_k_b`/`attn_v_b` are joined back) and Kimi Linear
-(kimi-linear) and GLM-5.3-Flash (glm5-next). Dequantizes `f32/f16/bf16`, `q8_0/q8_1`, `q4_0/q4_1`, `q5_0/q5_1`,
+(kimi-linear), GLM-5.3-Flash (glm5-next) and Qwen4 MoE (qwen4exp, which runs from its GGUF file only). Dequantizes `f32/f16/bf16`, `q8_0/q8_1`, `q4_0/q4_1`, `q5_0/q5_1`,
 `q2_K`–`q6_K`, the importance-matrix `iq4_nl` and the types below row-by-row without
 materializing the model in memory. Ternary tensors keep their block scales (as f16; the
 exception among `q2_0` files is described below the table), and a token table whose every

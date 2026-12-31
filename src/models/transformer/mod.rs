@@ -7,18 +7,23 @@ mod attention;
 mod block;
 mod factory;
 mod fingerprint;
+mod gated_residual;
 mod hyper;
 mod mlp;
+mod ngrams;
 mod per_layer;
+mod pooled_indexer;
+mod streams;
 #[cfg(test)]
 mod tests;
 
 pub use attention::Attention;
-pub(super) use block::forward_blocks;
 pub use block::Block;
+pub(super) use block::{forward_blocks, Pass};
 pub(super) use factory::LayerFactory;
 pub use mlp::{FeedForward, Mlp};
 use per_layer::PerLayerEmbeddings;
+use streams::Readout;
 
 use super::config::{LayerAttention, TransformerConfig};
 use super::kv_cache::KvCache;
@@ -30,7 +35,7 @@ use crate::nn::functional as F;
 use crate::nn::join_path;
 use crate::nn::names::WEIGHT;
 use crate::nn::{
-    switch_adapters, Embedding, Forward, Init, InitBuilder, LoraConfig, Module, ModuleList, ParamBuilder, Positions, Projection, RMSNorm,
+    switch_adapters, Embedding, Forward, Init, InitBuilder, LoraConfig, Module, ModuleList, ParamBuilder, Positions, Projection,
     RotaryEmbedding,
 };
 use crate::tensor::Tensor;
@@ -49,6 +54,8 @@ pub mod names {
     pub const K_NORM: &str = "k_norm";
     /// Norm of the merged heads, before `o_proj` (BitNet b1.58).
     pub const ATTN_SUB_NORM: &str = "attn_sub_norm";
+    /// Selection of the positions attended over.
+    pub const INDEXER: &str = "indexer";
     pub const GATE_PROJ: &str = "gate_proj";
     pub const UP_PROJ: &str = "up_proj";
     pub const DOWN_PROJ: &str = "down_proj";
@@ -78,6 +85,14 @@ pub mod names {
     pub const PER_LAYER_INPUT_GATE: &str = "per_layer_input_gate";
     pub const PER_LAYER_PROJECTION: &str = "per_layer_projection";
     pub const POST_PER_LAYER_INPUT_NORM: &str = "post_per_layer_input_norm";
+    /// Hyper-connections around the attention and the MLP, and what gates
+    /// the streams after the last layer (Qwen4).
+    pub const ATTENTION_HC: &str = "hc_attn";
+    pub const MLP_HC: &str = "hc_ffn";
+    pub const HC_OUT: &str = "hc_out";
+    /// Hashed n-gram embeddings of a layer (Qwen4), and their table.
+    pub const NGRAMS: &str = "ngrams";
+    pub const NGRAM_TABLE: &str = "table";
 }
 
 use names::*;
@@ -105,7 +120,7 @@ pub struct Transformer {
     config: TransformerConfig,
     embed_tokens: Embedding,
     layers: ModuleList<Block>,
-    norm: RMSNorm,
+    readout: Readout,
     lm_head: Option<Box<dyn Projection>>,
     rope: RotaryEmbedding,
     /// RoPE of full-attention layers in hybrids (Gemma 4), if different.
@@ -135,7 +150,7 @@ impl Transformer {
         let embed = f.builder.matrix(&join_path(EMBED_TOKENS, WEIGHT), [v, h], Init::Normal { mean: 0.0, std: INIT_STD })?;
         let layers =
             (0..config.num_layers).map(|i| Block::build(&mut f, &join_path(LAYERS, &i.to_string()), i)).collect::<Result<Vec<_>>>()?;
-        let norm = f.norm(NORM)?;
+        let readout = Readout::build(&mut f)?;
         let embed_rotation = f.rotation(EMBED_TOKENS, h)?;
         let lm_head = if config.tie_embeddings { None } else { Some(f.projection(LM_HEAD, h, v, config.lm_head, INIT_STD)?) };
         let per_layer = config.per_layer_inputs.map(|p| PerLayerEmbeddings::build(&mut f, p)).transpose()?;
@@ -165,7 +180,7 @@ impl Transformer {
         Ok(Self {
             embed_tokens: Embedding::from_matrix(embed).with_act_quant(config.act_quant()).with_rotation(embed_rotation),
             layers: ModuleList(layers),
-            norm,
+            readout,
             lm_head,
             rope,
             rope_full,
@@ -232,7 +247,7 @@ impl Transformer {
         );
         let x = self.embed(tokens);
         let per_layer = self.per_layer.as_ref().map(|p| p.forward(tokens, &x));
-        self.run_blocks(x, &Positions::From(start), cache, per_layer.as_ref())
+        self.run_blocks(x, &Positions::From(start), cache, Pass { tokens: Some(tokens), per_layer: per_layer.as_ref(), ..Pass::default() })
     }
 
     /// Input embeddings `[B, T, H]` of `tokens`.
@@ -249,17 +264,17 @@ impl Transformer {
     /// `positions`.
     ///
     /// # Panics
-    /// For models with per-layer inputs, which need the token ids
-    /// ([`Self::forward_hidden`]).
+    /// For models with per-layer inputs or n-gram embeddings, which need the
+    /// token ids ([`Self::forward_hidden`]).
     pub fn forward_embedded(&self, x: Tensor, positions: &Positions<'_>, cache: Option<&mut KvCache>) -> Tensor {
         assert!(self.per_layer.is_none(), "per-layer inputs are computed from token ids, not embeddings");
-        self.run_blocks(x, positions, cache, None)
+        assert!(self.config.ngrams.is_none(), "n-gram embeddings are looked up by token ids, not embeddings");
+        self.run_blocks(x, positions, cache, Pass::default())
     }
 
-    /// Final hidden states for input embeddings `x` and per-layer inputs.
-    fn run_blocks(&self, x: Tensor, positions: &Positions<'_>, cache: Option<&mut KvCache>, per_layer: Option<&Tensor>) -> Tensor {
-        let streams = self.config.hyper_connections.map_or(1, |c| c.streams);
-        self.norm.forward(&forward_blocks(&self.layers, streams, x, self.ropes(), positions, cache, per_layer))
+    /// Final hidden states for input embeddings `x` and what else the layers take.
+    fn run_blocks(&self, x: Tensor, positions: &Positions<'_>, cache: Option<&mut KvCache>, pass: Pass<'_>) -> Tensor {
+        self.readout.forward(forward_blocks(&self.layers, self.config.streams(), x, self.ropes(), positions, cache, pass))
     }
 
     /// The rotary embeddings, for submodules running blocks of their own (MTP).
@@ -381,7 +396,7 @@ impl Transformer {
 impl Module for Transformer {
     fn children(&self) -> Vec<(String, &dyn Module)> {
         let mut c: Vec<(String, &dyn Module)> =
-            vec![(EMBED_TOKENS.into(), &self.embed_tokens), (LAYERS.into(), &self.layers), (NORM.into(), &self.norm)];
+            vec![(EMBED_TOKENS.into(), &self.embed_tokens), (LAYERS.into(), &self.layers), self.readout.child()];
         if let Some(head) = &self.lm_head {
             c.push((LM_HEAD.into(), head.as_ref() as &dyn Module));
         }

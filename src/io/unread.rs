@@ -6,8 +6,10 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use super::TensorSource;
+use crate::nn::RowTable;
 use crate::quant::{CodebookMatrix, HalfMatrix, PackedTernary, Q8Matrix};
 use crate::tensor::Tensor;
 use crate::{bail, Result};
@@ -118,6 +120,10 @@ impl TensorSource for Recorded<'_> {
 
     fn codebook(&self, name: &str) -> Option<Result<CodebookMatrix>> {
         self.source.codebook(self.record(name))
+    }
+
+    fn table(&self, name: &str) -> Option<Result<Arc<dyn RowTable>>> {
+        self.source.table(self.record(name))
     }
 
     fn unread(&self, requested: &BTreeSet<String>) -> Vec<Unread> {

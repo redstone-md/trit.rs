@@ -1,10 +1,12 @@
 //! Typed metadata accessors and the architecture-to-config mapping.
 
 use super::meta::MetaValue;
-use super::names::{block, BITNET, BITNET_B158, GLM5_NEXT, KIMI_LINEAR, QWEN35};
+use super::names::{block, BITNET, BITNET_B158, GLM5_NEXT, KIMI_LINEAR, QWEN35, QWEN4};
 use super::tensor::I2_S;
 use super::{GgufModel, MAX_IMPORTED_CONTEXT};
-use crate::models::{ActivationKind, HyperConnectionConfig, LayerAttention, LinearAttentionConfig, LinearKind, TransformerConfig};
+use crate::models::{
+    ActivationKind, HyperConnectionConfig, LayerAttention, LinearAttentionConfig, LinearKind, NgramConfig, TransformerConfig,
+};
 use crate::nn::{ProjectionKind, RopeScaling};
 use crate::{Result, TritError};
 
@@ -70,11 +72,12 @@ impl GgufModel {
             conv_kernel,
             kind: LinearKind::Kda,
             gate_lower_bound: self.opt_f64("kda.gate_lower_bound").map(|b| b as f32),
+            sigmoid_gate: false,
         };
         Ok((types, shape))
     }
 
-    /// Qwen3.5's layer pattern: Gated DeltaNet, with full attention at every
+    /// The layer pattern of Qwen3.5 and Qwen4: Gated DeltaNet, with full attention at every
     /// `full_attention_interval`-th of the `layers` layers.
     fn qwen35_layers(&self, layers: usize) -> Result<(Vec<LayerAttention>, LinearAttentionConfig)> {
         let interval = self.opt_u64("full_attention_interval").unwrap_or(4);
@@ -95,17 +98,48 @@ impl GgufModel {
             conv_kernel: self.need_u64("ssm.conv_kernel")?,
             kind: LinearKind::GatedDeltaNet,
             gate_lower_bound: None,
+            sigmoid_gate: self.arch == QWEN4,
         };
         Ok((types, shape))
     }
 
-    /// The hyper-connections of GLM-5.3-Flash, if the model has any.
+    /// The hyper-connections of GLM-5.3-Flash or Qwen4, if the model has any.
     fn hyper_connections(&self) -> Option<HyperConnectionConfig> {
         Some(HyperConnectionConfig {
             streams: self.opt_u64("hyper_connection.count")?,
             sinkhorn_iterations: self.opt_u64("hyper_connection.sinkhorn_iterations").unwrap_or(20),
             epsilon: self.opt_f64("hyper_connection.epsilon").map_or(1e-6, |e| e as f32),
+            low_rank: self.opt_u64("hyper_connection.low_rank").unwrap_or(0),
         })
+    }
+
+    /// The hashed n-gram embeddings of Qwen4, if the model has any.
+    fn ngrams(&self) -> Result<Option<NgramConfig>> {
+        let Some(layers) = self.opt_array("ple.layers", MetaValue::as_u64) else { return Ok(None) };
+        let &[layer] = layers.as_slice() else {
+            return Err(self.config_error(format!("n-gram embeddings in layers {layers:?} are not supported, only in one")));
+        };
+        let need = |suffix: &str| {
+            self.opt_array(suffix, MetaValue::as_u64).ok_or_else(|| self.error(format!("missing metadata {}.{suffix}", self.arch)))
+        };
+        let ngrams = NgramConfig {
+            layer: layer as usize,
+            heads: self.need_u64("ple.heads_per_ngram")?,
+            width: self.need_u64("embedding_length_per_layer_input")?,
+            conv_kernel: self.need_u64("ple.conv_kernel")?,
+            boundary: self.need_u64("ple.eos_token_id")? as u32,
+            multipliers: need("ple.layer_multipliers")?,
+            rows: need("ple.head_vocab_sizes")?,
+        };
+        let starts = ngrams.rows.iter().scan(0u64, |next, &rows| {
+            let first = *next;
+            *next = first.saturating_add(rows);
+            Some(first)
+        });
+        if ngrams.longest() != self.need_u64("ple.ngram_size")? || !starts.eq(need("ple.head_offsets")?) {
+            return Err(self.config_error("n-gram embeddings whose tables do not follow one another".into()));
+        }
+        Ok(Some(ngrams))
     }
 
     /// The bound of the gate and up projections of every MLP, if there is
@@ -139,8 +173,9 @@ impl GgufModel {
                 | KIMI_LINEAR
                 | GLM5_NEXT
                 | QWEN35
+                | QWEN4
         ) {
-            return Err(self.config_error(format!("GGUF architecture '{}' is not supported yet (supported: llama, mistral, qwen2, qwen3, bitnet, bitnet-b1.58, glm4, glm4moe, deepseek2, deepseek32, kimi-linear, glm5-next, qwen35)", self.arch)));
+            return Err(self.config_error(format!("GGUF architecture '{}' is not supported yet (supported: llama, mistral, qwen2, qwen3, bitnet, bitnet-b1.58, glm4, glm4moe, deepseek2, deepseek32, kimi-linear, glm5-next, qwen35, qwen4exp)", self.arch)));
         }
         let moe_arch = self.opt_u64("expert_count").is_some_and(|n| n > 0);
         let mla_arch = MLA_ARCHS.contains(&self.arch.as_str());
@@ -154,7 +189,11 @@ impl GgufModel {
             Some(kv) => kv.into_iter().max().map_or(heads, |n| n as usize),
             None => self.opt_u64("attention.head_count_kv").unwrap_or(heads),
         };
-        let qwen35 = self.arch == QWEN35;
+        let qwen4 = self.arch == QWEN4;
+        // Gated DeltaNet between full attention with output gates.
+        let qwen35 = self.arch == QWEN35 || qwen4;
+        // Not a ternary model: its matrices are used as they are stored.
+        let dense = glm5_next || qwen4;
         let bitnet = [BITNET, BITNET_B158].contains(&self.arch.as_str());
         // bitnet.cpp stores Falcon-E and the other 1.58-bit models without
         // sub-norms as `llama`; only it writes matrices of this type.
@@ -216,7 +255,8 @@ impl GgufModel {
         let cfg = TransformerConfig {
             vocab_size: vocab,
             hidden_size: hidden,
-            intermediate_size: self.need_u64("feed_forward_length")?,
+            // Every layer of Qwen4 has experts, and nothing states another width.
+            intermediate_size: self.need_u64(if qwen4 { "expert_feed_forward_length" } else { "feed_forward_length" })?,
             num_layers: layers,
             num_heads: heads,
             num_kv_heads: kv_heads,
@@ -227,10 +267,10 @@ impl GgufModel {
             qk_norm: self.arch == "qwen3" || qwen35,
             attn_output_gate: qwen35,
             hadamard_block: self.hadamard.as_ref().map(|h| h.block),
-            // Not a ternary model: its matrices are used as they are stored.
-            projection: if glm5_next { ProjectionKind::Dense } else { TransformerConfig::DEFAULTS.projection },
-            quantize_activations: !glm5_next && TransformerConfig::DEFAULTS.quantize_activations,
+            projection: if dense { ProjectionKind::Dense } else { TransformerConfig::DEFAULTS.projection },
+            quantize_activations: !dense && TransformerConfig::DEFAULTS.quantize_activations,
             hyper_connections: self.hyper_connections(),
+            ngrams: self.ngrams()?,
             mlp_clamp: self.swiglu_clamp()?,
             activation: if self.arch == BITNET_B158 { ActivationKind::Relu2 } else { ActivationKind::Silu },
             sub_norms: bitnet,
@@ -281,7 +321,11 @@ impl GgufModel {
                         heads: self.need_u64("attention.indexer.head_count")?,
                         head_dim: self.need_u64("attention.indexer.key_length")?,
                         topk,
-                        pool: self.opt_u64("attention.indexer.kpool").unwrap_or(1),
+                        // Qwen4 states the size of the groups for every layer.
+                        pool: match self.opt_array("attention.compress_ratios", MetaValue::as_u64) {
+                            Some(ratios) => ratios.into_iter().max().map_or(1, |n| n.max(1) as usize),
+                            None => self.opt_u64("attention.indexer.kpool").unwrap_or(1),
+                        },
                     })
                 })
                 .transpose()?,
@@ -305,8 +349,9 @@ impl GgufModel {
                     dense_layers: self.opt_u64("leading_dense_block_count").unwrap_or(0),
                     shared_intermediate_size: shared,
                     routing: if sigmoid { Routing::Sigmoid } else { Routing::Softmax },
-                    // llama.cpp always renormalises Kimi Linear's expert weights.
-                    normalize_weights: self.opt_bool("expert_weights_norm").unwrap_or(kimi),
+                    // llama.cpp always renormalises the expert weights of these.
+                    normalize_weights: self.opt_bool("expert_weights_norm").unwrap_or(kimi || qwen4),
+                    shared_gate: qwen4,
                     routed_scaling_factor: self.opt_f64("expert_weights_scale").map_or(1.0, |x| x as f32),
                     n_group: self.opt_u64("expert_group_count").unwrap_or(0),
                     topk_group: self.opt_u64("expert_group_used_count").unwrap_or(0),

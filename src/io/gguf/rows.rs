@@ -2,9 +2,10 @@
 //! parameters.
 
 use super::dequant::{dequantize_i2_s, dequantize_row, i2_s_scale};
-use super::names::QWEN35;
+use super::names::{QWEN35, QWEN4};
 use super::tensor::{codebook_of, TensorInfo, I2_S};
 use super::GgufModel;
+use crate::nn::RowTable;
 use crate::quant::CodebookMatrix;
 use crate::storage::ByteStorage;
 use crate::{Result, TritError};
@@ -129,6 +130,20 @@ impl Rows {
     }
 }
 
+impl RowTable for Rows {
+    fn shape(&self) -> (usize, usize) {
+        (self.rows, self.cols)
+    }
+
+    fn read_ahead(&self, rows: &[usize]) {
+        rows.iter().for_each(|r| self.bytes.advise(r * self.row_bytes..(r + 1) * self.row_bytes));
+    }
+
+    fn read(&self, row: usize, out: &mut [f32]) {
+        Rows::read(self, row, out);
+    }
+}
+
 impl GgufModel {
     /// The rows of `t`, holding the parameter `name`.
     pub(super) fn rows(&self, name: &str, t: &TensorInfo) -> Result<Rows> {
@@ -148,7 +163,7 @@ impl GgufModel {
         match (self.arch.as_str(), module, leaf) {
             ("llama", "self_attn", "q_proj.weight" | "q_proj.bias") => (Order::rotary(rows, c.num_heads), None),
             ("llama", "self_attn", "k_proj.weight" | "k_proj.bias") => (Order::rotary(rows, c.num_kv_heads), None),
-            (QWEN35, "linear_attn", _) => {
+            (QWEN35 | QWEN4, "linear_attn", _) => {
                 let Some(l) = c.linear_attention else { return (None, None) };
                 let order = |first: usize, width: usize, len: usize| {
                     let per_key = l.value_heads / l.key_heads;

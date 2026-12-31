@@ -111,6 +111,7 @@ pub fn config_from_hf(v: &Value, has_lm_head: bool) -> Result<TransformerConfig>
             streams,
             sinkhorn_iterations: opt("hc_sinkhorn_iters").unwrap_or(20),
             epsilon: v["hc_eps"].as_f64().map_or(1e-6, |e| e as f32),
+            low_rank: 0,
         }),
         mla: opt("kv_lora_rank")
             .filter(|&r| r > 0)
@@ -294,6 +295,7 @@ fn linear_attention_from_hf(v: &Value) -> Result<LinearAttentionConfig> {
             conv_kernel: field(kimi, "short_conv_kernel_size")?,
             kind: LinearKind::Kda,
             gate_lower_bound: kimi["gate_lower_bound"].as_f64().map(|b| b as f32),
+            sigmoid_gate: false,
         });
     }
     Ok(LinearAttentionConfig {
@@ -304,6 +306,7 @@ fn linear_attention_from_hf(v: &Value) -> Result<LinearAttentionConfig> {
         conv_kernel: field(v, "linear_conv_kernel_dim")?,
         kind: LinearKind::GatedDeltaNet,
         gate_lower_bound: None,
+        sigmoid_gate: false,
     })
 }
 
@@ -349,6 +352,7 @@ fn moe_from_hf(v: &Value) -> Result<Option<MoeConfig>> {
         routed_scaling_factor: v["routed_scaling_factor"].as_f64().map_or(1.0, |x| x as f32),
         n_group: any(&["n_group", "num_expert_group"]).as_u64().unwrap_or(0) as usize,
         topk_group: v["topk_group"].as_u64().unwrap_or(0) as usize,
+        shared_gate: false,
     }))
 }
 

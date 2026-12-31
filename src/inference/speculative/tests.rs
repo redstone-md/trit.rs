@@ -33,6 +33,7 @@ fn hybrid_config(vocab: usize) -> TransformerConfig {
         conv_kernel: 4,
         kind: Default::default(),
         gate_lower_bound: None,
+        sigmoid_gate: false,
     });
     (c.attn_output_gate, c.qk_norm, c.mtp_layers) = (true, true, 1);
     c

@@ -30,6 +30,7 @@ fn config(tied: bool) -> TransformerConfig {
         conv_kernel: 4,
         kind: Default::default(),
         gate_lower_bound: None,
+        sigmoid_gate: false,
     });
     c
 }

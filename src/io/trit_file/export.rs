@@ -127,6 +127,12 @@ pub fn export_trit(
     opts: &ExportOptions,
 ) -> Result<ExportSummary> {
     ExportOptions::check_dense_dtype(opts.dense_dtype)?;
+    if model.config().ngrams.is_some() {
+        bail!(
+            Config,
+            "the table of n-gram embeddings is read from the model file itself and .trit files do not hold it; run the GGUF itself"
+        );
+    }
     let mut summary = ExportSummary::default();
     let mut jobs: Vec<Job> = Vec::new();
     let dense_dtype = opts.dense_dtype;

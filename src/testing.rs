@@ -110,6 +110,7 @@ pub fn tiny_hybrid_config(vocab: usize, max_seq_len: usize) -> crate::models::Tr
         conv_kernel: 4,
         kind: Default::default(),
         gate_lower_bound: None,
+        sigmoid_gate: false,
     });
     c
 }
@@ -134,6 +135,7 @@ pub fn tiny_vision_config(hybrid: bool) -> crate::models::TransformerConfig {
             conv_kernel: 4,
             kind: Default::default(),
             gate_lower_bound: None,
+            sigmoid_gate: false,
         });
     }
     let token = |t: &str| 256 + QWEN_SPECIAL_TOKENS.iter().position(|s| *s == t).expect("special token") as u32;

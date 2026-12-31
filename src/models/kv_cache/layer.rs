@@ -136,17 +136,19 @@ pub struct LayerCache {
 }
 
 impl LayerCache {
-    pub(super) fn new(batch: usize, capacity: usize, kv_dim: usize, dtype: DType) -> Self {
+    /// Cache of keys and values, and of the keys of an indexer if they have
+    /// any width.
+    pub(in crate::models) fn new(batch: usize, capacity: usize, kv_dim: usize, dtype: DType, indexer_dim: usize) -> Self {
         let n = batch * capacity * kv_dim;
         Self {
             keys: Store::new(dtype, n),
             values: Store::new(dtype, n),
-            indexer: Store::new(DType::F32, 0),
+            indexer: Store::new(DType::F32, batch * capacity * indexer_dim),
             len: 0,
             capacity,
             batch,
             kv_dim,
-            indexer_dim: 0,
+            indexer_dim,
         }
     }
 
