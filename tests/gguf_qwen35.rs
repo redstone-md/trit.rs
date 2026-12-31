@@ -291,6 +291,12 @@ fn assert_same_as_mlx(tag: &str, tied: bool, stored: Stored) -> Transformer {
 /// Folded weights, with an output head (version 1 of the metadata) and tied
 /// to the rotated token table (version 2). Without the signs the logits differ.
 #[test]
+fn parameters_are_counted() {
+    let config = config(false);
+    assert_eq!(config.num_params(), Transformer::new(config).unwrap().num_parameters());
+}
+
+#[test]
 fn folded_models_match_their_mlx_conversion() {
     for (tag, tied) in [("qwen35-v1", false), ("qwen35-v2", true)] {
         let model = assert_same_as_mlx(tag, tied, Stored::Folded);

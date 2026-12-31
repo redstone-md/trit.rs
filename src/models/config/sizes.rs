@@ -1,6 +1,6 @@
 //! Per-layer geometry, parameter counts and memory estimates of a [`TransformerConfig`].
 
-use super::{LayerAttention, TransformerConfig};
+use super::{LayerAttention, LinearAttentionConfig, TransformerConfig};
 use crate::dtype::DType;
 use crate::models::vision::VisionConfig;
 use crate::nn::ProjectionKind;
@@ -18,16 +18,19 @@ impl TransformerConfig {
         let h = self.hidden_size;
         let (q, kv) = (self.layer_q_dim(i), self.layer_kv_dim(i));
         let (f, mlps) = self.moe.map_or((self.layer_intermediate_size(i), 1), |m| (m.expert_intermediate_size, m.num_experts));
-        let q_out = if self.attn_output_gate { 2 * q } else { q };
-        let mut shapes = vec![(q_out, h)];
-        // KV-shared layers have no key and value projections.
-        if !self.kv_shared(i) {
-            shapes.push((kv, h));
-            if !self.layer_k_eq_v(i) {
-                shapes.push((kv, h));
+        let mut shapes = match self.linear_layer(i) {
+            Some(l) => l.projection_shapes(h),
+            None => {
+                let q_out = if self.attn_output_gate { 2 * q } else { q };
+                let keys = match () {
+                    // KV-shared layers have no key and value projections.
+                    _ if self.kv_shared(i) => 0,
+                    _ if self.layer_k_eq_v(i) => 1,
+                    _ => 2,
+                };
+                [vec![(q_out, h)], vec![(kv, h); keys], vec![(h, q)]].concat()
             }
-        }
-        shapes.push((h, q));
+        };
         for _ in 0..mlps {
             shapes.extend([(f, h), (f, h), (h, f)]);
         }
@@ -88,6 +91,11 @@ impl TransformerConfig {
     /// Attention span of layer `i`.
     pub fn layer_attention(&self, i: usize) -> LayerAttention {
         self.layer_types.get(i).copied().unwrap_or_default()
+    }
+
+    /// The shape of layer `i`'s linear attention, if that is what it has.
+    fn linear_layer(&self, i: usize) -> Option<&LinearAttentionConfig> {
+        self.linear_attention.as_ref().filter(|_| self.layer_attention(i) == LayerAttention::Linear)
     }
 
     /// Head width of layer `i` (overridden on full-attention layers of hybrids).
@@ -164,8 +172,14 @@ impl TransformerConfig {
     pub fn layer_block_params(&self, i: usize) -> usize {
         let router =
             self.moe.map_or(0, |m| if i < m.dense_layers { 0 } else { (m.num_experts + usize::from(m.shared_gate)) * self.hidden_size });
-        // KV-shared layers normalise queries only.
-        let qk_norm = if self.qk_norm { (if self.kv_shared(i) { 1 } else { 2 }) * self.layer_head_dim(i) } else { 0 };
+        let attention = match (self.linear_layer(i), &self.indexer) {
+            (Some(l), _) => l.dense_params(self.hidden_size),
+            (None, indexer) => {
+                // KV-shared layers normalise queries only.
+                let qk_norm = if self.qk_norm { (if self.kv_shared(i) { 1 } else { 2 }) * self.layer_head_dim(i) } else { 0 };
+                qk_norm + indexer.filter(|_| self.mla.is_none()).map_or(0, |x| x.pooled_params(self.hidden_size))
+            }
+        };
         // Gated hyper-connections normalise the streams themselves.
         let own_norms = self.hyper_connections.is_some_and(|c| c.low_rank > 0);
         let norms = match () {
@@ -177,7 +191,7 @@ impl TransformerConfig {
         let sub_norms = if self.sub_norms { self.layer_q_dim(i) + self.layer_intermediate_size(i) } else { 0 };
         let scalar = usize::from(self.layer_scalar);
         let hyper = self.hyper_connections.map_or(0, |c| 2 * c.params(self.hidden_size));
-        self.layer_projection_shapes(i).iter().map(|(r, c)| r * c).sum::<usize>() + router + qk_norm + norms + sub_norms + scalar + hyper
+        self.layer_projection_shapes(i).iter().map(|(r, c)| r * c).sum::<usize>() + router + attention + norms + sub_norms + scalar + hyper
     }
 
     /// Parameters stored as ternary weights.
@@ -211,6 +225,12 @@ impl TransformerConfig {
         self.hyper_connections.map_or(1, |c| c.streams)
     }
 
+    /// Width of the final hidden states: of all residual streams, where gates
+    /// read them apart (Qwen4), else of one.
+    pub fn state_width(&self) -> usize {
+        self.hidden_size * self.hyper_connections.filter(|c| c.low_rank > 0).map_or(1, |c| c.streams)
+    }
+
     /// Parameters of the per-layer inputs outside the blocks: their embedding
     /// table, the projection of the input embeddings and its norm.
     fn per_layer_params(&self) -> usize {
@@ -221,13 +241,14 @@ impl TransformerConfig {
     }
 
     /// Parameters of the multi-token prediction head: input projection,
-    /// three norms and its layers.
+    /// norms, its layers and what follows them.
     fn mtp_params(&self) -> usize {
         let h = self.hidden_size;
         if self.mtp_layers == 0 {
             0
         } else {
-            2 * h * h + 3 * h + self.mtp_layers * self.block_params()
+            let head = self.mtp_config();
+            2 * h * h + h + head.state_width() + self.mtp_layers * head.block_params() + head.output_params()
         }
     }
 

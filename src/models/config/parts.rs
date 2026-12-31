@@ -146,6 +146,27 @@ impl LinearAttentionConfig {
         2 * self.key_size() + self.value_size()
     }
 
+    /// `[out, in]` shapes of the projections of a layer of width `hidden` that
+    /// are ternary when the model's are.
+    pub fn projection_shapes(&self, hidden: usize) -> Vec<(usize, usize)> {
+        let (k, v) = (self.key_size(), self.value_size());
+        match self.kind {
+            LinearKind::GatedDeltaNet => vec![(self.conv_dim(), hidden), (v, hidden), (hidden, v)],
+            LinearKind::Kda => vec![(k, hidden), (k, hidden), (v, hidden), (hidden, v)],
+        }
+    }
+
+    /// Other parameters of a layer of width `hidden`: the convolution, the
+    /// decay parameters, the norm and the projections to the gates.
+    pub fn dense_params(&self, hidden: usize) -> usize {
+        let (heads, decay) = (self.value_heads, self.value_heads * self.decay_width());
+        let gates = match self.kind {
+            LinearKind::GatedDeltaNet => 2 * heads * hidden,
+            LinearKind::Kda => heads * hidden + self.value_dim * (2 * hidden + decay + self.value_size()),
+        };
+        self.conv_dim() * self.conv_kernel + decay + heads + self.value_dim + gates
+    }
+
     /// `f32` values of one sequence's state: convolution history and the
     /// `key_dim × value_dim` matrix of every value head.
     pub fn state_len(&self) -> usize {
@@ -281,6 +302,12 @@ impl IndexerConfig {
         } else {
             self.head_dim
         }
+    }
+
+    /// Parameters beside grouped-query attention, in a layer of width `hidden`:
+    /// the projections to its queries and its one key, and their norms.
+    pub fn pooled_params(&self, hidden: usize) -> usize {
+        (self.heads + 1) * self.head_dim * hidden + 2 * self.head_dim
     }
 }
 
