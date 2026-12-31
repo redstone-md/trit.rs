@@ -1,10 +1,10 @@
 //! The forward pass of an MLA layer in absorbed form.
 
-use rayon::prelude::*;
-
 use super::indexer::IndexerQueries;
 use super::Mla;
 use crate::kernels::attention::{self, AttentionShape};
+use crate::kernels::pool;
+use crate::kernels::vector::{axpy, dot};
 use crate::models::kv_cache::LayerCache;
 use crate::nn::{Forward, Positions};
 use crate::tensor::Tensor;
@@ -77,21 +77,12 @@ impl Mla {
         let kv_b = self.kv_b.data();
         let stride = nope + cfg.v_head_dim;
         let mut queries = vec![0.0f32; rows * heads * width];
-        queries.par_chunks_mut(heads * width).enumerate().for_each(|(r, qr)| {
-            for hh in 0..heads {
-                let wk = &kv_b[hh * stride * vl..(hh * stride + nope) * vl]; // [nope, vl] rows
-                let qn = &q[r * heads * (nope + rd) + hh * (nope + rd)..r * heads * (nope + rd) + hh * (nope + rd) + nope];
-                let out = &mut qr[hh * width..hh * width + vl];
-                // out[j] = Σ_d qn[d] · W_k[h][d][j] — columnwise accumulation.
-                for d in 0..nope {
-                    let a = qn[d];
-                    if a != 0.0 {
-                        let row = &wk[d * vl..(d + 1) * vl];
-                        out.iter_mut().zip(row).for_each(|(o, &w)| *o += a * w);
-                    }
-                }
-                qr[hh * width + vl..(hh + 1) * width].copy_from_slice(&q_rot[(r * heads + hh) * rd..(r * heads + hh + 1) * rd]);
-            }
+        // One task per token and head: a decoded token has work for all threads.
+        pool::for_each_chunk(&mut queries, width, |i, query| {
+            let (latent, rotary) = query.split_at_mut(vl);
+            let wk = &kv_b[i % heads * stride * vl..][..nope * vl];
+            q[i * (nope + rd)..].iter().zip(wk.chunks_exact(vl)).for_each(|(&q, w)| axpy(q, w, latent));
+            rotary.copy_from_slice(&q_rot[i * rd..(i + 1) * rd]);
         });
 
         // ── DSA indexer keys/queries/weights of the new rows ────────────
@@ -153,16 +144,10 @@ impl Mla {
         // ── expand values: out_v[h] = W_v[h] · attn_latent[h] ───────────
         let vd = cfg.v_head_dim;
         let mut expanded = vec![0.0f32; rows * heads * vd];
-        expanded.par_chunks_mut(heads * vd).enumerate().for_each(|(r, er)| {
-            for hh in 0..heads {
-                let latent = &attn[r * heads * width + hh * width..r * heads * width + hh * width + vl];
-                let wv = &kv_b[(hh * stride + nope) * vl..(hh * stride + nope + vd) * vl]; // [vd, vl] rows
-                let out = &mut er[hh * vd..(hh + 1) * vd];
-                for row in 0..vd {
-                    let w = &wv[row * vl..(row + 1) * vl];
-                    out[row] = w.iter().zip(latent).map(|(&a, &b)| a * b).sum();
-                }
-            }
+        pool::for_each_chunk(&mut expanded, vd, |i, values| {
+            let latent = &attn[i * width..][..vl];
+            let wv = &kv_b[(i % heads * stride + nope) * vl..][..vd * vl];
+            values.iter_mut().zip(wv.chunks_exact(vl)).for_each(|(v, w)| *v = dot(w, latent));
         });
 
         let merged = Tensor::from_vec(expanded, [b, t, heads * vd]);

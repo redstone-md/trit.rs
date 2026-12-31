@@ -39,6 +39,9 @@ use crate::Result;
 pub const DT_BIAS: &str = "dt_bias";
 pub const A_LOG: &str = "A_log";
 
+/// Channels a parallel task convolves.
+const CHANNELS: usize = 1024;
+
 /// A delta-rule layer of either kind.
 pub enum DeltaRule {
     Gated(GatedDeltaNet),
@@ -195,13 +198,11 @@ impl Recurrence {
                 scan_head(&c, h, &mixed, gates, seq, LinearState::work_slot(slots, from, to), Some(o))
             });
             state.record(bi, inputs, &mixed, gates);
-            for t in 0..seq {
-                for h in 0..heads {
-                    let row = (rows.start + t) * c.value_size() + h * dv;
-                    let o = &head_out[(h * seq + t) * dv..(h * seq + t + 1) * dv];
-                    self.gated_norm(o, &gate[row..row + dv], &mut out[row..row + dv]);
-                }
-            }
+            let (out, gate) = (&mut out[rows.start * c.value_size()..rows.end * c.value_size()], &gate[rows.start * c.value_size()..]);
+            pool::for_each_chunk(out, dv, |i, out| {
+                let (t, h) = (i / heads, i % heads);
+                self.gated_norm(&head_out[(h * seq + t) * dv..][..dv], &gate[i * dv..][..dv], out);
+            });
         }
         Tensor::from_vec(out, [batch, seq, c.value_size()])
     }
@@ -211,13 +212,14 @@ impl Recurrence {
     fn gates(&self, decay: &[f32], beta: &[f32]) -> Vec<f32> {
         let (heads, width) = (self.cfg.value_heads, self.cfg.decay_width());
         let (a_log, dt_bias) = (self.a_log.data(), self.dt_bias.data());
-        let mut gates = Vec::with_capacity(beta.len() * (width + 1));
-        for (i, &b) in beta.iter().enumerate() {
+        let mut gates = vec![0.0; beta.len() * (width + 1)];
+        pool::for_each_chunk(&mut gates, width + 1, |i, gates| {
             let h = i % heads;
             let (rate, logits, bias) = (a_log[h].exp(), &decay[i * width..(i + 1) * width], &dt_bias[h * width..(h + 1) * width]);
-            gates.extend(logits.iter().zip(bias).map(|(&a, &d)| self.decay_rate(rate, a + d)));
-            gates.push(sigmoid(b));
-        }
+            let (rates, strength) = gates.split_at_mut(width);
+            rates.iter_mut().zip(logits).zip(bias).for_each(|((r, &a), &d)| *r = self.decay_rate(rate, a + d));
+            strength[0] = sigmoid(beta[i]);
+        });
         gates
     }
 
@@ -235,20 +237,25 @@ impl Recurrence {
     fn convolve(&self, x: &[f32], seq: usize, history: &mut [f32]) -> Vec<f32> {
         let (dim, k) = (self.cfg.conv_dim(), self.cfg.conv_kernel);
         let w = self.conv.data();
-        let mut out = vec![0.0f32; seq * dim];
-        let mut window = vec![0.0f32; k - 1 + seq];
-        for ch in 0..dim {
-            let hist = &mut history[ch * (k - 1)..(ch + 1) * (k - 1)];
-            window[..k - 1].copy_from_slice(hist);
-            for t in 0..seq {
-                window[k - 1 + t] = x[t * dim + ch];
+        // Channel by channel, `[dim, seq]`.
+        let mut mixed = vec![0.0f32; dim * seq];
+        pool::for_each_chunk_pair(&mut mixed, CHANNELS * seq, history, CHANNELS * (k - 1), |c, mixed, history| {
+            let mut window = vec![0.0f32; k - 1 + seq];
+            for (i, (out, hist)) in mixed.chunks_exact_mut(seq).zip(history.chunks_exact_mut(k - 1)).enumerate() {
+                let ch = c * CHANNELS + i;
+                let (before, new) = window.split_at_mut(k - 1);
+                before.copy_from_slice(hist);
+                new.iter_mut().enumerate().for_each(|(t, new)| *new = x[t * dim + ch]);
+                let taps = &w[ch * k..(ch + 1) * k];
+                out.iter_mut().zip(window.windows(k)).for_each(|(o, window)| *o = silu(dot(taps, window)));
+                hist.copy_from_slice(&window[seq..]);
             }
-            let taps = &w[ch * k..(ch + 1) * k];
-            for t in 0..seq {
-                out[t * dim + ch] = silu(dot(taps, &window[t..t + k]));
-            }
-            hist.copy_from_slice(&window[seq..seq + k - 1]);
+        });
+        if seq == 1 {
+            return mixed;
         }
+        let mut out = vec![0.0f32; seq * dim];
+        pool::for_each_chunk(&mut out, dim, |t, row| row.iter_mut().enumerate().for_each(|(ch, o)| *o = mixed[ch * seq + t]));
         out
     }
 

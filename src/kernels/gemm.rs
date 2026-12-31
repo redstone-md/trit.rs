@@ -9,6 +9,7 @@
 
 use rayon::prelude::*;
 
+use super::pool;
 use super::vector::{axpy, dot};
 
 /// Below this many multiply-adds the kernels stay single-threaded.
@@ -89,7 +90,7 @@ pub fn matmul_nt(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usi
     } else {
         for (i, crow) in c.chunks_mut(n).enumerate() {
             let arow = &a[i * k..(i + 1) * k];
-            crow.par_chunks_mut(COL_BLOCK).enumerate().for_each(|(jb, blk)| {
+            pool::for_each_chunk(crow, COL_BLOCK, |jb, blk| {
                 for (jj, dst) in blk.iter_mut().enumerate() {
                     let j = jb * COL_BLOCK + jj;
                     store(dst, dot(arow, &b[j * k..(j + 1) * k]));

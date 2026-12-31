@@ -14,9 +14,8 @@
 //! stochastic matrix by Sinkhorn normalisation. The stack starts from equal
 //! streams and ends in their mean. Inference only.
 
-use rayon::prelude::*;
-
 use super::factory::LayerFactory;
+use crate::kernels::pool;
 use crate::kernels::vector::{axpy, dot};
 use crate::models::config::HyperConnectionConfig;
 use crate::nn::{Init, Param};
@@ -73,36 +72,35 @@ impl HyperConnection {
         {
             let weights = [&self.projection, &self.base, &self.scale].map(Tensor::data);
             let [projection, base, scale] = [&weights[0][..], &weights[1][..], &weights[2][..]];
-            let rows = gates.par_chunks_mut(self.cfg.gates()).zip(input.par_chunks_mut(hidden)).zip(streams.par_chunks(width));
-            rows.for_each(|((gates, input), streams)| {
-                self.gates(projection, base, scale, streams, gates);
+            let per_token = self.cfg.gates();
+            pool::for_each_chunk(&mut gates, 1, |i, gate| {
+                gate[0] = dot(&projection[i % per_token * width..][..width], &streams[i / per_token * width..][..width]);
+            });
+            pool::for_each_chunk_pair(&mut gates, per_token, &mut input, hidden, |t, gates, input| {
+                let streams = &streams[t * width..][..width];
+                self.gates(base, scale, streams, gates);
                 streams.chunks_exact(hidden).zip(&gates[..n]).for_each(|(s, &g)| axpy(g, s, input));
             });
         }
         let output = block(&Tensor::from_vec(input, [batch, seq, hidden])).to_vec();
         let mut next = vec![0.0f32; streams.len()];
-        let rows = next
-            .par_chunks_mut(width)
-            .zip(streams.par_chunks(width))
-            .zip(output.par_chunks(hidden))
-            .zip(gates.par_chunks(self.cfg.gates()));
-        rows.for_each(|(((next, streams), output), gates)| {
-            let (post, mix) = gates[n..].split_at(n);
-            for (to, next) in next.chunks_exact_mut(hidden).enumerate() {
-                axpy(post[to], output, next);
-                streams.chunks_exact(hidden).enumerate().for_each(|(from, s)| axpy(mix[from * n + to], s, next));
-            }
+        pool::for_each_chunk(&mut next, hidden, |i, next| {
+            let (t, to) = (i / n, i % n);
+            let (post, mix) = gates[t * self.cfg.gates()..][n..].split_at(n);
+            axpy(post[to], &output[t * hidden..][..hidden], next);
+            streams[t * width..][..width].chunks_exact(hidden).enumerate().for_each(|(from, s)| axpy(mix[from * n + to], s, next));
         });
         Tensor::from_vec(next, [batch, seq, width])
     }
 
-    /// `pre`, `post` and `mix` (`[from, to]`) of one token.
-    fn gates(&self, projection: &[f32], base: &[f32], scale: &[f32], streams: &[f32], out: &mut [f32]) {
+    /// `pre`, `post` and `mix` (`[from, to]`) of one token, from the
+    /// projection of its `streams` in `out`.
+    fn gates(&self, base: &[f32], scale: &[f32], streams: &[f32], out: &mut [f32]) {
         let (n, eps) = (self.cfg.streams, self.cfg.epsilon);
         let sigmoid = |x: f32| 1.0 / (1.0 + (-x).exp());
         let inv = 1.0 / (dot(streams, streams) / streams.len() as f32 + self.norm_eps).sqrt();
-        for (i, ((out, row), &base)) in out.iter_mut().zip(projection.chunks_exact(streams.len())).zip(base).enumerate() {
-            let x = dot(row, streams) * inv * scale[(i / n).min(2)] + base;
+        for (i, (out, &base)) in out.iter_mut().zip(base).enumerate() {
+            let x = *out * inv * scale[(i / n).min(2)] + base;
             *out = match i / n {
                 0 => sigmoid(x) + eps,
                 1 => 2.0 * sigmoid(x),

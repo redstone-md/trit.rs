@@ -5,7 +5,7 @@
 use std::arch::x86_64::*;
 
 use super::{row_with, Input, InputBlock, ACT_SCALES};
-use crate::quant::{CodebookMatrix, Levels, Packed, Scales, Unpack, CODEBOOK_BLOCK, GROUPS, NONLINEAR_LEVELS};
+use crate::quant::{CodebookMatrix, Levels, Packed, Scales, Signs, Unpack, CODEBOOK_BLOCK, GROUPS, NONLINEAR_LEVELS};
 
 /// Weights to a vector.
 const LANE: usize = 32;
@@ -45,6 +45,34 @@ mod vectors {
     pub fn halves([a, b, c, d, e, f, g, h]: [u32; 8]) -> __m256i {
         // SAFETY: as above.
         unsafe { _mm256_set_epi32(h as i32, g as i32, f as i32, e as i32, d as i32, c as i32, b as i32, a as i32) }
+    }
+
+    /// [`Signs::masks`].
+    #[inline(always)]
+    pub fn masks(signs: Signs) -> __m256i {
+        // SAFETY: as above.
+        unsafe {
+            // The signs of 8 weights in all of their bytes.
+            let bits = match signs {
+                Signs::Stored(bits) => {
+                    let byte_of = _mm256_set_epi64x(0x0303_0303_0303_0303, 0x0202_0202_0202_0202, 0x0101_0101_0101_0101, 0);
+                    _mm256_shuffle_epi8(_mm256_set1_epi32(i32::from_le_bytes(bits)), byte_of)
+                }
+                Signs::Even(word) => {
+                    // Every quadword gets its 7 bits; their parity is that of
+                    // the 4 low ones after adding the others to them.
+                    let shifted = _mm256_srlv_epi64(_mm256_set1_epi32(word as i32), _mm256_set_epi64x(21, 14, 7, 0));
+                    let stored = _mm256_and_si256(shifted, _mm256_set1_epi64x(127));
+                    let folded = _mm256_xor_si256(stored, _mm256_srli_epi64::<4>(stored));
+                    let odd = _mm_set_epi8(0, -128, -128, 0, -128, 0, 0, -128, -128, 0, 0, -128, 0, -128, -128, 0);
+                    let eighth = _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(odd), folded);
+                    let first_of = _mm256_broadcastsi128_si256(_mm_set_epi64x(0x0808_0808_0808_0808, 0));
+                    _mm256_shuffle_epi8(_mm256_or_si256(stored, eighth), first_of)
+                }
+            };
+            let bit = _mm256_set1_epi64x(0x8040_2010_0804_0201_u64 as i64);
+            _mm256_cmpeq_epi8(_mm256_and_si256(bits, bit), bit)
+        }
     }
 
     /// `x` with the bytes negated whose `masks` are set.
@@ -165,14 +193,14 @@ impl<'a> Products<'a> {
 
 impl Unpack for Products<'_> {
     #[inline(always)]
-    fn signed(&mut self, i: usize, magnitudes: [u64; 4], masks: [u64; 4], factors: [i16; 2]) {
-        let x = vectors::negated(self.activations(i), vectors::words(masks));
+    fn signed(&mut self, i: usize, magnitudes: [u64; 4], signs: Signs, factors: [i16; 2]) {
+        let x = vectors::negated(self.activations(i), vectors::masks(signs));
         self.add(i, vectors::words(magnitudes), x, factors);
     }
 
     #[inline(always)]
-    fn signed_halves(&mut self, i: usize, magnitudes: [u32; 8], masks: [u64; 4], factors: [i16; 2]) {
-        let x = vectors::negated(self.activations(i), vectors::words(masks));
+    fn signed_halves(&mut self, i: usize, magnitudes: [u32; 8], signs: Signs, factors: [i16; 2]) {
+        let x = vectors::negated(self.activations(i), vectors::masks(signs));
         self.add(i, vectors::halves(magnitudes), x, factors);
     }
 
@@ -227,13 +255,13 @@ impl Stored {
 
 impl Unpack for Stored {
     #[inline(always)]
-    fn signed(&mut self, i: usize, magnitudes: [u64; 4], masks: [u64; 4], factors: [i16; 2]) {
-        self.store(i, vectors::negated(vectors::words(magnitudes), vectors::words(masks)), factors);
+    fn signed(&mut self, i: usize, magnitudes: [u64; 4], signs: Signs, factors: [i16; 2]) {
+        self.store(i, vectors::negated(vectors::words(magnitudes), vectors::masks(signs)), factors);
     }
 
     #[inline(always)]
-    fn signed_halves(&mut self, i: usize, magnitudes: [u32; 8], masks: [u64; 4], factors: [i16; 2]) {
-        self.store(i, vectors::negated(vectors::halves(magnitudes), vectors::words(masks)), factors);
+    fn signed_halves(&mut self, i: usize, magnitudes: [u32; 8], signs: Signs, factors: [i16; 2]) {
+        self.store(i, vectors::negated(vectors::halves(magnitudes), vectors::masks(signs)), factors);
     }
 
     #[inline(always)]

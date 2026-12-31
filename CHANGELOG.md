@@ -34,6 +34,9 @@ and older are in [docs/changelog/0.2.md](docs/changelog/0.2.md). The format foll
   instead of as 8-bit copies, which leaves more memory for experts; experts in these types are read
   from the SSD when they are chosen.
 - Experts that are in memory, and the shared one, are computed while others are read from the SSD.
+- A decoded token of models with latent attention (MLA), delta attention (KDA) or hyper-connections
+  spreads its small steps over all threads, and `iq2_xxs`, `iq2_s` and `iq3_xxs` weights are
+  computed 10 to 20 % faster with AVX2.
 
 ### Fixed
 

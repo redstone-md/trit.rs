@@ -7,7 +7,8 @@
 //! never wait for more than the matrices they need next, and keeps those in
 //! the most demand.
 
-use std::collections::HashMap;
+use std::cmp::Ordering;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
 use std::io;
 use std::ops::{Deref, Range};
@@ -50,23 +51,39 @@ impl Deref for Block {
 /// The matrix at some place of some file.
 type Key = (usize, usize);
 
-/// How often a matrix is used, older uses counting less.
-#[derive(Clone, Copy, Default)]
-struct Demand {
-    uses: f64,
-    at: u64,
-}
+/// How often a matrix is used, older uses counting less: the logarithm of
+/// the uses at load 0 that would count as much. All demands fade alike, so
+/// their order only changes with new uses.
+#[derive(Clone, Copy, PartialEq)]
+struct Demand(f64);
 
 impl Demand {
-    /// The demand at load `now`.
-    fn faded(self, now: u64) -> f64 {
-        self.uses * (-((now - self.at) as f64) / HALF_LIFE).exp2()
+    /// The demand after a use at load `now` of a matrix that had `before`.
+    fn after_use(before: Option<Self>, now: u64) -> Self {
+        let now = now as f64 / HALF_LIFE;
+        Self((before.map_or(0.0, |d| (d.0 - now).exp2()) + 1.0).log2() + now)
+    }
+}
+
+impl Eq for Demand {}
+
+impl PartialOrd for Demand {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Demand {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.total_cmp(&other.0)
     }
 }
 
 #[derive(Default)]
 struct State {
     blocks: HashMap<Key, Arc<Block>>,
+    /// The keys of `blocks`, those in the least demand first.
+    order: BTreeSet<(Demand, Key)>,
     /// Demand of every matrix ever loaded, in memory or not.
     demand: HashMap<Key, Demand>,
     /// Bytes of `blocks`.
@@ -81,15 +98,22 @@ impl State {
         self.now += 1;
         let now = self.now;
         keys.map(|key| {
-            let demand = self.demand.entry(key).or_default();
-            *demand = Demand { uses: demand.faded(now) + 1.0, at: now };
-            self.blocks.get(&key).cloned()
+            let before = self.demand.get(&key).copied();
+            let demand = Demand::after_use(before, now);
+            self.demand.insert(key, demand);
+            let block = self.blocks.get(&key).cloned();
+            if let (Some(_), Some(before)) = (&block, before) {
+                self.order.remove(&(before, key));
+                self.order.insert((demand, key));
+            }
+            block
         })
         .collect()
     }
 
     fn insert(&mut self, key: Key, block: Arc<Block>) {
         self.bytes += block.pages.len() * PAGE;
+        self.order.insert((self.demand[&key], key));
         if let Some(old) = self.blocks.insert(key, block) {
             self.bytes -= old.pages.len() * PAGE;
         }
@@ -99,16 +123,9 @@ impl State {
     /// `limit`, and return their memory for new ones.
     fn make_room(&mut self, need: usize, limit: usize) -> Vec<Vec<Page>> {
         let mut spare = Vec::new();
-        if self.bytes + need <= limit {
-            return spare;
-        }
-        let mut order: Vec<(f64, Key)> = self.blocks.keys().map(|k| (self.demand[k].faded(self.now), *k)).collect();
-        order.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-        for (_, key) in order {
-            if self.bytes + need <= limit {
-                break;
-            }
-            let block = self.blocks.remove(&key).expect("listed above");
+        while self.bytes + need > limit {
+            let Some((_, key)) = self.order.pop_first() else { break };
+            let block = self.blocks.remove(&key).expect("every key in order has a block");
             self.bytes -= block.pages.len() * PAGE;
             spare.extend(Arc::into_inner(block).map(|b| b.pages));
         }
@@ -360,8 +377,11 @@ mod tests {
 
     #[test]
     fn demand_fades() {
-        let old = Demand { uses: 3.0, at: 0 };
-        assert_eq!(old.faded(0), 3.0);
-        assert!((old.faded(HALF_LIFE as u64 * 2) - 0.75).abs() < 1e-9);
+        let used = |at: &[u64]| at.iter().fold(None, |before, &now| Some(Demand::after_use(before, now))).unwrap();
+        let life = HALF_LIFE as u64;
+        // Three uses count less than one after two half-lives, and more before.
+        assert!(used(&[0, 0, 0]) > used(&[life]));
+        assert!(used(&[0, 0, 0]) < used(&[2 * life]));
+        assert!((used(&[0, life]).0 - (1.5f64.log2() + 1.0)).abs() < 1e-9);
     }
 }
