@@ -54,7 +54,7 @@ trit serve -m bonsai-8b.trit --host 0.0.0.0 --port 8080 --ctx 8192 --no-think
 `/v1/completions` и `/completion`. `null` и пустая строка означают, что поля нет.
 
 * **Шаблон чата** — `--template auto|plain|chatml`: `auto` выбирает ChatML, если в
-  токенизаторе есть `<|im_start|>`/`<|im_end|>` (Qwen), иначе разметку Falcon3 или BitNet
+  токенизаторе есть `<|im_start|>`/`<|im_end|>` (Qwen), иначе разметку GLM-5.3, Falcon3 или BitNet
   2B4T, если модель несёт их шаблон, иначе префиксы `--user-prefix`/`--assistant-prefix` (они
   же, если хоть один задан). У моделей, в токенизаторе которых есть токен
   `<think>`, ответ по умолчанию начинается с рассуждения (`<think>\n` в конце промпта — так

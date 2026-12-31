@@ -1,6 +1,7 @@
 //! Prompt layout: ChatML turns, Hermes tool lists and calls, and Qwen3-style
 //! reasoning blocks ([`XmlVariant`] lays out the XML ones).
 
+use super::glm;
 use super::marks::Marks;
 use super::reasoning::ReasoningSplitter;
 use super::xml::{push_turn, XmlVariant};
@@ -31,15 +32,20 @@ pub enum ChatTemplate {
     ChatMl { think: Thinking },
     /// ChatML with tool calls as XML ([`CallFormat::QwenXml`]).
     QwenXml { think: Thinking, variant: XmlVariant },
+    /// GLM-5.3's role tokens.
+    Glm { think: Thinking },
     /// Marks around the messages (Falcon3, BitNet).
     Marked(&'static Marks),
 }
 
 impl ChatTemplate {
-    /// ChatML when the tokenizer knows its markers, else `fallback`.
+    /// ChatML when the tokenizer knows its markers, GLM's layout when the
+    /// model came with it, else `fallback`.
     pub fn detect(tokenizer: &dyn Tokenizer, think: bool, fallback: Self) -> Self {
         if tokenizer.token_id(IM_START).is_some() && tokenizer.token_id(IM_END).is_some() {
             Self::chatml(tokenizer, think)
+        } else if glm::detect(tokenizer) {
+            Self::Glm { think: Thinking::detect(tokenizer, think) }
         } else {
             fallback
         }
@@ -62,7 +68,7 @@ impl ChatTemplate {
             Self::Plain { .. } => true,
             Self::ChatMl { .. } => !own.contains(IM_START),
             Self::QwenXml { .. } => !XmlVariant::is_known(own),
-            Self::Marked(_) => false,
+            Self::Glm { .. } | Self::Marked(_) => false,
         })
     }
 
@@ -77,7 +83,7 @@ impl ChatTemplate {
     /// How replies start unless a request says otherwise.
     pub fn default_start(&self) -> ReplyStart {
         let think = match self {
-            Self::ChatMl { think } | Self::QwenXml { think, .. } => *think,
+            Self::ChatMl { think } | Self::QwenXml { think, .. } | Self::Glm { think } => *think,
             Self::Plain { .. } | Self::Marked(_) => Thinking::Unsupported,
         };
         ReplyStart { think, effort: None }
@@ -116,6 +122,9 @@ impl ChatTemplate {
         }
         let start = self.default_start();
         let given = (!system.is_empty()).then_some(system);
+        if first {
+            out.push_str(&self.opening(start));
+        }
         match self {
             Self::QwenXml { variant, .. } if first => out.push_str(&variant.system_turn(given, &[], start)),
             _ if first => given.into_iter().for_each(|s| self.push_turn(&mut out, Role::System, s)),
@@ -160,7 +169,7 @@ impl ChatTemplate {
             return variant.render(messages, tools, start);
         }
         let exact = !tools.is_empty();
-        let mut out = String::new();
+        let mut out = self.opening(start);
         let mut first = 0;
         if exact {
             let system = match messages.first() {
@@ -231,6 +240,7 @@ impl ChatTemplate {
     fn through_stop(&self, reply: &str) -> Result<String> {
         let text = match self {
             Self::Plain { user, .. } => format!("{reply}{}", user.trim_end()),
+            Self::Glm { .. } => format!("{reply}{}", glm::USER),
             _ => reply.to_string(),
         };
         let stops = self.stop_strings();
@@ -238,6 +248,14 @@ impl ChatTemplate {
         match ends[..] {
             [end] => Ok(text[..end].to_string()),
             _ => bail!(Config, "the reply must hold the stop string {stops:?} exactly once, at its end (generation stops there)"),
+        }
+    }
+
+    /// Text before the first message.
+    fn opening(&self, start: ReplyStart) -> String {
+        match self {
+            Self::Glm { .. } => glm::opening(start),
+            _ => String::new(),
         }
     }
 
@@ -252,6 +270,7 @@ impl ChatTemplate {
                 };
                 out.push_str(&format!("{prefix}{content}\n"));
             }
+            Self::Glm { .. } => glm::push_turn(out, role, content),
             Self::Marked(marks) => {
                 let [before, after] = marks.around(role);
                 out.push_str(&format!("{before}{}{after}", marks.text(content)));
@@ -266,6 +285,7 @@ impl ChatTemplate {
     /// Append a tool result; consecutive results share one user turn.
     fn push_tool_response(&self, out: &mut String, content: &str, first: bool, last: bool) {
         let (open, close) = match self {
+            Self::Glm { .. } => return glm::push_tool_response(out, content, first),
             Self::Plain { user, .. } => (user.trim_end().to_string(), "\n".to_string()),
             Self::Marked(marks) => {
                 let [before, after] = marks.around(Role::Tool);
@@ -289,6 +309,7 @@ impl ChatTemplate {
     fn push_assistant(&self, out: &mut String, m: &ChatMessage, skip_block: bool, after_query: bool) {
         let think = match self {
             Self::ChatMl { think } | Self::QwenXml { think, .. } => *think,
+            Self::Glm { .. } => return glm::push_assistant(out, m),
             Self::Plain { .. } | Self::Marked(_) => {
                 self.push_reply_prefix(out, self.default_start());
                 let content = if let Self::Marked(marks) = self { marks.text(&m.content) } else { &m.content };
@@ -321,6 +342,7 @@ impl ChatTemplate {
     fn reply_end(&self) -> String {
         match self {
             Self::Plain { .. } => "\n".to_string(),
+            Self::Glm { .. } => String::new(),
             Self::Marked(marks) => marks.assistant[1].to_string(),
             Self::ChatMl { .. } | Self::QwenXml { .. } => format!("{IM_END}\n"),
         }
@@ -330,6 +352,7 @@ impl ChatTemplate {
     fn push_reply_prefix(&self, out: &mut String, start: ReplyStart) {
         match self {
             Self::Plain { assistant, .. } => out.push_str(assistant),
+            Self::Glm { .. } => out.push_str(&glm::reply_prefix(start)),
             Self::Marked(marks) => out.push_str(marks.assistant[0]),
             Self::ChatMl { .. } | Self::QwenXml { .. } => out.push_str(&start.chatml()),
         }
@@ -339,6 +362,7 @@ impl ChatTemplate {
     pub fn stop_strings(&self) -> Vec<String> {
         match self {
             Self::Plain { user, .. } => vec![format!("\n{}", user.trim_end())],
+            Self::Glm { .. } => vec![glm::USER.to_string()],
             Self::Marked(marks) => vec![marks.stop.to_string()],
             Self::ChatMl { .. } | Self::QwenXml { .. } => vec![IM_END.to_string()],
         }
@@ -348,6 +372,7 @@ impl ChatTemplate {
     pub fn turn_start(&self, tokenizer: &dyn Tokenizer) -> Option<u32> {
         match self {
             Self::Plain { .. } | Self::Marked(_) => None,
+            Self::Glm { .. } => tokenizer.token_id(glm::USER),
             Self::ChatMl { .. } | Self::QwenXml { .. } => tokenizer.token_id(IM_START),
         }
     }
@@ -358,6 +383,7 @@ impl ChatTemplate {
     pub fn stop_tokens(&self, tokenizer: &dyn Tokenizer) -> Vec<u32> {
         match self {
             Self::Plain { .. } => Vec::new(),
+            Self::Glm { .. } => glm::stop_tokens(tokenizer),
             Self::Marked(marks) => tokenizer.token_id(marks.stop).into_iter().collect(),
             Self::ChatMl { .. } | Self::QwenXml { .. } => {
                 [IM_END, IM_START, EOS_TOKEN].iter().filter_map(|t| tokenizer.token_id(t)).collect()
@@ -388,7 +414,7 @@ pub(crate) fn tools_system(system: Option<&str>, tools: &[String]) -> String {
 }
 
 /// Append the `<tool_call>` blocks of an assistant message whose (visible) content is `content`.
-fn push_tool_calls(out: &mut String, content: &str, calls: &[ToolCall]) {
+pub(super) fn push_tool_calls(out: &mut String, content: &str, calls: &[ToolCall]) {
     for (i, call) in calls.iter().enumerate() {
         if i > 0 || !content.is_empty() {
             out.push('\n');

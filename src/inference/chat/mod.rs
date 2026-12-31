@@ -1,5 +1,6 @@
 //! Chat prompt templates, tool calls and reasoning (`<think>`) extraction.
 
+mod glm;
 mod layout;
 mod marks;
 mod reasoning;

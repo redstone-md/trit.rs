@@ -56,7 +56,7 @@ fields) rather than ignored: `grammar`, `json_schema`, `guided_json`, `guided_re
 empty string count as absent.
 
 * **Chat template** — `--template auto|plain|chatml`: `auto` picks ChatML when the tokenizer
-  has `<|im_start|>`/`<|im_end|>` (Qwen), else the layout of Falcon3 or BitNet 2B4T when the
+  has `<|im_start|>`/`<|im_end|>` (Qwen), else the layout of GLM-5.3, Falcon3 or BitNet 2B4T when the
   model carries their template, else the `--user-prefix`/`--assistant-prefix` prefixes (these
   also when one is given). With models whose tokenizer has a `<think>` token the reply starts with
   reasoning by default (`<think>\n` at the end of the prompt — the layout of Maple's

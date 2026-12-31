@@ -1,6 +1,6 @@
 //! Prompts of the models that write tool calls as XML (Qwen3.5 and
 //! Ternary-Bonsai 27B, 2 and 2.5) and of the templates made of marks
-//! (Falcon3, BitNet), byte for byte as HF transformers renders them with the
+//! (Falcon3, BitNet), and of GLM-5.3, byte for byte as HF transformers renders them with the
 //! models' own chat templates, thinking on and off. The fixtures come from
 //! `fixtures/gen_xml_chat_templates.py`.
 
@@ -33,6 +33,7 @@ fn source(name: &str) -> String {
             r"{{- '<|user|>\n' + message['content'] + '\n' }}{{- '<|assistant|>\n' + message['content'] + eos_token + '\n' }}".into()
         }
         "bitnet" => "{% set content = message['role'] | capitalize + ': '+ message['content'] | trim + '<|eot_id|>' %}".into(),
+        "glm53" => "[gMASK]<sop>\n<|system|>Reasoning Effort: {{ effective_reasoning_effort | capitalize }}".into(),
         other => panic!("unknown template {other}"),
     }
 }
@@ -44,6 +45,7 @@ fn tokenizer(name: &str) -> HfBpeTokenizer {
     let known: &[&str] = match name {
         "falcon3" => &["<|endoftext|>"],
         "bitnet" => &["<|eot_id|>"],
+        "glm53" => &["<|endoftext|>", "<|user|>", "<|assistant|>", "<|observation|>", "<think>"],
         _ => &["<|im_start|>", "<|im_end|>", "<think>"],
     };
     let mut next = tokens.iter().filter_map(|t| t["id"].as_u64()).max().unwrap() + 1;
@@ -89,7 +91,7 @@ fn prompts_match_the_reference_chat_templates() {
         *names.entry(name).or_insert(0) += 1;
     }
     let count = |n: &str| names[n];
-    assert_eq!(["qwen35", "bonsai27", "bonsai2", "bonsai25", "falcon3", "bitnet"].map(count), [10, 10, 10, 14, 2, 2]);
+    assert_eq!(["qwen35", "bonsai27", "bonsai2", "bonsai25", "falcon3", "bitnet", "glm53"].map(count), [10, 10, 10, 14, 2, 2, 6]);
 }
 
 #[test]
@@ -112,6 +114,11 @@ fn the_templates_are_recognised() {
         assert!(matches!(given.resolve(&tokenizer), ChatTemplate::Plain { .. }));
         assert!(!given.picks_foreign(&given.resolve(&tokenizer), &tokenizer));
     }
+    let tokenizer_glm = tokenizer("glm53");
+    let glm = template(&tokenizer_glm);
+    assert_eq!(glm, ChatTemplate::Glm { think: Thinking::Open });
+    assert!(!Layout::default().picks_foreign(&glm, &tokenizer_glm));
+    assert_eq!(glm.stop_tokens(&tokenizer_glm).len(), 3);
     // A template that is not known, as Zephyr's, which ends user turns too.
     let zephyr = r"{{ '<|user|>\n' + message['content'] + eos_token }}{{ '<|assistant|>\n' + message['content'] + eos_token }}";
     let tokenizer = tokenizer("falcon3").with_chat_template(Some(zephyr.into()));
@@ -125,7 +132,9 @@ fn the_templates_are_recognised() {
 #[test]
 fn thinking_leaves_the_conversation_as_it_is() {
     let mut checked = 0;
-    for (name, raw, _) in cases().filter(|(_, raw, _)| !raw.contains("enable_thinking") && !raw.contains("reasoning_effort")) {
+    for (name, raw, _) in
+        cases().filter(|(name, raw, _)| name != "glm53" && !raw.contains("enable_thinking") && !raw.contains("reasoning_effort"))
+    {
         let with = |field: &str| render(&name, &format!("{},{field}}}", raw.trim_end().strip_suffix('}').unwrap()));
         let history = |prompt: String| prompt[..prompt.rfind("<|im_start|>assistant\n").unwrap()].to_string();
         if !name.starts_with("falcon") && !name.starts_with("bitnet") {
@@ -145,7 +154,7 @@ fn thinking_leaves_the_conversation_as_it_is() {
 /// reasoning block that the models' templates drop from earlier replies.
 #[test]
 fn turns_match_the_first_prompt() {
-    for name in ["qwen35", "bonsai27", "bonsai2", "bonsai25", "falcon3", "bitnet"] {
+    for name in ["qwen35", "bonsai27", "bonsai2", "bonsai25", "falcon3", "bitnet", "glm53"] {
         let template = template(&tokenizer(name));
         for system in ["", "Be brief."] {
             let mut messages = vec![json!({ "role": "user", "content": "hi" })];

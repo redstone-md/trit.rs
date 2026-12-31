@@ -7,7 +7,8 @@ TEMPLATE_DIR holds the chat templates of the models as Jinja files: qwen35.jinja
 bonsai2.jinja (prism-ml/Ternary-Bonsai-2-2B-mlx-2bit), bonsai25.jinja
 (prism-ml/Ternary-Bonsai-2.5-27B-mlx-2bit), falcon3.jinja
 (tiiuae/Falcon3-1B-Instruct-1.58bit) and bitnet.jinja (microsoft/bitnet-b1.58-2B-4T),
-the last two from the `chat_template` of tokenizer_config.json.
+these two from the `chat_template` of tokenizer_config.json, and
+glm53.jinja (zai-org/GLM-5.3-Flash).
 Every line holds a template name, an OpenAI chat request (as raw JSON text, whose
 key order matters) and the prompt transformers renders for it.
 """
@@ -22,6 +23,7 @@ from gen_chat_templates import NO_PARAMS, READ_FILE, WEATHER, call
 
 XML = ["qwen35", "bonsai27", "bonsai2", "bonsai25"]
 MARKED = ["falcon3", "bitnet"]
+GLM = ["glm53"]
 EOS = {"falcon3": "<|endoftext|>", "bitnet": "<|eot_id|>"}
 
 EDIT_ARGS = {
@@ -72,7 +74,7 @@ PLAIN = [
     {"role": "user", "content": "end"},
 ]
 ON, OFF = {"chat_template_kwargs": {"enable_thinking": True}}, {"chat_template_kwargs": {"enable_thinking": False}}
-LOW, MEDIUM = {"reasoning_effort": "low"}, {"reasoning_effort": "medium"}
+LOW, MEDIUM, HIGH = ({"reasoning_effort": effort} for effort in ("low", "medium", "high"))
 
 CASES = [
     # (templates, request)
@@ -92,6 +94,12 @@ CASES = [
     (["bonsai25"], {"messages": PLAIN[:1], **MEDIUM}),
     (MARKED, {"messages": PLAIN[:1]}),
     (MARKED, {"messages": [{"role": "system", "content": "Be brief."}, PLAIN[0], {"role": "assistant", "content": "Hello! "}, PLAIN[2]]}),
+    (GLM, {"messages": PLAIN[:1]}),
+    (GLM, {"messages": [SYSTEM] + PLAIN}),
+    (GLM, {"messages": PLAIN, **LOW}),
+    (GLM, {"messages": PLAIN[:3], **MEDIUM}),
+    (GLM, {"messages": PLAIN[:1], **HIGH}),
+    (GLM, {"messages": [PLAIN[0], {"role": "assistant", "content": " Calling. "}, {"role": "tool", "content": "18°C\n"}, {"role": "tool", "content": "x"}]}),
 ]
 
 
@@ -105,7 +113,7 @@ def with_objects(messages):
 
 
 def main():
-    templates = {name: (pathlib.Path(sys.argv[1]) / f"{name}.jinja").read_text() for name in XML + MARKED}
+    templates = {name: (pathlib.Path(sys.argv[1]) / f"{name}.jinja").read_text() for name in XML + MARKED + GLM}
     for i, (names, request) in enumerate(CASES):
         raw = json.dumps(request, ensure_ascii=i % 3 == 1, separators=(",", ":") if i % 2 else None)
         for name in names:
