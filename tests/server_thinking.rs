@@ -47,7 +47,9 @@ fn check_call(call: &Value) -> String {
     let args: Value = serde_json::from_str(call["function"]["arguments"].as_str().unwrap()).unwrap_or_else(|e| panic!("{e}: {call}"));
     let name = call["function"]["name"].as_str().unwrap();
     if name == "get_weather" {
-        assert!(args["city"].is_string() && args["days"].is_i64(), "{call}");
+        // `-0` is an integer too, which serde_json reads as a float.
+        let whole = args["days"].as_f64().is_some_and(|d| d.fract() == 0.0);
+        assert!(args["city"].is_string() && whole, "{call}");
         assert!(args.get("unit").is_none_or(|u| u == "C" || u == "F"), "{call}");
     } else {
         assert_eq!((name, &args), ("now", &json!({})));
