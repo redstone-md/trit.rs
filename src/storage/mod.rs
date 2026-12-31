@@ -1,5 +1,7 @@
 //! Byte storage (owned or memory-mapped) and shared file helpers.
 
+mod resident;
+
 use std::fmt::Display;
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -8,6 +10,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use memmap2::Mmap;
+use rayon::prelude::*;
+
+use resident::{Block, DirectFile, Loading};
 
 use crate::memory::MemoryBudget;
 use crate::{bail, Result, TritError};
@@ -19,6 +24,8 @@ pub struct Mapping {
     /// memory available when it was opened, so its bytes will be read from
     /// the disk again and again.
     outgrows_memory: bool,
+    /// The same file for reads past the page cache, if it outgrows memory.
+    direct: Option<DirectFile>,
 }
 
 impl Mapping {
@@ -54,7 +61,12 @@ const READ_AHEAD: usize = 128 << 10;
 #[derive(Clone)]
 pub enum ByteStorage {
     Owned(Arc<Vec<u8>>),
-    Mapped { map: Arc<Mapping>, range: Range<usize> },
+    Mapped {
+        map: Arc<Mapping>,
+        range: Range<usize>,
+    },
+    /// A copy in memory of a window into a larger file.
+    Resident(Arc<Block>),
 }
 
 impl ByteStorage {
@@ -76,6 +88,25 @@ impl ByteStorage {
         matches!(self, Self::Mapped { map, .. } if map.outgrows_memory)
     }
 
+    /// Start to load what will be used soon of files that do not fit in
+    /// memory, the first of `wanted` first. All are parts of one model.
+    /// The copies in the most demand are kept for later loads.
+    pub fn load<'a>(wanted: &[&'a Self]) -> Vec<Load<'a>> {
+        let direct = |storage: &'a Self| match storage {
+            Self::Mapped { map, range } => map.direct.as_ref().map(|file| (file, range.clone())),
+            _ => None,
+        };
+        let mut loading = match wanted.iter().map(|w| direct(w)).collect::<Option<Vec<_>>>() {
+            Some(places) => DirectFile::load(&places),
+            None => {
+                wanted.par_iter().for_each(|w| w.read_ahead());
+                Vec::new()
+            }
+        }
+        .into_iter();
+        wanted.iter().map(|source| Load { source, loading: loading.next() }).collect()
+    }
+
     /// Have the operating system start to read bytes that will be used soon,
     /// if their file does not fit in memory. An SSD delivers many large
     /// reads at once much faster than the page faults of a few threads, each
@@ -89,6 +120,20 @@ impl ByteStorage {
     }
 }
 
+/// Bytes on their way into memory (see [`ByteStorage::load`]).
+pub struct Load<'a> {
+    source: &'a ByteStorage,
+    loading: Option<Loading<'a>>,
+}
+
+impl Load<'_> {
+    /// The bytes, once they are there. What cannot be read past the page
+    /// cache is left to it.
+    pub fn wait(self) -> ByteStorage {
+        self.loading.and_then(Loading::wait).map_or_else(|| self.source.clone(), ByteStorage::Resident)
+    }
+}
+
 impl Deref for ByteStorage {
     type Target = [u8];
 
@@ -96,6 +141,7 @@ impl Deref for ByteStorage {
         match self {
             Self::Owned(v) => v,
             Self::Mapped { map, range } => &map[range.clone()],
+            Self::Resident(block) => block,
         }
     }
 }
@@ -128,8 +174,12 @@ impl MappedFile {
         };
         let maps = paths.iter().map(|path| map(path.as_ref())).collect::<Result<Vec<_>>>()?;
         let outgrows_memory = maps.iter().map(|map| map.len() as u64).sum::<u64>() > MemoryBudget::detect().available;
-        let files = maps.into_iter().zip(paths);
-        Ok(files.map(|(map, path)| Self { map: Arc::new(Mapping { map, outgrows_memory }), path: path.as_ref().to_path_buf() }).collect())
+        let mut direct = outgrows_memory.then(|| DirectFile::open_all(paths)).flatten().unwrap_or_default().into_iter();
+        let file = |(map, path): (Mmap, &_)| {
+            let map = Arc::new(Mapping { map, outgrows_memory, direct: direct.next() });
+            Self { map, path: AsRef::<Path>::as_ref(path).to_path_buf() }
+        };
+        Ok(maps.into_iter().zip(paths).map(file).collect())
     }
 
     pub fn map(&self) -> &Arc<Mapping> {
@@ -331,11 +381,32 @@ mod tests {
             // SAFETY: nothing changes the file.
             let map = unsafe { Mmap::map(&File::open(dir.file("w.bin")).unwrap()).unwrap() };
             // Neither end of the range is that of a page or of a request.
-            let s = ByteStorage::mapped(Arc::new(Mapping { outgrows_memory: map.len() as u64 > available, map }), 5000..299_999);
+            let s =
+                ByteStorage::mapped(Arc::new(Mapping { outgrows_memory: map.len() as u64 > available, map, direct: None }), 5000..299_999);
             s.read_ahead();
             assert_eq!((s.outgrows_memory(), &s[..]), (outgrows, &bytes[5000..299_999]));
         }
         assert!(!ByteStorage::owned(bytes).outgrows_memory());
+    }
+
+    #[test]
+    fn loaded_bytes_equal_those_of_the_file() {
+        let dir = crate::testing::TempDir::new("storage-load");
+        let path = dir.file("model.bin");
+        let bytes: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let direct = |on: bool| on.then(|| DirectFile::open_all(&[&path])).flatten().map(|mut files| files.remove(0));
+        // Past the page cache, where the system can, and through it.
+        for direct in [direct(true), direct(false)] {
+            // SAFETY: the file is not modified while mapped.
+            let map = unsafe { Mmap::map(&File::open(&path).unwrap()).unwrap() };
+            let resident = direct.is_some();
+            let map = Arc::new(Mapping { map, outgrows_memory: true, direct });
+            let parts = [5000..60_001, 60_001..100_000].map(|range| ByteStorage::mapped(map.clone(), range));
+            let loaded: Vec<ByteStorage> = ByteStorage::load(&parts.iter().collect::<Vec<_>>()).into_iter().map(Load::wait).collect();
+            assert!(loaded.iter().all(|part| matches!(part, ByteStorage::Resident(_)) == resident));
+            assert_eq!(loaded.iter().map(|part| &part[..]).collect::<Vec<_>>(), [&bytes[5000..60_001], &bytes[60_001..]]);
+        }
     }
 
     #[test]

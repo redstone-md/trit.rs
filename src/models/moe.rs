@@ -19,6 +19,7 @@ use crate::kernels::softmax::softmax_inplace;
 use crate::kernels::ternary::{matmul_i8_routed, QuantizedRows};
 use crate::nn::{join_path, Forward, Init, Module, Projection, ProjectionKind};
 use crate::quant::{ActQuant, CodebookMatrix, PackedTernary};
+use crate::storage::{ByteStorage, Load};
 use crate::tensor::{will_record, Tensor};
 use crate::Result;
 
@@ -31,6 +32,10 @@ pub const EXPERTS: &str = "experts";
 pub const CORRECTION_BIAS: &str = "e_score_correction_bias";
 /// Always-on shared expert (DeepSeek/GLM `mlp.shared_experts`).
 pub const SHARED_EXPERTS: &str = "shared_experts";
+
+/// Experts of a model that does not fit in memory loaded and computed with at
+/// a time: all of those of a long prompt would take gigabytes.
+const LOADED_AT_ONCE: usize = 32;
 
 /// Routed experts plus an optional shared one.
 pub struct MoeMlp {
@@ -51,19 +56,32 @@ pub struct MoeMlp {
 /// Expert weights whose products run in one parallel pass on int8 activations.
 trait ExpertWeight: Send + Sync {
     fn products(pairs: &[(&QuantizedRows, &Arc<Self>)]) -> Vec<Vec<f32>>;
+
+    /// Whether these are weights of a model that does not fit in memory, so
+    /// that most chosen experts are on the disk.
     fn outgrows_memory(&self) -> bool;
-    fn read_ahead(&self);
+
+    /// Start to load `weights` of such a model, the first ones first; the
+    /// functions returned wait for one each.
+    fn load<'a>(weights: &[&'a Arc<Self>]) -> Vec<Pending<'a, Self>>;
 }
+
+/// Waits for weights on their way into memory.
+type Pending<'a, W> = Box<dyn FnOnce() -> Arc<W> + 'a>;
 
 impl ExpertWeight for PackedTernary {
     fn products(pairs: &[(&QuantizedRows, &Arc<Self>)]) -> Vec<Vec<f32>> {
         matmul_i8_routed(pairs)
     }
+
     fn outgrows_memory(&self) -> bool {
         self.storage().outgrows_memory()
     }
-    fn read_ahead(&self) {
-        PackedTernary::read_ahead(self);
+
+    /// The matrices themselves: the GPU knows them by their identity.
+    fn load<'a>(weights: &[&'a Arc<Self>]) -> Vec<Pending<'a, Self>> {
+        weights.par_iter().for_each(|w| w.read_ahead());
+        weights.iter().map(|&w| -> Pending<'a, Self> { Box::new(move || w.clone()) }).collect()
     }
 }
 
@@ -71,11 +89,15 @@ impl ExpertWeight for CodebookMatrix {
     fn products(pairs: &[(&QuantizedRows, &Arc<Self>)]) -> Vec<Vec<f32>> {
         codebook::matmul_grouped(pairs)
     }
+
     fn outgrows_memory(&self) -> bool {
         self.storage().outgrows_memory()
     }
-    fn read_ahead(&self) {
-        self.storage().read_ahead();
+
+    fn load<'a>(weights: &[&'a Arc<Self>]) -> Vec<Pending<'a, Self>> {
+        let loads = ByteStorage::load(&weights.iter().map(|w| w.storage()).collect::<Vec<_>>());
+        let pending = |(&w, load): (&&'a Arc<Self>, Load<'a>)| -> Pending<'a, Self> { Box::new(move || Arc::new(w.over(load.wait()))) };
+        weights.iter().zip(loads).map(pending).collect()
     }
 }
 
@@ -212,7 +234,8 @@ impl MoeMlp {
     }
 
     /// Outputs of the experts `active` with the given gate, up and down
-    /// weights, on activations quantised as `mode`.
+    /// weights, on activations quantised as `mode`. Those of a model that
+    /// does not fit in memory are loaded for it, a limited number at a time.
     fn outputs_of<W: ExpertWeight>(
         &self,
         x: &[f32],
@@ -222,13 +245,40 @@ impl MoeMlp {
         weights: &[[&Arc<W>; 3]],
         mode: ActQuant,
     ) -> Vec<(usize, Vec<f32>)> {
-        // Of a model that does not fit in memory, most chosen experts are on the disk.
-        if weights.first().is_some_and(|w| w[0].outgrows_memory()) {
-            weights.par_iter().flatten().for_each(|w| w.read_ahead());
+        if !weights.first().is_some_and(|w| w[0].outgrows_memory()) {
+            let gate_up: Vec<_> = weights.iter().map(|w| [w[0], w[1]]).collect();
+            return self.outputs_with(x, h, routes, active, &gate_up, || weights.iter().map(|w| w[2].clone()).collect(), mode);
         }
+        let groups = active.chunks(LOADED_AT_ONCE).zip(weights.chunks(LOADED_AT_ONCE));
+        groups
+            .flat_map(|(active, weights)| {
+                // The down projections are read while the others are computed with.
+                let order: Vec<&Arc<W>> = weights.iter().flat_map(|w| [w[0], w[1]]).chain(weights.iter().map(|w| w[2])).collect();
+                let mut pending = W::load(&order);
+                let down = pending.split_off(2 * weights.len());
+                let gate_up: Vec<Arc<W>> = pending.into_iter().map(|wait| wait()).collect();
+                let weights: Vec<[&Arc<W>; 2]> = gate_up.chunks(2).map(|w| [&w[0], &w[1]]).collect();
+                self.outputs_with(x, h, routes, active, &weights, || down.into_iter().map(|wait| wait()).collect(), mode)
+            })
+            .collect()
+    }
+
+    /// [`Self::outputs_of`] with the gate and up weights `gate_up`, and the
+    /// down weights that `down` returns once the products with those are done.
+    #[allow(clippy::too_many_arguments)]
+    fn outputs_with<W: ExpertWeight>(
+        &self,
+        x: &[f32],
+        h: usize,
+        routes: &[Assignment],
+        active: &[usize],
+        gate_up: &[[&Arc<W>; 2]],
+        down: impl FnOnce() -> Vec<Arc<W>>,
+        mode: ActQuant,
+    ) -> Vec<(usize, Vec<f32>)> {
         let inputs: Vec<QuantizedRows> =
             active.iter().map(|&e| QuantizedRows::quantize_with(&Self::gather(x, h, &routes[e].rows), h, mode)).collect();
-        let gate_up: Vec<(&QuantizedRows, &Arc<W>)> = inputs.iter().zip(weights).flat_map(|(q, w)| [(q, w[0]), (q, w[1])]).collect();
+        let gate_up: Vec<(&QuantizedRows, &Arc<W>)> = inputs.iter().zip(gate_up).flat_map(|(q, w)| [(q, w[0]), (q, w[1])]).collect();
         let projected = W::products(&gate_up);
         let hidden: Vec<QuantizedRows> = projected
             .chunks(2)
@@ -240,7 +290,8 @@ impl MoeMlp {
                 QuantizedRows::quantize_with(&act, act.len() / routes[e].rows.len(), mode)
             })
             .collect();
-        let down: Vec<(&QuantizedRows, &Arc<W>)> = hidden.iter().zip(weights).map(|(q, w)| (q, w[2])).collect();
+        let down = down();
+        let down: Vec<(&QuantizedRows, &Arc<W>)> = hidden.iter().zip(&down).collect();
         active.iter().copied().zip(W::products(&down)).collect()
     }
 }

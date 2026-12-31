@@ -278,6 +278,12 @@ impl CodebookMatrix {
         &self.data
     }
 
+    /// The same matrix with its superblocks in `data`, a copy of its storage.
+    pub fn over(&self, data: ByteStorage) -> Self {
+        assert_eq!(data.len(), self.data.len(), "a copy of the storage");
+        Self { data, ..*self }
+    }
+
     /// The superblocks of row `r`.
     #[inline]
     pub fn row(&self, r: usize) -> &[u8] {

@@ -25,6 +25,8 @@ and older are in [docs/changelog/0.2.md](docs/changelog/0.2.md). The format foll
 
 - Mixture-of-experts models larger than the available memory decode 1.8 to 2.5 times faster from an NVMe
   SSD: the chosen experts are read ahead instead of by page faults (Linux, macOS).
+- Experts in the codebook types are read past the page cache on Linux, while others are computed with,
+  and those in the most demand stay in memory.
 
 ### Fixed
 
