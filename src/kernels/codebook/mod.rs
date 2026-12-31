@@ -183,4 +183,24 @@ mod tests {
             }
         }
     }
+
+    /// The products of a token do not depend on the tokens beside it, bit
+    /// for bit: guesses are checked together and must not change the reply.
+    #[test]
+    fn products_do_not_depend_on_the_number_of_tokens() {
+        let (rows, cols, tokens) = (8, 512, 70);
+        let x = randn_vec(tokens * cols, 7);
+        let quantised = |x: &[f32]| QuantizedRows::quantize_with(x, cols, ACTIVATIONS);
+        for codebook in Codebook::ALL {
+            let bytes = arbitrary_codebook_bytes(codebook, rows * cols / CODEBOOK_BLOCK);
+            let w = Arc::new(CodebookMatrix::from_storage(ByteStorage::owned(bytes), codebook, rows, cols).unwrap());
+            for isa in Isa::available() {
+                let single: Vec<Vec<f32>> = x.chunks(cols).map(|x| matmul_grouped_with(isa, &[(&quantised(x), &w)]).remove(0)).collect();
+                for n in [2, 3, 4, 5, tokens] {
+                    let together = matmul_grouped_with(isa, &[(&quantised(&x[..n * cols]), &w)]).remove(0);
+                    assert!(together == single[..n].concat(), "{isa:?} {codebook:?}, {n} tokens");
+                }
+            }
+        }
+    }
 }

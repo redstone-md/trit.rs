@@ -4,11 +4,13 @@
 
 use std::arch::x86_64::*;
 
-use super::{row_with, Input, InputBlock, InputToken, ACT_SCALES};
+use super::{Input, InputBlock, InputToken, ACT_SCALES};
 use crate::quant::{CodebookMatrix, Factors, Levels, Packed, Scales, Signs, Unpack, CODEBOOK_BLOCK, GROUPS, NONLINEAR_LEVELS};
 
 /// Weights to a vector.
 const LANE: usize = 32;
+/// Most tokens the stored levels are unpacked for at once.
+const TOKENS: usize = 64;
 /// Vectors that share an activation scale.
 const PER_SCALE: usize = CODEBOOK_BLOCK / ACT_SCALES / LANE;
 
@@ -23,7 +25,7 @@ pub(super) unsafe fn row(x: &Input<'_>, w: &CodebookMatrix, j: usize, col: &mut 
         2 => row_of::<2>(x, w, j, col),
         3 => row_of::<3>(x, w, j, col),
         4 => row_of::<4>(x, w, j, col),
-        _ => row_with(x, w, j, col, Stored(Levels::ZERO), Stored::dot),
+        _ => row_of_many(x, w, j, col),
     }
 }
 
@@ -48,6 +50,27 @@ unsafe fn row_of<const N: usize>(x: &Input<'_>, w: &CodebookMatrix, j: usize, co
     }
     for t in 0..N {
         col[t] = totals[t].sum() * codebook.unit();
+    }
+}
+
+/// [`row`] for any number of tokens: levels are kept in memory and give each
+/// token what [`row_of`] gives it, bit for bit.
+#[inline]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn row_of_many(x: &Input<'_>, w: &CodebookMatrix, j: usize, col: &mut [f32]) {
+    let codebook = w.codebook();
+    let mut levels = Stored(Levels::ZERO);
+    for (c, col) in col.chunks_mut(TOKENS).enumerate() {
+        let mut totals = [Total::ZERO; TOKENS];
+        for (b, block) in w.row(j).chunks_exact(codebook.block_bytes()).enumerate() {
+            let scales = codebook.decode(block, &mut levels);
+            for (t, total) in totals[..col.len()].iter_mut().enumerate() {
+                total.add(&levels.products(x.token(c * TOKENS + t).block(b)), scales, codebook.has_offsets());
+            }
+        }
+        for (y, total) in col.iter_mut().zip(totals) {
+            *y = total.sum() * codebook.unit();
+        }
     }
 }
 
@@ -337,7 +360,8 @@ impl<const N: usize> Unpack for [Products<'_>; N] {
     }
 }
 
-/// Levels kept for the products of several tokens.
+/// Levels kept for the products of several tokens, packed ones as they are
+/// stored: larger by the center.
 struct Stored(Levels);
 
 impl Stored {
@@ -352,19 +376,18 @@ impl Stored {
 
     /// The products with one token.
     #[inline(always)]
-    fn dot(&self, scales: Scales, x: InputBlock<'_>) -> f32 {
+    fn products<'a>(&self, x: InputBlock<'a>) -> Products<'a> {
         let mut products = Products::of(x);
         products.offsets = self.0.offsets;
         let ((levels, _), (factors, _)) = (self.0.levels.as_chunks::<4>(), self.0.factors.as_chunks::<2>());
+        // SAFETY: as in `store`; the factors have the size of a vector.
+        products.start(unsafe { _mm256_loadu_si256(self.0.factors.as_ptr().cast()) }, self.0.center);
         for i in 0..CODEBOOK_BLOCK / LANE {
             // SAFETY: as in `store`.
             let levels = unsafe { _mm256_loadu_si256(levels[i].as_ptr().cast()) };
             products.add_levels(i, levels, factors[i]);
         }
-        let mut total = Total::ZERO;
-        // Offsets are zero in encodings without them.
-        total.add(&products, scales, true);
-        total.sum()
+        products
     }
 }
 
@@ -395,8 +418,7 @@ impl Unpack for Stored {
     fn packed(&mut self, i: usize, packed: &Packed<'_>) {
         // SAFETY: as in `store`.
         unsafe {
-            let levels = _mm256_sub_epi8(vectors::packed(packed), _mm256_set1_epi8(self.0.center));
-            _mm256_storeu_si256(self.0.group_mut(i).0.as_mut_ptr().cast(), levels);
+            _mm256_storeu_si256(self.0.group_mut(i).0.as_mut_ptr().cast(), vectors::packed(packed));
         }
     }
 

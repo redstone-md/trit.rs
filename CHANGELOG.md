@@ -49,12 +49,16 @@ and older are in [docs/changelog/0.2.md](docs/changelog/0.2.md). The format foll
   leave their memory to new ones: GLM-5.3-Flash waits half as long for the SSD.
 - Passes over two to four tokens, which check guesses, multiply `iq2_s`, `iq4_xs`, `q4_K` and `q5_K`
   matrices 1.2 to 1.9 times as fast with AVX2.
+- Longer passes multiply `iq2`, `iq3`, `iq4_xs`, `q4_K` and `q5_K` matrices up to 1.5 times as fast
+  with AVX2.
 - Activations are rounded to 8 bits in vectors, not one by one, on x86-64.
 - `f32` matrices of GGUF models that only hold bf16 values take half the memory.
 - `q3_K` and `q6_K` weights are computed 1.4 times as fast by a thread with AVX2, where memory keeps up.
 
 ### Fixed
 
+- Guesses could change greedy replies of models with `iq2`, `iq3`, `iq4_xs` or K-quant matrices: their
+  products with several tokens were rounded differently from those with one.
 - Parameter counts of models with linear-attention layers (Qwen3.5, Kimi Linear) took these for full
   attention.
 - A prompt cache restored for a model with a DSA indexer (GLM-5.x, DeepSeek-V3.2) lost the indexer's

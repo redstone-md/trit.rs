@@ -155,6 +155,17 @@ fn prediction_head_matches_the_reference() {
     }
 }
 
+/// Else guesses that are checked together could change the reply.
+#[test]
+fn tokens_give_the_same_logits_alone_and_together() {
+    let model = model();
+    let (mut alone, mut together) = (cache(&model), cache(&model));
+    let expected: Vec<f32> = (0..30).flat_map(|t| feed(&model, &mut alone, t..t + 1)).collect();
+    let got: Vec<f32> = [0..9, 9..11, 11..14, 14..18, 18..30].into_iter().flat_map(|r| feed(&model, &mut together, r)).collect();
+    let differing = got.iter().zip(&expected).filter(|(a, b)| a != b).count();
+    assert_eq!(differing, 0, "of {}, by up to {}", got.len(), got.iter().zip(&expected).fold(0.0f32, |m, (a, b)| m.max((a - b).abs())));
+}
+
 #[test]
 fn guesses_leave_greedy_output_unchanged() {
     let model = model();
