@@ -92,6 +92,11 @@ impl Rows {
         }
     }
 
+    /// Whether the columns are in another order than the parameter's.
+    pub(super) fn columns_moved(&self) -> bool {
+        self.columns.is_some()
+    }
+
     /// The matrix in the codebook encoding it is stored in, if it is one: used
     /// in place, or from a copy with its rows in the parameter's order.
     pub(super) fn codebook(self) -> Option<Result<CodebookMatrix>> {

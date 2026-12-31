@@ -10,14 +10,6 @@ fn h16(bytes: &[u8]) -> f32 {
     crate::dtype::f16_to_f32(u16::from_le_bytes([bytes[0], bytes[1]]))
 }
 
-fn get_scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
-    if j < 4 {
-        (q[j] & 63, q[j + 4] & 63)
-    } else {
-        ((q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4), (q[j + 4] >> 4) | ((q[j] >> 6) << 4))
-    }
-}
-
 /// Dequantise one contiguous row of a supported GGUF tensor type: `row` must
 /// hold exactly the blocks that encode `out.len()` values.
 pub fn dequantize_row(ty: u32, row: &[u8], out: &mut [f32]) -> Result<()> {
@@ -98,8 +90,6 @@ fn dequantize_superblock(ty: u32, row: &[u8], out: &mut [f32; 256]) {
     match ty {
         10 => dequantize_q2_k(row, out),
         11 => dequantize_q3_k(row, out),
-        12 | 13 => dequantize_q45_k(ty, row, out),
-        14 => dequantize_q6_k(row, out),
         34 => dequantize_tq1(row, out),
         35 => dequantize_tq2(row, out),
         _ => unreachable!(),
@@ -222,58 +212,6 @@ fn dequantize_q3_k(row: &[u8], out: &mut [f32; 256]) {
             shift += 2;
             m = m.wrapping_shl(1);
         }
-    }
-}
-
-fn dequantize_q45_k(ty: u32, row: &[u8], out: &mut [f32; 256]) {
-    let d = h16(&row[0..2]);
-    let min = h16(&row[2..4]);
-    let scales = &row[4..16];
-    let (qs, qh) = if ty == 12 { (&row[16..144], None) } else { (&row[48..176], Some(&row[16..48])) };
-    let mut is = 0;
-    let mut pos = 0;
-    let (mut u1, mut u2) = (1u8, 2u8);
-    for q in qs.as_chunks::<32>().0 {
-        let (sc, m) = get_scale_min_k4(is, scales);
-        let (d1, m1) = (d * sc as f32, min * m as f32);
-        let (sc, m) = get_scale_min_k4(is + 1, scales);
-        let (d2, m2) = (d * sc as f32, min * m as f32);
-        for l in 0..32 {
-            let hi = qh.is_some_and(|h| h[l] & u1 != 0) as i32 * 16;
-            out[pos] = d1 * ((q[l] & 0xF) as i32 + hi) as f32 - m1;
-            pos += 1;
-        }
-        for l in 0..32 {
-            let hi = qh.is_some_and(|h| h[l] & u2 != 0) as i32 * 16;
-            out[pos] = d2 * ((q[l] >> 4) as i32 + hi) as f32 - m2;
-            pos += 1;
-        }
-        is += 2;
-        u1 = u1.wrapping_shl(2);
-        u2 = u2.wrapping_shl(2);
-    }
-}
-
-fn dequantize_q6_k(row: &[u8], out: &mut [f32; 256]) {
-    let d = h16(&row[208..210]);
-    let scales = &row[192..208];
-    let mut pos = 0;
-    for half in 0..2 {
-        let ql = &row[half * 64..half * 64 + 64];
-        let qh = &row[128 + half * 32..128 + half * 32 + 32];
-        let sc = &scales[half * 8..half * 8 + 8];
-        for l in 0..32 {
-            let is = l / 16;
-            let q1 = ((ql[l] & 0xF) | ((qh[l] & 3) << 4)) as i8 as i32 - 32;
-            let q2 = ((ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4)) as i8 as i32 - 32;
-            let q3 = ((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) as i8 as i32 - 32;
-            let q4 = ((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) as i8 as i32 - 32;
-            out[pos + l] = d * (sc[is] as i8) as f32 * q1 as f32;
-            out[pos + l + 32] = d * (sc[is + 2] as i8) as f32 * q2 as f32;
-            out[pos + l + 64] = d * (sc[is + 4] as i8) as f32 * q3 as f32;
-            out[pos + l + 96] = d * (sc[is + 6] as i8) as f32 * q4 as f32;
-        }
-        pos += 128;
     }
 }
 

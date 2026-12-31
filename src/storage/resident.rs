@@ -12,7 +12,7 @@ use std::fs::File;
 use std::io;
 use std::ops::{Deref, Range};
 use std::path::Path;
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use crate::memory::MemoryBudget;
@@ -23,8 +23,9 @@ const PAGE: usize = 4096;
 const READERS: usize = 8;
 /// Memory left to the system, the other programs and the rest of this one.
 const RESERVE: u64 = 2 << 30;
-/// Loads after which a use counts half as much as a new one.
-const HALF_LIFE: f64 = 8192.0;
+/// Loads after which a use counts half as much as a new one. There is one per
+/// layer and token: a text keeps to its experts for some ten tokens.
+const HALF_LIFE: f64 = 512.0;
 
 #[derive(Clone)]
 #[repr(C, align(4096))]
@@ -187,6 +188,7 @@ impl Request {
 pub(super) enum Loading<'a> {
     Ready(Arc<Block>),
     Reading { from: &'a DirectFile, key: Key, done: Receiver<io::Result<Block>> },
+    Failed,
 }
 
 impl DirectFile {
@@ -208,6 +210,13 @@ impl DirectFile {
         held.into_iter().zip(wanted).map(load).collect()
     }
 
+    /// Keep a block that was read for later loads.
+    fn keep(&self, key: Key, block: Block) -> Arc<Block> {
+        let block = Arc::new(block);
+        self.cache.state().insert(key, block.clone());
+        block
+    }
+
     /// Have `range` read, into memory of `spare` if there is some of its size.
     fn read(&self, range: &Range<usize>, spare: &mut Vec<Vec<Page>>) -> Loading<'_> {
         let pages = pages_of(range);
@@ -223,15 +232,24 @@ impl DirectFile {
 }
 
 impl Loading<'_> {
+    /// Whether [`Self::wait`] returns at once.
+    pub(super) fn is_done(&mut self) -> bool {
+        let Self::Reading { from, key, done } = self else { return true };
+        let block = match done.try_recv() {
+            Ok(result) => result.ok().map(|block| from.keep(*key, block)),
+            Err(TryRecvError::Disconnected) => None,
+            Err(TryRecvError::Empty) => return false,
+        };
+        *self = block.map_or(Self::Failed, Self::Ready);
+        true
+    }
+
     /// The matrix once it is in memory, or none if it could not be read.
     pub(super) fn wait(self) -> Option<Arc<Block>> {
         match self {
             Self::Ready(block) => Some(block),
-            Self::Reading { from, key, done } => {
-                let block = Arc::new(done.recv().ok()?.ok()?);
-                from.cache.state().insert(key, block.clone());
-                Some(block)
-            }
+            Self::Reading { from, key, done } => Some(from.keep(key, done.recv().ok()?.ok()?)),
+            Self::Failed => None,
         }
     }
 }

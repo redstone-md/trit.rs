@@ -30,6 +30,10 @@ and older are in [docs/changelog/0.2.md](docs/changelog/0.2.md). The format foll
   and those in the most demand stay in memory.
 - **Codebook weights** (`iq2_xxs`, `iq2_s`, `iq3_xxs`, `iq4_xs`) stay in registers between unpacking and
   the product with AVX2: a decoded token computes 1.3 to 1.5 times as fast, with `iq4_xs` 6 times.
+- Models larger than the available memory keep `q4_K`, `q5_K` and `q6_K` matrices as they are stored
+  instead of as 8-bit copies, which leaves more memory for experts; experts in these types are read
+  from the SSD when they are chosen.
+- Experts that are in memory, and the shared one, are computed while others are read from the SSD.
 
 ### Fixed
 

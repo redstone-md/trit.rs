@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
+use std::sync::Arc;
 
 use super::{version_of, Header, TensorRecord, ALIGN, BLOCK_SCALES_SUFFIX, MAGIC, PREAMBLE};
 use crate::dtype::DType;
@@ -195,6 +196,13 @@ pub fn export_trit(
         }
     }
     for (name, buffer) in model.named_buffers() {
+        let buffer = match buffer {
+            // K-quants of 4 to 6 bits become 8-bit matrices.
+            Buffer::Codebook(c) if c.codebook().is_linear() => {
+                Buffer::Q8(Arc::new(Q8Matrix::quantize_rows(c.rows(), c.cols(), |r, out| c.row_f32(r, out))))
+            }
+            other => other,
+        };
         match buffer {
             Buffer::Packed(packed) => {
                 summary.ternary_tensors += 1;

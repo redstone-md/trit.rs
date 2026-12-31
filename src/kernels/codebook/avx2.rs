@@ -4,9 +4,8 @@
 
 use std::arch::x86_64::*;
 
-use super::{row_with, ACT_SCALES};
-use crate::kernels::ternary::QuantizedRows;
-use crate::quant::{CodebookMatrix, Levels, Unpack, CODEBOOK_BLOCK, NONLINEAR_LEVELS};
+use super::{row_with, Input, InputBlock, ACT_SCALES};
+use crate::quant::{CodebookMatrix, Levels, Packed, Scales, Unpack, CODEBOOK_BLOCK, GROUPS, NONLINEAR_LEVELS};
 
 /// Weights to a vector.
 const LANE: usize = 32;
@@ -18,16 +17,16 @@ const PER_SCALE: usize = CODEBOOK_BLOCK / ACT_SCALES / LANE;
 /// # Safety
 /// The CPU must support AVX2, FMA and F16C.
 #[target_feature(enable = "avx2,fma,f16c")]
-pub(super) unsafe fn row(x: &QuantizedRows, w: &CodebookMatrix, j: usize, col: &mut [f32]) {
+pub(super) unsafe fn row(x: &Input<'_>, w: &CodebookMatrix, j: usize, col: &mut [f32]) {
     let [y] = col else {
-        return row_with(x, w, j, col, Stored(Levels::ZERO), |levels, x, scales| levels.dot(x, scales));
+        return row_with(x, w, j, col, Stored(Levels::ZERO), Stored::dot);
     };
     let codebook = w.codebook();
-    let ((inputs, _), (scales, _)) = (x.padded_row(0).as_chunks(), x.scales_of(0).as_chunks());
     *y = 0.0;
     for (b, block) in w.row(j).chunks_exact(codebook.block_bytes()).enumerate() {
-        let mut products = Products::of(&inputs[b]);
-        *y += codebook.decode(block, &mut products) * products.total(&scales[b]);
+        let mut products = Products::of(x.block(0, b));
+        let unit = codebook.decode(block, &mut products);
+        *y += products.total(unit);
     }
 }
 
@@ -69,6 +68,24 @@ mod vectors {
     }
 
     #[inline(always)]
+    pub fn packed(p: &Packed<'_>) -> __m256i {
+        // SAFETY: as above; `low` and `high` have the size of a vector. The
+        // shifts carry bits between bytes, which the masks remove.
+        unsafe {
+            let plane = |bytes: &[u8; LANE], shift: u32, mask: u8| {
+                let words = _mm256_srl_epi16(_mm256_loadu_si256(bytes.as_ptr().cast()), _mm_cvtsi32_si128(shift as i32));
+                _mm256_and_si256(words, _mm256_set1_epi8(mask as i8))
+            };
+            let low = plane(p.low, p.low_shift, 15);
+            if p.high_mask == 0 {
+                return low;
+            }
+            let high = _mm256_slli_epi16::<4>(plane(p.high, p.high_shift, p.high_mask));
+            _mm256_sub_epi8(_mm256_or_si256(low, high), _mm256_set1_epi8(p.center))
+        }
+    }
+
+    #[inline(always)]
     pub fn factors([low, high]: [i16; 2]) -> __m256i {
         // SAFETY: as above.
         unsafe { _mm256_set_m128i(_mm_set1_epi16(high), _mm_set1_epi16(low)) }
@@ -77,22 +94,23 @@ mod vectors {
 
 /// The products of one token, added up as the levels are unpacked.
 struct Products<'a> {
-    x: &'a [i8; CODEBOOK_BLOCK],
+    x: InputBlock<'a>,
     sums: [__m256i; ACT_SCALES],
+    offsets: [u8; GROUPS],
 }
 
 impl<'a> Products<'a> {
     #[inline(always)]
-    fn of(x: &'a [i8; CODEBOOK_BLOCK]) -> Self {
+    fn of(x: InputBlock<'a>) -> Self {
         // SAFETY: only `row`, which enables AVX2, uses `Products`.
-        Self { x, sums: unsafe { [_mm256_setzero_si256(); ACT_SCALES] } }
+        Self { x, sums: unsafe { [_mm256_setzero_si256(); ACT_SCALES] }, offsets: [0; GROUPS] }
     }
 
     /// The activations of group `i`.
     #[inline(always)]
     fn activations(&self, i: usize) -> __m256i {
         // SAFETY: as above; a chunk has the size of a vector.
-        unsafe { _mm256_loadu_si256(self.x.as_chunks::<LANE>().0[i].as_ptr().cast()) }
+        unsafe { _mm256_loadu_si256(self.x.x.as_chunks::<LANE>().0[i].as_ptr().cast()) }
     }
 
     /// Add `factors · magnitudes · x`, the signs of the levels being in `x`.
@@ -115,15 +133,30 @@ impl<'a> Products<'a> {
         self.add(i, magnitudes, x, factors);
     }
 
+    /// The products of the offsets with the sums of the activations.
     #[inline(always)]
-    fn total(&self, scales: &[f32; ACT_SCALES]) -> f32 {
+    fn offset_products(&self) -> __m128 {
+        // SAFETY: as above; the offsets have 8 bytes and the sums 16.
+        unsafe {
+            let offsets = _mm_cvtepu8_epi16(_mm_cvtsi64_si128(i64::from_le_bytes(self.offsets)));
+            let products = _mm_madd_epi16(offsets, _mm_loadu_si128(self.x.sums.as_ptr().cast()));
+            let [low, high] = self.x.scales;
+            _mm_mul_ps(_mm_cvtepi32_ps(products), _mm_set_ps(*high, *high, *low, *low))
+        }
+    }
+
+    #[inline(always)]
+    fn total(&self, unit: Scales) -> f32 {
         // SAFETY: as above, and `row` enables FMA.
         unsafe {
             let mut total = _mm256_setzero_ps();
             for half in 0..ACT_SCALES {
-                total = _mm256_fmadd_ps(_mm256_cvtepi32_ps(self.sums[half]), _mm256_set1_ps(scales[half]), total);
+                total = _mm256_fmadd_ps(_mm256_cvtepi32_ps(self.sums[half]), _mm256_set1_ps(unit.levels * self.x.scales[half]), total);
             }
-            let s = _mm_add_ps(_mm256_castps256_ps128(total), _mm256_extractf128_ps(total, 1));
+            let mut s = _mm_add_ps(_mm256_castps256_ps128(total), _mm256_extractf128_ps(total, 1));
+            if unit.offsets != 0.0 {
+                s = _mm_fmadd_ps(self.offset_products(), _mm_set1_ps(unit.offsets), s);
+            }
             let s = _mm_add_ps(s, _mm_movehl_ps(s, s));
             _mm_cvtss_f32(_mm_add_ss(s, _mm_shuffle_ps::<1>(s, s)))
         }
@@ -147,6 +180,21 @@ impl Unpack for Products<'_> {
     fn nonlinear(&mut self, i: usize, codes: &[u8; 16], factors: [i16; 2]) {
         self.add_levels(i, vectors::nonlinear(codes), factors);
     }
+
+    #[inline(always)]
+    fn packed(&mut self, i: usize, packed: &Packed<'_>, factors: [i16; 2]) {
+        let levels = vectors::packed(packed);
+        if packed.center == 0 {
+            self.add(i, levels, self.activations(i), factors);
+        } else {
+            self.add_levels(i, levels, factors);
+        }
+    }
+
+    #[inline(always)]
+    fn offsets(&mut self, offsets: [u8; GROUPS]) {
+        self.offsets = offsets;
+    }
 }
 
 /// Levels kept for the products of several tokens.
@@ -164,15 +212,16 @@ impl Stored {
 
     /// The products with one token.
     #[inline(always)]
-    fn dot(&self, x: &[i8; CODEBOOK_BLOCK], scales: &[f32; ACT_SCALES]) -> f32 {
+    fn dot(&self, unit: Scales, x: InputBlock<'_>) -> f32 {
         let mut products = Products::of(x);
+        products.offsets = self.0.offsets;
         let ((levels, _), (factors, _)) = (self.0.levels.as_chunks::<4>(), self.0.factors.as_chunks::<2>());
         for i in 0..CODEBOOK_BLOCK / LANE {
             // SAFETY: as in `store`.
             let levels = unsafe { _mm256_loadu_si256(levels[i].as_ptr().cast()) };
             products.add_levels(i, levels, factors[i]);
         }
-        products.total(scales)
+        products.total(unit)
     }
 }
 
@@ -190,5 +239,15 @@ impl Unpack for Stored {
     #[inline(always)]
     fn nonlinear(&mut self, i: usize, codes: &[u8; 16], factors: [i16; 2]) {
         self.store(i, vectors::nonlinear(codes), factors);
+    }
+
+    #[inline(always)]
+    fn packed(&mut self, i: usize, packed: &Packed<'_>, factors: [i16; 2]) {
+        self.store(i, vectors::packed(packed), factors);
+    }
+
+    #[inline(always)]
+    fn offsets(&mut self, offsets: [u8; GROUPS]) {
+        self.0.offsets = offsets;
     }
 }

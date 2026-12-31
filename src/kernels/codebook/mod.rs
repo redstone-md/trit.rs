@@ -10,12 +10,17 @@ use std::sync::Arc;
 
 use super::par::grouped_outputs;
 use super::ternary::{isa, Isa, QuantizedRows};
-use crate::quant::{ActQuant, CodebookMatrix, Levels, Unpack, CODEBOOK_BLOCK, FACTOR_GROUP, PLANAR_BLOCK};
+use crate::quant::{ActQuant, CodebookMatrix, Levels, Scales, Unpack, CODEBOOK_BLOCK, FACTOR_GROUP, GROUPS, PLANAR_BLOCK};
 
 /// Activation scales per superblock.
 const ACT_SCALES: usize = CODEBOOK_BLOCK / PLANAR_BLOCK;
 /// How [`QuantizedRows`] are quantised for these products.
 pub const ACTIVATIONS: ActQuant = ActQuant::Block;
+
+/// Whether the products run in vectors on this CPU.
+pub fn vectorised() -> bool {
+    isa() != Isa::Scalar
+}
 
 /// `[tokens, rows]` outputs of several `(activations, matrix)` pairs, each
 /// with its own tokens, in one parallel pass.
@@ -25,17 +30,52 @@ pub fn matmul_grouped(pairs: &[(&QuantizedRows, &Arc<CodebookMatrix>)]) -> Vec<V
 
 fn matmul_grouped_with(isa: Isa, pairs: &[(&QuantizedRows, &Arc<CodebookMatrix>)]) -> Vec<Vec<f32>> {
     assert!(pairs.iter().all(|(x, w)| x.width == w.cols()), "activation width mismatch");
+    let inputs: Vec<Input> = pairs.iter().map(|&(x, w)| Input::new(x, w)).collect();
     let shapes: Vec<_> = pairs.iter().map(|(x, w)| (w.rows(), w.cols(), x.tokens())).collect();
     grouped_outputs(&shapes, |p, first, out| {
-        let (x, w) = pairs[p];
-        for (i, col) in out.chunks_exact_mut(x.tokens()).enumerate() {
+        let (x, w) = (&inputs[p], pairs[p].1);
+        for (i, col) in out.chunks_exact_mut(x.rows.tokens()).enumerate() {
             row_outputs(isa, x, w, first + i, col);
         }
     })
 }
 
+/// Activations and what the products with the offsets of the weights take.
+struct Input<'a> {
+    rows: &'a QuantizedRows,
+    /// The sum of every 32 activations, if the weights have offsets.
+    sums: Vec<i16>,
+}
+
+/// The activations of a token for one superblock.
+#[derive(Clone, Copy)]
+struct InputBlock<'a> {
+    x: &'a [i8; CODEBOOK_BLOCK],
+    scales: &'a [f32; ACT_SCALES],
+    sums: &'a [i16; GROUPS],
+}
+
+impl<'a> Input<'a> {
+    fn new(rows: &'a QuantizedRows, w: &CodebookMatrix) -> Self {
+        let tokens = if w.codebook().has_offsets() { rows.tokens() } else { 0 };
+        let sum = |group: &[i8; CODEBOOK_BLOCK / GROUPS]| group.iter().map(|&x| i16::from(x)).sum();
+        Self { rows, sums: (0..tokens).flat_map(|t| rows.padded_row(t).as_chunks().0).map(sum).collect() }
+    }
+
+    /// Superblock `b` of token `t`.
+    #[inline(always)]
+    fn block(&self, t: usize, b: usize) -> InputBlock<'_> {
+        let sums = self.sums.as_chunks().0.get(t * (self.rows.width / CODEBOOK_BLOCK) + b);
+        InputBlock {
+            x: &self.rows.padded_row(t).as_chunks().0[b],
+            scales: &self.rows.scales_of(t).as_chunks().0[b],
+            sums: sums.unwrap_or(&[0; GROUPS]),
+        }
+    }
+}
+
 /// Output `j` of every token.
-fn row_outputs(isa: Isa, x: &QuantizedRows, w: &CodebookMatrix, j: usize, col: &mut [f32]) {
+fn row_outputs(isa: Isa, x: &Input<'_>, w: &CodebookMatrix, j: usize, col: &mut [f32]) {
     match isa {
         #[cfg(target_arch = "x86_64")]
         Isa::Avx2 | Isa::AvxVnni | Isa::Avx512Vnni => {
@@ -51,36 +91,38 @@ fn row_outputs(isa: Isa, x: &QuantizedRows, w: &CodebookMatrix, j: usize, col: &
 /// to once for all tokens; `dot` reduces them with the activations.
 #[inline(always)]
 fn row_with<L: Unpack>(
-    x: &QuantizedRows,
+    x: &Input<'_>,
     w: &CodebookMatrix,
     j: usize,
     col: &mut [f32],
     mut levels: L,
-    dot: impl Fn(&L, &[i8; CODEBOOK_BLOCK], &[f32; ACT_SCALES]) -> f32,
+    dot: impl Fn(&L, Scales, InputBlock<'_>) -> f32,
 ) {
     col.fill(0.0);
     let codebook = w.codebook();
     for (b, block) in w.row(j).chunks_exact(codebook.block_bytes()).enumerate() {
-        let scale = codebook.decode(block, &mut levels);
+        let scales = codebook.decode(block, &mut levels);
         for (t, y) in col.iter_mut().enumerate() {
-            let q = &x.padded_row(t).as_chunks().0[b];
-            *y += scale * dot(&levels, q, &x.scales_of(t).as_chunks().0[b]);
+            *y += dot(&levels, scales, x.block(t, b));
         }
     }
 }
 
-/// `Σ scale · Σ factor · Σ level · x` over a superblock.
+/// `Σ scale · Σ (factor · level + offset) · x` over a superblock.
 #[inline(always)]
-fn dot_scalar(w: &Levels, x: &[i8; CODEBOOK_BLOCK], scales: &[f32; ACT_SCALES]) -> f32 {
-    const GROUPS: usize = PLANAR_BLOCK / FACTOR_GROUP;
-    let groups = w.levels.as_chunks::<{ FACTOR_GROUP / 8 }>().0.iter().zip(x.as_chunks::<FACTOR_GROUP>().0);
-    let mut sums = [0i32; ACT_SCALES];
+fn dot_scalar(w: &Levels, unit: Scales, x: InputBlock<'_>) -> f32 {
+    const PER_SCALE: usize = PLANAR_BLOCK / FACTOR_GROUP;
+    let groups = w.levels.as_chunks::<{ FACTOR_GROUP / 8 }>().0.iter().zip(x.x.as_chunks::<FACTOR_GROUP>().0);
+    let (mut sums, mut offsets) = ([0i32; ACT_SCALES], [0i32; ACT_SCALES]);
     for (g, ((w8, x8), &factor)) in groups.zip(&w.factors).enumerate() {
         let w8 = w8.iter().flat_map(|word| word.to_le_bytes());
         let sum: i32 = w8.zip(x8).map(|(w, &x)| i32::from(i16::from(w as i8) * i16::from(x))).sum();
-        sums[g / GROUPS] += sum * i32::from(factor);
+        sums[g / PER_SCALE] += sum * i32::from(factor);
     }
-    sums.iter().zip(scales).map(|(&s, scale)| s as f32 * scale).sum()
+    for (g, (&offset, &sum)) in w.offsets.iter().zip(x.sums).enumerate() {
+        offsets[g / (GROUPS / ACT_SCALES)] += i32::from(offset) * i32::from(sum);
+    }
+    sums.iter().zip(&offsets).zip(x.scales).map(|((&s, &o), scale)| (s as f32 * unit.levels + o as f32 * unit.offsets) * scale).sum()
 }
 
 /// `dx += dy · W`.

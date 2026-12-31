@@ -8,6 +8,8 @@
 //! round trips per layer however many experts it activates (with the `gpu`
 //! feature, experts large enough for the GPU take one submission per pass).
 
+use std::cell::LazyCell;
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use rayon::prelude::*;
@@ -57,31 +59,33 @@ pub struct MoeMlp {
 trait ExpertWeight: Send + Sync {
     fn products(pairs: &[(&QuantizedRows, &Arc<Self>)]) -> Vec<Vec<f32>>;
 
-    /// Whether these are weights of a model that does not fit in memory, so
-    /// that most chosen experts are on the disk.
-    fn outgrows_memory(&self) -> bool;
+    fn bytes(&self) -> &ByteStorage;
 
-    /// Start to load `weights` of such a model, the first ones first; the
-    /// functions returned wait for one each.
-    fn load<'a>(weights: &[&'a Arc<Self>]) -> Vec<Pending<'a, Self>>;
+    /// Start to load `weights` of a model that does not fit in memory, so
+    /// that most chosen experts are on the disk, the first ones first.
+    fn load<'a>(weights: &[&'a Arc<Self>]) -> Vec<Load<'a>>;
+
+    /// The weights `this` with their bytes in `loaded`.
+    fn over(this: &Arc<Self>, loaded: ByteStorage) -> Arc<Self>;
 }
-
-/// Waits for weights on their way into memory.
-type Pending<'a, W> = Box<dyn FnOnce() -> Arc<W> + 'a>;
 
 impl ExpertWeight for PackedTernary {
     fn products(pairs: &[(&QuantizedRows, &Arc<Self>)]) -> Vec<Vec<f32>> {
         matmul_i8_routed(pairs)
     }
 
-    fn outgrows_memory(&self) -> bool {
-        self.storage().outgrows_memory()
+    fn bytes(&self) -> &ByteStorage {
+        self.storage()
     }
 
-    /// The matrices themselves: the GPU knows them by their identity.
-    fn load<'a>(weights: &[&'a Arc<Self>]) -> Vec<Pending<'a, Self>> {
+    fn load<'a>(weights: &[&'a Arc<Self>]) -> Vec<Load<'a>> {
         weights.par_iter().for_each(|w| w.read_ahead());
-        weights.iter().map(|&w| -> Pending<'a, Self> { Box::new(move || w.clone()) }).collect()
+        weights.iter().map(|w| Load::in_place(w.storage())).collect()
+    }
+
+    /// The matrix itself: the GPU knows it by its identity.
+    fn over(this: &Arc<Self>, _: ByteStorage) -> Arc<Self> {
+        this.clone()
     }
 }
 
@@ -90,15 +94,41 @@ impl ExpertWeight for CodebookMatrix {
         codebook::matmul_grouped(pairs)
     }
 
-    fn outgrows_memory(&self) -> bool {
-        self.storage().outgrows_memory()
+    fn bytes(&self) -> &ByteStorage {
+        self.storage()
     }
 
-    fn load<'a>(weights: &[&'a Arc<Self>]) -> Vec<Pending<'a, Self>> {
-        let loads = ByteStorage::load(&weights.iter().map(|w| w.storage()).collect::<Vec<_>>());
-        let pending = |(&w, load): (&&'a Arc<Self>, Load<'a>)| -> Pending<'a, Self> { Box::new(move || Arc::new(w.over(load.wait()))) };
-        weights.iter().zip(loads).map(pending).collect()
+    fn load<'a>(weights: &[&'a Arc<Self>]) -> Vec<Load<'a>> {
+        ByteStorage::load(&weights.iter().map(|w| w.storage()).collect::<Vec<_>>())
     }
+
+    fn over(this: &Arc<Self>, loaded: ByteStorage) -> Arc<Self> {
+        Arc::new(CodebookMatrix::over(this, loaded))
+    }
+}
+
+/// Weights that one pass over the inputs of an expert takes, perhaps still on
+/// their way into memory.
+struct Arriving<'a, W: ExpertWeight> {
+    weights: Vec<(&'a Arc<W>, Load<'a>)>,
+}
+
+impl<W: ExpertWeight> Arriving<'_, W> {
+    fn is_done(&mut self) -> bool {
+        self.weights.iter_mut().all(|(_, load)| load.is_done())
+    }
+
+    fn wait(self) -> Vec<Arc<W>> {
+        self.weights.into_iter().map(|(weight, load)| W::over(weight, load.wait())).collect()
+    }
+}
+
+/// An expert being computed: its next pass takes `input` and the first of
+/// the weights in `passes`, whose outputs make the input of the one after.
+struct Run<'a, W: ExpertWeight> {
+    expert: usize,
+    input: QuantizedRows,
+    passes: VecDeque<Arriving<'a, W>>,
 }
 
 /// Tokens routed to one expert: their rows in the input and mixing weights.
@@ -218,11 +248,12 @@ impl MoeMlp {
     }
 
     /// Outputs of every expert with tokens, `[tokens_e, h]` each, through
-    /// grouped kernels; `None` unless all experts are stored alike.
-    fn grouped_outputs(&self, x: &[f32], h: usize, routes: &[Assignment]) -> Option<Vec<(usize, Vec<f32>)>> {
+    /// grouped kernels; `None` unless all experts are stored alike. Calls
+    /// `meanwhile` once experts are being loaded.
+    fn grouped_outputs(&self, x: (&[f32], usize), routes: &[Assignment], meanwhile: &dyn Fn()) -> Option<Vec<(usize, Vec<f32>)>> {
         let active: Vec<usize> = (0..self.experts.len()).filter(|&e| !routes[e].rows.is_empty()).collect();
         if let Some(weights) = active.iter().map(|&e| self.experts[e].codebooks()).collect::<Option<Vec<_>>>() {
-            return Some(self.outputs_of(x, h, routes, &active, &weights, codebook::ACTIVATIONS));
+            return Some(self.outputs_of(x, routes, &active, &weights, codebook::ACTIVATIONS, meanwhile));
         }
         let packed: Vec<[(&Arc<PackedTernary>, ActQuant); 3]> = active.iter().map(|&e| self.experts[e].packed()).collect::<Option<_>>()?;
         let mode = packed.first()?[0].1;
@@ -230,69 +261,79 @@ impl MoeMlp {
             return None;
         }
         let weights: Vec<_> = packed.iter().map(|p| p.map(|(w, _)| w)).collect();
-        Some(self.outputs_of(x, h, routes, &active, &weights, mode))
+        Some(self.outputs_of(x, routes, &active, &weights, mode, meanwhile))
     }
 
     /// Outputs of the experts `active` with the given gate, up and down
     /// weights, on activations quantised as `mode`. Those of a model that
-    /// does not fit in memory are loaded for it, a limited number at a time.
+    /// does not fit in memory are loaded for it, a limited number at a time;
+    /// `meanwhile` is called when the first are on their way.
     fn outputs_of<W: ExpertWeight>(
         &self,
-        x: &[f32],
-        h: usize,
+        (x, h): (&[f32], usize),
         routes: &[Assignment],
         active: &[usize],
         weights: &[[&Arc<W>; 3]],
         mode: ActQuant,
+        meanwhile: &dyn Fn(),
     ) -> Vec<(usize, Vec<f32>)> {
-        if !weights.first().is_some_and(|w| w[0].outgrows_memory()) {
-            let gate_up: Vec<_> = weights.iter().map(|w| [w[0], w[1]]).collect();
-            return self.outputs_with(x, h, routes, active, &gate_up, || weights.iter().map(|w| w[2].clone()).collect(), mode);
-        }
-        let groups = active.chunks(LOADED_AT_ONCE).zip(weights.chunks(LOADED_AT_ONCE));
+        let load = weights.first().is_some_and(|w| w[0].bytes().outgrows_memory());
+        let at_once = if load { LOADED_AT_ONCE } else { weights.len().max(1) };
+        let groups = active.chunks(at_once).zip(weights.chunks(at_once));
         groups
             .flat_map(|(active, weights)| {
                 // The down projections are read while the others are computed with.
                 let order: Vec<&Arc<W>> = weights.iter().flat_map(|w| [w[0], w[1]]).chain(weights.iter().map(|w| w[2])).collect();
-                let mut pending = W::load(&order);
-                let down = pending.split_off(2 * weights.len());
-                let gate_up: Vec<Arc<W>> = pending.into_iter().map(|wait| wait()).collect();
-                let weights: Vec<[&Arc<W>; 2]> = gate_up.chunks(2).map(|w| [&w[0], &w[1]]).collect();
-                self.outputs_with(x, h, routes, active, &weights, || down.into_iter().map(|wait| wait()).collect(), mode)
+                let loads = if load { W::load(&order) } else { order.iter().map(|w| Load::in_place(w.bytes())).collect() };
+                meanwhile();
+                let mut arriving = order.into_iter().zip(loads);
+                let mut take = |n: usize| Arriving { weights: arriving.by_ref().take(n).collect() };
+                let gate_up: Vec<_> = active.iter().map(|_| take(2)).collect();
+                let runs = gate_up.into_iter().zip(active).map(|(gate_up, &expert)| {
+                    let rows = &routes[expert].rows;
+                    let input = QuantizedRows::quantize_with(&Self::gather(x, h, rows), h, mode);
+                    Run { expert, input, passes: [gate_up, take(1)].into() }
+                });
+                self.finish(runs.collect(), mode)
             })
             .collect()
     }
 
-    /// [`Self::outputs_of`] with the gate and up weights `gate_up`, and the
-    /// down weights that `down` returns once the products with those are done.
-    #[allow(clippy::too_many_arguments)]
-    fn outputs_with<W: ExpertWeight>(
-        &self,
-        x: &[f32],
-        h: usize,
-        routes: &[Assignment],
-        active: &[usize],
-        gate_up: &[[&Arc<W>; 2]],
-        down: impl FnOnce() -> Vec<Arc<W>>,
-        mode: ActQuant,
-    ) -> Vec<(usize, Vec<f32>)> {
-        let inputs: Vec<QuantizedRows> =
-            active.iter().map(|&e| QuantizedRows::quantize_with(&Self::gather(x, h, &routes[e].rows), h, mode)).collect();
-        let gate_up: Vec<(&QuantizedRows, &Arc<W>)> = inputs.iter().zip(gate_up).flat_map(|(q, w)| [(q, w[0]), (q, w[1])]).collect();
-        let projected = W::products(&gate_up);
-        let hidden: Vec<QuantizedRows> = projected
-            .chunks(2)
-            .zip(active)
-            .map(|(gu, &e)| {
-                let clamp = self.experts[e].clamp();
-                let kind = self.experts[e].activation();
-                let act: Vec<f32> = gu[0].iter().zip(&gu[1]).map(|(&g, &u)| Mlp::activate_as(kind, clamp, g, u)).collect();
-                QuantizedRows::quantize_with(&act, act.len() / routes[e].rows.len(), mode)
-            })
-            .collect();
-        let down = down();
-        let down: Vec<(&QuantizedRows, &Arc<W>)> = hidden.iter().zip(&down).collect();
-        active.iter().copied().zip(W::products(&down)).collect()
+    /// The outputs of `runs`, each computed as soon as its weights are there.
+    fn finish<W: ExpertWeight>(&self, mut runs: Vec<Run<'_, W>>, mode: ActQuant) -> Vec<(usize, Vec<f32>)> {
+        let mut outputs = Vec::with_capacity(runs.len());
+        while !runs.is_empty() {
+            let (mut ready, mut waiting) = (Vec::new(), Vec::new());
+            for mut run in runs {
+                if run.passes[0].is_done() {
+                    ready.push(run)
+                } else {
+                    waiting.push(run)
+                }
+            }
+            if ready.is_empty() {
+                // Weights are read in the order they were asked for.
+                ready.push(waiting.remove(0));
+            }
+            let now: Vec<Vec<Arc<W>>> = ready.iter_mut().map(|run| run.passes.pop_front().expect("a pass is left").wait()).collect();
+            let pairs: Vec<_> = ready.iter().zip(&now).flat_map(|(run, weights)| weights.iter().map(|w| (&run.input, w))).collect();
+            let mut products = W::products(&pairs).into_iter();
+            for (mut run, weights) in ready.into_iter().zip(&now) {
+                let mut next = || products.next().expect("one product per pair");
+                if let [_, _] = weights[..] {
+                    let mlp = &self.experts[run.expert];
+                    let act: Vec<f32> =
+                        next().iter().zip(&next()).map(|(&g, &u)| Mlp::activate_as(mlp.activation(), mlp.clamp(), g, u)).collect();
+                    run.input = QuantizedRows::quantize_with(&act, act.len() / run.input.tokens(), mode);
+                    waiting.push(run);
+                } else {
+                    outputs.push((run.expert, next()));
+                }
+            }
+            runs = waiting;
+        }
+        outputs.sort_by_key(|&(expert, _)| expert);
+        outputs
     }
 }
 
@@ -321,7 +362,11 @@ impl Forward for MoeMlp {
         let h = x.size(-1);
         let xd = x.to_vec();
         let routes = self.route(x);
-        let outputs = self.grouped_outputs(&xd, h, &routes).unwrap_or_else(|| {
+        let shared = LazyCell::new(|| {
+            let shared = self.shared.as_ref()?;
+            Some(shared.forward(&Tensor::from_vec(xd.clone(), [xd.len() / h, h])).to_vec())
+        });
+        let outputs = self.grouped_outputs((&xd, h), &routes, &|| _ = LazyCell::force(&shared)).unwrap_or_else(|| {
             (0..self.experts.len())
                 .filter(|&e| !routes[e].rows.is_empty())
                 .map(|e| {
@@ -336,9 +381,8 @@ impl Forward for MoeMlp {
                 out[row * h..(row + 1) * h].iter_mut().zip(yr).for_each(|(o, &v)| *o += w * v);
             }
         }
-        if let Some(shared) = &self.shared {
-            let y = shared.forward(&Tensor::from_vec(xd.clone(), [xd.len() / h, h])).to_vec();
-            out.iter_mut().zip(&y).for_each(|(o, &v)| *o += v);
+        if let Some(y) = &*shared {
+            out.iter_mut().zip(y).for_each(|(o, &v)| *o += v);
         }
         Tensor::from_vec(out, x.shape().clone())
     }

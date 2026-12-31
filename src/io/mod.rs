@@ -231,10 +231,12 @@ impl ParamBuilder for SourceBuilder<'_> {
         if let Some(weight) = self.source.codebook(&name) {
             let weight = weight.map_err(|e| e.at(name.as_ref()))?;
             check_shape(&name, weight.shape(), [rows, cols])?;
-            if self.trainable {
+            if !self.trainable {
+                return Ok(Box::new(CodebookLinear::new(Arc::new(weight))));
+            }
+            if !weight.codebook().is_linear() {
                 bail!(Config, "'{name}' is stored in a codebook encoding and cannot be made trainable");
             }
-            return Ok(Box::new(CodebookLinear::new(Arc::new(weight))));
         }
         if let Some(packed) = self.source.packed(&name) {
             let packed = packed.map_err(|e| e.at(name.as_ref()))?;

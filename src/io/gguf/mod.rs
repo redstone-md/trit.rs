@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 
 use super::{TensorEntry, TensorSource, Unread};
 use crate::dtype::DType;
+use crate::kernels;
 use crate::models::{GatedDeltaNet, KimiDeltaAttention, TransformerConfig};
 use crate::nn::ProjectionKind;
 use crate::quant::{CodebookMatrix, HalfMatrix, PackedTernary, Q8Matrix, TernaryLayout};
@@ -36,6 +37,8 @@ use shards::{Shard, Shards};
 use tensor::{codebook_of, supported_types, type_name, type_spec, TensorInfo, I2_S};
 
 pub const MAGIC: [u8; 4] = *b"GGUF";
+/// In the names of the weights of experts, but not of shared ones.
+const EXPERT_LIST: &str = ".experts.";
 /// Pre-tokeniser of GLM models: words that are tokens are not merged.
 const GLM_PRE: &str = "glm4";
 const MAX_IMPORTED_CONTEXT: usize = 32768;
@@ -329,8 +332,27 @@ impl TensorSource for GgufModel {
 
     fn codebook(&self, name: &str) -> Option<Result<CodebookMatrix>> {
         let (t, _) = self.locate(name)?;
-        codebook_of(t.ty)?;
-        self.rows(name, &t).map_or_else(|e| Some(Err(e)), rows::Rows::codebook)
+        let codebook = codebook_of(t.ty)?;
+        let stored = match self.rows(name, &t) {
+            Ok(stored) => stored,
+            Err(e) => return Some(Err(e)),
+        };
+        // Experts of a model that does not fit in memory are read when chosen.
+        let outgrows_memory = self.storage(&t).outgrows_memory();
+        let streamed = outgrows_memory && name.contains(EXPERT_LIST);
+        // K-quants take less memory than 8-bit copies, which are as fast or
+        // faster where there is room for them.
+        let native = !codebook.is_linear()
+            || self.config.projection == ProjectionKind::Dense
+                && outgrows_memory
+                && stored.shape().0 > 1
+                && !stored.columns_moved()
+                && (streamed || kernels::codebook::vectorised());
+        if !native {
+            return None;
+        }
+        let matrix = stored.codebook()?;
+        Some(if streamed { matrix } else { matrix.map(CodebookMatrix::into_memory) })
     }
 
     fn unread(&self, requested: &BTreeSet<String>) -> Vec<Unread> {

@@ -57,6 +57,9 @@ impl Deref for Mapping {
 #[cfg(unix)]
 const READ_AHEAD: usize = 128 << 10;
 
+/// Bytes copied at once by [`ByteStorage::into_memory`].
+const COPY_CHUNK: usize = 1 << 20;
+
 /// Immutable bytes, either heap-owned or a zero-copy window into an `mmap`.
 #[derive(Clone)]
 pub enum ByteStorage {
@@ -107,6 +110,18 @@ impl ByteStorage {
         wanted.iter().map(|source| Load { source, loading: loading.next() }).collect()
     }
 
+    /// The bytes in memory of their own if their file does not fit there:
+    /// those used all the time must not be read again and again.
+    pub fn into_memory(self) -> Self {
+        if !self.outgrows_memory() {
+            return self;
+        }
+        self.read_ahead();
+        let mut bytes = vec![0; self.len()];
+        bytes.par_chunks_mut(COPY_CHUNK).zip(self.par_chunks(COPY_CHUNK)).for_each(|(to, from)| to.copy_from_slice(from));
+        Self::owned(bytes)
+    }
+
     /// Have the operating system start to read bytes that will be used soon,
     /// if their file does not fit in memory. An SSD delivers many large
     /// reads at once much faster than the page faults of a few threads, each
@@ -126,7 +141,17 @@ pub struct Load<'a> {
     loading: Option<Loading<'a>>,
 }
 
-impl Load<'_> {
+impl<'a> Load<'a> {
+    /// Bytes that are used where they are.
+    pub fn in_place(source: &'a ByteStorage) -> Self {
+        Self { source, loading: None }
+    }
+
+    /// Whether [`Self::wait`] returns at once.
+    pub fn is_done(&mut self) -> bool {
+        self.loading.as_mut().is_none_or(Loading::is_done)
+    }
+
     /// The bytes, once they are there. What cannot be read past the page
     /// cache is left to it.
     pub fn wait(self) -> ByteStorage {
@@ -385,6 +410,8 @@ mod tests {
                 ByteStorage::mapped(Arc::new(Mapping { outgrows_memory: map.len() as u64 > available, map, direct: None }), 5000..299_999);
             s.read_ahead();
             assert_eq!((s.outgrows_memory(), &s[..]), (outgrows, &bytes[5000..299_999]));
+            let s = s.into_memory();
+            assert_eq!((s.is_mapped(), &s[..]), (!outgrows, &bytes[5000..299_999]));
         }
         assert!(!ByteStorage::owned(bytes).outgrows_memory());
     }
@@ -403,7 +430,11 @@ mod tests {
             let resident = direct.is_some();
             let map = Arc::new(Mapping { map, outgrows_memory: true, direct });
             let parts = [5000..60_001, 60_001..100_000].map(|range| ByteStorage::mapped(map.clone(), range));
-            let loaded: Vec<ByteStorage> = ByteStorage::load(&parts.iter().collect::<Vec<_>>()).into_iter().map(Load::wait).collect();
+            let mut loads = ByteStorage::load(&parts.iter().collect::<Vec<_>>());
+            while !loads[1].is_done() {
+                std::thread::yield_now();
+            }
+            let loaded: Vec<ByteStorage> = loads.into_iter().map(Load::wait).collect();
             assert!(loaded.iter().all(|part| matches!(part, ByteStorage::Resident(_)) == resident));
             assert_eq!(loaded.iter().map(|part| &part[..]).collect::<Vec<_>>(), [&bytes[5000..60_001], &bytes[60_001..]]);
         }
