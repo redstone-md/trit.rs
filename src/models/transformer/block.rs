@@ -134,6 +134,14 @@ impl Block {
             let mlp = self.mlp.forward(&self.post_attention_layernorm.forward(x));
             self.post(&self.post_mlp_norm, mlp)
         };
+        if let FeedForward::Experts(experts) = &self.mlp {
+            experts.foresee(x.size(0) * x.size(1), || {
+                self.post_attention_layernorm.forward(&match &self.hyper {
+                    Some([_, mlp]) => mlp.input(x).0,
+                    None => x.clone(),
+                })
+            });
+        }
         let out = match &self.hyper {
             Some([attention, mlp]) => mlp.around(&attention.around(x, mix), feed_forward),
             None => {
@@ -192,6 +200,10 @@ impl Module for Block {
     fn own_params(&self) -> Vec<crate::nn::Param> {
         let scalar = self.layer_scalar.iter().map(|scalar| crate::nn::Param::dense(LAYER_SCALAR, scalar));
         scalar.chain(self.hyper.iter().flatten().flat_map(HyperConnection::params)).collect()
+    }
+
+    fn own_buffers(&self) -> Vec<(String, crate::nn::Buffer)> {
+        self.hyper.iter().flatten().filter_map(HyperConnection::buffer).collect()
     }
 }
 

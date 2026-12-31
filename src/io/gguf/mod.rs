@@ -226,6 +226,19 @@ impl GgufModel {
         }))
     }
 
+    /// The `f32` matrix `t` of a model that is not ternary in half its memory,
+    /// if all of its values are bf16 ones, as converters write them.
+    fn narrowed(&self, name: &str, t: &TensorInfo) -> Option<Result<HalfMatrix>> {
+        let (rows, cols) = t.matrix_shape().ok()?;
+        if self.config.projection != ProjectionKind::Dense || rows <= 1 || self.orders(name, t) != (None, None) {
+            return None;
+        }
+        let bytes = self.storage(t);
+        let (values, _) = bytes.as_chunks::<4>();
+        let halves: Option<Vec<[u8; 2]>> = values.iter().map(|&[a, b, c, d]| (a == 0 && b == 0).then_some([c, d])).collect();
+        Some(HalfMatrix::from_storage(ByteStorage::owned(halves?.into_flattened()), rows, cols, DType::BF16))
+    }
+
     fn storage(&self, t: &TensorInfo) -> ByteStorage {
         let Shard { file, data_start } = &self.files[t.shard];
         let start = data_start + t.offset;
@@ -290,6 +303,7 @@ impl TensorSource for GgufModel {
     fn half(&self, name: &str) -> Option<Result<HalfMatrix>> {
         let (t, _) = self.locate(name)?;
         let dtype = match t.ty {
+            0 => return self.narrowed(name, &t),
             1 => DType::F16,
             30 => DType::BF16,
             _ => return None,

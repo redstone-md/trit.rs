@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use crate::kernels::vector::{axpy, dot};
+use crate::kernels::vector::axpy;
 use crate::kernels::{half, q8};
 use crate::nn::Matrix;
 
@@ -39,16 +39,7 @@ impl LatentMap {
 
     /// `out = W_v[head] · latent`: the values of a head.
     pub fn expand(&self, head: usize, latent: &[f32], out: &mut [f32]) {
-        let rows = out.iter_mut().zip(self.rows(head).1);
-        match &self.weight {
-            Matrix::Tensor(t) => {
-                let w = t.data();
-                rows.for_each(|(o, r)| *o = dot(latent, &w[r * latent.len()..][..latent.len()]))
-            }
-            Matrix::Half(h) => rows.for_each(|(o, r)| *o = half::dot(h.half(), latent, h.row(r))),
-            Matrix::Q8(m) => rows.for_each(|(o, r)| *o = q8::dot(latent, m.row(r), m.row_scales(r))),
-            Matrix::Packed(_) => unreachable!("the layer keeps no packed weights"),
-        }
+        self.weight.dots(self.rows(head).1, latent, out)
     }
 }
 

@@ -8,12 +8,12 @@
 //! the most demand.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fs::File;
 use std::io;
 use std::ops::{Deref, Range};
 use std::path::Path;
-use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
+use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use crate::memory::MemoryBudget;
@@ -24,6 +24,9 @@ const PAGE: usize = 4096;
 const READERS: usize = 8;
 /// Memory left to the system, the other programs and the rest of this one.
 const RESERVE: u64 = 2 << 30;
+/// Dropped matrices whose memory is kept for new ones of their size: fresh
+/// memory has to be cleared, and every thread waits when some is returned.
+const SPARES: usize = 64;
 /// Loads after which a use counts half as much as a new one. There is one per
 /// layer and token: a text keeps to its experts for some ten tokens.
 const HALF_LIFE: f64 = 512.0;
@@ -58,6 +61,11 @@ type Key = (usize, usize);
 struct Demand(f64);
 
 impl Demand {
+    /// That of a matrix not used yet, at load `now`: half a use.
+    fn none(now: u64) -> Self {
+        Self(now as f64 / HALF_LIFE - 1.0)
+    }
+
     /// The demand after a use at load `now` of a matrix that had `before`.
     fn after_use(before: Option<Self>, now: u64) -> Self {
         let now = now as f64 / HALF_LIFE;
@@ -79,57 +87,103 @@ impl Ord for Demand {
     }
 }
 
+/// A matrix being read, set once it is there or has failed to be read.
+type Arrival = Arc<OnceLock<Option<Arc<Block>>>>;
+
 #[derive(Default)]
 struct State {
     blocks: HashMap<Key, Arc<Block>>,
+    reading: HashMap<Key, Arrival>,
     /// The keys of `blocks`, those in the least demand first.
     order: BTreeSet<(Demand, Key)>,
     /// Demand of every matrix ever loaded, in memory or not.
     demand: HashMap<Key, Demand>,
-    /// Bytes of `blocks`.
+    /// Memory of dropped blocks for new ones, the oldest first.
+    spare: VecDeque<Vec<Page>>,
+    /// Bytes of `blocks`, of what is `reading` and of `spare`.
     bytes: usize,
     /// Loads so far.
     now: u64,
 }
 
 impl State {
-    /// Count a load of the matrices `keys` and return those in memory.
-    fn request(&mut self, keys: impl Iterator<Item = Key>) -> Vec<Option<Arc<Block>>> {
+    /// Count a use of the matrices `keys`.
+    fn count(&mut self, keys: impl Iterator<Item = Key>) {
         self.now += 1;
-        let now = self.now;
-        keys.map(|key| {
+        for key in keys {
             let before = self.demand.get(&key).copied();
-            let demand = Demand::after_use(before, now);
+            let demand = Demand::after_use(before, self.now);
             self.demand.insert(key, demand);
-            let block = self.blocks.get(&key).cloned();
-            if let (Some(_), Some(before)) = (&block, before) {
+            if let (true, Some(before)) = (self.blocks.contains_key(&key), before) {
                 self.order.remove(&(before, key));
                 self.order.insert((demand, key));
             }
-            block
-        })
-        .collect()
-    }
-
-    fn insert(&mut self, key: Key, block: Arc<Block>) {
-        self.bytes += block.pages.len() * PAGE;
-        self.order.insert((self.demand[&key], key));
-        if let Some(old) = self.blocks.insert(key, block) {
-            self.bytes -= old.pages.len() * PAGE;
         }
     }
 
-    /// Drop the blocks in the least demand until `need` more bytes fit in
-    /// `limit`, and return their memory for new ones.
-    fn make_room(&mut self, need: usize, limit: usize) -> Vec<Vec<Page>> {
-        let mut spare = Vec::new();
-        while self.bytes + need > limit {
-            let Some((_, key)) = self.order.pop_first() else { break };
-            let block = self.blocks.remove(&key).expect("every key in order has a block");
-            self.bytes -= block.pages.len() * PAGE;
-            spare.extend(Arc::into_inner(block).map(|b| b.pages));
+    /// The matrix `key` if it is in memory or on its way there.
+    fn find(&self, key: Key) -> Option<Loading> {
+        let ready = self.blocks.get(&key).cloned().map(Loading::Ready);
+        ready.or_else(|| self.reading.get(&key).cloned().map(Loading::Reading))
+    }
+
+    /// Note that the matrix `key` is being read.
+    fn start(&mut self, key: Key) -> Arrival {
+        self.demand.entry(key).or_insert(Demand::none(self.now));
+        self.reading.entry(key).or_default().clone()
+    }
+
+    /// Keep the matrix `key`, of `bytes`, if it could be read.
+    fn finish(&mut self, key: Key, bytes: usize, block: Option<Arc<Block>>) {
+        self.reading.remove(&key);
+        match block {
+            Some(block) => {
+                self.order.insert((self.demand[&key], key));
+                self.blocks.insert(key, block);
+            }
+            None => self.bytes -= bytes,
         }
-        spare
+    }
+
+    /// Drop the block in the least demand, if there is one, and return its
+    /// memory unless it is still in use.
+    fn evict(&mut self) -> Option<Option<Vec<Page>>> {
+        let (_, key) = self.order.pop_first()?;
+        let block = self.blocks.remove(&key).expect("every key in order has a block");
+        let size = block.pages.len() * PAGE;
+        let pages = Arc::into_inner(block).map(|b| b.pages);
+        if pages.is_none() {
+            self.bytes -= size;
+        }
+        Some(pages)
+    }
+
+    /// Memory for a block of `pages`, empty if it is not reused, in place of
+    /// the blocks in the least demand if there is no room in `limit`.
+    fn room(&mut self, pages: usize, limit: usize) -> Vec<Page> {
+        let size = pages * PAGE;
+        while self.bytes > limit {
+            let Some(dropped) = self.evict() else { break };
+            self.bytes -= dropped.map_or(0, |p| p.len() * PAGE);
+        }
+        loop {
+            if let Some(spare) = self.spare.iter().position(|p| p.len() == pages).and_then(|i| self.spare.remove(i)) {
+                return spare;
+            }
+            if self.bytes + size <= limit {
+                break;
+            }
+            let evicted = if self.spare.len() < SPARES { self.evict() } else { None };
+            match evicted {
+                Some(dropped) => self.spare.extend(dropped),
+                None => match self.spare.pop_front() {
+                    Some(oldest) => self.bytes -= oldest.len() * PAGE,
+                    None => break,
+                },
+            }
+        }
+        self.bytes += size;
+        Vec::new()
     }
 }
 
@@ -183,7 +237,7 @@ impl ResidentCache {
     }
 }
 
-/// One matrix to read, and where to send it.
+/// One matrix to read.
 struct Request {
     file: Arc<File>,
     /// Place of the pages in the file.
@@ -191,84 +245,81 @@ struct Request {
     /// Memory for them, if there is some to reuse.
     pages: Vec<Page>,
     range: Range<usize>,
-    done: Sender<io::Result<Block>>,
+    /// Where it is kept, as what, and who waits for it.
+    cache: Arc<ResidentCache>,
+    key: Key,
+    arrival: Arrival,
 }
 
 impl Request {
     fn run(mut self) {
+        let pages = pages_of(&self.range);
         // Here, since new memory costs the thread that first writes to it.
-        self.pages.resize(pages_of(&self.range), Page([0; PAGE]));
+        self.pages.resize(pages, Page([0; PAGE]));
         let result = read_pages(&self.file, self.start, &mut self.pages, self.range.end);
-        // Nobody waits for it any more if this fails.
-        let _ = self.done.send(result.map(|()| Block { pages: self.pages, range: self.range }));
+        let block = result.ok().map(|()| Arc::new(Block { pages: self.pages, range: self.range }));
+        self.cache.state().finish(self.key, pages * PAGE, block.clone());
+        // Nothing else sets it.
+        let _ = self.arrival.set(block);
     }
 }
 
 /// A matrix that is in memory or being read.
-pub(super) enum Loading<'a> {
+pub(super) enum Loading {
     Ready(Arc<Block>),
-    Reading { from: &'a DirectFile, key: Key, done: Receiver<io::Result<Block>> },
-    Failed,
+    Reading(Arrival),
 }
 
 impl DirectFile {
     /// Start to load the ranges `wanted` of files that share a cache, the
-    /// first ones first.
-    pub(super) fn load<'a>(wanted: &[(&'a Self, Range<usize>)]) -> Vec<Loading<'a>> {
+    /// first ones first. Only those that are `used` for certain count for
+    /// what is kept.
+    pub(super) fn load(wanted: &[(&Self, Range<usize>)], used: bool) -> Vec<Loading> {
         let Some((first, _)) = wanted.first() else { return Vec::new() };
         let cache = &first.cache;
         let limit = *cache.limit.get_or_init(|| MemoryBudget::detect().available.saturating_sub(RESERVE) as usize);
+        let key = |(file, range): &(&Self, Range<usize>)| (file.id, range.start);
         let mut state = cache.state();
-        let held = state.request(wanted.iter().map(|(file, range)| (file.id, range.start)));
-        let need = held.iter().zip(wanted).filter(|(held, _)| held.is_none()).map(|(_, (_, range))| pages_of(range) * PAGE).sum();
-        let mut spare = state.make_room(need, limit);
-        drop(state);
-        let load = |(held, (file, range)): (Option<Arc<Block>>, &(&'a Self, Range<usize>))| match held {
-            Some(block) => Loading::Ready(block),
-            None => file.read(range, &mut spare),
+        if used {
+            state.count(wanted.iter().map(key));
+        }
+        let found: Vec<_> = wanted.iter().map(|place| state.find(key(place))).collect();
+        let load = |(found, place): (Option<Loading>, &(&Self, Range<usize>))| {
+            found.unwrap_or_else(|| place.0.read(key(place), &place.1, &mut state, limit))
         };
-        held.into_iter().zip(wanted).map(load).collect()
+        found.into_iter().zip(wanted).map(load).collect()
     }
 
-    /// Keep a block that was read for later loads.
-    fn keep(&self, key: Key, block: Block) -> Arc<Block> {
-        let block = Arc::new(block);
-        self.cache.state().insert(key, block.clone());
-        block
-    }
-
-    /// Have `range` read, into memory of `spare` if there is some of its size.
-    fn read(&self, range: &Range<usize>, spare: &mut Vec<Vec<Page>>) -> Loading<'_> {
-        let pages = pages_of(range);
-        let pages = spare.iter().position(|p| p.len() == pages).map(|i| spare.swap_remove(i)).unwrap_or_default();
-        let (done, receiver) = channel();
+    /// Have `range`, the matrix `key`, read into memory that `state` finds
+    /// within `limit`.
+    fn read(&self, key: Key, range: &Range<usize>, state: &mut State, limit: usize) -> Loading {
+        let count = pages_of(range);
+        let pages = state.room(count, limit);
         let start = range.start / PAGE * PAGE;
-        let request = Request { file: self.file.clone(), start, pages, range: range.start - start..range.end - start, done };
+        let arrival = state.start(key);
+        let (file, cache) = (self.file.clone(), self.cache.clone());
+        let range = range.start - start..range.end - start;
+        let request = Request { file, start, pages, range, cache, key, arrival: arrival.clone() };
         // The readers only end with the cache.
         self.cache.requests.send(request).expect("the readers are waiting");
-        Loading::Reading { from: self, key: (self.id, range.start), done: receiver }
+        Loading::Reading(arrival)
     }
 }
 
-impl Loading<'_> {
+impl Loading {
     /// Whether [`Self::wait`] returns at once.
-    pub(super) fn is_done(&mut self) -> bool {
-        let Self::Reading { from, key, done } = self else { return true };
-        let block = match done.try_recv() {
-            Ok(result) => result.ok().map(|block| from.keep(*key, block)),
-            Err(TryRecvError::Disconnected) => None,
-            Err(TryRecvError::Empty) => return false,
-        };
-        *self = block.map_or(Self::Failed, Self::Ready);
-        true
+    pub(super) fn is_done(&self) -> bool {
+        match self {
+            Self::Ready(_) => true,
+            Self::Reading(arrival) => arrival.get().is_some(),
+        }
     }
 
     /// The matrix once it is in memory, or none if it could not be read.
     pub(super) fn wait(self) -> Option<Arc<Block>> {
         match self {
             Self::Ready(block) => Some(block),
-            Self::Reading { from, key, done } => Some(from.keep(key, done.recv().ok()?.ok()?)),
-            Self::Failed => None,
+            Self::Reading(arrival) => arrival.wait().clone(),
         }
     }
 }
@@ -351,7 +402,7 @@ mod tests {
         // Room for three matrices.
         files[0].cache.limit.set(3 * pages_of(&range(0)) * PAGE).unwrap();
         let load = |wanted: &[(usize, usize)]| {
-            let loads = DirectFile::load(&wanted.iter().map(|&(f, i)| (&files[f], range(i))).collect::<Vec<_>>());
+            let loads = DirectFile::load(&wanted.iter().map(|&(f, i)| (&files[f], range(i))).collect::<Vec<_>>(), true);
             let ready: Vec<bool> = loads.iter().map(|l| matches!(l, Loading::Ready(_))).collect();
             for (load, &(f, i)) in loads.into_iter().zip(wanted) {
                 assert_eq!(load.wait().unwrap()[..], bytes(f)[range(i)], "matrix {i} of file {f}");
@@ -371,10 +422,43 @@ mod tests {
     }
 
     #[test]
+    fn foreseen_matrices_are_read_once_and_kept_only_if_used() {
+        let dir = TempDir::new("resident-foreseen");
+        let Some(files) = open(&dir) else { return };
+        files[0].cache.limit.set(3 * pages_of(&range(0)) * PAGE).unwrap();
+        let load = |wanted: &[usize], used| DirectFile::load(&wanted.iter().map(|&i| (&files[0], range(i))).collect::<Vec<_>>(), used);
+        let held = |i: usize| files[0].cache.state().blocks.contains_key(&(0, range(i).start));
+        let foreseen = load(&[1, 2], false);
+        let used = load(&[1, 3], true);
+        // Both wait for one and the same read.
+        let [a, b] = [foreseen, used].map(|loads| loads.into_iter().map(|l| l.wait().unwrap()).collect::<Vec<_>>());
+        assert!(Arc::ptr_eq(&a[0], &b[0]));
+        assert_eq!(b[1][..], bytes(0)[range(3)]);
+        load(&[4], true).remove(0).wait().unwrap();
+        assert_eq!([1, 2, 3, 4].map(held), [true, false, true, true]);
+    }
+
+    #[test]
+    fn the_memory_of_dropped_matrices_is_used_again() {
+        let mut state = State::default();
+        let mut read = |start: usize, pages: usize| {
+            let memory = state.room(pages, 4 * PAGE);
+            let reused = memory.len() == pages;
+            state.start((0, start));
+            state.finish((0, start), pages * PAGE, Some(Arc::new(Block { pages: vec![Page([0; PAGE]); pages], range: 0..1 })));
+            (reused, state.bytes / PAGE)
+        };
+        assert_eq!([read(0, 2), read(1, 2)], [(false, 2), (false, 4)]);
+        assert_eq!(read(2, 2), (true, 4));
+        // Memory of another size is given back.
+        assert_eq!(read(3, 3), (false, 3));
+    }
+
+    #[test]
     fn a_matrix_beyond_the_end_of_the_file_is_an_error() {
         let dir = TempDir::new("resident-end");
         let Some(files) = open(&dir) else { return };
-        assert!(DirectFile::load(&[(&files[0], range(10))]).remove(0).wait().is_none());
+        assert!(DirectFile::load(&[(&files[0], range(10))], true).remove(0).wait().is_none());
     }
 
     #[test]

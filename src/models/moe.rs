@@ -38,6 +38,10 @@ pub const SHARED_EXPERTS: &str = "shared_experts";
 /// a time: all of those of a long prompt would take gigabytes.
 const LOADED_AT_ONCE: usize = 32;
 
+/// The part of the experts per token to read before the input is known: the
+/// reads of those less certain to be chosen cost more time than they save.
+const FORESEEN: (usize, usize) = (3, 4);
+
 /// Routed experts plus an optional shared one.
 pub struct MoeMlp {
     /// Experts per selection group and how many groups may activate (0: unrestricted).
@@ -113,8 +117,8 @@ struct Arriving<'a, W: ExpertWeight> {
 }
 
 impl<W: ExpertWeight> Arriving<'_, W> {
-    fn is_done(&mut self) -> bool {
-        self.weights.iter_mut().all(|(_, load)| load.is_done())
+    fn is_done(&self) -> bool {
+        self.weights.iter().all(|(_, load)| load.is_done())
     }
 
     fn wait(self) -> Vec<Arc<W>> {
@@ -126,7 +130,7 @@ impl<W: ExpertWeight> Arriving<'_, W> {
 /// the weights in `passes`, whose outputs make the input of the one after.
 struct Run<'a, W: ExpertWeight> {
     expert: usize,
-    input: QuantizedRows,
+    input: Arc<QuantizedRows>,
     passes: VecDeque<Arriving<'a, W>>,
 }
 
@@ -167,9 +171,9 @@ impl MoeMlp {
         })
     }
 
-    /// Route every token: softmax probabilities, or sigmoid scores ranked
+    /// Route every token to its `top_k` best experts: softmax probabilities, or sigmoid scores ranked
     /// with the correction bias but weighted without it (DeepSeek/GLM).
-    fn route(&self, x: &Tensor) -> Vec<Assignment> {
+    fn route(&self, x: &Tensor, top_k: usize) -> Vec<Assignment> {
         use super::config::Routing;
         let logits = self.router.forward(x).to_vec();
         let mut routes = vec![Assignment::default(); self.experts.len()];
@@ -181,7 +185,7 @@ impl MoeMlp {
             match self.routing {
                 Routing::Softmax => {
                     softmax_inplace(&mut probs);
-                    self.pick(&probs, &probs, &mut order, row, &mut routes);
+                    self.pick(&probs, &probs, &mut order, (row, top_k), &mut routes);
                 }
                 Routing::Sigmoid => {
                     for p in probs.iter_mut() {
@@ -191,7 +195,7 @@ impl MoeMlp {
                         Some(b) => probs.iter().zip(b.iter()).map(|(&p, &bias)| p + bias).collect(),
                         None => probs.clone(),
                     };
-                    self.pick(&probs, &ranked, &mut order, row, &mut routes);
+                    self.pick(&probs, &ranked, &mut order, (row, top_k), &mut routes);
                 }
             }
         }
@@ -200,7 +204,7 @@ impl MoeMlp {
 
     /// Keep the `top_k` experts of one token: `weights` are the mixing
     /// weights, `ranked` the scores they are picked by.
-    fn pick(&self, weights: &[f32], ranked: &[f32], order: &mut [usize], row: usize, routes: &mut [Assignment]) {
+    fn pick(&self, weights: &[f32], ranked: &[f32], order: &mut [usize], (row, top_k): (usize, usize), routes: &mut [Assignment]) {
         // Stable descending order, so ties pick the lower index like `torch.topk`.
         order.sort_by(|&a, &b| ranked[b].total_cmp(&ranked[a]).then(a.cmp(&b)));
         // Group-limited routing (DeepSeek-V3/GLM-5): only the `topk_group` best
@@ -226,14 +230,12 @@ impl MoeMlp {
                 allowed[g] = true;
             }
             let filtered: Vec<usize> = order.iter().copied().filter(|e| allowed[e / self.group_size]).collect();
-            return self.assign(&filtered, weights, row, routes);
+            return self.assign(&filtered[..top_k], weights, row, routes);
         }
-        let chosen: &[usize] = order;
-        self.assign(chosen, weights, row, routes)
+        self.assign(&order[..top_k], weights, row, routes)
     }
 
     fn assign(&self, chosen: &[usize], weights: &[f32], row: usize, routes: &mut [Assignment]) {
-        let chosen = &chosen[..self.top_k];
         let total: f32 = if self.normalize { chosen.iter().map(|&e| weights[e]).sum::<f32>() + 1e-20 } else { 1.0 };
         for &e in chosen {
             routes[e].rows.push(row);
@@ -266,6 +268,27 @@ impl MoeMlp {
         Some(self.outputs_of(x, routes, active, &weights, mode))
     }
 
+    /// The gate, up and down weights of experts in the order they are used:
+    /// the down projections are read while the others are computed with.
+    fn by_use<'a, W>(weights: &[[&'a Arc<W>; 3]]) -> Vec<&'a Arc<W>> {
+        weights.iter().flat_map(|w| [w[0], w[1]]).chain(weights.iter().map(|w| w[2])).collect()
+    }
+
+    /// Start to read the experts that the next input, of a few `tokens`, will
+    /// choose if it is much like `input()`, for a model that does not fit in
+    /// memory. A layer's attention changes the hidden states little, and
+    /// takes long enough for most of these reads.
+    pub(super) fn foresee(&self, tokens: usize, input: impl FnOnce() -> Tensor) {
+        let read = || self.expert(0).codebooks().is_some_and(|w| w[0].storage().outgrows_memory());
+        if tokens * self.top_k > LOADED_AT_ONCE || !read() {
+            return;
+        }
+        let routes = self.route(&input(), self.top_k * FORESEEN.0 / FORESEEN.1);
+        let chosen = routes.iter().zip(&self.experts).filter(|(route, _)| !route.rows.is_empty());
+        let weights: Vec<_> = chosen.filter_map(|(_, expert)| expert.codebooks()).collect();
+        ByteStorage::foresee(&Self::by_use(&weights).iter().map(|w| w.storage()).collect::<Vec<_>>());
+    }
+
     /// Outputs of the experts `active` with the given gate, up and down
     /// weights, on activations quantised as `mode`. Those of a model that
     /// does not fit in memory are loaded for it, a limited number at a time.
@@ -282,15 +305,18 @@ impl MoeMlp {
         let groups = active.chunks(at_once).zip(weights.chunks(at_once));
         groups
             .flat_map(|(active, weights)| {
-                // The down projections are read while the others are computed with.
-                let order: Vec<&Arc<W>> = weights.iter().flat_map(|w| [w[0], w[1]]).chain(weights.iter().map(|w| w[2])).collect();
+                let order = Self::by_use(weights);
                 let loads = if load { W::load(&order) } else { order.iter().map(|w| Load::in_place(w.bytes())).collect() };
                 let mut arriving = order.into_iter().zip(loads);
                 let mut take = |n: usize| Arriving { weights: arriving.by_ref().take(n).collect() };
                 let gate_up: Vec<_> = active.iter().map(|_| take(2)).collect();
+                // All experts of a single token take the same input.
+                let mut last: Option<(&[usize], Arc<QuantizedRows>)> = None;
                 let runs = gate_up.into_iter().zip(active).map(|(gate_up, &expert)| {
-                    let rows = &routes[expert].rows;
-                    let input = QuantizedRows::quantize_with(&Self::gather(x, h, rows), h, mode);
+                    let rows = &routes[expert].rows[..];
+                    let quantize = || (rows, Arc::new(QuantizedRows::quantize_with(&Self::gather(x, h, rows), h, mode)));
+                    let (_, input) = last.take().filter(|(of, _)| *of == rows).unwrap_or_else(quantize);
+                    last = Some((rows, input.clone()));
                     Run { expert, input, passes: [gate_up, take(1)].into() }
                 });
                 self.finish(runs.collect(), mode)
@@ -303,7 +329,7 @@ impl MoeMlp {
         let mut outputs = Vec::with_capacity(runs.len());
         while !runs.is_empty() {
             let (mut ready, mut waiting) = (Vec::new(), Vec::new());
-            for mut run in runs {
+            for run in runs {
                 if run.passes[0].is_done() {
                     ready.push(run)
                 } else {
@@ -315,7 +341,7 @@ impl MoeMlp {
                 ready.push(waiting.remove(0));
             }
             let now: Vec<Vec<Arc<W>>> = ready.iter_mut().map(|run| run.passes.pop_front().expect("a pass is left").wait()).collect();
-            let pairs: Vec<_> = ready.iter().zip(&now).flat_map(|(run, weights)| weights.iter().map(|w| (&run.input, w))).collect();
+            let pairs: Vec<_> = ready.iter().zip(&now).flat_map(|(run, weights)| weights.iter().map(|w| (&*run.input, w))).collect();
             let mut products = W::products(&pairs).into_iter();
             // The next input of a run, computed in place of its gate product.
             let mut hidden = Vec::new();
@@ -332,7 +358,7 @@ impl MoeMlp {
                 gate.iter_mut().zip(up.iter()).for_each(|(g, &u)| *g = Mlp::activate_as(mlp.activation(), mlp.clamp(), *g, u));
                 *input = Some(QuantizedRows::quantize_with(gate, gate.len() / run.input.tokens(), mode));
             });
-            waiting.extend(hidden.into_iter().map(|(run, _, _, input)| Run { input: input.expect("computed above"), ..run }));
+            waiting.extend(hidden.into_iter().map(|(run, _, _, input)| Run { input: Arc::new(input.expect("computed above")), ..run }));
             runs = waiting;
         }
         outputs.sort_by_key(|&(expert, _)| expert);
@@ -364,7 +390,7 @@ impl Forward for MoeMlp {
         assert!(!will_record([x]), "mixture-of-experts layers support inference only");
         let h = x.size(-1);
         let xd = x.to_vec();
-        let mut routes = self.route(x);
+        let mut routes = self.route(x, self.top_k);
         // The shared expert takes every token, in the same passes as the
         // others if it can.
         let tokens = xd.len() / h;

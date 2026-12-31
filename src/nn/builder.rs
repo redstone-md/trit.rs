@@ -5,12 +5,15 @@
 //! file, a HuggingFace checkpoint, etc. This keeps a single architecture
 //! definition for training, inference and conversion.
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
 use super::names::WEIGHT;
 use super::{join_path, BitLinear, Buffer, HalfLinear, Linear, PackedBitLinear, Param, Projection, Q8Linear};
+use crate::kernels::vector::dot;
+use crate::kernels::{half, q8};
 use crate::quant::{ActQuant, HalfMatrix, PackedTernary, Q8Matrix};
 use crate::tensor::Tensor;
 use crate::Result;
@@ -119,6 +122,21 @@ impl Matrix {
             Self::Half(h) => h.shape(),
             Self::Q8(q) => q.shape(),
             Self::Packed(p) => p.shape(),
+        }
+    }
+
+    /// `out[i] = row(rows[i]) · x`, one after the other. Packed weights have
+    /// kernels for whole products only.
+    pub fn dots(&self, rows: Range<usize>, x: &[f32], out: &mut [f32]) {
+        let rows = out.iter_mut().zip(rows);
+        match self {
+            Self::Tensor(t) => {
+                let w = t.data();
+                rows.for_each(|(o, r)| *o = dot(x, &w[r * x.len()..][..x.len()]))
+            }
+            Self::Half(h) => rows.for_each(|(o, r)| *o = half::dot(h.half(), x, h.row(r))),
+            Self::Q8(m) => rows.for_each(|(o, r)| *o = q8::dot(x, m.row(r), m.row_scales(r))),
+            Self::Packed(_) => unreachable!("the layer keeps no packed weights"),
         }
     }
 

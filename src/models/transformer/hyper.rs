@@ -18,7 +18,7 @@ use super::factory::LayerFactory;
 use crate::kernels::pool;
 use crate::kernels::vector::{axpy, dot};
 use crate::models::config::HyperConnectionConfig;
-use crate::nn::{Init, Param};
+use crate::nn::{Buffer, Init, Matrix, Param};
 use crate::tensor::{will_record, Tensor};
 use crate::Result;
 
@@ -32,7 +32,7 @@ const PARTS: [&str; 3] = ["fn", "base", "scale"];
 pub(super) struct HyperConnection {
     name: &'static str,
     /// Projection of a token's streams to its gates, `[gates, N·H]`.
-    projection: Tensor,
+    projection: Matrix,
     /// Biases of the gates, `[gates]`.
     base: Tensor,
     /// Scales of the projected `pre`, `post` and `mix`.
@@ -48,7 +48,7 @@ impl HyperConnection {
         let [projection, base, scale] = PARTS.map(|part| format!("{path}.{name}_{part}"));
         Ok(Self {
             name,
-            projection: f.builder.tensor(&projection, &[gates, width], Init::Zeros)?,
+            projection: f.builder.matrix(&projection, [gates, width], Init::Zeros)?,
             base: f.builder.tensor(&base, &[gates], Init::Zeros)?,
             scale: f.builder.tensor(&scale, &[3], Init::Ones)?,
             norm_eps: f.cfg.norm_eps,
@@ -56,33 +56,52 @@ impl HyperConnection {
         })
     }
 
-    pub(super) fn params(&self) -> [Param; 3] {
-        let [projection, base, scale] = PARTS.map(|part| format!("{}_{part}", self.name));
-        [Param::dense(&projection, &self.projection), Param::dense(&base, &self.base), Param::dense(&scale, &self.scale)]
+    pub(super) fn params(&self) -> impl Iterator<Item = Param> {
+        let [projection, base, scale] = self.names();
+        self.projection.param(&projection).into_iter().chain([Param::dense(&base, &self.base), Param::dense(&scale, &self.scale)])
+    }
+
+    pub(super) fn buffer(&self) -> Option<(String, Buffer)> {
+        self.projection.buffer(&self.names()[0])
+    }
+
+    /// The names of the parameters in the block.
+    fn names(&self) -> [String; 3] {
+        PARTS.map(|part| format!("{}_{part}", self.name))
+    }
+
+    /// What the block takes `[B, T, H]` from the streams `x`, `[B, T, N·H]`,
+    /// and all gates of every token.
+    pub(super) fn input(&self, x: &Tensor) -> (Tensor, Vec<f32>) {
+        assert!(!will_record([x]), "hyper-connections support inference only");
+        let (batch, seq, width) = (x.size(0), x.size(1), x.size(2));
+        let (n, hidden) = (self.cfg.streams, width / self.cfg.streams);
+        let streams = x.data();
+        let mut gates = vec![0.0f32; batch * seq * self.cfg.gates()];
+        let mut input = vec![0.0f32; batch * seq * hidden];
+        {
+            let (base, scale) = (self.base.data(), self.scale.data());
+            let per_token = self.cfg.gates();
+            pool::for_each_chunk(&mut gates, 1, |i, gate| {
+                let (token, row) = (i / per_token, i % per_token);
+                self.projection.dots(row..row + 1, &streams[token * width..][..width], gate);
+            });
+            pool::for_each_chunk_pair(&mut gates, per_token, &mut input, hidden, |t, gates, input| {
+                let streams = &streams[t * width..][..width];
+                self.gates(&base, &scale, streams, gates);
+                streams.chunks_exact(hidden).zip(&gates[..n]).for_each(|(s, &g)| axpy(g, s, input));
+            });
+        }
+        (Tensor::from_vec(input, [batch, seq, hidden]), gates)
     }
 
     /// The streams `[B, T, N·H]` after `block`, which maps `[B, T, H]` to `[B, T, H]`.
     pub(super) fn around(&self, x: &Tensor, block: impl FnOnce(&Tensor) -> Tensor) -> Tensor {
-        assert!(!will_record([x]), "hyper-connections support inference only");
         let (batch, seq, width) = (x.size(0), x.size(1), x.size(2));
         let (n, hidden) = (self.cfg.streams, width / self.cfg.streams);
-        let streams = x.to_vec();
-        let mut gates = vec![0.0f32; batch * seq * self.cfg.gates()];
-        let mut input = vec![0.0f32; batch * seq * hidden];
-        {
-            let weights = [&self.projection, &self.base, &self.scale].map(Tensor::data);
-            let [projection, base, scale] = [&weights[0][..], &weights[1][..], &weights[2][..]];
-            let per_token = self.cfg.gates();
-            pool::for_each_chunk(&mut gates, 1, |i, gate| {
-                gate[0] = dot(&projection[i % per_token * width..][..width], &streams[i / per_token * width..][..width]);
-            });
-            pool::for_each_chunk_pair(&mut gates, per_token, &mut input, hidden, |t, gates, input| {
-                let streams = &streams[t * width..][..width];
-                self.gates(base, scale, streams, gates);
-                streams.chunks_exact(hidden).zip(&gates[..n]).for_each(|(s, &g)| axpy(g, s, input));
-            });
-        }
-        let output = block(&Tensor::from_vec(input, [batch, seq, hidden])).to_vec();
+        let (input, gates) = self.input(x);
+        let output = block(&input).to_vec();
+        let streams = x.data();
         let mut next = vec![0.0f32; streams.len()];
         pool::for_each_chunk(&mut next, hidden, |i, next| {
             let (t, to) = (i / n, i % n);

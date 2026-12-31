@@ -95,13 +95,23 @@ impl ByteStorage {
     /// memory, the first of `wanted` first. All are parts of one model.
     /// The copies in the most demand are kept for later loads.
     pub fn load<'a>(wanted: &[&'a Self]) -> Vec<Load<'a>> {
+        Self::start(wanted, true)
+    }
+
+    /// Start to read what will probably be [loaded](Self::load) next, and
+    /// need not wait for it then.
+    pub fn foresee(wanted: &[&Self]) {
+        Self::start(wanted, false);
+    }
+
+    fn start<'a>(wanted: &[&'a Self], used: bool) -> Vec<Load<'a>> {
         let direct = |storage: &'a Self| match storage {
             Self::Mapped { map, range } => map.direct.as_ref().map(|file| (file, range.clone())),
             _ => None,
         };
         let places: Vec<_> = wanted.iter().map(|w| direct(w)).collect();
         wanted.par_iter().zip(&places).filter(|(_, place)| place.is_none()).for_each(|(w, _)| w.read_ahead());
-        let mut loading = DirectFile::load(&places.iter().flatten().cloned().collect::<Vec<_>>()).into_iter();
+        let mut loading = DirectFile::load(&places.iter().flatten().cloned().collect::<Vec<_>>(), used).into_iter();
         let mut next = |place: &Option<_>| place.as_ref().and_then(|_| loading.next());
         wanted.iter().zip(&places).map(|(source, place)| Load { source, loading: next(place) }).collect()
     }
@@ -134,7 +144,7 @@ impl ByteStorage {
 /// Bytes on their way into memory (see [`ByteStorage::load`]).
 pub struct Load<'a> {
     source: &'a ByteStorage,
-    loading: Option<Loading<'a>>,
+    loading: Option<Loading>,
 }
 
 impl<'a> Load<'a> {
@@ -144,8 +154,8 @@ impl<'a> Load<'a> {
     }
 
     /// Whether [`Self::wait`] returns at once.
-    pub fn is_done(&mut self) -> bool {
-        self.loading.as_mut().is_none_or(Loading::is_done)
+    pub fn is_done(&self) -> bool {
+        self.loading.as_ref().is_none_or(Loading::is_done)
     }
 
     /// The bytes, once they are there. What cannot be read past the page
@@ -426,7 +436,7 @@ mod tests {
             let resident = direct.is_some();
             let map = Arc::new(Mapping { map, outgrows_memory: true, direct });
             let parts = [5000..60_001, 60_001..100_000].map(|range| ByteStorage::mapped(map.clone(), range));
-            let mut loads = ByteStorage::load(&parts.iter().collect::<Vec<_>>());
+            let loads = ByteStorage::load(&parts.iter().collect::<Vec<_>>());
             while !loads[1].is_done() {
                 std::thread::yield_now();
             }

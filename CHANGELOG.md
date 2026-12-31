@@ -42,6 +42,9 @@ and older are in [docs/changelog/0.2.md](docs/changelog/0.2.md). The format foll
 - `q3_K` matrices are computed with as they are stored, like `q4_K`, `q5_K` and `q6_K`.
 - Chosen experts and the shared one are computed together, and quantised latent attention (MLA) keeps
   its key and value map in 8 bits: GLM-5.3-Flash decodes 1.1 times as fast from an SSD.
+- The experts a token is likely to choose are read while its attention is computed, and dropped experts
+  leave their memory to new ones: GLM-5.3-Flash waits half as long for the SSD.
+- `f32` matrices of GGUF models that only hold bf16 values take half the memory.
 
 ### Fixed
 
