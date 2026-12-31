@@ -8,7 +8,10 @@ itself, `transformers.models.qwen4_moe` (5.27):
 * hashed bigram and trigram embeddings added in the second layer,
 * Gated DeltaNet layers with a sigmoid output gate,
 * attention over the best of the groups of four tokens that an indexer scores,
-* softmax-routed experts and a gated shared one.
+* softmax-routed experts and a gated shared one,
+* a multi-token prediction head: transformers leaves it out, so its reference
+  is the published decoder layer between the projections that llama.cpp's
+  `qwen4exp` graph has around it.
 
 The weights are written in the layout of llama.cpp's `qwen4exp` conversion
 (`conversion/qwen4exp.py`): merged input projections, reordered value heads.
@@ -71,6 +74,19 @@ W = {name: weight(name, tuple(x.shape)) for name, x in model.state_dict().items(
 model.load_state_dict({name: torch.from_numpy(x) for name, x in W.items()}, strict=False)
 head = weight("lm_head.weight", (V, H))
 
+# The prediction head: a layer like the third one, and what surrounds it.
+mtp = torch.nn.ModuleDict({
+    "layer": reference.Qwen4MoeTextDecoderLayer(config, FULL.index(True)),
+    "mixer": reference.Qwen4MoeTextGatedResidual(config, use_combine=False),
+    "enorm": reference.Qwen4MoeTextRMSNorm(H, eps=EPS),
+    "hnorm": reference.Qwen4MoeTextRMSNorm(HC * H, eps=EPS),
+    "fc": torch.nn.Linear(2 * H, H, bias=False),
+}).eval()
+M = {name: weight(name, tuple(x.shape)) for name, x in mtp.state_dict().items()}
+mtp.load_state_dict({name: torch.from_numpy(x) for name, x in M.items()})
+# Its block follows those of the model.
+W.update({name.replace("layer.", f"layers.{len(FULL)}.", 1): x for name, x in M.items()})
+
 # Kept in sync with TOKENS in tests/qwen4_moe_parity.rs: 30 tokens leave a tail
 # of two, and token 2 ends the n-grams before it.
 tokens = [1, 5, 9, 2, 7, 3, 60, 11, 42, 8, 33, 19, 4, 27, 50, 6, 13, 2, 21, 0, 63, 17, 29, 44, 12, 55, 31, 24, 48, 10]
@@ -79,6 +95,18 @@ with torch.no_grad():
     hidden, cached = run(use_cache=False), run(use_cache=True)
 assert np.abs(hidden - cached).max() < 1e-4, "the reference disagrees with itself"
 logits = hidden @ head.T
+
+# Row p of the prediction head reads the streams after the last layer at p and
+# token p + 1. Its layer takes the rotations and the mask that the model gives its own.
+taken = {}
+model.layers[FULL.index(True)].register_forward_pre_hook(lambda _, args, kw: taken.update(kw), with_kwargs=True)
+model.hyper_connection_mixer.register_forward_pre_hook(lambda _, args: taken.update(streams=args[0]))
+with torch.no_grad():
+    model(input_ids=torch.tensor([tokens[:-1]]), use_cache=False)
+    streams = mtp["hnorm"](taken.pop("streams")).unflatten(-1, (HC, H))
+    embedded = mtp["enorm"](model.embed_tokens(torch.tensor([tokens[1:]])))
+    pairs = torch.cat([embedded.unsqueeze(2).expand_as(streams), streams], -1)
+    guessed = mtp["mixer"](mtp["layer"](mtp["fc"](pairs).flatten(-2), **taken))[0].numpy() @ head.T
 
 def tiled(x, first=0, axis=0):
     """`x` with the value heads after the first `first` rows (or columns) repeated per key head."""
@@ -90,8 +118,12 @@ def gguf_tensors():
     """(name, array) pairs as llama.cpp's qwen4exp conversion writes them."""
     yield "token_embd.weight", W["embed_tokens.weight"]
     yield "output.weight", head
-    streams = [("hyper_connection_mixer.", "output_hc_")]
-    for i, full in enumerate(FULL):
+    head_block = f"blk.{len(FULL)}.nextn."
+    yield head_block + "eh_proj.weight", W["fc.weight"]
+    for norm in ("enorm", "hnorm"):
+        yield f"{head_block}{norm}.weight", 1 + W[f"{norm}.weight"]
+    streams = [("hyper_connection_mixer.", "output_hc_"), ("mixer.", head_block + "hc_head_")]
+    for i, full in enumerate(FULL + [True]):
         p, b = f"layers.{i}.", f"blk.{i}."
         streams += [(p + "attn_hyper_connection.", b + "hc_attn_"), (p + "mlp_hyper_connection.", b + "hc_ffn_")]
         if full:
@@ -141,18 +173,18 @@ def stored(name, x):
 ngrams = model.layers[PLE_LAYER].ple.ple_embedding
 arch = "qwen4exp"
 metadata = [("general.architecture", "str", arch)] + [(f"{arch}.{k}", t, v) for k, t, v in [
-    ("block_count", "u32", len(FULL)), ("context_length", "u32", 1048576), ("embedding_length", "u32", H),
+    ("block_count", "u32", len(FULL) + 1), ("nextn_predict_layers", "u32", 1), ("context_length", "u32", 1048576), ("embedding_length", "u32", H),
     ("attention.head_count", "u32", HEADS), ("attention.head_count_kv", "u32", KV),
     ("attention.key_length", "u32", HD), ("attention.value_length", "u32", HD),
     ("rope.dimension_count", "u32", ROTARY), ("rope.freq_base", "f32", THETA), ("rope.dimension_sections", "u32", [1, 1, 0, 0]),
     ("attention.layer_norm_rms_epsilon", "f32", EPS), ("expert_count", "u32", NEXP), ("expert_used_count", "u32", TOPK),
     ("expert_feed_forward_length", "u32", EINTER), ("expert_shared_feed_forward_length", "u32", EINTER),
-    ("full_attention_interval", "u32", 4), ("attention.recurrent_layers", "bool", [not full for full in FULL]),
+    ("full_attention_interval", "u32", 4), ("attention.recurrent_layers", "bool", [not full for full in FULL + [True]]),
     ("ssm.conv_kernel", "u32", CONV), ("ssm.state_size", "u32", KD), ("ssm.group_count", "u32", KH),
     ("ssm.time_step_rank", "u32", VH), ("ssm.inner_size", "u32", VH * KD),
     ("hyper_connection.count", "u32", HC), ("hyper_connection.low_rank", "u32", RANK),
     ("attention.indexer.head_count", "u32", IH), ("attention.indexer.key_length", "u32", ID),
-    ("attention.indexer.top_k", "u32", BUDGET), ("attention.compress_ratios", "u32", [POOL * full for full in FULL]),
+    ("attention.indexer.top_k", "u32", BUDGET), ("attention.compress_ratios", "u32", [POOL * full for full in FULL + [True]]),
     ("ple.layers", "u32", [PLE_LAYER]), ("ple.ngram_size", "u32", NGRAM), ("ple.heads_per_ngram", "u32", PLE_HEADS),
     ("ple.conv_kernel", "u32", PLE_CONV), ("ple.eos_token_id", "u32", EOS), ("embedding_length_per_layer_input", "u32", PLE_WIDTH),
     ("ple.layer_multipliers", "u64", ngrams.layer_multipliers.tolist()),
@@ -161,4 +193,5 @@ metadata = [("general.architecture", "str", arch)] + [(f"{arch}.{k}", t, v) for 
 os.makedirs(out_dir, exist_ok=True)
 write_gguf(f"{out_dir}/model.gguf", metadata, [stored(name, x) for name, x in gguf_tensors()])
 np.save(f"{out_dir}/ref_logits.npy", logits.astype(np.float32))
+np.save(f"{out_dir}/ref_mtp_logits.npy", guessed.astype(np.float32))
 print("fixture written:", out_dir, "| checksum", float(logits.sum()))

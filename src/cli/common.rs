@@ -89,8 +89,8 @@ pub struct SpeculationArgs {
     /// model's distribution).
     #[arg(long)]
     pub draft: Option<PathBuf>,
-    /// Guess with the model's own multi-token prediction head (added to a
-    /// `.trit` file by `trit convert --mtp`) instead of a draft model.
+    /// Guess with the model's own multi-token prediction head (in Qwen4 GGUF
+    /// files, or added to a `.trit` file by `trit convert --mtp`) instead of a draft model.
     #[arg(long, conflicts_with = "draft")]
     pub mtp: bool,
     /// Most guessed tokens per pass (up to 255).

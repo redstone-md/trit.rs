@@ -23,7 +23,7 @@ pub(super) use block::{forward_blocks, Pass};
 pub(super) use factory::LayerFactory;
 pub use mlp::{FeedForward, Mlp};
 use per_layer::PerLayerEmbeddings;
-use streams::Readout;
+pub(super) use streams::{split, Readout};
 
 use super::config::{LayerAttention, TransformerConfig};
 use super::kv_cache::KvCache;
@@ -150,7 +150,7 @@ impl Transformer {
         let embed = f.builder.matrix(&join_path(EMBED_TOKENS, WEIGHT), [v, h], Init::Normal { mean: 0.0, std: INIT_STD })?;
         let layers =
             (0..config.num_layers).map(|i| Block::build(&mut f, &join_path(LAYERS, &i.to_string()), i)).collect::<Result<Vec<_>>>()?;
-        let readout = Readout::build(&mut f)?;
+        let readout = Readout::build(&mut f, "")?;
         let embed_rotation = f.rotation(EMBED_TOKENS, h)?;
         let lm_head = if config.tie_embeddings { None } else { Some(f.projection(LM_HEAD, h, v, config.lm_head, INIT_STD)?) };
         let per_layer = config.per_layer_inputs.map(|p| PerLayerEmbeddings::build(&mut f, p)).transpose()?;
@@ -236,7 +236,8 @@ impl Transformer {
         self.visual.as_ref()
     }
 
-    /// Final hidden states `[B, T, H]` (after the last norm).
+    /// Final hidden states `[B, T, W]`, [`TransformerConfig::state_width`]
+    /// wide, which [`Transformer::logits`] takes.
     pub fn forward_hidden(&self, tokens: &Tokens, cache: Option<&mut KvCache>) -> Tensor {
         let start = cache.as_ref().map_or(0, |c| c.next_position());
         assert!(
@@ -274,7 +275,7 @@ impl Transformer {
 
     /// Final hidden states for input embeddings `x` and what else the layers take.
     fn run_blocks(&self, x: Tensor, positions: &Positions<'_>, cache: Option<&mut KvCache>, pass: Pass<'_>) -> Tensor {
-        self.readout.forward(forward_blocks(&self.layers, self.config.streams(), x, self.ropes(), positions, cache, pass))
+        self.readout.states(forward_blocks(&self.layers, self.config.streams(), x, self.ropes(), positions, cache, pass))
     }
 
     /// The rotary embeddings, for submodules running blocks of their own (MTP).
@@ -282,11 +283,16 @@ impl Transformer {
         Ropes { base: &self.rope, full: self.rope_full.as_ref() }
     }
 
-    /// Project hidden states to vocabulary logits.
+    /// Project final hidden states to vocabulary logits.
     pub fn logits(&self, hidden: &Tensor) -> Tensor {
+        self.vocabulary_logits(&self.readout.outputs(hidden))
+    }
+
+    /// Logits for `x: [B, T, H]`, as it leaves the readout.
+    fn vocabulary_logits(&self, x: &Tensor) -> Tensor {
         let logits = match &self.lm_head {
-            Some(head) => head.forward(hidden),
-            None => self.embed_tokens.attend(hidden),
+            Some(head) => head.forward(x),
+            None => self.embed_tokens.attend(x),
         };
         match self.config.final_logit_softcap {
             Some(cap) => {
@@ -303,7 +309,7 @@ impl Transformer {
     }
 
     /// Logits `[B, n, V]` of the last `n` positions of final hidden states
-    /// `[B, T, H]` only (the vocabulary head, the largest single matrix,
+    /// `[B, T, W]` only (the vocabulary head, the largest single matrix,
     /// runs for no other position).
     pub fn last_logits(&self, hidden: &Tensor, n: usize) -> Tensor {
         let t = hidden.size(1);
@@ -316,10 +322,10 @@ impl Transformer {
         self.mtp.as_ref()
     }
 
-    /// Output hidden states `[1, T, H]` of the multi-token prediction head
-    /// for final hidden states `hidden` (`[1, T, H]`, of consecutive
+    /// Output hidden states `[1, T, W]` of the multi-token prediction head
+    /// for final hidden states `hidden` (`[1, T, W]`, of consecutive
     /// positions from `start`) paired with the `tokens` that follow them:
-    /// the [`Transformer::logits`] of a row predict the token after its
+    /// the [`Transformer::mtp_logits`] of a row predict the token after its
     /// pair's. `cache` comes from [`Transformer::new_mtp_cache`].
     ///
     /// # Panics
@@ -327,6 +333,14 @@ impl Transformer {
     pub fn forward_mtp(&self, tokens: &[u32], hidden: &Tensor, start: usize, cache: &mut KvCache) -> Tensor {
         let head = self.mtp.as_ref().expect("a multi-token prediction head");
         head.forward(&self.embed(&Tokens::single(tokens)), hidden, self.ropes(), &Positions::From(start), Some(cache))
+    }
+
+    /// Vocabulary logits of output hidden states of the multi-token prediction head.
+    ///
+    /// # Panics
+    /// Without a head.
+    pub fn mtp_logits(&self, hidden: &Tensor) -> Tensor {
+        self.vocabulary_logits(&self.mtp.as_ref().expect("a multi-token prediction head").outputs(hidden))
     }
 
     /// Empty cache of the multi-token prediction head's layers for up to

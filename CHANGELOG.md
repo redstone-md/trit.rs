@@ -20,7 +20,8 @@ and older are in [docs/changelog/0.2.md](docs/changelog/0.2.md). The format foll
   indexer over groups of tokens, from GGUF (`glm5-next`) and HuggingFace checkpoints, with its
   tokenizer and its chat layout.
 - **[Qwen4 MoE](docs/architectures.md)**: gated residual streams, attention over indexed groups of tokens
-  and hashed n-gram embeddings read from the file, from GGUF (`qwen4exp`).
+  and hashed n-gram embeddings read from the file, from GGUF (`qwen4exp`), with its multi-token
+  prediction head (`--mtp`).
 - **Split GGUF files** (`…-00001-of-00004.gguf`) open as one model from the first.
 - **`--light-attention`** keeps the attention weights of a GGUF model in 3 bits, for models that memory
   slows down.
@@ -46,11 +47,14 @@ and older are in [docs/changelog/0.2.md](docs/changelog/0.2.md). The format foll
   its key and value map in 8 bits: GLM-5.3-Flash decodes 1.1 times as fast from an SSD.
 - The experts a token is likely to choose are read while its attention is computed, and dropped experts
   leave their memory to new ones: GLM-5.3-Flash waits half as long for the SSD.
+- Activations are rounded to 8 bits in vectors, not one by one, on x86-64.
 - `f32` matrices of GGUF models that only hold bf16 values take half the memory.
 - `q3_K` and `q6_K` weights are computed 1.4 times as fast by a thread with AVX2, where memory keeps up.
 
 ### Fixed
 
+- Parameter counts of models with linear-attention layers (Qwen3.5, Kimi Linear) took these for full
+  attention.
 - A prompt cache restored for a model with a DSA indexer (GLM-5.x, DeepSeek-V3.2) lost the indexer's
   keys, so that long prompts attended to the wrong positions. Saved caches of such models are not reused.
 

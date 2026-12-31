@@ -33,6 +33,21 @@ pub(super) fn tensor_name(arch: &str, name: &str) -> Option<(String, Option<usiz
     gguf_name(arch, name).map(|n| (n, None))
 }
 
+/// [`tensor_name`] of the parameter `name` of the multi-token prediction head,
+/// whose blocks follow the `layers` of the model.
+pub(super) fn prediction_tensor_name(arch: &str, name: &str, layers: usize) -> Option<(String, Option<usize>)> {
+    if let Some((block, rest)) = name.strip_prefix("layers.").and_then(|n| n.split_once('.')) {
+        return tensor_name(arch, &format!("layers.{}.{rest}", layers + block.parse::<usize>().ok()?));
+    }
+    let leaf = match name {
+        "fc.weight" => "eh_proj.weight",
+        "pre_fc_norm_embedding.weight" => "enorm.weight",
+        "pre_fc_norm_hidden.weight" => "hnorm.weight",
+        _ => return Some((format!("blk.{layers}.nextn.hc_head_{}", name.strip_prefix("hc_out.")?), None)),
+    };
+    Some((format!("blk.{layers}.nextn.{leaf}"), None))
+}
+
 /// Matrices of a Qwen3.5 or Qwen4 linear-attention layer that llama.cpp's converter
 /// stores as one, the rows of the first above those of the second.
 const MERGED: [(&str, [&str; 2]); 2] =

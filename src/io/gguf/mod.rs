@@ -175,7 +175,10 @@ impl GgufModel {
     /// GGUF name of the trit parameter `name` and, in fused expert tensors,
     /// its expert (see [`names::tensor_name`]); the file may not have it.
     fn stored_name(&self, name: &str) -> Option<(String, Option<usize>)> {
-        let (gg, expert) = names::tensor_name(&self.arch, name)?;
+        let (gg, expert) = match name.strip_prefix("mtp.") {
+            Some(part) => names::prediction_tensor_name(&self.arch, part, self.config.num_layers)?,
+            None => names::tensor_name(&self.arch, name)?,
+        };
         // The MoE correction bias is `exp_probs_b.bias` in llama.cpp
         // conversions, but some writers store it with the `.weight` suffix.
         // Only that vector may swap suffixes: for any other name a missing

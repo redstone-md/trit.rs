@@ -199,10 +199,15 @@ impl GgufModel {
         // sub-norms as `llama`; only it writes matrices of this type.
         let bitnet_weights = bitnet || self.tensors.iter().any(|(name, t)| t.ty == I2_S && block(name).is_some());
         let mut layers = self.need_u64("block_count")?;
+        let mut mtp_layers = 0;
         // The blocks of the multi-token prediction head follow the model's.
         if let Some(mtp) = self.opt_u64("nextn_predict_layers").filter(|&n| (qwen35 || glm5_next) && n > 0) {
             layers = layers.checked_sub(mtp).ok_or_else(|| self.error(format!("{mtp} prediction layers of {layers} blocks")))?;
-            eprintln!("note: skipping the multi-token prediction head of {} (text model only)", self.path.display());
+            if qwen4 && self.tensors.contains_key(&format!("blk.{layers}.nextn.eh_proj.weight")) {
+                mtp_layers = mtp;
+            } else {
+                eprintln!("note: skipping the multi-token prediction head of {} (text model only)", self.path.display());
+            }
         }
         let (layer_types, linear_attention) = match () {
             _ if kimi => self.kimi_layers(layers, heads).map(|(t, l)| (t, Some(l)))?,
@@ -258,6 +263,7 @@ impl GgufModel {
             // Every layer of Qwen4 has experts, and nothing states another width.
             intermediate_size: self.need_u64(if qwen4 { "expert_feed_forward_length" } else { "feed_forward_length" })?,
             num_layers: layers,
+            mtp_layers,
             num_heads: heads,
             num_kv_heads: kv_heads,
             head_dim,

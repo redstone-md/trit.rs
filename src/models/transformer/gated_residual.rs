@@ -35,7 +35,7 @@ const UP: &str = "up";
 const GATES: usize = 512;
 
 /// The gated residual around one attention or MLP, or after the last layer.
-pub(super) struct GatedResidual {
+pub(in crate::models) struct GatedResidual {
     name: &'static str,
     norm: StreamNorm,
     down: Box<dyn Projection>,

@@ -71,30 +71,41 @@ impl Connection {
     }
 }
 
-/// What turns the streams after the last layer into the final hidden states.
-pub(super) enum Readout {
-    /// Their mean, normalised.
+/// What turns the streams after the last layer into what the output head takes.
+pub(in crate::models) enum Readout {
+    /// Their mean, normalised: the final hidden states.
     Mean { norm: RMSNorm, streams: usize },
-    /// A gated sum of them, normalised one by one (Qwen4).
+    /// A gated sum of them, normalised one by one (Qwen4). The final hidden
+    /// states are the streams themselves, which the prediction head reads.
     Gated(GatedResidual),
 }
 
 impl Readout {
-    pub(super) fn build(f: &mut LayerFactory<'_>) -> Result<Self> {
+    /// The one of the model or prediction head at `path`.
+    pub(in crate::models) fn build(f: &mut LayerFactory<'_>, path: &str) -> Result<Self> {
         Ok(match f.cfg.hyper_connections {
-            Some(c) if c.low_rank > 0 => Self::Gated(GatedResidual::build(f, "", HC_OUT, c, false)?),
-            _ => Self::Mean { norm: f.norm(NORM)?, streams: f.cfg.streams() },
+            Some(c) if c.low_rank > 0 => Self::Gated(GatedResidual::build(f, path, HC_OUT, c, false)?),
+            _ => Self::Mean { norm: f.norm(&join_path(path, NORM))?, streams: f.cfg.streams() },
         })
     }
 
-    pub(super) fn forward(&self, x: Tensor) -> Tensor {
+    /// The final hidden states for the streams `x` after the last layer.
+    pub(in crate::models) fn states(&self, x: Tensor) -> Tensor {
         match self {
             Self::Mean { norm, streams } => norm.forward(&mean(x, *streams)),
-            Self::Gated(c) => c.input(&x),
+            Self::Gated(_) => x,
         }
     }
 
-    pub(super) fn child(&self) -> (String, &dyn Module) {
+    /// What the output head takes `[B, T, H]` for the final hidden states `states`.
+    pub(in crate::models) fn outputs(&self, states: &Tensor) -> Tensor {
+        match self {
+            Self::Mean { .. } => states.clone(),
+            Self::Gated(c) => c.input(states),
+        }
+    }
+
+    pub(in crate::models) fn child(&self) -> (String, &dyn Module) {
         match self {
             Self::Mean { norm, .. } => (NORM.into(), norm),
             Self::Gated(c) => (c.name().into(), c),
@@ -138,7 +149,7 @@ impl Module for StreamNorm {
 }
 
 /// `n` equal streams of the hidden states `[B, T, H]`.
-pub(super) fn split(x: Tensor, n: usize) -> Tensor {
+pub(in crate::models) fn split(x: Tensor, n: usize) -> Tensor {
     if n == 1 {
         return x;
     }

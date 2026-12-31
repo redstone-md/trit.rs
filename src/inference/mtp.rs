@@ -44,7 +44,7 @@ pub struct MtpDrafter<'m> {
     /// Final hidden states of positions `from..` that are not paired yet, row-major.
     rows: Vec<f32>,
     from: usize,
-    /// The head's output `[1, 1, H]` for the last pair.
+    /// The head's output `[1, 1, W]` for the last pair.
     seed: Option<Tensor>,
 }
 
@@ -86,13 +86,14 @@ impl<'m> MtpDrafter<'m> {
         self.seed = None;
     }
 
-    fn hidden_size(&self) -> usize {
-        self.model.config().hidden_size
+    /// Width of a final hidden state.
+    fn state_width(&self) -> usize {
+        self.model.config().state_width()
     }
 
     /// Positions whose hidden states are waiting to be paired: `from..` this.
     fn rows_end(&self) -> usize {
-        self.from + self.rows.len() / self.hidden_size()
+        self.from + self.rows.len() / self.state_width()
     }
 
     /// Keep the pairs of positions `< pairs_before` and the hidden states of
@@ -108,7 +109,7 @@ impl<'m> MtpDrafter<'m> {
             // Waiting from the first unpaired position: the model may run it again.
             (self.from, self.rows) = (self.pairs.last().map_or(0, |p| p + 1), Vec::new());
         }
-        let h = self.hidden_size();
+        let h = self.state_width();
         self.rows.truncate((rows_before - self.from).min(self.rows.len() / h) * h);
     }
 
@@ -129,7 +130,7 @@ impl<'m> MtpDrafter<'m> {
         self.cut(len, len);
     }
 
-    /// Take the final hidden states `hidden` (`[1, T, H]`) of the model for
+    /// Take the final hidden states `hidden` (`[1, T, W]`) of the model for
     /// the last `T` tokens of `prefix` followed by `fed`, its context after
     /// a forward pass.
     pub(super) fn observe(&mut self, prefix: &[u32], fed: &[u32], hidden: &Tensor) -> Result<()> {
@@ -143,7 +144,7 @@ impl<'m> MtpDrafter<'m> {
         // New states replace those of the same positions; positions before
         // `from` are paired already or gone (the context is the same up to here).
         let skip = self.from.saturating_sub(start);
-        let h = self.hidden_size();
+        let h = self.state_width();
         self.rows.truncate((start + skip - self.from) * h);
         self.rows.extend_from_slice(&hidden.data()[skip * h..]);
         // Long feeds (prompts) are paired as they go.
@@ -164,7 +165,7 @@ impl<'m> MtpDrafter<'m> {
     /// Run the head over every pair that can be formed.
     fn catch_up(&mut self) -> Result<()> {
         let _no_grad = NoGradGuard::new();
-        let h = self.hidden_size();
+        let h = self.state_width();
         let first = self.pairs.last().map_or(0, |p| p + 1).max(self.from);
         let end = self.rows_end().min(self.tokens.len().saturating_sub(1));
         let mut at = first;
@@ -192,7 +193,7 @@ impl<'m> MtpDrafter<'m> {
         let Some(last) = context.len().checked_sub(2) else { return Ok(None) };
         let Some(seed) = self.seed.as_ref().filter(|_| self.pairs.last() == Some(&last)) else { return Ok(None) };
         let _no_grad = NoGradGuard::new();
-        Ok(Some(self.model.logits(seed).to_vec()))
+        Ok(Some(self.model.mtp_logits(seed).to_vec()))
     }
 
     /// Logits for the token after the guess `token`; the guess becomes a pair
@@ -201,7 +202,7 @@ impl<'m> MtpDrafter<'m> {
         let _no_grad = NoGradGuard::new();
         let (seed, at) = (self.seed.take().expect("drafting"), self.pairs.last().expect("drafting") + 1);
         let out = self.model.forward_mtp(&[token], &seed, at, &mut self.cache);
-        let logits = self.model.logits(&out).to_vec();
+        let logits = self.model.mtp_logits(&out).to_vec();
         self.pairs.push(at);
         self.tokens.push(token);
         self.seed = Some(out);

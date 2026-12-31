@@ -341,7 +341,8 @@ impl TransformerConfig {
             num_layers: self.mtp_layers,
             layer_types: Vec::new(),
             linear_attention: None,
-            hyper_connections: None,
+            // Only gated streams reach the head.
+            hyper_connections: self.hyper_connections.filter(|c| c.low_rank > 0),
             ngrams: None,
             kv_shared_layers: 0,
             double_wide_shared_mlp: false,
