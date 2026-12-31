@@ -7,6 +7,7 @@
 
 pub mod attention;
 pub mod buffers;
+pub mod codebook;
 pub mod gemm;
 pub mod half;
 pub mod low_rank;

@@ -16,7 +16,7 @@ use crate::dtype::DType;
 use crate::models::{Transformer, TransformerConfig};
 use crate::nn::names::{LORA_A, LORA_B};
 use crate::nn::{join_path, Buffer, LoraConfig, Module, ParamKind};
-use crate::quant::{HalfMatrix, PackedTernary, Q8Matrix, TernaryLayout};
+use crate::quant::{CodebookMatrix, HalfMatrix, PackedTernary, Q8Matrix, TernaryLayout};
 use crate::tensor::Tensor;
 use crate::{bail, Result, TritError};
 
@@ -359,6 +359,10 @@ impl TensorSource for Adapted<'_> {
 
     fn q8(&self, name: &str) -> Option<Result<Q8Matrix>> {
         self.base(name, |b| b.q8(name))
+    }
+
+    fn codebook(&self, name: &str) -> Option<Result<CodebookMatrix>> {
+        self.base(name, |b| b.codebook(name))
     }
 
     fn unread(&self, requested: &BTreeSet<String>) -> Vec<Unread> {

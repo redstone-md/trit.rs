@@ -8,7 +8,7 @@ use std::cell::RefCell;
 use std::collections::BTreeSet;
 
 use super::TensorSource;
-use crate::quant::{HalfMatrix, PackedTernary, Q8Matrix};
+use crate::quant::{CodebookMatrix, HalfMatrix, PackedTernary, Q8Matrix};
 use crate::tensor::Tensor;
 use crate::{bail, Result};
 
@@ -114,6 +114,10 @@ impl TensorSource for Recorded<'_> {
 
     fn q8(&self, name: &str) -> Option<Result<Q8Matrix>> {
         self.source.q8(self.record(name))
+    }
+
+    fn codebook(&self, name: &str) -> Option<Result<CodebookMatrix>> {
+        self.source.codebook(self.record(name))
     }
 
     fn unread(&self, requested: &BTreeSet<String>) -> Vec<Unread> {

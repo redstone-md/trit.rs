@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use super::{TensorEntry, TensorSource, Unread};
 use crate::dtype::DType;
 use crate::models::{GatedDeltaNet, KimiDeltaAttention, TransformerConfig};
-use crate::quant::{HalfMatrix, PackedTernary, TernaryLayout};
+use crate::quant::{CodebookMatrix, HalfMatrix, PackedTernary, TernaryLayout};
 use crate::storage::{ByteStorage, MappedFile};
 use crate::tensor::Tensor;
 use crate::tokenizer::AnyTokenizer;
@@ -30,7 +30,7 @@ pub use dequant::dequantize_row;
 use hadamard::Hadamard;
 use meta::{Cursor, MetaValue};
 use names::{BITNET_B158, QWEN35};
-use tensor::{settle_q2_blocks, supported_types, type_name, type_spec, TensorInfo, I2_S};
+use tensor::{codebook_of, settle_q2_blocks, supported_types, type_name, type_spec, TensorInfo, I2_S};
 
 pub const MAGIC: [u8; 4] = *b"GGUF";
 const DEFAULT_ALIGNMENT: usize = 32;
@@ -338,6 +338,12 @@ impl TensorSource for GgufModel {
             return Some(PackedTernary::from_group_rows(rows, cols, TernaryLayout::COMPUTE, row));
         }
         PackedTernary::from_ternary_group_rows(rows, cols, TernaryLayout::COMPUTE, row).transpose()
+    }
+
+    fn codebook(&self, name: &str) -> Option<Result<CodebookMatrix>> {
+        let (t, _) = self.locate(name)?;
+        codebook_of(t.ty)?;
+        self.rows(name, &t).map_or_else(|e| Some(Err(e)), rows::Rows::codebook)
     }
 
     fn unread(&self, requested: &BTreeSet<String>) -> Vec<Unread> {

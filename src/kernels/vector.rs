@@ -65,6 +65,23 @@ pub fn scatter_add(values: &[f32], index: &[usize], len: usize) -> Vec<f32> {
     out
 }
 
+/// `dx[t, i] += Σ_j dy[t, j] · W[j, i]` for a `(rows, cols)` matrix whose
+/// rows `row(j, out)` dequantises.
+pub fn accumulate_rows(dy: &[f32], tokens: usize, (out, inp): (usize, usize), row: impl Fn(usize, &mut [f32]), dx: &mut [f32]) {
+    assert_eq!(dy.len(), tokens * out);
+    assert_eq!(dx.len(), tokens * inp);
+    let mut values = vec![0.0f32; inp];
+    for j in 0..out {
+        row(j, &mut values);
+        for (t, dst) in dx.chunks_mut(inp).enumerate() {
+            let g = dy[t * out + j];
+            if g != 0.0 {
+                axpy(g, &values, dst);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

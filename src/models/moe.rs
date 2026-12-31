@@ -14,10 +14,11 @@ use rayon::prelude::*;
 
 use super::config::MoeConfig;
 use super::transformer::{LayerFactory, Mlp};
+use crate::kernels::codebook;
 use crate::kernels::softmax::softmax_inplace;
 use crate::kernels::ternary::{matmul_i8_routed, QuantizedRows};
 use crate::nn::{join_path, Forward, Init, Module, Projection, ProjectionKind};
-use crate::quant::{ActQuant, PackedTernary};
+use crate::quant::{ActQuant, CodebookMatrix, PackedTernary};
 use crate::tensor::{will_record, Tensor};
 use crate::Result;
 
@@ -45,6 +46,37 @@ pub struct MoeMlp {
     normalize: bool,
     routing: super::config::Routing,
     scaling: f32,
+}
+
+/// Expert weights whose products run in one parallel pass on int8 activations.
+trait ExpertWeight: Send + Sync {
+    fn products(pairs: &[(&QuantizedRows, &Arc<Self>)]) -> Vec<Vec<f32>>;
+    fn outgrows_memory(&self) -> bool;
+    fn read_ahead(&self);
+}
+
+impl ExpertWeight for PackedTernary {
+    fn products(pairs: &[(&QuantizedRows, &Arc<Self>)]) -> Vec<Vec<f32>> {
+        matmul_i8_routed(pairs)
+    }
+    fn outgrows_memory(&self) -> bool {
+        self.storage().outgrows_memory()
+    }
+    fn read_ahead(&self) {
+        PackedTernary::read_ahead(self);
+    }
+}
+
+impl ExpertWeight for CodebookMatrix {
+    fn products(pairs: &[(&QuantizedRows, &Arc<Self>)]) -> Vec<Vec<f32>> {
+        codebook::matmul_grouped(pairs)
+    }
+    fn outgrows_memory(&self) -> bool {
+        self.storage().outgrows_memory()
+    }
+    fn read_ahead(&self) {
+        self.storage().read_ahead();
+    }
 }
 
 /// Tokens routed to one expert: their rows in the input and mixing weights.
@@ -164,36 +196,52 @@ impl MoeMlp {
     }
 
     /// Outputs of every expert with tokens, `[tokens_e, h]` each, through
-    /// grouped packed kernels; `None` unless all experts are packed alike.
-    fn packed_outputs(&self, x: &[f32], h: usize, routes: &[Assignment]) -> Option<Vec<(usize, Vec<f32>)>> {
+    /// grouped kernels; `None` unless all experts are stored alike.
+    fn grouped_outputs(&self, x: &[f32], h: usize, routes: &[Assignment]) -> Option<Vec<(usize, Vec<f32>)>> {
         let active: Vec<usize> = (0..self.experts.len()).filter(|&e| !routes[e].rows.is_empty()).collect();
+        if let Some(weights) = active.iter().map(|&e| self.experts[e].codebooks()).collect::<Option<Vec<_>>>() {
+            return Some(self.outputs_of(x, h, routes, &active, &weights, codebook::ACTIVATIONS));
+        }
         let packed: Vec<[(&Arc<PackedTernary>, ActQuant); 3]> = active.iter().map(|&e| self.experts[e].packed()).collect::<Option<_>>()?;
         let mode = packed.first()?[0].1;
         if packed.iter().any(|p| p[0].1 != mode) {
             return None;
         }
+        let weights: Vec<_> = packed.iter().map(|p| p.map(|(w, _)| w)).collect();
+        Some(self.outputs_of(x, h, routes, &active, &weights, mode))
+    }
+
+    /// Outputs of the experts `active` with the given gate, up and down
+    /// weights, on activations quantised as `mode`.
+    fn outputs_of<W: ExpertWeight>(
+        &self,
+        x: &[f32],
+        h: usize,
+        routes: &[Assignment],
+        active: &[usize],
+        weights: &[[&Arc<W>; 3]],
+        mode: ActQuant,
+    ) -> Vec<(usize, Vec<f32>)> {
         // Of a model that does not fit in memory, most chosen experts are on the disk.
-        if packed[0][0].0.storage().outgrows_memory() {
-            packed.par_iter().flatten().for_each(|(w, _)| w.read_ahead());
+        if weights.first().is_some_and(|w| w[0].outgrows_memory()) {
+            weights.par_iter().flatten().for_each(|w| w.read_ahead());
         }
         let inputs: Vec<QuantizedRows> =
             active.iter().map(|&e| QuantizedRows::quantize_with(&Self::gather(x, h, &routes[e].rows), h, mode)).collect();
-        let gate_up: Vec<(&QuantizedRows, &Arc<PackedTernary>)> =
-            inputs.iter().zip(&packed).flat_map(|(q, p)| [(q, p[0].0), (q, p[1].0)]).collect();
-        let projected = matmul_i8_routed(&gate_up);
+        let gate_up: Vec<(&QuantizedRows, &Arc<W>)> = inputs.iter().zip(weights).flat_map(|(q, w)| [(q, w[0]), (q, w[1])]).collect();
+        let projected = W::products(&gate_up);
         let hidden: Vec<QuantizedRows> = projected
             .chunks(2)
-            .zip(&active)
-            .zip(&packed)
-            .map(|((gu, &e), p)| {
+            .zip(active)
+            .map(|(gu, &e)| {
                 let clamp = self.experts[e].clamp();
                 let kind = self.experts[e].activation();
                 let act: Vec<f32> = gu[0].iter().zip(&gu[1]).map(|(&g, &u)| Mlp::activate_as(kind, clamp, g, u)).collect();
-                QuantizedRows::quantize_with(&act, p[2].0.cols(), mode)
+                QuantizedRows::quantize_with(&act, act.len() / routes[e].rows.len(), mode)
             })
             .collect();
-        let down: Vec<(&QuantizedRows, &Arc<PackedTernary>)> = hidden.iter().zip(&packed).map(|(q, p)| (q, p[2].0)).collect();
-        Some(active.into_iter().zip(matmul_i8_routed(&down)).collect())
+        let down: Vec<(&QuantizedRows, &Arc<W>)> = hidden.iter().zip(weights).map(|(q, w)| (q, w[2])).collect();
+        active.iter().copied().zip(W::products(&down)).collect()
     }
 }
 
@@ -222,7 +270,7 @@ impl Forward for MoeMlp {
         let h = x.size(-1);
         let xd = x.to_vec();
         let routes = self.route(x);
-        let outputs = self.packed_outputs(&xd, h, &routes).unwrap_or_else(|| {
+        let outputs = self.grouped_outputs(&xd, h, &routes).unwrap_or_else(|| {
             (0..self.experts.len())
                 .filter(|&e| !routes[e].rows.is_empty())
                 .map(|e| {

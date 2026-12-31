@@ -134,6 +134,30 @@ pub fn for_each_output_run<S>(
     });
 }
 
+/// The `[tokens, rows]` outputs of several products of the given `(rows,
+/// cols, tokens)` in one parallel pass, which saves a thread-pool round trip
+/// per matrix: `f(p, first, outputs)` computes a run of rows of product `p`,
+/// as in [`for_each_output_run`].
+pub(crate) fn grouped_outputs(shapes: &[(usize, usize, usize)], f: impl Fn(usize, usize, &mut [f32]) + Sync) -> Vec<Vec<f32>> {
+    let mut outs: Vec<Vec<f32>> = shapes.iter().map(|(rows, _, tokens)| buffers::output(rows * tokens)).collect();
+    let runs: Vec<RowRuns> = outs.iter_mut().zip(shapes).map(|(y, &(rows, _, tokens))| RowRuns::new(y, rows, tokens)).collect();
+    // Every task owns a run of rows of one product.
+    let mut tasks = Vec::new();
+    for (p, (run, &(_, cols, tokens))) in runs.iter().zip(shapes).enumerate() {
+        if tokens > 0 {
+            let split = run.tasks(cols);
+            tasks.extend((0..split.count()).map(|k| (p, split.get(k))));
+        }
+    }
+    pool::run(tasks.len(), |i| {
+        let (p, (first, n)) = tasks[i];
+        // SAFETY: task `i` alone writes these rows of product `p`.
+        unsafe { runs[p].fill(first, n, |out| f(p, first, out)) };
+    });
+    drop(runs);
+    outs
+}
+
 /// How the rows of a [`RowRuns`] output split into parallel tasks:
 /// `per_task` rows each, but the first, which also takes the `lead` rows
 /// before the first cache-line boundary of the output rows.

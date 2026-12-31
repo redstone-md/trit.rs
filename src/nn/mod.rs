@@ -17,12 +17,12 @@ use std::sync::Arc;
 
 pub use builder::{Init, InitBuilder, Matrix, ParamBuilder, ProjectionKind, ProjectionSpec};
 pub use layers::{Activation, Dropout, Embedding, ModuleList, RMSNorm, Sequential};
-pub use linear::{BitLinear, DenseWeight, FrozenLinear, HalfLinear, Linear, PackedBitLinear, Q8Linear};
+pub use linear::{BitLinear, CodebookLinear, DenseWeight, FrozenLinear, HalfLinear, Linear, PackedBitLinear, Q8Linear};
 pub use lora::{LayerRange, LoRA, LoraConfig, LowRank};
 pub use rope::{Mrope, Positions, RopeScaling, RotaryEmbedding};
 pub use rotation::{RotatedProjection, Rotation, SIGNS};
 
-use crate::quant::{ActQuant, HalfMatrix, PackedTernary, Q8Matrix};
+use crate::quant::{ActQuant, CodebookMatrix, HalfMatrix, PackedTernary, Q8Matrix};
 use crate::storage::ByteStorage;
 use crate::tensor::Tensor;
 use crate::{bail, Result};
@@ -66,6 +66,8 @@ pub enum Buffer {
     Half(Arc<HalfMatrix>),
     /// Frozen 8-bit dense weights.
     Q8(Arc<Q8Matrix>),
+    /// Frozen dense weights in a codebook encoding.
+    Codebook(Arc<CodebookMatrix>),
 }
 
 impl Buffer {
@@ -74,6 +76,7 @@ impl Buffer {
             Self::Packed(p) => p.numel(),
             Self::Half(h) => h.numel(),
             Self::Q8(q) => q.numel(),
+            Self::Codebook(c) => c.numel(),
         }
     }
 
@@ -83,6 +86,7 @@ impl Buffer {
             Self::Packed(p) => p.shape(),
             Self::Half(h) => h.shape(),
             Self::Q8(q) => q.shape(),
+            Self::Codebook(c) => c.shape(),
         };
         [rows, cols]
     }
@@ -97,6 +101,7 @@ impl Buffer {
             Self::Packed(p) => p.value(row, col),
             Self::Half(h) => h.value(row, col),
             Self::Q8(q) => q.value(row, col),
+            Self::Codebook(c) => c.value(row, col),
         }
     }
 
@@ -122,6 +127,7 @@ impl Buffer {
             Self::Packed(p) => [Some(p.storage()), p.block_scales()].into_iter().flatten().collect(),
             Self::Half(h) => vec![h.storage()],
             Self::Q8(q) => vec![q.codes(), q.scales()],
+            Self::Codebook(c) => vec![c.storage()],
         }
     }
 }
@@ -313,6 +319,12 @@ pub trait Projection: Forward {
     /// Packed weights when this is exactly an int8-activation packed ternary
     /// map, which lets [`project_all`] fuse it with its siblings.
     fn packed_int8(&self) -> Option<(&Arc<PackedTernary>, ActQuant)> {
+        None
+    }
+
+    /// The weights when this is exactly a map by a matrix in a codebook
+    /// encoding, which mixtures of experts evaluate together.
+    fn codebook(&self) -> Option<&Arc<CodebookMatrix>> {
         None
     }
 

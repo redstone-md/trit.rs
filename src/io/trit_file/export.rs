@@ -201,6 +201,10 @@ pub fn export_trit(
                 summary.ternary_params += packed.numel();
                 jobs.push(packed_job(name, packed.to_layout(opts.ternary_layout)));
             }
+            Buffer::Codebook(_) => bail!(
+                Config,
+                "'{name}' is stored in one of ggml's codebook encodings (iq2, iq3, iq4), which .trit files do not hold; run the GGUF itself"
+            ),
             Buffer::Q8(q) => {
                 summary.dense_tensors += 1;
                 summary.dense_params += q.numel();

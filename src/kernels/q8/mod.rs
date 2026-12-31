@@ -123,19 +123,7 @@ fn int8_kernel() -> Option<int8::Kernel> {
 
 /// `dx[t, i] += Σ_j dy[t, j] · W[j, i]` (gradient w.r.t. the input).
 pub fn matmul_transposed(dy: &[f32], tokens: usize, w: &Q8Matrix, dx: &mut [f32]) {
-    let (out, inp) = w.shape();
-    assert_eq!(dy.len(), tokens * out);
-    assert_eq!(dx.len(), tokens * inp);
-    let mut row = vec![0.0f32; inp];
-    for j in 0..out {
-        w.row_f32(j, &mut row);
-        for (t, dst) in dx.chunks_mut(inp).enumerate() {
-            let g = dy[t * out + j];
-            if g != 0.0 {
-                super::vector::axpy(g, &row, dst);
-            }
-        }
-    }
+    super::vector::accumulate_rows(dy, tokens, w.shape(), |r, out| w.row_f32(r, out), dx);
 }
 
 #[cfg(test)]

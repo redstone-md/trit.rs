@@ -18,7 +18,7 @@ mod tests;
 pub use attention::{scaled_dot_product_attention, windowed_attention, windowed_attention_scaled};
 pub use dropout::dropout;
 pub use embedding::{embedding, half_embedding, packed_embedding, q8_embedding};
-pub use frozen::{half_linear, packed_linear, packed_linear_many, q8_linear, FrozenWeight};
+pub use frozen::{codebook_linear, half_linear, packed_linear, packed_linear_many, q8_linear, FrozenWeight};
 pub use loss::{binary_cross_entropy, cross_entropy, mse_loss};
 pub use norm::rms_norm;
 pub use quant::{activation_quant, activation_quant_with, ternary_ste};

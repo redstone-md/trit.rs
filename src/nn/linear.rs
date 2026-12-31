@@ -5,7 +5,7 @@ use std::sync::Arc;
 use super::functional as F;
 use super::names::{BIAS, WEIGHT};
 use super::{Buffer, Forward, Init, Module, Param, Projection};
-use crate::quant::{ActQuant, HalfMatrix, PackedTernary, Q8Matrix, TernaryLayout};
+use crate::quant::{ActQuant, CodebookMatrix, HalfMatrix, PackedTernary, Q8Matrix, TernaryLayout};
 use crate::tensor::Tensor;
 use crate::Result;
 
@@ -161,6 +161,10 @@ pub trait DenseWeight: F::FrozenWeight {
     /// `x · Wᵀ`.
     fn linear(x: &Tensor, weight: &Arc<Self>) -> Tensor;
     fn buffer(weight: &Arc<Self>) -> Buffer;
+    /// The weights, if they are in a codebook encoding.
+    fn codebook(_weight: &Arc<Self>) -> Option<&Arc<CodebookMatrix>> {
+        None
+    }
 }
 
 impl DenseWeight for HalfMatrix {
@@ -181,6 +185,18 @@ impl DenseWeight for Q8Matrix {
     }
 }
 
+impl DenseWeight for CodebookMatrix {
+    fn linear(x: &Tensor, weight: &Arc<Self>) -> Tensor {
+        F::codebook_linear(x, weight)
+    }
+    fn buffer(weight: &Arc<Self>) -> Buffer {
+        Buffer::Codebook(weight.clone())
+    }
+    fn codebook(weight: &Arc<Self>) -> Option<&Arc<CodebookMatrix>> {
+        Some(weight)
+    }
+}
+
 /// Frozen dense linear layer whose weights are used straight from storage.
 pub struct FrozenLinear<W> {
     weight: Arc<W>,
@@ -190,6 +206,8 @@ pub struct FrozenLinear<W> {
 pub type HalfLinear = FrozenLinear<HalfMatrix>;
 /// Frozen linear layer with 8-bit weights.
 pub type Q8Linear = FrozenLinear<Q8Matrix>;
+/// Frozen linear layer with weights in a codebook encoding.
+pub type CodebookLinear = FrozenLinear<CodebookMatrix>;
 
 impl<W> FrozenLinear<W> {
     pub fn new(weight: Arc<W>) -> Self {
@@ -216,6 +234,10 @@ impl<W: DenseWeight> Projection for FrozenLinear<W> {
 
     fn out_features(&self) -> usize {
         self.weight.out_features()
+    }
+
+    fn codebook(&self) -> Option<&Arc<CodebookMatrix>> {
+        W::codebook(&self.weight)
     }
 }
 

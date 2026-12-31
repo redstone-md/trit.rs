@@ -1,7 +1,8 @@
 //! Row dequantisation of the legacy, K-quant and ternary GGUF encodings.
 
-use super::tensor::{type_name, type_spec, I2_S};
+use super::tensor::{codebook_of, type_name, type_spec, I2_S};
 use crate::dtype::Half;
+use crate::quant::NONLINEAR_LEVELS;
 use crate::{bail, Result};
 
 #[inline]
@@ -25,6 +26,10 @@ pub fn dequantize_row(ty: u32, row: &[u8], out: &mut [f32]) -> Result<()> {
     };
     if !out.len().is_multiple_of(block) || row.len() != out.len() / block * block_bytes {
         bail!(Shape, "a {name} row of {} bytes does not encode {} values", row.len(), out.len());
+    }
+    if let Some(codebook) = codebook_of(ty) {
+        codebook.dequantize(row, out);
+        return Ok(());
     }
     match ty {
         0 => {
@@ -141,13 +146,11 @@ fn dequantize_legacy(ty: u32, row: &[u8], out: &mut [f32]) {
             // Importance-matrix 4-bit non-linear (mixed-quant files use it for
             // down-projections): 4-bit indices into a fixed table, fp16 scale.
             20 => {
-                const KVALUES: [f32; 16] =
-                    [-127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0, 1.0, 13.0, 25.0, 38.0, 53.0, 69.0, 89.0, 113.0];
                 let d = h16(&b[0..2]);
                 let qs = &b[2..18];
                 for j in 0..16 {
-                    chunk[j] = d * KVALUES[(qs[j] & 0xF) as usize];
-                    chunk[j + 16] = d * KVALUES[(qs[j] >> 4) as usize];
+                    chunk[j] = d * f32::from(NONLINEAR_LEVELS[(qs[j] & 0xF) as usize]);
+                    chunk[j + 16] = d * f32::from(NONLINEAR_LEVELS[(qs[j] >> 4) as usize]);
                 }
             }
             _ => unreachable!(),

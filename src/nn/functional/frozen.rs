@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use super::rows_of;
-use crate::kernels::{half, q8, ternary};
-use crate::quant::{ActQuant, HalfMatrix, PackedTernary, Q8Matrix};
+use crate::kernels::{codebook, half, q8, ternary};
+use crate::quant::{ActQuant, CodebookMatrix, HalfMatrix, PackedTernary, Q8Matrix};
 use crate::tensor::{Backward, Ctx, Tensor};
 
 /// A frozen `[out, in]` weight matrix with its own input-gradient kernel.
@@ -39,6 +39,7 @@ macro_rules! frozen_weight {
 frozen_weight!(PackedTernary, "PackedLinearBackward", ternary::matmul_transposed_f32);
 frozen_weight!(HalfMatrix, "HalfLinearBackward", half::matmul_transposed);
 frozen_weight!(Q8Matrix, "Q8LinearBackward", q8::matmul_transposed);
+frozen_weight!(CodebookMatrix, "CodebookLinearBackward", codebook::matmul_transposed);
 
 struct FrozenLinearBackward<W> {
     weight: Arc<W>,
@@ -109,4 +110,13 @@ pub fn half_linear(x: &Tensor, weight: &Arc<HalfMatrix>) -> Tensor {
 /// Linear map with frozen 8-bit weights (`x · Wᵀ`).
 pub fn q8_linear(x: &Tensor, weight: &Arc<Q8Matrix>) -> Tensor {
     frozen_linear(x, weight, |xd, tokens, y| q8::matmul(xd, tokens, weight, y))
+}
+
+/// Linear map with frozen weights in a codebook encoding (`x · Wᵀ`), on int8
+/// activations.
+pub fn codebook_linear(x: &Tensor, weight: &Arc<CodebookMatrix>) -> Tensor {
+    let (_, k) = rows_of(x);
+    assert_eq!(k, weight.cols(), "frozen linear: input features {k} vs {} columns", weight.cols());
+    let q = ternary::QuantizedRows::quantize_with(&x.data(), k, codebook::ACTIVATIONS);
+    frozen_output(x, weight, codebook::matmul_grouped(&[(&q, weight)]).pop().expect("one output"))
 }

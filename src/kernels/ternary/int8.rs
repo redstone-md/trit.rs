@@ -5,8 +5,8 @@ use std::sync::Arc;
 use super::quantized::blockwise;
 use super::tiles::Planar2Tiles;
 use super::{dot_i8, isa, Isa, QuantizedRows};
-use crate::kernels::par::{for_each_output, for_each_output_run, RowRuns};
-use crate::kernels::{buffers, pool};
+use crate::kernels::buffers;
+use crate::kernels::par::{for_each_output, for_each_output_run, grouped_outputs};
 use crate::quant::{PackedTernary, TernaryLayout, PLANAR_BLOCK};
 
 /// Output `j` of a decoded (`OneHot3`) row for every token.
@@ -79,25 +79,9 @@ pub(super) fn matmul_i8_grouped_with(isa: Isa, pairs: &[(&QuantizedRows, &Packed
         return pairs.iter().map(separate).collect();
     }
     assert!(pairs.iter().all(|(x, w)| x.width == w.cols()), "activation width mismatch");
-    // Every task owns a run of rows of one pair.
-    let mut outs: Vec<Vec<f32>> = pairs.iter().map(|(x, w)| buffers::output(x.tokens() * w.rows())).collect();
-    let runs: Vec<RowRuns> = outs.iter_mut().zip(pairs).map(|(y, (x, w))| RowRuns::new(y, w.rows(), x.tokens())).collect();
-    let mut tasks = Vec::new();
-    for (p, (run, (x, w))) in runs.iter().zip(pairs).enumerate() {
-        if x.tokens() == 0 {
-            continue;
-        }
-        let split = run.tasks(w.cols());
-        tasks.extend((0..split.count()).map(|k| (p, split.get(k))));
-    }
     let tiles: Vec<Planar2Tiles> = pairs.iter().map(|&(x, w)| Planar2Tiles::new(x, w)).collect();
-    pool::run(tasks.len(), |i| {
-        let (p, (first, n)) = tasks[i];
-        // SAFETY: task `i` alone writes these rows of pair `p`.
-        unsafe { runs[p].fill(first, n, |out| tiles[p].outputs(isa, first, out)) };
-    });
-    drop(runs);
-    outs
+    let shapes: Vec<_> = pairs.iter().map(|(x, w)| (w.rows(), w.cols(), x.tokens())).collect();
+    grouped_outputs(&shapes, |p, first, out| tiles[p].outputs(isa, first, out))
 }
 
 /// [`matmul_i8_grouped`] of pairs whose matrices are shared (`Arc`), which an

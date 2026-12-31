@@ -55,6 +55,13 @@ impl Mlp {
         (g.1 == u.1 && u.1 == d.1).then_some([g, u, d])
     }
 
+    /// The three projections, if all of them have weights in a codebook
+    /// encoding and nothing but the activation lies between them.
+    pub(crate) fn codebooks(&self) -> Option<[&std::sync::Arc<crate::quant::CodebookMatrix>; 3]> {
+        let [g, u, d] = [&self.gate_proj, &self.up_proj, &self.down_proj].map(|p| p.codebook());
+        self.sub_norm.is_none().then_some([g?, u?, d?])
+    }
+
     pub(crate) fn clamp(&self) -> Option<f32> {
         self.clamp
     }

@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::quant::Codebook;
 use crate::{bail, Result, TritError};
 
 #[derive(Debug, Clone)]
@@ -112,6 +113,10 @@ const TYPES: &[(u32, usize, usize, &str)] = &[
     (12, 256, 144, "q4_k"),
     (13, 256, 176, "q5_k"),
     (14, 256, 210, "q6_k"),
+    (16, 256, 66, "iq2_xxs"),
+    (22, 256, 82, "iq2_s"),
+    (18, 256, 98, "iq3_xxs"),
+    (23, 256, 136, "iq4_xs"),
     (34, 256, 54, "tq1_0"),
     (35, 256, 66, "tq2_0"),
     (I2_S, 128, 32, "i2_s"),
@@ -130,6 +135,17 @@ const I2_S_TRAILER: usize = 32;
 const Q2_0: u32 = 42;
 /// PrismML's 2-bit type of 128-value blocks.
 const PQ2_0: u32 = 142;
+
+/// The codebook encoding of a GGUF tensor type, if it is one.
+pub(super) fn codebook_of(ty: u32) -> Option<Codebook> {
+    match ty {
+        16 => Some(Codebook::Iq2Xxs),
+        22 => Some(Codebook::Iq2S),
+        18 => Some(Codebook::Iq3Xxs),
+        23 => Some(Codebook::Iq4Xs),
+        _ => None,
+    }
+}
 
 /// `(values per block, bytes per block, mnemonic)` of a GGUF tensor type.
 pub(super) fn type_spec(ty: u32) -> Option<(usize, usize, &'static str)> {

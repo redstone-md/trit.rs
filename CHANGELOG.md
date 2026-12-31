@@ -14,6 +14,8 @@ and older are in [docs/changelog/0.2.md](docs/changelog/0.2.md). The format foll
   its manual, all of it or none, which measures whether a model works from documentation.
 - **`trit make-tasks`** writes such tasks with right replies as supervised examples, to teach a skill that
   a model lacks.
+- **GGUF files in `iq2_xxs`, `iq2_s`, `iq3_xxs` and `iq4_xs`** run directly, computing with the 2- to 4-bit
+  weights as they are stored instead of refusing them.
 - **Library**: `TaskFamily::check` and `TaskFamily::ready` for families that need something outside of trit.
 
 ### Changed

@@ -3,10 +3,11 @@
 
 use super::dequant::{dequantize_i2_s, dequantize_row, i2_s_scale};
 use super::names::QWEN35;
-use super::tensor::{TensorInfo, I2_S};
+use super::tensor::{codebook_of, TensorInfo, I2_S};
 use super::GgufModel;
+use crate::quant::CodebookMatrix;
 use crate::storage::ByteStorage;
-use crate::Result;
+use crate::{Result, TritError};
 
 /// Where llama.cpp's converter moved the rows (or columns) of a matrix, or
 /// the values of a vector.
@@ -89,6 +90,23 @@ impl Rows {
             Some(scale) => dequantize_i2_s(bytes, scale, out),
             None => dequantize_row(self.ty, bytes, out).expect("validated GGUF tensor row"),
         }
+    }
+
+    /// The matrix in the codebook encoding it is stored in, if it is one: used
+    /// in place, or from a copy with its rows in the parameter's order.
+    pub(super) fn codebook(self) -> Option<Result<CodebookMatrix>> {
+        let codebook = codebook_of(self.ty)?;
+        if self.columns.is_some() {
+            return Some(Err(TritError::format("the columns of a matrix in a codebook encoding cannot be reordered")));
+        }
+        let bytes = match self.order {
+            Some(order) => {
+                let row = |r: usize| &self.bytes[order.stored(r) * self.row_bytes..][..self.row_bytes];
+                ByteStorage::owned((0..self.rows).flat_map(row).copied().collect())
+            }
+            None => self.bytes,
+        };
+        Some(CodebookMatrix::from_storage(bytes, codebook, self.rows, self.cols))
     }
 
     /// Every value; the order of a vector is that of its values.

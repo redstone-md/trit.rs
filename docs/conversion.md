@@ -87,6 +87,10 @@ rope-scaling metadata maps exactly (attention factor bit-matched against the saf
 conversion). A GGUF file also runs directly (`trit generate -m model.gguf`), converted at
 load. Measured: a 15.7B-param MoE GGUF converts in 25 seconds on a 6-core CPU.
 
+ggml's codebook types `iq2_xxs`, `iq2_s`, `iq3_xxs` and `iq4_xs` (2 to 4 bits per weight) are not
+ternary: trit computes with such matrices as they are stored, in place in the mapped file. A `.trit` file
+does not hold them, so run the GGUF itself.
+
 | Ternary and 1-bit types | Files |
 |---|---|
 | `tq1_0`, `tq2_0` | ggml's own, blocks of 256 weights |
