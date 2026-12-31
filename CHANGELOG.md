@@ -47,6 +47,8 @@ and older are in [docs/changelog/0.2.md](docs/changelog/0.2.md). The format foll
   its key and value map in 8 bits: GLM-5.3-Flash decodes 1.1 times as fast from an SSD.
 - The experts a token is likely to choose are read while its attention is computed, and dropped experts
   leave their memory to new ones: GLM-5.3-Flash waits half as long for the SSD.
+- Passes over two to four tokens, which check guesses, multiply `iq2_s`, `iq4_xs`, `q4_K` and `q5_K`
+  matrices 1.2 to 1.9 times as fast with AVX2.
 - Activations are rounded to 8 bits in vectors, not one by one, on x86-64.
 - `f32` matrices of GGUF models that only hold bf16 values take half the memory.
 - `q3_K` and `q6_K` weights are computed 1.4 times as fast by a thread with AVX2, where memory keeps up.

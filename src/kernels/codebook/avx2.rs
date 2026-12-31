@@ -4,7 +4,7 @@
 
 use std::arch::x86_64::*;
 
-use super::{row_with, Input, InputBlock, ACT_SCALES};
+use super::{row_with, Input, InputBlock, InputToken, ACT_SCALES};
 use crate::quant::{CodebookMatrix, Factors, Levels, Packed, Scales, Signs, Unpack, CODEBOOK_BLOCK, GROUPS, NONLINEAR_LEVELS};
 
 /// Weights to a vector.
@@ -18,17 +18,37 @@ const PER_SCALE: usize = CODEBOOK_BLOCK / ACT_SCALES / LANE;
 /// The CPU must support AVX2, FMA and F16C.
 #[target_feature(enable = "avx2,fma,f16c")]
 pub(super) unsafe fn row(x: &Input<'_>, w: &CodebookMatrix, j: usize, col: &mut [f32]) {
-    let [y] = col else {
-        return row_with(x, w, j, col, Stored(Levels::ZERO), Stored::dot);
-    };
-    let (codebook, x) = (w.codebook(), x.token(0));
-    let mut total = Total::ZERO;
-    for (b, block) in w.row(j).chunks_exact(codebook.block_bytes()).enumerate() {
-        let mut products = Products::of(x.block(b));
-        let scales = codebook.decode(block, &mut products);
-        total.add(&products, scales, codebook.has_offsets());
+    match col.len() {
+        1 => row_of::<1>(x, w, j, col),
+        2 => row_of::<2>(x, w, j, col),
+        3 => row_of::<3>(x, w, j, col),
+        4 => row_of::<4>(x, w, j, col),
+        _ => row_with(x, w, j, col, Stored(Levels::ZERO), Stored::dot),
     }
-    *y = total.sum() * codebook.unit();
+}
+
+/// [`row`] for as many tokens as decoding a token or checking a few guesses
+/// takes, whose products are added up while the levels are in registers.
+#[inline]
+#[allow(clippy::needless_range_loop)] // closures are not inlined here
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn row_of<const N: usize>(x: &Input<'_>, w: &CodebookMatrix, j: usize, col: &mut [f32]) {
+    let codebook = w.codebook();
+    let tokens: [InputToken<'_>; N] = std::array::from_fn(|t| x.token(t));
+    let mut totals = [Total::ZERO; N];
+    for (b, block) in w.row(j).chunks_exact(codebook.block_bytes()).enumerate() {
+        let mut products = [Products::of(tokens[0].block(b)); N];
+        for t in 1..N {
+            products[t].x = tokens[t].block(b);
+        }
+        let scales = codebook.decode(block, &mut products);
+        for t in 0..N {
+            totals[t].add(&products[t], scales, codebook.has_offsets());
+        }
+    }
+    for t in 0..N {
+        col[t] = totals[t].sum() * codebook.unit();
+    }
 }
 
 /// The parts of [`Unpack`] in vectors. Only functions that enable AVX2 may
@@ -162,7 +182,8 @@ mod vectors {
     }
 }
 
-/// The products of one token, added up as the levels are unpacked.
+/// The products of a token, added up as the levels are unpacked.
+#[derive(Clone, Copy)]
 struct Products<'a> {
     x: InputBlock<'a>,
     sums: [__m256i; ACT_SCALES],
@@ -204,6 +225,22 @@ impl<'a> Products<'a> {
         // SAFETY: as above.
         let (magnitudes, x) = unsafe { (_mm256_abs_epi8(levels), _mm256_sign_epi8(self.activations(i), levels)) };
         self.add(i, magnitudes, x, vectors::factors(factors));
+    }
+
+    /// Take the factors of packed levels, stored larger by `center`.
+    #[inline(always)]
+    fn start(&mut self, factors: __m256i, center: i8) {
+        // SAFETY: as above; the sums have the size of a vector.
+        unsafe {
+            self.factors = [_mm256_permute2x128_si256::<0>(factors, factors), _mm256_permute2x128_si256::<0x11>(factors, factors)];
+            if center != 0 {
+                // The products of the stored levels, which have no signs,
+                // are too large by those of the center.
+                let products = _mm256_madd_epi16(factors, _mm256_loadu_si256(self.x.sums.as_ptr().cast()));
+                let excess = _mm256_mullo_epi32(products, _mm256_set1_epi32(-i32::from(center)));
+                self.sums = [_mm256_castsi256_si128(excess), _mm256_extracti128_si256::<1>(excess)].map(|s| _mm256_zextsi128_si256(s));
+            }
+        }
     }
 }
 
@@ -247,49 +284,56 @@ impl Total {
     }
 }
 
-impl Unpack for Products<'_> {
+/// The levels are unpacked once for all tokens. The loops index, since
+/// closures are not inlined into [`row`].
+#[allow(clippy::needless_range_loop)]
+impl<const N: usize> Unpack for [Products<'_>; N] {
     #[inline(always)]
     fn signed(&mut self, i: usize, magnitudes: [&u64; 4], signs: Signs, factors: [i16; 2]) {
-        let x = vectors::negated(self.activations(i), vectors::masks(signs));
-        self.add(i, vectors::words(magnitudes), x, vectors::factors(factors));
+        let (magnitudes, masks, factors) = (vectors::words(magnitudes), vectors::masks(signs), vectors::factors(factors));
+        for t in 0..N {
+            self[t].add(i, magnitudes, vectors::negated(self[t].activations(i), masks), factors);
+        }
     }
 
     #[inline(always)]
     fn signed_halves(&mut self, i: usize, magnitudes: [&u32; 8], signs: Signs, factors: [i16; 2]) {
-        let x = vectors::negated(self.activations(i), vectors::masks(signs));
-        self.add(i, vectors::halves(magnitudes), x, vectors::factors(factors));
+        let (magnitudes, masks, factors) = (vectors::halves(magnitudes), vectors::masks(signs), vectors::factors(factors));
+        for t in 0..N {
+            self[t].add(i, magnitudes, vectors::negated(self[t].activations(i), masks), factors);
+        }
     }
 
     #[inline(always)]
     fn nonlinear(&mut self, i: usize, codes: &[u8; 16], factors: [i16; 2]) {
-        self.add_levels(i, vectors::nonlinear(codes), factors);
+        let levels = vectors::nonlinear(codes);
+        for t in 0..N {
+            self[t].add_levels(i, levels, factors);
+        }
     }
 
     #[inline(always)]
     fn factors(&mut self, factors: Factors, center: i8) {
         let factors = vectors::all_factors(factors);
-        // SAFETY: as above; the sums have the size of a vector.
-        unsafe {
-            self.factors = [_mm256_permute2x128_si256::<0>(factors, factors), _mm256_permute2x128_si256::<0x11>(factors, factors)];
-            if center != 0 {
-                // The products of the stored levels, which have no signs,
-                // are too large by those of the center.
-                let products = _mm256_madd_epi16(factors, _mm256_loadu_si256(self.x.sums.as_ptr().cast()));
-                let excess = _mm256_mullo_epi32(products, _mm256_set1_epi32(-i32::from(center)));
-                self.sums = [_mm256_castsi256_si128(excess), _mm256_extracti128_si256::<1>(excess)].map(|s| _mm256_zextsi128_si256(s));
-            }
+        for t in 0..N {
+            self[t].start(factors, center);
         }
     }
 
     #[inline(always)]
     fn packed(&mut self, i: usize, packed: &Packed<'_>) {
-        let factors = vectors::spread(self.factors[i / PER_SCALE], i % PER_SCALE);
-        self.add(i, vectors::packed(packed), self.activations(i), factors);
+        let levels = vectors::packed(packed);
+        for t in 0..N {
+            let factors = vectors::spread(self[t].factors[i / PER_SCALE], i % PER_SCALE);
+            self[t].add(i, levels, self[t].activations(i), factors);
+        }
     }
 
     #[inline(always)]
     fn offsets(&mut self, offsets: [u8; GROUPS]) {
-        self.offsets = offsets;
+        for t in 0..N {
+            self[t].offsets = offsets;
+        }
     }
 }
 

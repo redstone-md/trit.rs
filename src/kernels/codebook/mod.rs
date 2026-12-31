@@ -1,7 +1,7 @@
 //! Products with [`CodebookMatrix`] weights: the activations are quantised to
 //! int8 with one scale per 128 values, every superblock is unpacked once into
 //! the first-level cache and reduced with integer arithmetic for all tokens.
-//! With AVX2, those of a single token never leave the registers.
+//! With AVX2, those of up to four tokens never leave the registers.
 
 #[cfg(target_arch = "x86_64")]
 mod avx2;
@@ -166,7 +166,7 @@ mod tests {
             })
             .collect();
         let inputs: Vec<QuantizedRows> =
-            (1..=2).map(|t| QuantizedRows::quantize_with(&randn_vec(t * cols, t as u64), cols, ACTIVATIONS)).collect();
+            (1..=5).map(|t| QuantizedRows::quantize_with(&randn_vec(t * cols, t as u64), cols, ACTIVATIONS)).collect();
         let pairs: Vec<_> = matrices.iter().flat_map(|w| inputs.iter().map(move |x| (x, w))).collect();
         for isa in Isa::available() {
             for ((x, w), y) in pairs.iter().zip(matmul_grouped_with(isa, &pairs)) {
