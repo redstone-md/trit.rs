@@ -115,8 +115,15 @@ pub fn q8_linear(x: &Tensor, weight: &Arc<Q8Matrix>) -> Tensor {
 /// Linear map with frozen weights in a codebook encoding (`x · Wᵀ`), on int8
 /// activations.
 pub fn codebook_linear(x: &Tensor, weight: &Arc<CodebookMatrix>) -> Tensor {
+    codebook_linear_many(x, &[weight]).pop().expect("one output per weight")
+}
+
+/// Several [`codebook_linear`] maps of the same input, quantised once, in one
+/// kernel pass.
+pub fn codebook_linear_many(x: &Tensor, weights: &[&Arc<CodebookMatrix>]) -> Vec<Tensor> {
     let (_, k) = rows_of(x);
-    assert_eq!(k, weight.cols(), "frozen linear: input features {k} vs {} columns", weight.cols());
+    assert!(weights.iter().all(|w| w.cols() == k), "frozen linear: input features {k} do not match every weight");
     let q = ternary::QuantizedRows::quantize_with(&x.data(), k, codebook::ACTIVATIONS);
-    frozen_output(x, weight, codebook::matmul_grouped(&[(&q, weight)]).pop().expect("one output"))
+    let pairs: Vec<_> = weights.iter().map(|&w| (&q, w)).collect();
+    codebook::matmul_grouped(&pairs).into_iter().zip(weights).map(|(y, w)| frozen_output(x, w, y)).collect()
 }

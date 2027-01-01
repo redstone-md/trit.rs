@@ -342,7 +342,7 @@ pub trait Projection: Forward {
 
 /// Apply projections that share the input `x`. When all of them are packed
 /// int8 maps, the activations are quantised once and evaluated in one kernel
-/// pass; otherwise each projection runs on its own. LoRA-adapted maps take
+/// pass, as are maps in codebook encodings; other projections run on their own. LoRA-adapted maps take
 /// part through their frozen bases, their low-rank updates added afterwards.
 pub fn project_all<const N: usize>(x: &Tensor, projections: [&dyn Projection; N]) -> [Tensor; N] {
     // Projections expecting the same rotated input share one rotation.
@@ -367,7 +367,13 @@ pub fn project_all<const N: usize>(x: &Tensor, projections: [&dyn Projection; N]
         Some(weights) if N > 1 && weights.iter().all(|w| w.1 == weights[0].1) => {
             functional::packed_linear_many(x, &weights.iter().map(|w| w.0).collect::<Vec<_>>(), weights[0].1)
         }
-        _ => projections.iter().map(|p| p.forward(x)).collect(),
+        _ => {
+            // Maps in codebook encodings run together, the others on their own.
+            let weights: Vec<_> = projections.iter().filter_map(|p| p.codebook()).collect();
+            let mut together = if weights.len() > 1 { functional::codebook_linear_many(x, &weights) } else { Vec::new() }.into_iter();
+            let next = |p: &&dyn Projection| p.codebook().and_then(|_| together.next()).unwrap_or_else(|| p.forward(x));
+            projections.iter().map(next).collect()
+        }
     };
     outputs.try_into().unwrap_or_else(|_| unreachable!("one output per projection"))
 }

@@ -51,7 +51,9 @@ and older are in [docs/changelog/0.2.md](docs/changelog/0.2.md). The format foll
   matrices 1.2 to 1.9 times as fast with AVX2.
 - Longer passes multiply `iq2`, `iq3`, `iq4_xs`, `q4_K` and `q5_K` matrices up to 1.5 times as fast
   with AVX2.
-- Activations are rounded to 8 bits in vectors, not one by one, on x86-64.
+- Models a little larger than the memory no longer compute every layer's routing twice to foresee which
+  experts to read, nor wake idle threads for it.
+- Activations are rounded to 8 bits, and the states of linear attention updated, in AVX2 vectors.
 - `f32` matrices of GGUF models that only hold bf16 values take half the memory.
 - `q3_K` and `q6_K` weights are computed 1.4 times as fast by a thread with AVX2, where memory keeps up.
 

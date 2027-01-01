@@ -38,10 +38,64 @@ pub fn axpy_with<T: Copy + Into<f32>>(alpha: f32, x: &[T], y: &mut [f32]) {
     y.iter_mut().zip(x).for_each(|(y, &x)| *y += alpha * x.into());
 }
 
-/// `y += alpha · x`.
-#[inline]
-pub fn axpy(alpha: f32, x: &[f32], y: &mut [f32]) {
-    axpy_with(alpha, x, y);
+/// Element-wise loops for the widest vectors of the CPU: on x86-64 a copy
+/// compiled for AVX2 runs where there is one, with the same results. Their
+/// bodies index, since iterators are not inlined into that copy.
+macro_rules! in_vectors {
+    ($(#[$doc:meta])* $vis:vis fn $name:ident($($arg:ident: $ty:ty),*) $(-> $ret:ty)? $body:block) => {
+        $(#[$doc])*
+        #[inline]
+        $vis fn $name($($arg: $ty),*) $(-> $ret)? {
+            #[inline(always)]
+            fn portable($($arg: $ty),*) $(-> $ret)? $body
+            #[cfg(target_arch = "x86_64")]
+            {
+                #[target_feature(enable = "avx2")]
+                unsafe fn avx2($($arg: $ty),*) $(-> $ret)? {
+                    portable($($arg),*)
+                }
+                if $crate::kernels::half::has_simd() {
+                    // SAFETY: AVX2 was detected.
+                    return unsafe { avx2($($arg),*) };
+                }
+            }
+            portable($($arg),*)
+        }
+    };
+}
+pub(crate) use in_vectors;
+
+in_vectors! {
+    /// `y += alpha · x`.
+    pub fn axpy(alpha: f32, x: &[f32], y: &mut [f32]) {
+        let n = x.len().min(y.len());
+        let (x, y) = (&x[..n], &mut y[..n]);
+        for i in 0..n {
+            y[i] += alpha * x[i];
+        }
+    }
+}
+
+in_vectors! {
+    /// `y += alpha · (scale · x)`.
+    pub fn axpy_scaled(alpha: f32, scale: f32, x: &[f32], y: &mut [f32]) {
+        let n = x.len().min(y.len());
+        let (x, y) = (&x[..n], &mut y[..n]);
+        for i in 0..n {
+            y[i] += alpha * (x[i] * scale);
+        }
+    }
+}
+
+in_vectors! {
+    /// `y = scale · y + alpha · x`.
+    pub fn scale_add(scale: f32, alpha: f32, x: &[f32], y: &mut [f32]) {
+        let n = x.len().min(y.len());
+        let (x, y) = (&x[..n], &mut y[..n]);
+        for i in 0..n {
+            y[i] = y[i] * scale + alpha * x[i];
+        }
+    }
 }
 
 /// `dst += src`.
@@ -85,6 +139,19 @@ pub fn accumulate_rows(dy: &[f32], tokens: usize, (out, inp): (usize, usize), ro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn element_wise_loops() {
+        let (x, y): (Vec<f32>, Vec<f32>) = (0..37).map(|i| (i as f32 * 0.3 - 4.0, 2.0 - i as f32 * 0.1)).unzip();
+        let check = |run: &dyn Fn(&mut [f32]), one: &dyn Fn(f32, f32) -> f32| {
+            let mut got = y.clone();
+            run(&mut got);
+            assert_eq!(got, x.iter().zip(&y).map(|(&x, &y)| one(x, y)).collect::<Vec<_>>());
+        };
+        check(&|y| axpy(1.7, &x, y), &|x, y| y + 1.7 * x);
+        check(&|y| axpy_scaled(1.7, 0.9, &x, y), &|x, y| y + 1.7 * (x * 0.9));
+        check(&|y| scale_add(0.9, 1.7, &x, y), &|x, y| y * 0.9 + 1.7 * x);
+    }
 
     #[test]
     fn generic_dot_matches_for_both_types() {

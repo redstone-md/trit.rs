@@ -14,11 +14,17 @@ pub fn row_max(x: &[f32]) -> f32 {
 }
 
 /// Largest absolute value (0 for an empty row).
-#[inline]
+#[inline(always)]
 pub fn abs_max(x: &[f32]) -> f32 {
-    // In lanes, which vectorise.
+    // In lanes, which vectorise, and indexed for the callers compiled for
+    // wider vectors, into which closures are not inlined.
     let (chunks, rest) = x.as_chunks::<8>();
-    let lanes = chunks.iter().fold([0.0f32; 8], |m, chunk| std::array::from_fn(|i| m[i].max(chunk[i].abs())));
+    let mut lanes = [0.0f32; 8];
+    for chunk in chunks {
+        for i in 0..8 {
+            lanes[i] = lanes[i].max(chunk[i].abs());
+        }
+    }
     lanes.iter().chain(rest).fold(0.0, |m, v| m.max(v.abs()))
 }
 

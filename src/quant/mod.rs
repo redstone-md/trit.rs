@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::kernels::par::{par_map, par_sum_by};
 use crate::kernels::softmax::abs_max;
+use crate::kernels::vector::in_vectors;
 use crate::{bail, Result};
 
 /// Smallest admissible absmean scale; keeps all-zero tensors well defined and
@@ -212,33 +213,27 @@ pub(crate) fn nearest_level(x: f32) -> i32 {
     (x + HALF.copysign(x)).clamp(-ACT_QMAX, ACT_QMAX) as i32
 }
 
-/// Symmetric absmax int8 quantisation of one row. `emit(level, scale)` turns
-/// each rounded level into the output element; returns the dequantisation
-/// scale (`x ≈ level * scale`).
-#[inline]
-fn absmax_quantize_row<T>(x: &[f32], out: &mut [T], emit: impl Fn(i32, f32) -> T) -> f32 {
-    let absmax = abs_max(x);
-    if absmax == 0.0 {
-        out.iter_mut().for_each(|o| *o = emit(0, 0.0));
-        return 0.0;
+in_vectors! {
+    /// Int8 levels of a row; returns the dequantisation scale.
+    pub fn quantize_row_i8(x: &[f32], out: &mut [i8]) -> f32 {
+        let n = x.len().min(out.len());
+        let (x, out) = (&x[..n], &mut out[..n]);
+        let absmax = abs_max(x);
+        // A row of zeros has the scale zero.
+        let inv = if absmax > 0.0 { ACT_QMAX / absmax } else { 0.0 };
+        for i in 0..n {
+            out[i] = nearest_level(x[i] * inv) as i8;
+        }
+        absmax / ACT_QMAX
     }
-    let (inv, scale) = (ACT_QMAX / absmax, absmax / ACT_QMAX);
-    for (o, &v) in out.iter_mut().zip(x) {
-        *o = emit(nearest_level(v * inv), scale);
-    }
-    scale
-}
-
-/// Int8 levels of a row; returns the dequantisation scale.
-#[inline]
-pub fn quantize_row_i8(x: &[f32], out: &mut [i8]) -> f32 {
-    absmax_quantize_row(x, out, |q, _| q as i8)
 }
 
 /// Fake-quantise a row to int8 precision (`round(x · 127 / absmax) · absmax / 127`).
 #[inline]
 pub fn fake_quantize_row_i8(x: &[f32], out: &mut [f32]) {
-    absmax_quantize_row(x, out, |q, s| q as f32 * s);
+    let absmax = abs_max(x);
+    let (inv, scale) = (if absmax > 0.0 { ACT_QMAX / absmax } else { 0.0 }, absmax / ACT_QMAX);
+    out.iter_mut().zip(x).for_each(|(o, &v)| *o = nearest_level(v * inv) as f32 * scale);
 }
 
 /// Relative spread of non-zero magnitudes tolerated in a ternary group.

@@ -31,7 +31,7 @@ use super::kv_cache::LinearState;
 use super::transformer::names::{LINEAR_ATTN, SELF_ATTN};
 use super::transformer::LayerFactory;
 use crate::kernels::pool;
-use crate::kernels::vector::{axpy, dot};
+use crate::kernels::vector::{axpy, axpy_scaled, dot, scale_add};
 use crate::nn::{join_path, Init, Module, Param, RMSNorm};
 use crate::tensor::Tensor;
 use crate::Result;
@@ -308,7 +308,7 @@ pub(super) fn scan_head(
         kv.fill(0.0);
         for (i, &ki) in k.iter().enumerate() {
             let (prev, d) = (from.map_or(&s[i * dv..(i + 1) * dv], |f| &f[i * dv..(i + 1) * dv]), decay[i * step]);
-            kv.iter_mut().zip(prev).for_each(|(m, &x)| *m += ki * (x * d));
+            axpy_scaled(ki, d, prev, &mut kv);
         }
         let delta: Vec<f32> = v.iter().zip(&kv).map(|(v, m)| (v - m) * beta).collect();
         let q = out.is_some().then(|| l2_normalize(&row[kh * dk..(kh + 1) * dk], 1.0 / (dk as f32).sqrt()));
@@ -320,10 +320,10 @@ pub(super) fn scan_head(
         // `S ← diag(α)·S + k δᵀ`, and the output `Sᵀq` from each updated row.
         for (i, &ki) in k.iter().enumerate() {
             let (si, d) = (&mut s[i * dv..(i + 1) * dv], decay[i * step]);
-            match from {
-                Some(f) => si.iter_mut().zip(&f[i * dv..(i + 1) * dv]).zip(&delta).for_each(|((y, &x), &dl)| *y = x * d + ki * dl),
-                None => si.iter_mut().zip(&delta).for_each(|(y, &dl)| *y = *y * d + ki * dl),
+            if let Some(f) = from {
+                si.copy_from_slice(&f[i * dv..(i + 1) * dv]);
             }
+            scale_add(d, ki, &delta, si);
             if let (Some(o), Some(q)) = (o.as_deref_mut(), &q) {
                 axpy(q[i], si, o);
             }
