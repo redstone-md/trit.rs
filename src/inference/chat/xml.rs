@@ -81,18 +81,29 @@ impl XmlVariant {
                 Role::System => push_turn(&mut out, "system", m.content.trim()),
                 Role::User => push_turn(&mut out, "user", m.content.trim()),
                 Role::Tool => {
-                    if i == 0 || messages[i - 1].role != Role::Tool {
-                        out.push_str(&format!("{IM_START}user"));
-                    }
-                    out.push_str(&format!("\n<tool_response>\n{}\n</tool_response>", m.content.trim()));
-                    if messages.get(i + 1).is_none_or(|n| n.role != Role::Tool) {
-                        out.push_str(&format!("{IM_END}\n"));
-                    }
+                    let first = i == 0 || messages[i - 1].role != Role::Tool;
+                    let last = messages.get(i + 1).is_none_or(|n| n.role != Role::Tool);
+                    self.push_tool_response(&mut out, &m.content, first, last);
                 }
                 Role::Assistant => self.push_assistant(&mut out, m, i > last_query),
             }
         }
         out + &start.chatml()
+    }
+
+    /// Append a tool result; consecutive results share one user turn, or
+    /// have one each (Qwen4).
+    pub(super) fn push_tool_response(self, out: &mut String, content: &str, first: bool, last: bool) {
+        if self == Self::Qwen4 {
+            return qwen4::push_tool_response(out, content);
+        }
+        if first {
+            out.push_str(&format!("{IM_START}user"));
+        }
+        out.push_str(&format!("\n<tool_response>\n{}\n</tool_response>", content.trim()));
+        if last {
+            out.push_str(&format!("{IM_END}\n"));
+        }
     }
 
     /// The system turn, empty if there is none.

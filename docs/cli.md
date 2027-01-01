@@ -19,6 +19,7 @@ them; `trit <command> --help` lists every flag.
 | `convert` | GGUF, HuggingFace directories and checkpoints to `.trit` (the last two also to a training checkpoint), `.trit` to `.trit` | [Converting models](conversion.md) |
 | `generate` (alias `run`), `chat` | generate text from a prompt (and images); interactive chat | [Generation](#generation-chat-and-perplexity), [Images](vision.md) |
 | `serve` | serve completions over HTTP (OpenAI-compatible subset) | [Server](server.md) |
+| `agent` | let a model work on a project with tools, step by step | [The agent](agent.md) |
 | `perplexity` | measure perplexity on a token file or a text file | [Generation](#generation-chat-and-perplexity) |
 | `info`, `bench` | inspect a model file; benchmark kernels and generation | [Inspecting and benchmarking](#inspecting-and-benchmarking) |
 

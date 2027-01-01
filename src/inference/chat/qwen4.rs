@@ -45,7 +45,7 @@ pub(super) fn push_message(out: &mut String, m: &ChatMessage) {
     match m.role {
         Role::System => push_turn(out, "system", &m.content),
         Role::User => push_turn(out, "user", &m.content),
-        Role::Tool => push_turn(out, "tool", &format!("{}\n", m.content)),
+        Role::Tool => push_tool_response(out, &m.content),
         Role::Assistant => {
             let reasoning = m.reasoning.as_deref().unwrap_or_default().trim();
             out.push_str(&format!("{IM_START}assistant\n{THINK_OPEN}{reasoning}{THINK_CLOSE}{}", m.content.trim()));
@@ -53,6 +53,11 @@ pub(super) fn push_message(out: &mut String, m: &ChatMessage) {
             out.push_str(&format!("{IM_END}\n"));
         }
     }
+}
+
+/// Append a tool result.
+pub(super) fn push_tool_response(out: &mut String, content: &str) {
+    push_turn(out, "tool", &format!("{content}\n"));
 }
 
 /// The text that starts a reply.

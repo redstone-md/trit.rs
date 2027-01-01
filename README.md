@@ -236,6 +236,7 @@ A whole language model, trained, exported to `.trit` and sampled, is
 | [Fine-tuning and evaluation](docs/training.md) | LoRA on token streams and supervised examples, adapter files, `eval-tasks` |
 | [Self-improvement](docs/improve.md) | `trit improve`: verified samples, a fresh adapter per round, the McNemar gate, resumable runs |
 | [Server](docs/server.md) | OpenAI-compatible API, prompt caching, tool calling, client recipes |
+| [The agent](docs/agent.md) | `trit agent`: a model that edits a project and runs its tests, in containers |
 | [Speculative decoding](docs/speculative.md) | prompt lookup, draft models, the MTP head, measurements |
 | [Images](docs/vision.md) | the Qwen3.5 vision tower: CLI, server, accuracy and speed |
 | [GPU](docs/gpu.md) | the optional wgpu backend |

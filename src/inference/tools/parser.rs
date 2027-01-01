@@ -469,14 +469,17 @@ impl ParsedReply {
         let mut events = parser.push(text);
         events.extend(parser.finish());
         let mut reply = Self::default();
-        for e in events {
-            match e {
-                ReplyEvent::Reasoning(r) => reply.reasoning.push_str(&r),
-                ReplyEvent::Text(t) => reply.content.push_str(&t),
-                ReplyEvent::CallStart { id, name, .. } => reply.calls.push((id, name, String::new())),
-                ReplyEvent::CallArguments { index, text } => reply.calls[index].2.push_str(&text),
-            }
-        }
+        events.into_iter().for_each(|e| reply.add(e));
         reply
+    }
+
+    /// Add the next event of the reply.
+    pub fn add(&mut self, event: ReplyEvent) {
+        match event {
+            ReplyEvent::Reasoning(r) => self.reasoning.push_str(&r),
+            ReplyEvent::Text(t) => self.content.push_str(&t),
+            ReplyEvent::CallStart { id, name, .. } => self.calls.push((id, name, String::new())),
+            ReplyEvent::CallArguments { index, text } => self.calls[index].2.push_str(&text),
+        }
     }
 }

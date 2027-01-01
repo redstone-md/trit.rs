@@ -1,7 +1,7 @@
 //! A conversation fed to a [`Generator`] one turn at a time (`trit chat`).
 
-use super::ChatTemplate;
-use crate::inference::{GenerationConfig, Generator, StopReason, TextGeneration};
+use super::{ChatMessage, ChatTemplate, ReplyStart, Role};
+use crate::inference::{Constraint, GenerationConfig, Generator, StopReason, TextGeneration};
 use crate::tokenizer::Tokenizer;
 use crate::Result;
 
@@ -14,6 +14,10 @@ use crate::Result;
 pub struct ChatSession {
     template: ChatTemplate,
     system: String,
+    /// Definitions of the tools, as [`ChatTemplate::render_from`] takes them.
+    tools: Vec<String>,
+    /// How replies start.
+    start: ReplyStart,
     /// The context holds no turn yet.
     first: bool,
     /// The last reply still needs closing (it was not cut by a full context).
@@ -25,7 +29,14 @@ pub struct ChatSession {
 impl ChatSession {
     /// A conversation laid out by `template`, starting with `system` (if not empty).
     pub fn new(template: ChatTemplate, system: impl Into<String>) -> Self {
-        Self { template, system: system.into(), first: true, after_reply: false, carry: String::new() }
+        let start = template.default_start();
+        Self { template, system: system.into(), tools: Vec::new(), start, first: true, after_reply: false, carry: String::new() }
+    }
+
+    /// This conversation with `tools` for the model to call, its replies
+    /// starting as `start` says.
+    pub fn with_tools(self, tools: Vec<String>, start: ReplyStart) -> Self {
+        Self { tools, start, ..self }
     }
 
     pub fn template(&self) -> &ChatTemplate {
@@ -40,7 +51,22 @@ impl ChatSession {
 
     /// Text that appends the user `message` and the start of the reply to the context.
     pub fn turn(&self, message: &str) -> String {
-        format!("{}{}", self.carry, self.template.turn(&self.system, self.first, self.after_reply, message))
+        let user = ChatMessage::new(Role::User, message);
+        if !self.first {
+            return self.go_on(&[user]);
+        }
+        let system = (!self.system.is_empty()).then(|| ChatMessage::new(Role::System, self.system.as_str()));
+        self.template.render_from(&system.into_iter().chain([user]).collect::<Vec<_>>(), &self.tools, self.start)
+    }
+
+    /// Text that appends the `results` of the last reply's tool calls, in
+    /// their order, and the start of the next reply to the context.
+    pub fn results(&self, results: impl IntoIterator<Item = String>) -> String {
+        self.go_on(&results.into_iter().map(|r| ChatMessage::new(Role::Tool, r)).collect::<Vec<_>>())
+    }
+
+    fn go_on(&self, messages: &[ChatMessage]) -> String {
+        format!("{}{}", self.carry, self.template.continuation(self.after_reply, messages, self.start))
     }
 
     /// Generate the reply after `prompt` (the tokens of a [`Self::turn`]
@@ -70,11 +96,24 @@ impl ChatSession {
         tokenizer: &dyn Tokenizer,
         prompt: &[u32],
         cfg: &GenerationConfig,
+        on_text: impl FnMut(&str) -> bool,
+    ) -> Result<TextGeneration> {
+        self.reply_guided(gen, tokenizer, prompt, cfg, None, on_text)
+    }
+
+    /// [`Self::reply_while`] whose tokens must satisfy `constraint`.
+    pub fn reply_guided(
+        &mut self,
+        gen: &mut Generator<'_>,
+        tokenizer: &dyn Tokenizer,
+        prompt: &[u32],
+        cfg: &GenerationConfig,
+        constraint: Option<&mut dyn Constraint>,
         mut on_text: impl FnMut(&str) -> bool,
     ) -> Result<TextGeneration> {
         let start = gen.history().len() + prompt.len();
         let mut shown = 0;
-        let mut out = gen.generate_text_while(tokenizer, prompt, cfg, &self.template.stop_strings(), |piece| {
+        let mut out = gen.generate_text_guided(tokenizer, prompt, cfg, &self.template.stop_strings(), constraint, |piece| {
             shown += piece.len();
             on_text(piece)
         })?;
@@ -116,7 +155,7 @@ fn spelled_prefix(tokenizer: &dyn Tokenizer, tokens: &[u32], text: &str) -> (usi
 mod tests {
     use super::*;
     use crate::dtype::DType;
-    use crate::inference::{ChatMessage, Role, SamplingConfig, Thinking};
+    use crate::inference::{SamplingConfig, Thinking};
     use crate::models::{Transformer, TransformerConfig};
 
     /// Tokens of several bytes (longest match first), so that a stop string

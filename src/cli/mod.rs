@@ -1,5 +1,6 @@
 //! Command-line interface.
 
+mod agent;
 mod bench;
 mod chat;
 mod common;
@@ -55,6 +56,9 @@ pub enum Command {
     Generate(run::GenerateArgs),
     /// Interactive chat with a persistent context.
     Chat(chat::ChatArgs),
+    /// Let a model work on a project: it reads and edits files and runs
+    /// commands in containers, step by step, until the task is done.
+    Agent(agent::AgentArgs),
     /// Serve completions over HTTP (OpenAI-compatible subset).
     Serve(serve::ServeArgs),
     /// Measure perplexity on a token file or text file.
@@ -102,6 +106,7 @@ pub fn run(cli: Cli) -> Result<()> {
         Command::Convert(a) => model::convert(a),
         Command::Generate(a) => run::generate(a),
         Command::Chat(a) => chat::chat(a),
+        Command::Agent(a) => agent::agent(a),
         Command::Serve(a) => serve::serve(a),
         Command::Perplexity(a) => run::perplexity(a),
         Command::EvalTasks(a) => eval_tasks::eval_tasks(a),

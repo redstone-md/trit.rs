@@ -2,21 +2,21 @@
 //! its own, without network, files to write or privileges.
 
 use std::io::{BufRead, BufReader, Read};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::{json, Value};
 
+use crate::container::{wait, Container, LEAVE};
 use crate::{Result, TritError};
 
+const PYTHON: &str = "python3";
 /// What runs in the container.
 const DRIVER: &str = include_str!("driver.py");
 /// Time for a container to start, then for its program to end (which the
 /// driver ends itself after 15 seconds).
 const TIME: Duration = Duration::from_secs(20);
-/// Time for an engine's command that is done to end.
-const LEAVE: Duration = Duration::from_secs(10);
 /// Waits before a program is tried again when no container started: an
 /// engine that restarts must not end a run of hours.
 const RETRIES: [Duration; 4] = [Duration::from_secs(1), Duration::from_secs(5), Duration::from_secs(15), Duration::from_secs(40)];
@@ -29,35 +29,13 @@ const READY: &str = "ready\n";
 /// Exit status of an engine's command when the engine failed.
 const ENGINE_FAILED: i32 = 125;
 /// Limits of a container (its processes' CPU time is the driver's to limit).
-const LIMITS: [&str; 21] = [
-    "--network",
-    "none",
-    "--read-only",
-    "--cap-drop",
-    "ALL",
-    "--security-opt",
-    "no-new-privileges",
-    "--user",
-    "65534:65534",
-    "--pids-limit",
-    "32",
-    "--memory",
-    "256m",
-    "--memory-swap",
-    "256m",
-    "--cpus",
-    "1",
-    "--ulimit",
-    "core=0",
-    "--log-driver",
-    "none",
-];
+const LIMITS: [&str; 10] = ["--user", "65534:65534", "--pids-limit", "32", "--memory", "256m", "--memory-swap", "256m", "--cpus", "1"];
 
 /// Where programs run.
 #[derive(Debug, Clone)]
 pub(super) enum Sandbox {
     /// A fresh container per program.
-    Container { engine: String, image: String },
+    Container(Container),
     /// This machine: only for the programs that the tests write.
     #[cfg(test)]
     Unprotected,
@@ -80,8 +58,7 @@ impl Sandbox {
     /// engine with its command line (`podman`) and `TRIT_SANDBOX_IMAGE`
     /// another image with `python3`.
     fn from_env() -> Self {
-        let var = |name, default: &str| std::env::var(name).ok().filter(|v| !v.is_empty()).unwrap_or_else(|| default.to_string());
-        Self::Container { engine: var("TRIT_SANDBOX", "docker"), image: var("TRIT_SANDBOX_IMAGE", "python:3-alpine") }
+        Self::Container(Container::from_env("python:3-alpine"))
     }
 
     /// Fails if programs cannot run here.
@@ -98,7 +75,7 @@ impl Sandbox {
             return Ok(None);
         }
         let mut results = self.run(&job);
-        for wait in RETRIES.iter().filter(|_| self.engine().is_some()) {
+        for wait in RETRIES.iter().filter(|_| self.container().is_some()) {
             if results.is_ok() {
                 break;
             }
@@ -111,7 +88,7 @@ impl Sandbox {
     /// The line of results that the driver writes when given `job`, empty if
     /// it writes none in time.
     fn run(&self, job: &str) -> Result<String> {
-        let name = format!("trit-{:016x}", rand::random::<u64>());
+        let name = Container::name();
         let mut command = self.command(&name, job);
         command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = command.spawn().map_err(|e| self.unusable(&e.to_string()))?;
@@ -149,67 +126,43 @@ impl Sandbox {
     /// Let the engine's command end by itself, or with `force` end it and
     /// its container, which outlives it; nobody waits for either.
     fn leave(&self, mut child: Child, name: String, force: bool) {
-        let engine = self.engine().map(str::to_string);
+        let container = self.container().cloned();
         std::thread::spawn(move || {
             if force || wait(&mut child, LEAVE).is_none() {
-                let _ = child.kill();
-                let _ = child.wait();
-                let Some(engine) = engine else { return };
-                let mut remove = Command::new(engine);
-                remove.args(["rm", "-f", &name]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-                if let Ok(mut remove) = remove.spawn() {
-                    if wait(&mut remove, LEAVE).is_none() {
-                        let _ = remove.kill();
-                        let _ = remove.wait();
-                    }
+                match container {
+                    Some(container) => container.end(&mut child, &name),
+                    None => drop(child.kill().and_then(|()| child.wait())),
                 }
             }
         });
     }
 
-    fn engine(&self) -> Option<&str> {
+    fn container(&self) -> Option<&Container> {
         match self {
-            Self::Container { engine, .. } => Some(engine),
+            Self::Container(container) => Some(container),
             #[cfg(test)]
             Self::Unprotected => None,
         }
     }
 
     fn command(&self, name: &str, job: &str) -> Command {
-        let mut command = match self {
-            Self::Container { engine, image } => {
-                let mut c = Command::new(engine);
-                c.args(["run", "--rm", "--pull", "never", "--name", name]).args(LIMITS).args([image, "python3"]);
-                c
-            }
-            #[cfg(test)]
-            Self::Unprotected => Command::new("python3"),
+        let mut command = match self.container() {
+            Some(container) => container.command(name, &LIMITS),
+            None => Command::new(PYTHON),
         };
+        if self.container().is_some() {
+            command.arg(PYTHON);
+        }
         command.args(["-I", "-c", DRIVER, job]);
         command
     }
 
     fn unusable(&self, why: &str) -> TritError {
-        let (engine, image) = match self {
-            Self::Container { engine, image } => (engine.as_str(), image.as_str()),
-            #[cfg(test)]
-            Self::Unprotected => ("python3", "-"),
-        };
+        let (engine, image) = self.container().map_or((PYTHON, "-"), |c| (c.engine.as_str(), c.image.as_str()));
         TritError::config(format!(
             "Python tasks run the replies' programs in containers, which '{engine}' could not start ({why}); it needs the image \
              '{image}' (`{engine} pull {image}`). TRIT_SANDBOX and TRIT_SANDBOX_IMAGE name another engine and image"
         ))
-    }
-}
-
-/// The exit status of `child` once it ends, if it does within `time`.
-fn wait(child: &mut Child, time: Duration) -> Option<ExitStatus> {
-    let end = Instant::now() + time;
-    loop {
-        match child.try_wait() {
-            Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(10)),
-            ended => return ended.ok().flatten(),
-        }
     }
 }
 
@@ -289,7 +242,7 @@ mod tests {
 
     #[test]
     fn a_missing_engine_is_an_error_that_names_the_way_out() {
-        let sandbox = Sandbox::Container { engine: "no-such-engine".into(), image: "python:3-alpine".into() };
+        let sandbox = Sandbox::Container(Container { engine: "no-such-engine".into(), image: "python:3-alpine".into() });
         let e = sandbox.ready().unwrap_err().to_string();
         assert!(e.contains("no-such-engine pull python:3-alpine") && e.contains("TRIT_SANDBOX"), "{e}");
     }

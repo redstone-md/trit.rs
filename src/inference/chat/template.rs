@@ -116,21 +116,25 @@ impl ChatTemplate {
     /// end-of-turn token, if generated, is not fed back), which the context
     /// must hold as it was shown, without the stop string that ended it.
     pub fn turn(&self, system: &str, first: bool, after_reply: bool, message: &str) -> String {
-        let mut out = String::new();
-        if after_reply {
-            out.push_str(&self.reply_end());
+        let user = ChatMessage::new(Role::User, message);
+        if !first {
+            return self.continuation(after_reply, &[user], self.default_start());
         }
-        let start = self.default_start();
-        let given = (!system.is_empty()).then_some(system);
-        if first {
-            out.push_str(&self.opening(start));
+        let system = (!system.is_empty()).then(|| ChatMessage::new(Role::System, system));
+        self.render(&system.into_iter().chain([user]).collect::<Vec<_>>())
+    }
+
+    /// Text that goes on from a context after user messages or the results
+    /// of the last reply's tool calls, and the start of the next reply.
+    /// `after_reply` closes the last reply as [`Self::turn`] does.
+    pub fn continuation(&self, after_reply: bool, messages: &[ChatMessage], start: ReplyStart) -> String {
+        let mut out = if after_reply { self.reply_end() } else { String::new() };
+        for (i, m) in messages.iter().enumerate() {
+            match m.role {
+                Role::Tool => self.push_tool_response(&mut out, &m.content, i == 0, i + 1 == messages.len()),
+                role => self.push_turn(&mut out, role, &m.content),
+            }
         }
-        match self {
-            Self::QwenXml { variant, .. } if first => out.push_str(&variant.system_turn(given, &[], start)),
-            _ if first => given.into_iter().for_each(|s| self.push_turn(&mut out, Role::System, s)),
-            _ => {}
-        }
-        self.push_turn(&mut out, Role::User, message);
         self.push_reply_prefix(&mut out, start);
         out
     }
@@ -292,7 +296,8 @@ impl ChatTemplate {
                 let [before, after] = marks.around(Role::Tool);
                 (before.trim_end().to_string(), after.to_string())
             }
-            Self::ChatMl { .. } | Self::QwenXml { .. } => (format!("{IM_START}user"), format!("{IM_END}\n")),
+            Self::QwenXml { variant, .. } => return variant.push_tool_response(out, content, first, last),
+            Self::ChatMl { .. } => (format!("{IM_START}user"), format!("{IM_END}\n")),
         };
         if first {
             out.push_str(&open);
