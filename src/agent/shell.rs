@@ -154,27 +154,16 @@ fn ends(mut from: impl Read) -> String {
 
 #[cfg(all(test, unix))]
 pub(super) mod tests {
-    use std::os::unix::fs::PermissionsExt;
-
     use super::*;
     use crate::testing::TempDir;
 
     /// An "engine" that runs the command in the project, without a container.
-    const ENGINE: &str = r#"#!/bin/sh
-[ "$1" = run ] || exit 0
-while [ "$1" != no-image ]; do
-    case "$1" in type=bind,source=*) dir=${1#type=bind,source=}; dir=${dir%,target=/work};; esac
-    shift
-done
-shift
-cd "$dir" && exec "$@"
-"#;
+    /// (Written by a test, it could still be open for writing in a process
+    /// that another test starts, and then cannot be run.)
+    const ENGINE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/container_engine.sh");
 
-    pub fn shell(dir: &TempDir, workspace: &Workspace, time: Duration) -> Shell {
-        let engine = dir.path().join("engine");
-        std::fs::write(&engine, ENGINE).unwrap();
-        std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let container = Container { engine: engine.to_string_lossy().into_owned(), image: "no-image".into() };
+    pub fn shell(workspace: &Workspace, time: Duration) -> Shell {
+        let container = Container { engine: ENGINE.into(), image: "no-image".into() };
         let mount = format!("type=bind,source={},target={MOUNT}", workspace.root().display());
         Shell { container, limits: vec!["--mount".into(), mount], time }
     }
@@ -188,8 +177,8 @@ cd "$dir" && exec "$@"
 
     #[test]
     fn commands_run_in_the_project() {
-        let (dir, w) = project("agent-shell");
-        let shell = shell(&dir, &w, Duration::from_secs(20));
+        let (_dir, w) = project("agent-shell");
+        let shell = shell(&w, Duration::from_secs(20));
         let ran = shell.run("echo \"it's $((1 + 1))\" > out; cat out; echo bad >&2; exit 3").unwrap();
         assert_eq!(ran, Ran { output: "it's 2\nbad\n".into(), status: Some(3) });
         assert_eq!(ran.describe(), "it's 2\nbad\n(exit status 3)");
@@ -199,8 +188,8 @@ cd "$dir" && exec "$@"
 
     #[test]
     fn long_commands_are_ended() {
-        let (dir, w) = project("agent-slow");
-        let ran = shell(&dir, &w, Duration::from_millis(300)).run("echo on; exec sleep 30").unwrap();
+        let (_dir, w) = project("agent-slow");
+        let ran = shell(&w, Duration::from_millis(300)).run("echo on; exec sleep 30").unwrap();
         assert_eq!(ran, Ran { output: "on\n".into(), status: None });
     }
 

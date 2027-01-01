@@ -36,7 +36,7 @@ fn agent(name: &str, replies: Vec<Reply>, check: Option<&str>) -> (TempDir, Agen
     std::fs::create_dir(dir.path().join("w")).unwrap();
     std::fs::write(dir.path().join("w/n"), "1\n").unwrap();
     let workspace = Workspace::new(&dir.path().join("w")).unwrap();
-    let shell = shell(&dir, &workspace, Duration::from_secs(20));
+    let shell = shell(&workspace, Duration::from_secs(20));
     let voice = Script { replies: replies.into_iter(), heard: Vec::new() };
     (dir, Agent { voice, toolbox: Toolbox { workspace, shell }, max_steps: 8, check: check.map(String::from) })
 }
