@@ -212,34 +212,40 @@ impl MoeMlp {
     /// Keep the `top_k` experts of one token: `weights` are the mixing
     /// weights, `ranked` the scores they are picked by.
     fn pick(&self, weights: &[f32], ranked: &[f32], order: &mut [usize], (row, top_k): (usize, usize), routes: &mut [Assignment]) {
-        // Stable descending order, so ties pick the lower index like `torch.topk`.
-        order.sort_by(|&a, &b| ranked[b].total_cmp(&ranked[a]).then(a.cmp(&b)));
+        // Ties pick the lower index like `torch.topk`.
+        let better = |a: &usize, b: &usize| ranked[*b].total_cmp(&ranked[*a]).then(a.cmp(b));
+        if self.group_size == 0 {
+            if top_k < order.len() {
+                order.select_nth_unstable_by(top_k, better);
+            }
+            order[..top_k].sort_unstable_by(better);
+            return self.assign(&order[..top_k], weights, row, routes);
+        }
+        order.sort_unstable_by(better);
         // Group-limited routing (DeepSeek-V3/GLM-5): only the `topk_group` best
         // groups may activate, scored by the sum of their two best experts.
-        if let Some(groups) = order.len().checked_div(self.group_size) {
-            let mut scores = vec![0f32; groups];
-            for (g, gs) in scores.iter_mut().enumerate() {
-                // Groups are index ranges of the experts, not rank positions.
-                let mut best = [0f32; 2];
-                for &r in &ranked[g * self.group_size..(g + 1) * self.group_size] {
-                    if r > best[0] {
-                        best = [r, best[0]];
-                    } else if r > best[1] {
-                        best[1] = r;
-                    }
+        let groups = order.len() / self.group_size;
+        let mut scores = vec![0f32; groups];
+        for (g, gs) in scores.iter_mut().enumerate() {
+            // Groups are index ranges of the experts, not rank positions.
+            let mut best = [0f32; 2];
+            for &r in &ranked[g * self.group_size..(g + 1) * self.group_size] {
+                if r > best[0] {
+                    best = [r, best[0]];
+                } else if r > best[1] {
+                    best[1] = r;
                 }
-                *gs = best[0] + best[1];
             }
-            let mut gorder: Vec<usize> = (0..groups).collect();
-            gorder.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]).then(a.cmp(&b)));
-            let mut allowed = vec![false; groups];
-            for &g in &gorder[..self.topk_group] {
-                allowed[g] = true;
-            }
-            let filtered: Vec<usize> = order.iter().copied().filter(|e| allowed[e / self.group_size]).collect();
-            return self.assign(&filtered[..top_k], weights, row, routes);
+            *gs = best[0] + best[1];
         }
-        self.assign(&order[..top_k], weights, row, routes)
+        let mut gorder: Vec<usize> = (0..groups).collect();
+        gorder.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]).then(a.cmp(&b)));
+        let mut allowed = vec![false; groups];
+        for &g in &gorder[..self.topk_group] {
+            allowed[g] = true;
+        }
+        let filtered: Vec<usize> = order.iter().copied().filter(|e| allowed[e / self.group_size]).collect();
+        self.assign(&filtered[..top_k], weights, row, routes)
     }
 
     fn assign(&self, chosen: &[usize], weights: &[f32], row: usize, routes: &mut [Assignment]) {

@@ -9,6 +9,7 @@
 
 mod state;
 
+use std::alloc::{alloc_zeroed, handle_alloc_error, Layout};
 use std::fs::File;
 use std::io;
 use std::ops::{Deref, Range};
@@ -117,8 +118,10 @@ struct Request {
 impl Request {
     fn run(mut self) {
         let pages = pages_of(&self.range);
-        // Here, since new memory costs the thread that first writes to it.
-        self.pages.resize(pages, Page([0; PAGE]));
+        // Here, since new memory costs the thread that first uses it.
+        if self.pages.len() != pages {
+            self.pages = zeroed(pages);
+        }
         let result = read_pages(&self.file, self.start, &mut self.pages, self.range.end);
         let block = result.ok().map(|()| Arc::new(Block { pages: self.pages, range: self.range }));
         self.cache.state().finish(self.key, pages * PAGE, block.clone());
@@ -200,6 +203,22 @@ impl Loading {
 /// fit in each other's memory.
 fn pages_of(range: &Range<usize>) -> usize {
     range.len().div_ceil(PAGE) + 1
+}
+
+/// `count` new pages, which the system clears: to do it again would take as
+/// much of the memory's bandwidth as the read.
+fn zeroed(count: usize) -> Vec<Page> {
+    let layout = Layout::array::<Page>(count).expect("a matrix of the file");
+    assert!(layout.size() > 0, "a matrix has pages");
+    // SAFETY: the layout is not empty, and is that of a `Vec` of `count`
+    // pages; a page of zeros is a valid one.
+    unsafe {
+        let pages = alloc_zeroed(layout).cast::<Page>();
+        if pages.is_null() {
+            handle_alloc_error(layout);
+        }
+        Vec::from_raw_parts(pages, count, count)
+    }
 }
 
 /// Fill `pages` with the bytes of `file` from `start` on, at least `needed`

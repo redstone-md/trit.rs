@@ -56,7 +56,8 @@ pub(super) type Arrival = Arc<OnceLock<Option<Arc<Block>>>>;
 pub(super) struct State {
     pub(super) blocks: HashMap<Key, Arc<Block>>,
     pub(super) reading: HashMap<Key, Arrival>,
-    /// The keys of `blocks`, those in the least demand first.
+    /// The keys of `blocks` by their demand when they were put here, which is
+    /// put right only once it seems the least: most uses change no decision.
     pub(super) order: BTreeSet<(Demand, Key)>,
     /// Demand of every matrix ever loaded, in memory or not.
     pub(super) demand: HashMap<Key, Demand>,
@@ -94,13 +95,9 @@ impl State {
     pub(super) fn count(&mut self, keys: impl Iterator<Item = Key>) {
         self.now += 1;
         for key in keys {
-            let before = self.demand.get(&key).copied();
-            let demand = Demand::after_use(before, self.now);
-            self.demand.insert(key, demand);
-            if let (true, Some(before)) = (self.blocks.contains_key(&key), before) {
-                self.order.remove(&(before, key));
-                self.order.insert((demand, key));
-            }
+            let now = self.now;
+            let used = |before| Demand::after_use(before, now);
+            self.demand.entry(key).and_modify(|d| *d = used(Some(*d))).or_insert_with(|| used(None));
         }
     }
 
@@ -138,7 +135,14 @@ impl State {
     /// Drop the block in the least demand, if there is one, and return its
     /// memory unless it is still in use.
     pub(super) fn evict(&mut self) -> Option<Option<Vec<Page>>> {
-        let (_, key) = self.order.pop_first()?;
+        let key = loop {
+            let (seemed, key) = self.order.pop_first()?;
+            let demand = self.demand[&key];
+            if demand == seemed {
+                break key;
+            }
+            self.order.insert((demand, key));
+        };
         let block = self.blocks.remove(&key).expect("every key in order has a block");
         let size = block.pages.len() * PAGE;
         let pages = Arc::into_inner(block).map(|b| b.pages);
