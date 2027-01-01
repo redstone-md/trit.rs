@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use clap::Args;
 
-use super::common::{describe, describe_speculation, print_draft_stats, print_stats, CacheArgs, ModelArgs, SamplingArgs, SpeculationArgs};
+use super::common::{describe, describe_speculation, print_stats, CacheArgs, ModelArgs, SamplingArgs, SpeculationArgs};
 use super::parse::positive;
 use super::signals::Interrupt;
 use super::template::TemplateArgs;
@@ -110,7 +110,6 @@ pub fn agent(a: AgentArgs) -> Result<()> {
     })?;
     eprintln!("\n{} steps", outcome.steps);
     print_stats(&outcome.stats);
-    print_draft_stats(&outcome.stats);
     println!("{}", outcome.answer.trim());
     let why = match outcome.end {
         End::Done => return Ok(()),

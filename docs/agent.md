@@ -61,4 +61,11 @@ calls are kept short for this. Reasoning is most of what a model writes; `--effo
 for less of it from models that know levels (Qwen4, Ternary-Bonsai 2.5), and `--no-think`
 skips it. `--mtp`, `--lookup` and `--draft` [speed up](speculative.md) the replies, calls included.
 
+**Measured.** Qwen4-35B-A3B (`IQ4_XS`) on a Ryzen 5 3600X with 32 GB, `--mtp --effort low`, 6
+threads: six small Python projects (fix bugs, add an option, rename across files, write a
+class from its specification), two runs of each with different seeds. All 12 passed their
+tests and further ones that the agent was not shown, in 5 to 12 steps and 85 to 301 seconds
+each (median 112), reading 27 and writing 13 to 16 tokens per second. The tasks are small;
+this says nothing about large projects.
+
 The library has the same parts: [`trit::agent`](../src/agent/mod.rs).
