@@ -7,8 +7,8 @@
 //! never wait for more than the matrices they need next, and keeps those in
 //! the most demand.
 
-use std::cmp::Ordering;
-use std::collections::{BTreeSet, HashMap, VecDeque};
+mod state;
+
 use std::fs::File;
 use std::io;
 use std::ops::{Deref, Range};
@@ -18,18 +18,17 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use crate::memory::MemoryBudget;
 
+use state::{Arrival, Key, State};
+
 /// Alignment of direct reads: of their place in the file, length and memory.
 const PAGE: usize = 4096;
 /// Matrices read at once: an SSD is fastest with several large requests.
 const READERS: usize = 8;
 /// Memory left to the system, the other programs and the rest of this one.
 const RESERVE: u64 = 2 << 30;
-/// Dropped matrices whose memory is kept for new ones of their size: fresh
-/// memory has to be cleared, and every thread waits when some is returned.
-const SPARES: usize = 64;
-/// Loads after which a use counts half as much as a new one. There is one per
-/// layer and token: a text keeps to its experts for some ten tokens.
-const HALF_LIFE: f64 = 512.0;
+/// Share of the matrices used that are read from the file, above which it
+/// pays to foresee them: that costs about as much as a layer's connections.
+const FORESEE_ABOVE: f64 = 0.1;
 
 #[derive(Clone)]
 #[repr(C, align(4096))]
@@ -48,142 +47,6 @@ impl Deref for Block {
         // SAFETY: a `Page` is `PAGE` initialised bytes without padding.
         let bytes = unsafe { std::slice::from_raw_parts(self.pages.as_ptr().cast::<u8>(), self.pages.len() * PAGE) };
         &bytes[self.range.clone()]
-    }
-}
-
-/// The matrix at some place of some file.
-type Key = (usize, usize);
-
-/// How often a matrix is used, older uses counting less: the logarithm of
-/// the uses at load 0 that would count as much. All demands fade alike, so
-/// their order only changes with new uses.
-#[derive(Clone, Copy, PartialEq)]
-struct Demand(f64);
-
-impl Demand {
-    /// That of a matrix not used yet, at load `now`: half a use.
-    fn none(now: u64) -> Self {
-        Self(now as f64 / HALF_LIFE - 1.0)
-    }
-
-    /// The demand after a use at load `now` of a matrix that had `before`.
-    fn after_use(before: Option<Self>, now: u64) -> Self {
-        let now = now as f64 / HALF_LIFE;
-        Self((before.map_or(0.0, |d| (d.0 - now).exp2()) + 1.0).log2() + now)
-    }
-}
-
-impl Eq for Demand {}
-
-impl PartialOrd for Demand {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for Demand {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.0.total_cmp(&other.0)
-    }
-}
-
-/// A matrix being read, set once it is there or has failed to be read.
-type Arrival = Arc<OnceLock<Option<Arc<Block>>>>;
-
-#[derive(Default)]
-struct State {
-    blocks: HashMap<Key, Arc<Block>>,
-    reading: HashMap<Key, Arrival>,
-    /// The keys of `blocks`, those in the least demand first.
-    order: BTreeSet<(Demand, Key)>,
-    /// Demand of every matrix ever loaded, in memory or not.
-    demand: HashMap<Key, Demand>,
-    /// Memory of dropped blocks for new ones, the oldest first.
-    spare: VecDeque<Vec<Page>>,
-    /// Bytes of `blocks`, of what is `reading` and of `spare`.
-    bytes: usize,
-    /// Loads so far.
-    now: u64,
-}
-
-impl State {
-    /// Count a use of the matrices `keys`.
-    fn count(&mut self, keys: impl Iterator<Item = Key>) {
-        self.now += 1;
-        for key in keys {
-            let before = self.demand.get(&key).copied();
-            let demand = Demand::after_use(before, self.now);
-            self.demand.insert(key, demand);
-            if let (true, Some(before)) = (self.blocks.contains_key(&key), before) {
-                self.order.remove(&(before, key));
-                self.order.insert((demand, key));
-            }
-        }
-    }
-
-    /// The matrix `key` if it is in memory or on its way there.
-    fn find(&self, key: Key) -> Option<Loading> {
-        let ready = self.blocks.get(&key).cloned().map(Loading::Ready);
-        ready.or_else(|| self.reading.get(&key).cloned().map(Loading::Reading))
-    }
-
-    /// Note that the matrix `key` is being read.
-    fn start(&mut self, key: Key) -> Arrival {
-        self.demand.entry(key).or_insert(Demand::none(self.now));
-        self.reading.entry(key).or_default().clone()
-    }
-
-    /// Keep the matrix `key`, of `bytes`, if it could be read.
-    fn finish(&mut self, key: Key, bytes: usize, block: Option<Arc<Block>>) {
-        self.reading.remove(&key);
-        match block {
-            Some(block) => {
-                self.order.insert((self.demand[&key], key));
-                self.blocks.insert(key, block);
-            }
-            None => self.bytes -= bytes,
-        }
-    }
-
-    /// Drop the block in the least demand, if there is one, and return its
-    /// memory unless it is still in use.
-    fn evict(&mut self) -> Option<Option<Vec<Page>>> {
-        let (_, key) = self.order.pop_first()?;
-        let block = self.blocks.remove(&key).expect("every key in order has a block");
-        let size = block.pages.len() * PAGE;
-        let pages = Arc::into_inner(block).map(|b| b.pages);
-        if pages.is_none() {
-            self.bytes -= size;
-        }
-        Some(pages)
-    }
-
-    /// Memory for a block of `pages`, empty if it is not reused, in place of
-    /// the blocks in the least demand if there is no room in `limit`.
-    fn room(&mut self, pages: usize, limit: usize) -> Vec<Page> {
-        let size = pages * PAGE;
-        while self.bytes > limit {
-            let Some(dropped) = self.evict() else { break };
-            self.bytes -= dropped.map_or(0, |p| p.len() * PAGE);
-        }
-        loop {
-            if let Some(spare) = self.spare.iter().position(|p| p.len() == pages).and_then(|i| self.spare.remove(i)) {
-                return spare;
-            }
-            if self.bytes + size <= limit {
-                break;
-            }
-            let evicted = if self.spare.len() < SPARES { self.evict() } else { None };
-            match evicted {
-                Some(dropped) => self.spare.extend(dropped),
-                None => match self.spare.pop_front() {
-                    Some(oldest) => self.bytes -= oldest.len() * PAGE,
-                    None => break,
-                },
-            }
-        }
-        self.bytes += size;
-        Vec::new()
     }
 }
 
@@ -287,7 +150,16 @@ impl DirectFile {
         let load = |(found, place): (Option<Loading>, &(&Self, Range<usize>))| {
             found.unwrap_or_else(|| place.0.read(key(place), &place.1, &mut state, limit))
         };
-        found.into_iter().zip(wanted).map(load).collect()
+        let loads = found.into_iter().zip(wanted).map(load).collect();
+        if used {
+            state.note_missing(wanted.len());
+        }
+        loads
+    }
+
+    /// Whether many of the matrices used have to be read.
+    pub(super) fn is_often_read(&self) -> bool {
+        self.cache.state().missing > FORESEE_ABOVE
     }
 
     /// Have `range`, the matrix `key`, read into memory that `state` finds
@@ -373,6 +245,7 @@ fn open_direct(_: &Path) -> io::Result<File> {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
+    use super::state::HALF_LIFE;
     use super::*;
     use crate::testing::TempDir;
 
@@ -439,19 +312,16 @@ mod tests {
     }
 
     #[test]
-    fn the_memory_of_dropped_matrices_is_used_again() {
-        let mut state = State::default();
-        let mut read = |start: usize, pages: usize| {
-            let memory = state.room(pages, 4 * PAGE);
-            let reused = memory.len() == pages;
-            state.start((0, start));
-            state.finish((0, start), pages * PAGE, Some(Arc::new(Block { pages: vec![Page([0; PAGE]); pages], range: 0..1 })));
-            (reused, state.bytes / PAGE)
-        };
-        assert_eq!([read(0, 2), read(1, 2)], [(false, 2), (false, 4)]);
-        assert_eq!(read(2, 2), (true, 4));
-        // Memory of another size is given back.
-        assert_eq!(read(3, 3), (false, 3));
+    fn matrices_that_stay_in_memory_need_not_be_foreseen() {
+        let dir = TempDir::new("resident-often");
+        let Some(files) = open(&dir) else { return };
+        files[0].cache.limit.set(3 * pages_of(&range(0)) * PAGE).unwrap();
+        let load = |i: usize| drop(DirectFile::load(&[(&files[0], range(i))], true).remove(0).wait().unwrap());
+        assert!(files[0].is_often_read());
+        (0..3 * HALF_LIFE as usize).for_each(|i| load(i % 2));
+        assert!(!files[0].is_often_read());
+        (0..HALF_LIFE as usize).for_each(|i| load(i % 5));
+        assert!(files[0].is_often_read());
     }
 
     #[test]
@@ -459,15 +329,5 @@ mod tests {
         let dir = TempDir::new("resident-end");
         let Some(files) = open(&dir) else { return };
         assert!(DirectFile::load(&[(&files[0], range(10))], true).remove(0).wait().is_none());
-    }
-
-    #[test]
-    fn demand_fades() {
-        let used = |at: &[u64]| at.iter().fold(None, |before, &now| Some(Demand::after_use(before, now))).unwrap();
-        let life = HALF_LIFE as u64;
-        // Three uses count less than one after two half-lives, and more before.
-        assert!(used(&[0, 0, 0]) > used(&[life]));
-        assert!(used(&[0, 0, 0]) < used(&[2 * life]));
-        assert!((used(&[0, life]).0 - (1.5f64.log2() + 1.0)).abs() < 1e-9);
     }
 }

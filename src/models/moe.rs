@@ -283,10 +283,10 @@ impl MoeMlp {
 
     /// Start to read the experts that the next input, of a few `tokens`, will
     /// choose if it is much like `input()`, for a model that does not fit in
-    /// memory. A layer's attention changes the hidden states little, and
+    /// memory and often reads them. A layer's attention changes the hidden states little, and
     /// takes long enough for most of these reads.
     pub(super) fn foresee(&self, tokens: usize, input: impl FnOnce() -> Tensor) {
-        let read = || self.expert(0).codebooks().is_some_and(|w| w[0].storage().outgrows_memory());
+        let read = || self.expert(0).codebooks().is_some_and(|w| w[0].storage().is_worth_foreseeing());
         if tokens * self.top_k > LOADED_AT_ONCE || !read() {
             return;
         }

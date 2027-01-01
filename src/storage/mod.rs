@@ -98,6 +98,12 @@ impl ByteStorage {
         Self::start(wanted, true)
     }
 
+    /// Whether it pays to [foresee](Self::foresee) the use of such bytes:
+    /// they are of a file that does not fit in memory, and often read.
+    pub fn is_worth_foreseeing(&self) -> bool {
+        matches!(self, Self::Mapped { map, .. } if map.outgrows_memory && map.direct.as_ref().is_none_or(DirectFile::is_often_read))
+    }
+
     /// Start to read what will probably be [loaded](Self::load) next, and
     /// need not wait for it then.
     pub fn foresee(wanted: &[&Self]) {
@@ -110,7 +116,12 @@ impl ByteStorage {
             _ => None,
         };
         let places: Vec<_> = wanted.iter().map(|w| direct(w)).collect();
-        wanted.par_iter().zip(&places).filter(|(_, place)| place.is_none()).for_each(|(w, _)| w.read_ahead());
+        // Only with some to read: waking rayon's threads for nothing took a
+        // tenth of the time of a token, twice per layer.
+        let mapped: Vec<_> = wanted.iter().zip(&places).filter(|(_, place)| place.is_none()).map(|(w, _)| w).collect();
+        if !mapped.is_empty() {
+            mapped.par_iter().for_each(|w| w.read_ahead());
+        }
         let mut loading = DirectFile::load(&places.iter().flatten().cloned().collect::<Vec<_>>(), used).into_iter();
         let mut next = |place: &Option<_>| place.as_ref().and_then(|_| loading.next());
         wanted.iter().zip(&places).map(|(source, place)| Load { source, loading: next(place) }).collect()
