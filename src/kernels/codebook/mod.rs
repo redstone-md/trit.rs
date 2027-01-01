@@ -36,10 +36,7 @@ fn matmul_grouped_with(isa: Isa, pairs: &[(&QuantizedRows, &Arc<CodebookMatrix>)
     let inputs: Vec<Input> = pairs.iter().map(|&(x, w)| Input::new(x, w)).collect();
     let shapes: Vec<_> = pairs.iter().map(|(x, w)| (w.rows(), w.cols(), x.tokens())).collect();
     grouped_outputs(&shapes, |p, first, out| {
-        let (x, w) = (&inputs[p], pairs[p].1);
-        for (i, col) in out.chunks_exact_mut(x.rows.tokens()).enumerate() {
-            row_outputs(isa, x, w, first + i, col);
-        }
+        row_outputs(isa, &inputs[p], pairs[p].1, first, out);
     })
 }
 
@@ -87,16 +84,20 @@ impl<'a> InputToken<'a> {
     }
 }
 
-/// Output `j` of every token.
-fn row_outputs(isa: Isa, x: &Input<'_>, w: &CodebookMatrix, j: usize, col: &mut [f32]) {
+/// The outputs from `first` on, those of every token together.
+fn row_outputs(isa: Isa, x: &Input<'_>, w: &CodebookMatrix, first: usize, out: &mut [f32]) {
     match isa {
         #[cfg(target_arch = "x86_64")]
         Isa::Avx2 | Isa::AvxVnni | Isa::Avx512Vnni => {
             assert!(isa.supported());
             // SAFETY: each of these instruction sets includes AVX2 and FMA.
-            unsafe { avx2::row(x, w, j, col) }
+            unsafe { avx2::rows(x, w, first, out) }
         }
-        _ => row_with(x, w, j, col, Levels::ZERO, dot_scalar),
+        _ => {
+            for (i, col) in out.chunks_exact_mut(x.rows.tokens()).enumerate() {
+                row_with(x, w, first + i, col, Levels::ZERO, dot_scalar);
+            }
+        }
     }
 }
 

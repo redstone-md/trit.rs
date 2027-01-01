@@ -1,7 +1,7 @@
 //! Unpacking of ggml's K-quants of 3 to 6 bits (`q3_K` to `q6_K`),
 //! whose levels are the stored numbers themselves.
 
-use super::{Unpack, CODEBOOK_BLOCK, FACTOR_GROUP, GROUPS};
+use super::{Unpack, CODEBOOK_BLOCK, FACTOR_GROUP, GROUPS, ONES};
 
 /// The signed factors of a superblock, a byte each.
 #[derive(Clone, Copy)]
@@ -67,19 +67,39 @@ fn factors_and_offsets(bytes: &[u8]) -> [u64; 2] {
     [join(a, c & LOW_4 | (a >> 6 & LOW_2) << 4), join(b, c >> 4 & LOW_4 | (b >> 6 & LOW_2) << 4)]
 }
 
+/// Factors of 6 bits in the bytes of `biased`, less 32.
+#[inline(always)]
+fn unbiased(biased: u64) -> u64 {
+    const HIGHEST: u64 = 0x80 * ONES;
+    // No byte borrows from the next with its highest bit set.
+    ((biased | HIGHEST) - 32 * ONES) ^ HIGHEST
+}
+
+/// The factors of 8 groups, less 32, from their 2 high and 4 low bits, which
+/// follow each other.
+#[inline(always)]
+pub(super) fn split_factors(high: [u8; 2], low: [u8; 4]) -> Factors {
+    // Move the upper half of the fields up until each has a byte.
+    let low = u64::from(u32::from_le_bytes(low));
+    let low = (low | low << 16) & 0x0000_ffff_0000_ffff;
+    let low = (low | low << 8) & 0x00ff_00ff_00ff_00ff;
+    let low = (low | low << 4) & (15 * ONES);
+    let high = u64::from(u16::from_le_bytes(high));
+    let high = (high | high << 24) & 0x0000_00ff_0000_00ff;
+    let high = (high | high << 12) & 0x000f_000f_000f_000f;
+    let high = (high | high << 6) & (3 * ONES);
+    Factors::By32(unbiased(low | high << 4))
+}
+
 /// The 4 low bits of 16 factors, then their 2 high bits, both spread over the
 /// bytes, less 32.
 #[inline(always)]
 fn q3_factors(bytes: &[u8]) -> Factors {
-    const EVERY: u64 = 0x0101_0101_0101_0101;
-    const HIGHEST: u64 = 0x80 * EVERY;
     let low = u64::from_le_bytes(std::array::from_fn(|i| bytes[i]));
     let high = u64::from(u32::from_le_bytes(std::array::from_fn(|i| bytes[8 + i])));
     let word = |i: u32| {
         let high = high >> (4 * i) | high >> (4 * i + 2) << 32;
-        let biased = low >> (4 * i) & (15 * EVERY) | (high & (3 * EVERY)) << 4;
-        // No byte borrows from the next with its highest bit set.
-        ((biased | HIGHEST) - 32 * EVERY) ^ HIGHEST
+        unbiased(low >> (4 * i) & (15 * ONES) | (high & (3 * ONES)) << 4)
     };
     Factors::By16([word(0), word(1)])
 }

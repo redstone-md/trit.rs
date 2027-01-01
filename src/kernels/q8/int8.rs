@@ -10,7 +10,11 @@
 
 use std::arch::x86_64::*;
 
+use crate::kernels::pool;
 use crate::quant::{quantize_row_i8, Q8_BLOCK};
+
+/// Blocks quantised by a parallel task: about two microseconds of work.
+const TASK: usize = 64;
 
 /// One token's activations as int8 codes with an `f32` scale per block.
 pub struct Q8Activations {
@@ -25,9 +29,13 @@ impl Q8Activations {
         let blocks = x.len() / Q8_BLOCK;
         let mut codes = vec![0i8; blocks * Q8_BLOCK];
         let mut scales = vec![0.0f32; blocks];
-        for ((block, out), s) in x.as_chunks::<Q8_BLOCK>().0.iter().zip(codes.as_chunks_mut::<Q8_BLOCK>().0).zip(&mut scales) {
-            *s = quantize_row_i8(block, out);
-        }
+        // The workers are waiting for the product anyway.
+        pool::for_each_chunk_pair(&mut codes, TASK * Q8_BLOCK, &mut scales, TASK, |i, codes, scales| {
+            let blocks = &x.as_chunks::<Q8_BLOCK>().0[i * TASK..];
+            for ((block, out), s) in blocks.iter().zip(codes.as_chunks_mut::<Q8_BLOCK>().0).zip(scales) {
+                *s = quantize_row_i8(block, out);
+            }
+        });
         Self { codes, scales }
     }
 

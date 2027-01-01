@@ -58,6 +58,8 @@ and older are in [docs/changelog/0.2.md](docs/changelog/0.2.md). The format foll
 - Activations are rounded to 8 bits, and the states of linear attention updated, in AVX2 vectors.
 - `f32` matrices of GGUF models that only hold bf16 values take half the memory.
 - `q3_K` and `q6_K` weights are computed 1.4 times as fast by a thread with AVX2, where memory keeps up.
+- The experts of a token are computed in larger pieces, `iq4_xs` factors unpacked at once, activations
+  rounded by all threads, and experts chosen and looked up in memory with less work in between.
 
 ### Fixed
 

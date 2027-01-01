@@ -14,47 +14,54 @@ const TOKENS: usize = 64;
 /// Vectors that share an activation scale.
 const PER_SCALE: usize = CODEBOOK_BLOCK / ACT_SCALES / LANE;
 
-/// Output `j` of every token.
+/// The outputs from `first` on, those of every token together.
 ///
 /// # Safety
 /// The CPU must support AVX2, FMA and F16C.
 #[target_feature(enable = "avx2,fma,f16c")]
-pub(super) unsafe fn row(x: &Input<'_>, w: &CodebookMatrix, j: usize, col: &mut [f32]) {
-    match col.len() {
-        1 => row_of::<1>(x, w, j, col),
-        2 => row_of::<2>(x, w, j, col),
-        3 => row_of::<3>(x, w, j, col),
-        4 => row_of::<4>(x, w, j, col),
-        _ => row_of_many(x, w, j, col),
+pub(super) unsafe fn rows(x: &Input<'_>, w: &CodebookMatrix, first: usize, out: &mut [f32]) {
+    match x.rows.tokens() {
+        1 => rows_of::<1>(x, w, first, out),
+        2 => rows_of::<2>(x, w, first, out),
+        3 => rows_of::<3>(x, w, first, out),
+        4 => rows_of::<4>(x, w, first, out),
+        tokens => {
+            for (i, col) in out.chunks_exact_mut(tokens).enumerate() {
+                row_of_many(x, w, first + i, col);
+            }
+        }
     }
 }
 
-/// [`row`] for as many tokens as decoding a token or checking a few guesses
+/// [`rows`] for as many tokens as decoding a token or checking a few guesses
 /// takes, whose products are added up while the levels are in registers.
 #[inline]
 #[allow(clippy::needless_range_loop)] // closures are not inlined here
 #[target_feature(enable = "avx2,fma,f16c")]
-unsafe fn row_of<const N: usize>(x: &Input<'_>, w: &CodebookMatrix, j: usize, col: &mut [f32]) {
+unsafe fn rows_of<const N: usize>(x: &Input<'_>, w: &CodebookMatrix, first: usize, out: &mut [f32]) {
     let codebook = w.codebook();
     let tokens: [InputToken<'_>; N] = std::array::from_fn(|t| x.token(t));
-    let mut totals = [Total::ZERO; N];
-    for (b, block) in w.row(j).chunks_exact(codebook.block_bytes()).enumerate() {
-        let mut products = [Products::of(tokens[0].block(b)); N];
-        for t in 1..N {
-            products[t].x = tokens[t].block(b);
+    let (cols, _) = out.as_chunks_mut::<N>();
+    for (i, col) in cols.iter_mut().enumerate() {
+        let mut totals = [Total::ZERO; N];
+        for (b, block) in w.row(first + i).chunks_exact(codebook.block_bytes()).enumerate() {
+            let mut products = [Products::of(tokens[0].block(b)); N];
+            for t in 1..N {
+                products[t].x = tokens[t].block(b);
+            }
+            let scales = codebook.decode(block, &mut products);
+            for t in 0..N {
+                totals[t].add(&products[t], scales, codebook.has_offsets());
+            }
         }
-        let scales = codebook.decode(block, &mut products);
         for t in 0..N {
-            totals[t].add(&products[t], scales, codebook.has_offsets());
+            col[t] = totals[t].sum() * codebook.unit();
         }
-    }
-    for t in 0..N {
-        col[t] = totals[t].sum() * codebook.unit();
     }
 }
 
-/// [`row`] for any number of tokens: levels are kept in memory and give each
-/// token what [`row_of`] gives it, bit for bit.
+/// One of the [`rows`] for any number of tokens: levels are kept in memory and
+/// give each token what [`rows_of`] gives it, bit for bit.
 #[inline]
 #[target_feature(enable = "avx2,fma,f16c")]
 unsafe fn row_of_many(x: &Input<'_>, w: &CodebookMatrix, j: usize, col: &mut [f32]) {
@@ -75,7 +82,7 @@ unsafe fn row_of_many(x: &Input<'_>, w: &CodebookMatrix, j: usize, col: &mut [f3
 }
 
 /// The parts of [`Unpack`] in vectors. Only functions that enable AVX2 may
-/// use them, which [`row`] sees to.
+/// use them, which [`rows`] sees to.
 mod vectors {
     use super::*;
 
@@ -210,7 +217,7 @@ mod vectors {
 struct Products<'a> {
     x: InputBlock<'a>,
     sums: [__m256i; ACT_SCALES],
-    /// The factors of packed levels under every scale, in both lanes.
+    /// The factors under every scale, in both lanes, if given for all levels.
     factors: [__m256i; ACT_SCALES],
     offsets: [u8; GROUPS],
 }
@@ -218,7 +225,7 @@ struct Products<'a> {
 impl<'a> Products<'a> {
     #[inline(always)]
     fn of(x: InputBlock<'a>) -> Self {
-        // SAFETY: only `row`, which enables AVX2, uses `Products`.
+        // SAFETY: only `rows`, which enables AVX2, uses `Products`.
         let zero = unsafe { [_mm256_setzero_si256(); ACT_SCALES] };
         Self { x, sums: zero, factors: zero, offsets: [0; GROUPS] }
     }
@@ -244,13 +251,19 @@ impl<'a> Products<'a> {
 
     /// Add `factors · levels · x`.
     #[inline(always)]
-    fn add_levels(&mut self, i: usize, levels: __m256i, factors: [i16; 2]) {
+    fn add_levels(&mut self, i: usize, levels: __m256i, factors: __m256i) {
         // SAFETY: as above.
         let (magnitudes, x) = unsafe { (_mm256_abs_epi8(levels), _mm256_sign_epi8(self.activations(i), levels)) };
-        self.add(i, magnitudes, x, vectors::factors(factors));
+        self.add(i, magnitudes, x, factors);
     }
 
-    /// Take the factors of packed levels, stored larger by `center`.
+    /// The factors of group `i` among those it was [started](Self::start) with.
+    #[inline(always)]
+    fn factors_of(&self, i: usize) -> __m256i {
+        vectors::spread(self.factors[i / PER_SCALE], i % PER_SCALE)
+    }
+
+    /// Take the factors of levels stored larger by `center`.
     #[inline(always)]
     fn start(&mut self, factors: __m256i, center: i8) {
         // SAFETY: as above; the sums have the size of a vector.
@@ -272,7 +285,7 @@ impl<'a> Products<'a> {
 struct Total(__m256);
 
 impl Total {
-    // SAFETY: only `row`, which enables AVX2, FMA and F16C, uses `Total`.
+    // SAFETY: only `rows`, which enables AVX2, FMA and F16C, uses `Total`.
     const ZERO: Self = Self(unsafe { std::mem::zeroed() });
 
     #[inline(always)]
@@ -308,7 +321,7 @@ impl Total {
 }
 
 /// The levels are unpacked once for all tokens. The loops index, since
-/// closures are not inlined into [`row`].
+/// closures are not inlined into [`rows`].
 #[allow(clippy::needless_range_loop)]
 impl<const N: usize> Unpack for [Products<'_>; N] {
     #[inline(always)]
@@ -328,8 +341,9 @@ impl<const N: usize> Unpack for [Products<'_>; N] {
     }
 
     #[inline(always)]
-    fn nonlinear(&mut self, i: usize, codes: &[u8; 16], factors: [i16; 2]) {
+    fn nonlinear(&mut self, i: usize, codes: &[u8; 16]) {
         let levels = vectors::nonlinear(codes);
+        let factors = self[0].factors_of(i);
         for t in 0..N {
             self[t].add_levels(i, levels, factors);
         }
@@ -345,9 +359,8 @@ impl<const N: usize> Unpack for [Products<'_>; N] {
 
     #[inline(always)]
     fn packed(&mut self, i: usize, packed: &Packed<'_>) {
-        let levels = vectors::packed(packed);
+        let (levels, factors) = (vectors::packed(packed), self[0].factors_of(i));
         for t in 0..N {
-            let factors = vectors::spread(self[t].factors[i / PER_SCALE], i % PER_SCALE);
             self[t].add(i, levels, self[t].activations(i), factors);
         }
     }
@@ -366,12 +379,10 @@ struct Stored(Levels);
 
 impl Stored {
     #[inline(always)]
-    fn store(&mut self, i: usize, levels: __m256i, factors: [i16; 2]) {
-        let (l, f) = self.0.group_mut(i);
-        // SAFETY: only `row`, which enables AVX2, uses `Stored`; a group has
+    fn store(&mut self, i: usize, levels: __m256i) {
+        // SAFETY: only `rows`, which enables AVX2, uses `Stored`; a group has
         // the size of a vector.
-        unsafe { _mm256_storeu_si256(l.as_mut_ptr().cast(), levels) };
-        *f = factors;
+        unsafe { _mm256_storeu_si256(self.0.group_mut(i).0.as_mut_ptr().cast(), levels) };
     }
 
     /// The products with one token.
@@ -385,7 +396,7 @@ impl Stored {
         for i in 0..CODEBOOK_BLOCK / LANE {
             // SAFETY: as in `store`.
             let levels = unsafe { _mm256_loadu_si256(levels[i].as_ptr().cast()) };
-            products.add_levels(i, levels, factors[i]);
+            products.add_levels(i, levels, vectors::factors(factors[i]));
         }
         products
     }
@@ -394,17 +405,19 @@ impl Stored {
 impl Unpack for Stored {
     #[inline(always)]
     fn signed(&mut self, i: usize, magnitudes: [&u64; 4], signs: Signs, factors: [i16; 2]) {
-        self.store(i, vectors::negated(vectors::words(magnitudes), vectors::masks(signs)), factors);
+        self.store(i, vectors::negated(vectors::words(magnitudes), vectors::masks(signs)));
+        *self.0.group_mut(i).1 = factors;
     }
 
     #[inline(always)]
     fn signed_halves(&mut self, i: usize, magnitudes: [&u32; 8], signs: Signs, factors: [i16; 2]) {
-        self.store(i, vectors::negated(vectors::halves(magnitudes), vectors::masks(signs)), factors);
+        self.store(i, vectors::negated(vectors::halves(magnitudes), vectors::masks(signs)));
+        *self.0.group_mut(i).1 = factors;
     }
 
     #[inline(always)]
-    fn nonlinear(&mut self, i: usize, codes: &[u8; 16], factors: [i16; 2]) {
-        self.store(i, vectors::nonlinear(codes), factors);
+    fn nonlinear(&mut self, i: usize, codes: &[u8; 16]) {
+        self.store(i, vectors::nonlinear(codes));
     }
 
     #[inline(always)]
@@ -416,10 +429,7 @@ impl Unpack for Stored {
 
     #[inline(always)]
     fn packed(&mut self, i: usize, packed: &Packed<'_>) {
-        // SAFETY: as in `store`.
-        unsafe {
-            _mm256_storeu_si256(self.0.group_mut(i).0.as_mut_ptr().cast(), vectors::packed(packed));
-        }
+        self.store(i, vectors::packed(packed));
     }
 
     #[inline(always)]

@@ -101,9 +101,10 @@ pub trait Unpack {
 
     /// The [`NONLINEAR_LEVELS`] of the 16 low halves of `codes`, then of the
     /// high ones.
-    fn nonlinear(&mut self, i: usize, codes: &[u8; 16], factors: [i16; 2]);
+    fn nonlinear(&mut self, i: usize, codes: &[u8; 16]);
 
-    /// The factors of all [`Self::packed`] levels, before any of these.
+    /// The factors of all [`Self::packed`] and [`Self::nonlinear`] levels,
+    /// before any of these.
     /// The levels are the stored ones less `center`.
     fn factors(&mut self, factors: Factors, center: i8);
 
@@ -144,12 +145,11 @@ impl Unpack for Levels {
     }
 
     #[inline(always)]
-    fn nonlinear(&mut self, i: usize, codes: &[u8; 16], factors: [i16; 2]) {
+    fn nonlinear(&mut self, i: usize, codes: &[u8; 16]) {
         let word = |k: usize, shift: u32| {
             (0..8).fold(0, |word, i| word | u64::from(NONLINEAR_LEVELS[usize::from(codes[8 * k + i] >> shift & 15)] as u8) << (8 * i))
         };
-        let (l, f) = self.group_mut(i);
-        (*l, *f) = ([word(0, 0), word(1, 0), word(0, 4), word(1, 4)], factors);
+        *self.group_mut(i).0 = [word(0, 0), word(1, 0), word(0, 4), word(1, 4)];
     }
 
     #[inline(always)]
@@ -334,13 +334,9 @@ fn decode_iq2_s(bytes: &[u8], out: &mut impl Unpack) {
 /// indices of [`NONLINEAR_LEVELS`], 16 low halves before 16 high ones.
 #[inline(always)]
 fn decode_iq4_xs(bytes: &[u8], out: &mut impl Unpack) {
-    let high = u16::from_le_bytes([bytes[0], bytes[1]]);
-    let (low, codes) = bytes[2..].split_at(CODEBOOK_BLOCK / 64);
-    let (codes, _) = codes.as_chunks::<16>();
-    each_group!(i => {
-        let factor = i16::from(low[i / 2] >> (4 * (i % 2)) & 15) | ((high >> (2 * i) & 3) as i16) << 4;
-        out.nonlinear(i, &codes[i], [factor - 32; 2]);
-    });
+    out.factors(linear::split_factors([bytes[0], bytes[1]], [bytes[2], bytes[3], bytes[4], bytes[5]]), 0);
+    let (codes, _) = bytes[6..].as_chunks::<16>();
+    each_group!(i => { out.nonlinear(i, &codes[i]) });
 }
 
 /// A row-major `[rows, cols]` matrix in one of the [`Codebook`] encodings.

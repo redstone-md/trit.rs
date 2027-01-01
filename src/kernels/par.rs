@@ -79,11 +79,14 @@ const TASKS_PER_THREAD: usize = 8;
 const LINE_BYTES: usize = 64;
 const LINE_ROWS: usize = LINE_BYTES / F32_BYTES;
 
-/// Rows of a `rows × cols` matrix applied to `tokens` inputs handled per
-/// task: whole cache lines of output for a batch.
-fn rows_per_task(rows: usize, cols: usize, tokens: usize) -> usize {
+/// Rows of a matrix with `cols` columns applied to `tokens` inputs handled per
+/// task of a pass over `macs` multiply-accumulates: whole cache lines of
+/// output for a batch. Small matrices computed together are not split as far
+/// as each would be alone: the next rows of a task are read ahead by the CPU,
+/// the first ones of every task are waited for.
+fn rows_per_task(macs: usize, cols: usize, tokens: usize) -> usize {
     let macs_per_row = (cols * tokens).max(1);
-    let balanced = rows.div_ceil(rayon::current_num_threads() * TASKS_PER_THREAD);
+    let balanced = macs.div_ceil(macs_per_row * rayon::current_num_threads() * TASKS_PER_THREAD);
     let n = TASK_MACS.div_ceil(macs_per_row).min(balanced).max(MIN_TASK_MACS.div_ceil(macs_per_row)).max(MIN_ROWS_PER_TASK);
     if tokens > 1 {
         n.next_multiple_of(LINE_ROWS)
@@ -126,7 +129,7 @@ pub fn for_each_output_run<S>(
         return;
     }
     let out = RowRuns::new(y, rows, tokens);
-    let tasks = out.tasks(cols);
+    let tasks = out.tasks(cols, rows * cols * tokens);
     pool::run(tasks.count(), |k| {
         let (first, n) = tasks.get(k);
         // SAFETY: task `k` alone writes rows `first..first + n`.
@@ -141,11 +144,12 @@ pub fn for_each_output_run<S>(
 pub(crate) fn grouped_outputs(shapes: &[(usize, usize, usize)], f: impl Fn(usize, usize, &mut [f32]) + Sync) -> Vec<Vec<f32>> {
     let mut outs: Vec<Vec<f32>> = shapes.iter().map(|(rows, _, tokens)| buffers::output(rows * tokens)).collect();
     let runs: Vec<RowRuns> = outs.iter_mut().zip(shapes).map(|(y, &(rows, _, tokens))| RowRuns::new(y, rows, tokens)).collect();
+    let macs = shapes.iter().map(|(rows, cols, tokens)| rows * cols * tokens).sum();
     // Every task owns a run of rows of one product.
     let mut tasks = Vec::new();
     for (p, (run, &(_, cols, tokens))) in runs.iter().zip(shapes).enumerate() {
         if tokens > 0 {
-            let split = run.tasks(cols);
+            let split = run.tasks(cols, macs);
             tasks.extend((0..split.count()).map(|k| (p, split.get(k))));
         }
     }
@@ -204,11 +208,12 @@ impl<'a> RowRuns<'a> {
         Self { ptr: y.as_mut_ptr(), rows, tokens, _out: PhantomData }
     }
 
-    /// The tasks filling this output, for rows of `cols` inputs. When every
+    /// The tasks filling this output, for rows of `cols` inputs, in a pass
+    /// over `macs` multiply-accumulates. When every
     /// token's output row is whole cache lines, a batch's task boundaries fall
     /// on line boundaries.
-    pub(crate) fn tasks(&self, cols: usize) -> RowTasks {
-        let per_task = rows_per_task(self.rows, cols, self.tokens);
+    pub(crate) fn tasks(&self, cols: usize, macs: usize) -> RowTasks {
+        let per_task = rows_per_task(macs, cols, self.tokens);
         let lead = if self.tokens > 1 && self.rows.is_multiple_of(LINE_ROWS) {
             (LINE_BYTES - self.ptr.addr() % LINE_BYTES) % LINE_BYTES / F32_BYTES
         } else {
@@ -274,8 +279,8 @@ mod tests {
             let mut y = vec![0.0f32; (rows + LINE_ROWS) * tokens];
             for skew in 0..LINE_ROWS {
                 let at = y[skew..].as_ptr().addr();
-                let tasks = RowRuns::new(&mut y[skew..skew + rows * tokens], rows, tokens).tasks(2048);
-                let per_task = rows_per_task(rows, 2048, tokens);
+                let tasks = RowRuns::new(&mut y[skew..skew + rows * tokens], rows, tokens).tasks(2048, rows * 2048 * tokens);
+                let per_task = rows_per_task(rows * 2048 * tokens, 2048, tokens);
                 let mut next = 0;
                 for k in 0..tasks.count() {
                     let (first, n) = tasks.get(k);
