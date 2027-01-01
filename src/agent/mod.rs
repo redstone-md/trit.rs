@@ -7,6 +7,7 @@
 //! ends the task, unless the command that checks it fails: then its output
 //! is the next message, and the work goes on.
 
+mod memory;
 mod shell;
 mod tools;
 mod voice;
@@ -24,7 +25,7 @@ use crate::Result;
 pub const SYSTEM: &str =
     "You are a coding agent. You work on a project with the given tools, step by step: look at the files that matter, \
 change them, and run the tests or the program to see that it works. Commands run in the project's directory, without network. Paths are \
-relative to it. Make the smallest change that does what is asked. When the task is done and checked, answer with a short summary and no \
+relative to it. Files in /tmp stay between commands and are not part of the project: try things out there. Make the smallest change that does what is asked. When the task is done and checked, answer with a short summary and no \
 tool call.";
 
 /// How often the same call may give the same result before the task is given up.
@@ -133,9 +134,26 @@ impl<V: Voice> Agent<V> {
                 1 => {}
                 _ => results.iter_mut().for_each(|r| r.push_str("\n(The same call gave the same result before. Try something else.)")),
             }
+            if let (Some(note), Some(last)) = (self.remaining(outcome.steps), results.last_mut()) {
+                last.push_str(&note);
+            }
             input = Input::Results(results);
         }
         Ok(outcome)
+    }
+
+    /// What to tell the model of the steps left after `steps`, halfway and near the end.
+    fn remaining(&self, steps: usize) -> Option<String> {
+        let left = self.max_steps - steps;
+        let advice = match left {
+            0 => return None,
+            1..=3 => "Finish now, and leave the project in working order.",
+            _ if steps == self.max_steps / 2 || steps == self.max_steps * 3 / 4 => {
+                "If you have not changed the project yet, make the change now and refine it after."
+            }
+            _ => return None,
+        };
+        Some(format!("\n(Steps left: {left} of {}. {advice})", self.max_steps))
     }
 }
 

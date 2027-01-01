@@ -35,10 +35,9 @@ always be made. What goes wrong is told to the model as the result of the call.
 
 A reply without a call ends the work. With `--check COMMAND`, which the model is told of with
 the task, the command then runs, and as long as it fails its output is the next message and
-the model goes on. The work also ends, as
-a failure, after `--max-steps` replies (40), when the context (`-c`, 32768 tokens unless the
-model has less) is full, and when the model makes the same call with the same result four
-times in a row. What was changed in the project stays: run it in a clean Git checkout, and
+the model goes on. The work also ends, as a failure, after `--max-steps` replies (60; the
+model is told halfway and near the end how many are left), when the model makes the same call
+with the same result four times in a row, and when the task does not fit the context. What was changed in the project stays: run it in a clean Git checkout, and
 look at `git diff`.
 
 ## What it cannot do
@@ -48,7 +47,8 @@ look at `git diff`.
 - **Commands run in containers** (`docker`, or what `TRIT_SANDBOX` names, e.g. `podman`), a new
   one each time: without network or capabilities, with a read-only system, at most 2 GB of
   memory, 4 CPUs and `--command-time` seconds (120). They see the project at `/work`, and
-  only it and `/tmp`, which is emptied, can be written to. The image is never downloaded, and
+  only it and `/tmp`, which all commands of a task share and which is then removed, can be
+  written to. The image is never downloaded, and
   since there is no network it must hold all that the tests need.
 
 The project itself is the model's to change, `.git` and its hooks included. Look at what it
@@ -56,8 +56,10 @@ did before you run it outside of the container.
 
 ## Speed
 
-The context holds the whole conversation and every step reads only what is new: results of
-calls are kept short for this. Reasoning is most of what a model writes; `--effort low` asks
+The context (`-c`, 32768 tokens unless the model has less) holds the whole conversation and
+every step reads only what is new: results of calls are kept short for this. When it is full,
+the results, reasoning and then the calls of old steps are cut or left out, never the task or
+the latest steps, and the model reads what remains again, which takes a while. Reasoning is most of what a model writes; `--effort low` asks
 for less of it from models that know levels (Qwen4, Ternary-Bonsai 2.5), and `--no-think`
 skips it. `--mtp`, `--lookup` and `--draft` [speed up](speculative.md) the replies, calls included.
 

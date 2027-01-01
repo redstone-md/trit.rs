@@ -48,7 +48,7 @@ pub struct AgentArgs {
     #[arg(long)]
     pub check: Option<String>,
     /// Most steps (replies of the model).
-    #[arg(long, default_value_t = 40, value_parser = positive)]
+    #[arg(long, default_value_t = 60, value_parser = positive)]
     pub max_steps: usize,
     /// Most seconds that a command may take.
     #[arg(long, default_value_t = 120, value_parser = positive)]
@@ -56,7 +56,7 @@ pub struct AgentArgs {
     /// Maximum tokens per step, reasoning included.
     #[arg(short = 'n', long = "n-predict", default_value_t = 4096)]
     pub n_predict: usize,
-    /// Context size, which holds the whole work (default: the model's maximum, at most 32768).
+    /// Context size; once it is full, old parts of the work are cut (default: the model's maximum, at most 32768).
     #[arg(short = 'c', long, value_parser = positive)]
     pub ctx: Option<usize>,
     /// Text placed before the task instead of trit's own.
@@ -126,7 +126,10 @@ fn show(event: &Event<'_>) {
     match event {
         Event::Reply(ReplyEvent::Reasoning(text) | ReplyEvent::Text(text) | ReplyEvent::CallArguments { text, .. }) => eprint!("{text}"),
         Event::Reply(ReplyEvent::CallStart { name, .. }) => eprint!("\n> {name} "),
-        Event::Replied(reply) => eprintln!("\n[{} tokens read, {} written]", reply.stats.prompt_tokens, reply.stats.generated_tokens),
+        Event::Replied(reply) => {
+            let note = if reply.shortened { "; the context was full, old parts were cut" } else { "" };
+            eprintln!("\n[{} tokens read, {} written{note}]", reply.stats.prompt_tokens, reply.stats.generated_tokens)
+        }
         Event::Result(text) => eprintln!("{}", excerpt(text)),
         Event::Checked(ran) => eprintln!("> check\n{}", excerpt(&ran.describe())),
     }

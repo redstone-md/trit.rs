@@ -83,6 +83,15 @@ fn mistakes_are_told_to_the_model() {
 }
 
 #[test]
+fn the_model_knows_how_many_steps_are_left() {
+    let counting = (0..8).map(|i| calls(&[("run", &format!(r#"{{"command": "echo {i}"}}"#))])).collect();
+    let (_dir, mut agent) = agent("agent-left", counting, None);
+    agent.run("Go.", |_| true).unwrap();
+    let told = |i: usize| matches!(&agent.voice.heard[i], Input::Results(r) if r[0].contains("Steps left"));
+    assert_eq!((1..8).filter(|&i| told(i)).collect::<Vec<_>>(), [4, 5, 6, 7]);
+}
+
+#[test]
 fn work_that_leads_nowhere_ends() {
     let same = || calls(&[("read_file", r#"{"path": "n"}"#)]);
     let (_dir, mut stuck) = agent("agent-stuck", (0..8).map(|_| same()).collect(), None);
@@ -119,6 +128,14 @@ fn a_model_keeps_to_the_tools() {
         let first = voice.reply(&Input::User("hi".into()), &mut |_| true).unwrap().unwrap();
         let next = voice.reply(&Input::Results(vec!["a".into(), "b".into()]), &mut |_| true).unwrap().unwrap();
         assert!(next.stats.prompt_tokens < first.stats.prompt_tokens / 4, "only what is new is read");
+        // Results that the context cannot all hold: it is filled, and cut, over and over.
+        let mut shortened = 0;
+        for i in 0..40 {
+            let results = vec![format!("{i} {}", "long ".repeat(60))];
+            let reply = voice.reply(&Input::Results(results), &mut |_| true).unwrap().expect("there is room");
+            shortened += usize::from(reply.shortened);
+        }
+        assert!((2..20).contains(&shortened), "{shortened}");
         assert!(voice.reply(&Input::User("long ".repeat(4096)), &mut |_| true).unwrap().is_none());
     }
 }

@@ -1,9 +1,11 @@
 //! Commands of an agent: each in a container of its own that holds the
-//! project, and can write nothing else that lasts.
+//! project and a `/tmp` that all of them share, and can write nothing else.
 
 use std::collections::VecDeque;
 use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use super::workspace::{Workspace, MOUNT};
@@ -14,7 +16,7 @@ use crate::{bail, Result, TritError};
 const HEAD: usize = 2_000;
 const TAIL: usize = 6_000;
 /// Limits of a container beside those of [`Container::command`].
-const LIMITS: [&str; 16] = [
+const LIMITS: [&str; 14] = [
     "--pids-limit",
     "512",
     "--memory",
@@ -23,8 +25,6 @@ const LIMITS: [&str; 16] = [
     "2g",
     "--cpus",
     "4",
-    "--tmpfs",
-    "/tmp:rw,exec,size=512m",
     "--env",
     "HOME=/tmp",
     "--env",
@@ -42,6 +42,46 @@ pub struct Shell {
     container: Container,
     limits: Vec<String>,
     time: Duration,
+    _scratch: Arc<Scratch>,
+}
+
+/// A directory for the containers' `/tmp`, removed with the last shell that uses it.
+#[derive(Debug)]
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> std::io::Result<Self> {
+        let scratch = Self(std::env::temp_dir().join(Container::name()));
+        std::fs::create_dir(&scratch.0)?;
+        std::fs::create_dir(scratch.shared())?;
+        #[cfg(unix)]
+        {
+            // Anyone may write to it, but on this machine only its owner gets there.
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&scratch.0, std::fs::Permissions::from_mode(0o700))?;
+            std::fs::set_permissions(scratch.shared(), std::fs::Permissions::from_mode(0o1777))?;
+        }
+        Ok(scratch)
+    }
+
+    fn shared(&self) -> PathBuf {
+        self.0.join("tmp")
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The argument that shows the directory `source` to a container as `target`.
+fn mount(source: &Path, target: &str) -> Result<String> {
+    let source = source.to_string_lossy();
+    if source.contains([',', '"', '\n']) {
+        bail!(Config, "{source}: a path with commas, quotes or line breaks cannot be shown to containers");
+    }
+    Ok(format!("type=bind,source={source},target={target}"))
 }
 
 /// What a command did.
@@ -78,12 +118,11 @@ impl Shell {
     /// engine than `docker`.
     pub fn new(workspace: &Workspace, image: &str, time: Duration) -> Result<Self> {
         let container = Container { image: image.to_string(), ..Container::from_env(image) };
-        let source = workspace.root().to_string_lossy();
-        if source.contains([',', '"', '\n']) {
-            bail!(Config, "{source}: a project whose path has commas, quotes or line breaks cannot be shown to containers");
-        }
+        let scratch = Scratch::new()?;
         let mut limits: Vec<String> = LIMITS.iter().map(ToString::to_string).collect();
-        limits.extend(["--mount".into(), format!("type=bind,source={source},target={MOUNT}")]);
+        for mount in [mount(&scratch.shared(), "/tmp")?, mount(workspace.root(), MOUNT)?] {
+            limits.extend(["--mount".into(), mount]);
+        }
         #[cfg(unix)]
         {
             // Files that commands make belong to whom the project belongs to.
@@ -91,7 +130,7 @@ impl Shell {
             let owner = std::fs::metadata(workspace.root()).map_err(|e| TritError::io_at(workspace.root(), e))?;
             limits.extend(["--user".into(), format!("{}:{}", owner.uid(), owner.gid())]);
         }
-        let shell = Self { container, limits, time };
+        let shell = Self { container, limits, time, _scratch: Arc::new(scratch) };
         let ran = shell.run("true")?;
         if !ran.succeeded() {
             let Container { engine, image } = &shell.container;
@@ -154,6 +193,8 @@ fn ends(mut from: impl Read) -> String {
 
 #[cfg(all(test, unix))]
 pub(super) mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
     use super::*;
     use crate::testing::TempDir;
 
@@ -164,8 +205,8 @@ pub(super) mod tests {
 
     pub fn shell(workspace: &Workspace, time: Duration) -> Shell {
         let container = Container { engine: ENGINE.into(), image: "no-image".into() };
-        let mount = format!("type=bind,source={},target={MOUNT}", workspace.root().display());
-        Shell { container, limits: vec!["--mount".into(), mount], time }
+        let mount = mount(workspace.root(), MOUNT).unwrap();
+        Shell { container, limits: vec!["--mount".into(), mount], time, _scratch: Arc::new(Scratch::new().unwrap()) }
     }
 
     fn project(name: &str) -> (TempDir, Workspace) {
@@ -197,9 +238,20 @@ pub(super) mod tests {
     fn a_missing_engine_or_image_is_an_error() {
         let (_dir, w) = project("agent-engine");
         let container = Container { engine: "no-such-engine".into(), image: "x".into() };
-        let shell = Shell { container, limits: vec![], time: Duration::from_secs(1) };
+        let shell = Shell { container, limits: vec![], time: Duration::from_secs(1), _scratch: Arc::new(Scratch::new().unwrap()) };
         assert!(shell.run("true").unwrap_err().to_string().contains("no-such-engine"));
         assert!(w.list(".").is_ok());
+    }
+
+    #[test]
+    fn scratch_directories_are_closed_to_others_and_removed() {
+        let scratch = Scratch::new().unwrap();
+        let (path, mode) = (scratch.0.clone(), |p: &Path| p.metadata().unwrap().permissions().mode() & 0o7777);
+        assert_eq!((mode(&path), mode(&scratch.shared())), (0o700, 0o1777));
+        std::fs::write(scratch.shared().join("x"), "x").unwrap();
+        drop(scratch);
+        assert!(!path.exists());
+        assert!(mount(Path::new("/a,b"), "/tmp").is_err());
     }
 
     #[test]
