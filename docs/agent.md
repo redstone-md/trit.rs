@@ -33,8 +33,9 @@ always be made. What goes wrong is told to the model as the result of the call.
 
 ## When it ends
 
-A reply without a call ends the work. With `--check COMMAND` the command then runs, and as
-long as it fails its output is the next message and the model goes on. The work also ends, as
+A reply without a call ends the work. With `--check COMMAND`, which the model is told of with
+the task, the command then runs, and as long as it fails its output is the next message and
+the model goes on. The work also ends, as
 a failure, after `--max-steps` replies (40), when the context (`-c`, 32768 tokens unless the
 model has less) is full, and when the model makes the same call with the same result four
 times in a row. What was changed in the project stays: run it in a clean Git checkout, and

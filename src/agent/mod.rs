@@ -83,7 +83,9 @@ impl<V: Voice> Agent<V> {
     /// Work on `task`, telling `observe` of every event; it may return
     /// `false` to stop. Fails if the model does, or no command can run.
     pub fn run(&mut self, task: &str, mut observe: impl FnMut(Event<'_>) -> bool) -> Result<Outcome> {
-        let mut input = Input::User(task.to_string());
+        // Told at once, so that the work fits what will check it.
+        let checked = self.check.as_ref().map(|check| format!("\n\nThe task is done once `{check}` succeeds."));
+        let mut input = Input::User(format!("{}{}", task.trim_end(), checked.unwrap_or_default()));
         let mut outcome = Outcome { end: End::Steps, answer: String::new(), steps: 0, stats: GenerationStats::default() };
         let mut last = (Vec::new(), 0);
         while outcome.steps < self.max_steps {

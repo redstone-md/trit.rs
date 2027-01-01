@@ -65,7 +65,7 @@ fn calls_are_made_and_answered_until_the_check_passes() {
     assert_eq!(
         agent.voice.heard,
         [
-            Input::User("Make n two.".into()),
+            Input::User("Make n two.\n\nThe task is done once `grep 2 n` succeeds.".into()),
             results(["n", "1\n"]),
             Input::User("The task is not done: `grep 2 n` fails.\n(no output; exit status 1)".into()),
             results(["Edited n at line 1.", "2\n(exit status 0)"]),
