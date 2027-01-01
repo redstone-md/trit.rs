@@ -161,6 +161,21 @@ argmax of a guess to the first 32768 tokens of the vocabulary (which would make 
 the Qwen3.5 vocabulary lies beyond id 131072, so such a cut would hurt Russian text, and
 trit does not make it.
 
+Qwen4-35B-A3B (`UD-IQ4_XS`, 32 GB with its n-gram table) with the prediction head in its GGUF file, on a Ryzen 5 3600X
+(6 threads, dual-channel DDR4-2666, 18 GB of memory for the process, other services running);
+"text" is a Russian explanation of hash tables (38 prompt tokens, 150 generated), "edit" renames a
+variable in a 20-line function (156 and 130). One run each; the output always equals plain
+generation byte for byte:
+
+| Variant | Text | Accepted | Edit | Accepted |
+|---|---|---|---|---|
+| no speculation | 8.8 tok/s | — | 9.0 tok/s | — |
+| `--mtp --draft-max 1` | 10.8 tok/s | 71% | — | — |
+| `--mtp --draft-max 2` | 10.5 tok/s | 60% | 13.8 tok/s | 98% |
+| `--mtp --draft-max 3` | 10.3 tok/s | 55% | — | — |
+| `--mtp --lookup --draft-max 2` | 10.9 tok/s | 59% | — | — |
+| `--mtp --lookup --draft-max 3` | — | — | 14.9 tok/s | 85% |
+
 **What to expect on a Pi.** A pass over `k + 1` tokens costs more than one: on x86 a
 verification pass of the 27B (decoding time without guessing time, divided by the number of
 passes) is ~1.8× a plain one at ~4 tokens and ~2.2–2.4× at ~6. On a Pi 5 a single token is
