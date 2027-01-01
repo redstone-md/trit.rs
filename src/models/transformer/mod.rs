@@ -36,7 +36,7 @@ use crate::nn::join_path;
 use crate::nn::names::WEIGHT;
 use crate::nn::{
     switch_adapters, Embedding, Forward, Init, InitBuilder, LoraConfig, Module, ModuleList, ParamBuilder, Positions, Projection,
-    RotaryEmbedding,
+    RotaryEmbedding, Shortlist,
 };
 use crate::tensor::Tensor;
 use crate::Result;
@@ -340,7 +340,18 @@ impl Transformer {
     /// # Panics
     /// Without a head.
     pub fn mtp_logits(&self, hidden: &Tensor) -> Tensor {
-        self.vocabulary_logits(&self.mtp.as_ref().expect("a multi-token prediction head").outputs(hidden))
+        self.vocabulary_logits(&self.mtp_outputs(hidden))
+    }
+
+    /// What the vocabulary head takes for [`Self::mtp_logits`].
+    pub(crate) fn mtp_outputs(&self, hidden: &Tensor) -> Tensor {
+        self.mtp.as_ref().expect("a multi-token prediction head").outputs(hidden)
+    }
+
+    /// A cheaper way to the `keep` largest logits, if there is one (see
+    /// [`Projection::shortlist`]).
+    pub(crate) fn logits_shortlist(&self, keep: usize) -> Option<Result<Shortlist>> {
+        self.lm_head.as_ref().filter(|_| self.config.final_logit_softcap.is_none())?.shortlist(keep)
     }
 
     /// Empty cache of the multi-token prediction head's layers for up to

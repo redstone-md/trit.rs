@@ -11,6 +11,7 @@ mod linear;
 mod lora;
 mod rope;
 mod rotation;
+mod shortlist;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -21,6 +22,7 @@ pub use linear::{BitLinear, CodebookLinear, DenseWeight, FrozenLinear, HalfLinea
 pub use lora::{LayerRange, LoRA, LoraConfig, LowRank};
 pub use rope::{Mrope, Positions, RopeScaling, RotaryEmbedding};
 pub use rotation::{RotatedProjection, Rotation, SIGNS};
+pub use shortlist::Shortlist;
 
 use crate::quant::{ActQuant, CodebookMatrix, HalfMatrix, PackedTernary, Q8Matrix};
 use crate::storage::ByteStorage;
@@ -325,6 +327,12 @@ pub trait Projection: Forward {
     /// The weights when this is exactly a map by a matrix in a codebook
     /// encoding, which mixtures of experts evaluate together.
     fn codebook(&self) -> Option<&Arc<CodebookMatrix>> {
+        None
+    }
+
+    /// A cheaper way to the `keep` largest outputs, where there is one: for
+    /// frozen weights that are not ternary and have many more outputs.
+    fn shortlist(&self, _keep: usize) -> Option<Result<Shortlist>> {
         None
     }
 

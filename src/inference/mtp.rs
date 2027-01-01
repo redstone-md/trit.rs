@@ -27,13 +27,20 @@ use super::PREFILL_CHUNK;
 use crate::dtype::DType;
 use crate::memory::MemoryBudget;
 use crate::models::{KvCache, Transformer};
+use crate::nn::Shortlist;
 use crate::tensor::{NoGradGuard, Tensor};
 use crate::{bail, Result};
+
+/// Tokens the head chooses its guesses from: the one it thinks most likely
+/// is practically always among those a sketch of the vocabulary ranks best.
+const CHOICES: usize = 256;
 
 /// Guess source over the multi-token prediction head of a model (see the module documentation).
 pub struct MtpDrafter<'m> {
     model: &'m Transformer,
     cache: KvCache,
+    /// Gives the logits of the tokens that matter, where all take longer.
+    shortlist: Option<Shortlist>,
     /// The context the entries follow: the model's as last seen (ahead of
     /// the generator's history by the guesses of a verification pass), and
     /// the guesses drafted after it.
@@ -65,7 +72,8 @@ impl<'m> MtpDrafter<'m> {
         let bytes = model.config().mtp_config().kv_cache_bytes(1, capacity, dtype, 0); // no recurrent layers
         MemoryBudget::detect().check(bytes, "KV cache of the prediction head")?;
         let cache = model.new_mtp_cache(capacity, dtype)?;
-        Ok(Self { model, cache, tokens: Vec::new(), pairs: Vec::new(), rows: Vec::new(), from: 0, seed: None })
+        let shortlist = model.logits_shortlist(CHOICES).transpose()?;
+        Ok(Self { model, cache, shortlist, tokens: Vec::new(), pairs: Vec::new(), rows: Vec::new(), from: 0, seed: None })
     }
 
     pub fn model(&self) -> &'m Transformer {
@@ -193,7 +201,15 @@ impl<'m> MtpDrafter<'m> {
         let Some(last) = context.len().checked_sub(2) else { return Ok(None) };
         let Some(seed) = self.seed.as_ref().filter(|_| self.pairs.last() == Some(&last)) else { return Ok(None) };
         let _no_grad = NoGradGuard::new();
-        Ok(Some(self.model.mtp_logits(seed).to_vec()))
+        Ok(Some(self.logits(seed)))
+    }
+
+    /// Logits for the head's output `[1, 1, W]`, at least of the likely tokens.
+    fn logits(&self, out: &Tensor) -> Vec<f32> {
+        match &self.shortlist {
+            Some(shortlist) => shortlist.outputs(&self.model.mtp_outputs(out)),
+            None => self.model.mtp_logits(out).to_vec(),
+        }
     }
 
     /// Logits for the token after the guess `token`; the guess becomes a pair
@@ -202,7 +218,7 @@ impl<'m> MtpDrafter<'m> {
         let _no_grad = NoGradGuard::new();
         let (seed, at) = (self.seed.take().expect("drafting"), self.pairs.last().expect("drafting") + 1);
         let out = self.model.forward_mtp(&[token], &seed, at, &mut self.cache);
-        let logits = self.model.mtp_logits(&out).to_vec();
+        let logits = self.logits(&out);
         self.pairs.push(at);
         self.tokens.push(token);
         self.seed = Some(out);

@@ -4,10 +4,13 @@ use std::sync::Arc;
 
 use super::functional as F;
 use super::names::{BIAS, WEIGHT};
-use super::{Buffer, Forward, Init, Module, Param, Projection};
+use super::{Buffer, Forward, Init, Module, Param, Projection, Shortlist};
 use crate::quant::{ActQuant, CodebookMatrix, HalfMatrix, PackedTernary, Q8Matrix, TernaryLayout};
 use crate::tensor::Tensor;
 use crate::Result;
+
+/// Outputs to each one kept from which on a [`Shortlist`] pays off.
+const SHORTLISTED: usize = 64;
 
 /// `y = x Wᵀ + b` with full-precision weights (`torch.nn.Linear`).
 pub struct Linear {
@@ -161,6 +164,10 @@ pub trait DenseWeight: F::FrozenWeight {
     /// `x · Wᵀ`.
     fn linear(x: &Tensor, weight: &Arc<Self>) -> Tensor;
     fn buffer(weight: &Arc<Self>) -> Buffer;
+    /// Row `r` as `f32`.
+    fn row_f32(&self, r: usize, out: &mut [f32]);
+    /// The matrix of `rows` in the given order.
+    fn take_rows(&self, rows: &[u32]) -> Self;
     /// The weights, if they are in a codebook encoding.
     fn codebook(_weight: &Arc<Self>) -> Option<&Arc<CodebookMatrix>> {
         None
@@ -174,6 +181,12 @@ impl DenseWeight for HalfMatrix {
     fn buffer(weight: &Arc<Self>) -> Buffer {
         Buffer::Half(weight.clone())
     }
+    fn row_f32(&self, r: usize, out: &mut [f32]) {
+        self.row_f32(r, out)
+    }
+    fn take_rows(&self, rows: &[u32]) -> Self {
+        self.take_rows(rows)
+    }
 }
 
 impl DenseWeight for Q8Matrix {
@@ -183,6 +196,12 @@ impl DenseWeight for Q8Matrix {
     fn buffer(weight: &Arc<Self>) -> Buffer {
         Buffer::Q8(weight.clone())
     }
+    fn row_f32(&self, r: usize, out: &mut [f32]) {
+        self.row_f32(r, out)
+    }
+    fn take_rows(&self, rows: &[u32]) -> Self {
+        self.take_rows(rows)
+    }
 }
 
 impl DenseWeight for CodebookMatrix {
@@ -191,6 +210,12 @@ impl DenseWeight for CodebookMatrix {
     }
     fn buffer(weight: &Arc<Self>) -> Buffer {
         Buffer::Codebook(weight.clone())
+    }
+    fn row_f32(&self, r: usize, out: &mut [f32]) {
+        self.row_f32(r, out)
+    }
+    fn take_rows(&self, rows: &[u32]) -> Self {
+        self.take_rows(rows)
     }
     fn codebook(weight: &Arc<Self>) -> Option<&Arc<CodebookMatrix>> {
         Some(weight)
@@ -212,6 +237,10 @@ pub type CodebookLinear = FrozenLinear<CodebookMatrix>;
 impl<W> FrozenLinear<W> {
     pub fn new(weight: Arc<W>) -> Self {
         Self { weight }
+    }
+
+    pub(super) fn weight(&self) -> &Arc<W> {
+        &self.weight
     }
 }
 
@@ -238,6 +267,10 @@ impl<W: DenseWeight> Projection for FrozenLinear<W> {
 
     fn codebook(&self) -> Option<&Arc<CodebookMatrix>> {
         W::codebook(&self.weight)
+    }
+
+    fn shortlist(&self, keep: usize) -> Option<Result<Shortlist>> {
+        (self.out_features() >= keep * SHORTLISTED).then(|| Shortlist::new(&self.weight, keep))
     }
 }
 

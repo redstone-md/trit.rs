@@ -53,6 +53,8 @@ and older are in [docs/changelog/0.2.md](docs/changelog/0.2.md). The format foll
   with AVX2.
 - Models a little larger than the memory no longer compute every layer's routing twice to foresee which
   experts to read, nor wake idle threads for it.
+- The prediction head (`--mtp`) guesses only what it is sure of, and finds its guesses with a ternary
+  sketch of the vocabulary matrix instead of all of it.
 - Activations are rounded to 8 bits, and the states of linear attention updated, in AVX2 vectors.
 - `f32` matrices of GGUF models that only hold bf16 values take half the memory.
 - `q3_K` and `q6_K` weights are computed 1.4 times as fast by a thread with AVX2, where memory keeps up.

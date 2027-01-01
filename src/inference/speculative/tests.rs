@@ -11,6 +11,7 @@ use crate::dtype::DType;
 use crate::inference::MtpDrafter;
 use crate::inference::{GenerationConfig, JsonMachine, Schema, StopReason};
 use crate::models::{LayerAttention, LinearAttentionConfig, Transformer, TransformerConfig};
+use crate::nn::Module;
 use crate::tokenizer::CharTokenizer;
 
 const CONTEXT: usize = 96;
@@ -156,7 +157,9 @@ fn speculative_greedy_matches_plain_greedy() {
                     }
                     assert_eq!(g.history(), reference.history(), "{kind}, {name}, prompt {seed}");
                     let stats = &got[0].stats;
-                    assert!(stats.draft_tokens > 0, "{kind}, {name}: no guesses");
+                    // An untrained head is never confident.
+                    let unsure = adaptive && name == "head";
+                    assert!(unsure || stats.draft_tokens > 0, "{kind}, {name}: no guesses");
                     if name == "same draft" {
                         assert_eq!(stats.accepted_tokens, stats.draft_tokens, "{kind}: a model rejected its own guesses");
                         assert!(stats.decode_passes < got[0].tokens.len(), "{kind}: no pass saved");
@@ -387,6 +390,36 @@ fn draft_length_follows_acceptance() {
     assert_eq!(len.current, 1);
     (0..10).for_each(|_| len.update(len.current, len.current));
     assert_eq!(len.current, 6);
+}
+
+#[test]
+fn the_most_likely_token_has_the_probability_of_a_softmax() {
+    let logits: Vec<f32> = crate::testing::randn_vec(1000, 4).iter().map(|x| 4.0 * x).collect();
+    let mut probabilities = logits.clone();
+    crate::kernels::softmax::softmax_inplace(&mut probabilities);
+    assert!((top_probability(&logits) - probabilities.iter().copied().fold(0.0, f32::max)).abs() < 1e-4);
+    assert_eq!(top_probability(&[f32::NEG_INFINITY, 3.0, f32::NEG_INFINITY]), 1.0);
+}
+
+/// Without training the head is unsure of every token; with much larger
+/// logits it is sure of all, and guesses as many as it may.
+#[test]
+fn guesses_of_the_head_are_checked_if_it_is_sure() {
+    for (sure, per_pass) in [(false, 0), (true, 4)] {
+        let target = model(TransformerConfig { tie_embeddings: false, ..attention_config(11) }, 5);
+        if sure {
+            let params = target.named_params();
+            let head = params.iter().find(|p| p.name == "lm_head.weight").unwrap();
+            head.tensor.data_mut().iter_mut().for_each(|w| *w *= 1e4);
+        }
+        let want = plain(&target).generate(&prompt(2, 11), &greedy(40), |_| true).unwrap();
+        let got = speculative(&target, Some(Guesser::Mtp), None, true).generate(&prompt(2, 11), &greedy(40), |_| true).unwrap();
+        assert_eq!(got.tokens, want.tokens);
+        let (guesses, passes) = (got.stats.draft_tokens, got.stats.decode_passes);
+        // The last passes have fewer tokens left to guess.
+        let last: usize = (1..=per_pass).sum();
+        assert!(guesses <= per_pass * passes && guesses + last >= per_pass * passes, "{sure}: {guesses} in {passes} passes");
+    }
 }
 
 #[test]

@@ -58,7 +58,8 @@ long match — a span of the prompt being rewritten — guesses as well and for 
 (on the 27B, 2-grams are accepted more often than 8-grams, on both the edit and the
 function below). `--draft-max N` sets how many tokens to guess per pass (5 by default, at
 most 255); the length adapts to acceptance (+1 after a fully accepted pass, accepted + 1
-after a rejection), `--draft-fixed` turns that off. The flags exist on `generate`, `chat`,
+after a rejection), and the head stops guessing once it is less than 70% sure that all its
+guesses are right; `--draft-fixed` turns that off. The flags exist on `generate`, `chat`,
 `serve` and `bench`.
 
 **What changes in the output.** At every guessed position the token is chosen exactly as

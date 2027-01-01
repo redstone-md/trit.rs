@@ -1,7 +1,7 @@
 //! Frozen 16-bit (`f16` / `bf16`) matrices used straight from storage.
 
 use crate::dtype::{DType, Half, HALF_BYTES};
-use crate::quant::check_size;
+use crate::quant::{check_size, gather_rows};
 use crate::storage::ByteStorage;
 use crate::{bail, Result};
 
@@ -79,6 +79,11 @@ impl HalfMatrix {
     pub fn row_f32(&self, r: usize, out: &mut [f32]) {
         let row = self.row(r);
         out.iter_mut().enumerate().for_each(|(i, o)| *o = self.element(row, i));
+    }
+
+    /// The matrix of `rows` in the given order.
+    pub fn take_rows(&self, rows: &[u32]) -> Self {
+        Self { data: gather_rows(rows, |r| self.row(r)), rows: rows.len(), ..*self }
     }
 
     pub fn to_f32(&self) -> Vec<f32> {

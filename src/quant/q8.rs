@@ -8,7 +8,7 @@
 use rayon::prelude::*;
 
 use crate::dtype::{Half, HALF_BYTES};
-use crate::quant::{alloc_len, check_size, matrix_len, nearest_level, ACT_QMAX};
+use crate::quant::{alloc_len, check_size, gather_rows, matrix_len, nearest_level, ACT_QMAX};
 use crate::storage::ByteStorage;
 use crate::Result;
 
@@ -119,6 +119,13 @@ impl Q8Matrix {
             let s = Half::F16.get(scales, b);
             o.iter_mut().zip(c).for_each(|(o, &c)| *o = c as f32 * s);
         }
+    }
+
+    /// The matrix of `rows` in the given order.
+    pub fn take_rows(&self, rows: &[u32]) -> Self {
+        let code_row = |r: usize| &self.codes[r * self.cols..(r + 1) * self.cols];
+        let (codes, scales) = (gather_rows(rows, code_row), gather_rows(rows, |r| self.row_scales(r)));
+        Self { codes, scales, rows: rows.len(), cols: self.cols }
     }
 
     /// Dequantised value at `(row, col)`, as [`Self::row_f32`] gives it.

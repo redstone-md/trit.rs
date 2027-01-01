@@ -10,7 +10,7 @@
 //! superblock to any [`Unpack`] and the kernels need not tell them apart.
 
 use crate::dtype::Half;
-use crate::quant::check_size;
+use crate::quant::{check_size, gather_rows};
 use crate::storage::ByteStorage;
 use crate::Result;
 
@@ -400,6 +400,11 @@ impl CodebookMatrix {
     pub fn row(&self, r: usize) -> &[u8] {
         let n = self.cols / CODEBOOK_BLOCK * self.codebook.block_bytes();
         &self.data[r * n..(r + 1) * n]
+    }
+
+    /// The matrix of `rows` in the given order.
+    pub fn take_rows(&self, rows: &[u32]) -> Self {
+        Self { data: gather_rows(rows, |r| self.row(r)), rows: rows.len(), ..*self }
     }
 
     /// Dequantised value at `(row, col)`, as [`Self::row_f32`] gives it.

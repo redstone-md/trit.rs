@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use crate::kernels::par::{par_map, par_sum_by};
 use crate::kernels::softmax::abs_max;
 use crate::kernels::vector::in_vectors;
+use crate::storage::ByteStorage;
 use crate::{bail, Result};
 
 /// Smallest admissible absmean scale; keeps all-zero tensors well defined and
@@ -103,6 +104,11 @@ fn check_size(what: &str, dims: (usize, usize), per_row: Option<usize>, unit: &s
         need if need == got => Ok(()),
         need => bail!(Shape, "{what} [{}, {}] needs {need} {unit}, got {got}", dims.0, dims.1),
     }
+}
+
+/// The `rows` of a matrix, whose raw rows `row` gives, one after another.
+fn gather_rows<'a>(rows: &[u32], row: impl Fn(usize) -> &'a [u8]) -> ByteStorage {
+    ByteStorage::owned(rows.iter().flat_map(|&r| row(r as usize)).copied().collect())
 }
 
 /// A single ternary value.
@@ -328,7 +334,6 @@ mod tests {
     #[test]
     fn matrices_whose_size_overflows_are_refused() {
         use crate::dtype::DType;
-        use crate::storage::ByteStorage;
         fn overflows<R>(f: impl FnOnce() -> R) -> bool {
             crate::testing::panic_message(f).is_some_and(|m| m.contains("than fit in usize"))
         }

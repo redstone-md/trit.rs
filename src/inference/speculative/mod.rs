@@ -37,6 +37,7 @@ mod lookup;
 use super::guide::Closing;
 use super::{Generator, Guide, PREFILL_CHUNK};
 use crate::inference::sampler::{Sampler, SamplingConfig};
+use crate::kernels::softmax::row_max;
 use crate::tensor::Tensor;
 use crate::tokenizer::Tokenizer;
 use crate::{bail, Result};
@@ -53,7 +54,8 @@ pub struct SpeculationConfig {
     pub max_draft: usize,
     /// Prompt lookup over n-grams of at least this many tokens (`None`: off).
     pub lookup: Option<usize>,
-    /// Guess fewer tokens after rejections and more after full acceptance
+    /// Guess fewer tokens after rejections and more after full acceptance,
+    /// with the target's prediction head only those it is confident of
     /// (else always up to `max_draft`).
     pub adaptive: bool,
 }
@@ -85,6 +87,20 @@ impl Default for SpeculationConfig {
     fn default() -> Self {
         Self { max_draft: Self::DEFAULT_MAX_DRAFT, lookup: None, adaptive: true }
     }
+}
+
+/// Probability that all guesses so far are right from which on another one of
+/// the prediction head is checked. Checking it makes the pass longer by about
+/// a third of what a token takes without, and the guess itself takes time; on
+/// Qwen4-35B-A3B this was the best for explanations as well as for code.
+const WORTH_CHECKING: f32 = 0.7;
+
+/// The probability of the most likely token.
+fn top_probability(logits: &[f32]) -> f32 {
+    /// Logits this much smaller than the largest add nothing, and most are.
+    const NEGLIGIBLE: f32 = 16.0;
+    let max = row_max(logits);
+    1.0 / logits.iter().map(|l| l - max).filter(|&l| l > -NEGLIGIBLE).map(f32::exp).sum::<f32>()
 }
 
 /// Fail unless `draft` spells every token like `target` (a draft model must
@@ -228,6 +244,7 @@ impl<'m> Speculator<'m> {
                 Source::Model => self.model_len.update(proposed, accepted),
             }
         }
+        let n = n.min(self.cfg.max_draft);
         let mut draft = Draft::default();
         if let Some(min) = self.cfg.lookup {
             let found = lookup(context, min, n.min(self.lookup_len.current));
@@ -235,7 +252,7 @@ impl<'m> Speculator<'m> {
             draft = Draft { tokens: found[..take].to_vec(), dists: None, source: Some(Source::Lookup) };
         }
         if draft.tokens.is_empty() {
-            draft = self.decode_draft(context, n.min(self.model_len.current), guide, budget, &is_stop)?;
+            draft = self.decode_draft(context, n, guide, budget, &is_stop)?;
         }
         self.pending = draft.source.filter(|_| !draft.tokens.is_empty()).map(|s| (s, draft.tokens.len()));
         Ok(draft)
@@ -251,15 +268,25 @@ impl<'m> Speculator<'m> {
         is_stop: &impl Fn(u32) -> bool,
     ) -> Result<Draft> {
         let Some(d) = self.drafter.as_mut() else { return Ok(Draft::default()) };
-        let Some((mut logits, n)) = d.start(context, n)? else { return Ok(Draft::default()) };
         let mut fork = guide.and_then(|g| Some((g.constraint.fork()?, g.tokenizer)));
+        // A constraint makes sure of tokens the head is not confident of.
+        let by_confidence = self.cfg.adaptive && fork.is_none() && matches!(d, Drafter::Mtp(_));
+        let n = if by_confidence { n } else { n.min(self.model_len.current) };
+        let Some((mut logits, n)) = d.start(context, n)? else { return Ok(Draft::default()) };
         let stochastic = fork.is_none() && !self.sampler.config().is_greedy();
         self.closing.cut = false;
         let mut greedy = Sampler::new(SamplingConfig { temperature: 0.0, ..self.sampler.config().clone() });
         // The context at each guess, for the repetition penalty.
         let mut seen = context.to_vec();
         let (mut tokens, mut dists) = (Vec::new(), Vec::new());
+        let mut confident = 1.0;
         for i in 0..n {
+            // How likely the best guess is, not the one drawn: leaving out
+            // guesses for what they are would change the distribution.
+            confident *= if by_confidence { top_probability(&logits) } else { 1.0 };
+            if confident < WORTH_CHECKING {
+                break;
+            }
             let token = match &mut fork {
                 Some((constraint, tokenizer)) => {
                     let mut g = Guide { constraint: constraint.as_mut(), tokenizer: *tokenizer };
