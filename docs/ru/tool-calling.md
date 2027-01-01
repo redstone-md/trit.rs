@@ -3,7 +3,7 @@
 *[English version](../tool-calling.md) · [README](../../README.ru.md) · [Сервер](server.md)*
 
 Инструменты доходят до модели так, как её обучали: промпт побайтно совпадает с выводом
-собственного Jinja-шаблона модели в `transformers` (Qwen3/Bonsai, Maple, Qwen3.5 и
+собственного Jinja-шаблона модели в `transformers` (Qwen3/Bonsai, Maple, Qwen3.5, Qwen4 и
 Ternary-Bonsai 27B, 2 и 2.5; проверяется в `tests/chat_templates.rs` и
 `tests/chat_templates_xml.rs`). Описания функций идут в системный промпт
 (`<tools>…</tools>`), а модель отвечает блоками в формате Hermes
@@ -26,7 +26,7 @@ Ternary-Bonsai 27B, 2 и 2.5; проверяется в `tests/chat_templates.rs
 стриминге) с `finish_reason: "function_call"`, а сообщения `role: "function"` принимаются
 как результаты инструментов.
 
-**Вызовы в XML.** Qwen3.5, Ternary-Bonsai-27B, Ternary-Bonsai-2 и 2.5 обучены писать вызовы
+**Вызовы в XML.** Qwen3.5, Qwen4, Ternary-Bonsai-27B, Ternary-Bonsai-2 и 2.5 обучены писать вызовы
 иначе, и trit следует этому, если того требует чат-шаблон, сохранённый в файле модели (в нём
 есть `<function=`); файлы, сконвертированные без шаблона, и все остальные модели используют
 Hermes:

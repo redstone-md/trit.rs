@@ -3,6 +3,7 @@
 mod glm;
 mod layout;
 mod marks;
+mod qwen4;
 mod reasoning;
 mod session;
 mod template;

@@ -3,7 +3,7 @@
 *[Русская версия](ru/tool-calling.md) · [README](../README.md) · [Server](server.md)*
 
 Tools reach the model the way it was trained: the prompt is byte-identical to the output of
-the model's own Jinja template in `transformers` (Qwen3/Bonsai, Maple, Qwen3.5 and
+the model's own Jinja template in `transformers` (Qwen3/Bonsai, Maple, Qwen3.5, Qwen4 and
 Ternary-Bonsai 27B, 2 and 2.5; checked by `tests/chat_templates.rs` and
 `tests/chat_templates_xml.rs`). Function descriptions go into the system prompt
 (`<tools>…</tools>`), and the model answers with blocks in the Hermes format
@@ -26,7 +26,7 @@ most one call, returned as `message.function_call` (`delta.function_call` when s
 with `finish_reason: "function_call"`, and `role: "function"` messages are taken as tool
 results.
 
-**Calls as XML.** Qwen3.5, Ternary-Bonsai-27B, Ternary-Bonsai-2 and 2.5 are trained to write
+**Calls as XML.** Qwen3.5, Qwen4, Ternary-Bonsai-27B, Ternary-Bonsai-2 and 2.5 are trained to write
 calls differently, and trit follows when the chat template kept in the model file asks for
 it (it holds `<function=`); files converted without a template, and all other models, use
 Hermes:

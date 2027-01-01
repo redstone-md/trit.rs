@@ -19,7 +19,7 @@ pub enum CallFormat {
     /// (Hermes; Qwen3, Ternary-Bonsai, Maple).
     Hermes,
     /// `<tool_call>` around `<function=NAME>` and `<parameter=NAME>` blocks
-    /// (Qwen3.5, Ternary-Bonsai 27B, 2 and 2.5).
+    /// (Qwen3.5, Qwen4, Ternary-Bonsai 27B, 2 and 2.5).
     QwenXml,
 }
 
@@ -276,7 +276,8 @@ impl ChatTemplate {
                 out.push_str(&format!("{before}{}{after}", marks.text(content)));
             }
             Self::ChatMl { .. } | Self::QwenXml { .. } => {
-                let content = if matches!(self, Self::QwenXml { .. }) { content.trim() } else { content };
+                let trims = matches!(self, Self::QwenXml { variant, .. } if *variant != XmlVariant::Qwen4);
+                let content = if trims { content.trim() } else { content };
                 push_turn(out, if role == Role::System { "system" } else { "user" }, content);
             }
         }
@@ -354,7 +355,8 @@ impl ChatTemplate {
             Self::Plain { assistant, .. } => out.push_str(assistant),
             Self::Glm { .. } => out.push_str(&glm::reply_prefix(start)),
             Self::Marked(marks) => out.push_str(marks.assistant[0]),
-            Self::ChatMl { .. } | Self::QwenXml { .. } => out.push_str(&start.chatml()),
+            Self::ChatMl { .. } => out.push_str(&start.chatml()),
+            Self::QwenXml { variant, .. } => out.push_str(&variant.reply_prefix(start)),
         }
     }
 

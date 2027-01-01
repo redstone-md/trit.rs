@@ -8,7 +8,8 @@ bonsai2.jinja (prism-ml/Ternary-Bonsai-2-2B-mlx-2bit), bonsai25.jinja
 (prism-ml/Ternary-Bonsai-2.5-27B-mlx-2bit), falcon3.jinja
 (tiiuae/Falcon3-1B-Instruct-1.58bit) and bitnet.jinja (microsoft/bitnet-b1.58-2B-4T),
 these two from the `chat_template` of tokenizer_config.json, and
-glm53.jinja (zai-org/GLM-5.3-Flash).
+glm53.jinja (zai-org/GLM-5.3-Flash) and qwen4.jinja (the `tokenizer.chat_template` of a
+Qwen4-35B-A3B GGUF file).
 Every line holds a template name, an OpenAI chat request (as raw JSON text, whose
 key order matters) and the prompt transformers renders for it.
 """
@@ -24,6 +25,7 @@ from gen_chat_templates import NO_PARAMS, READ_FILE, WEATHER, call
 XML = ["qwen35", "bonsai27", "bonsai2", "bonsai25"]
 MARKED = ["falcon3", "bitnet"]
 GLM = ["glm53"]
+QWEN4 = ["qwen4"]
 EOS = {"falcon3": "<|endoftext|>", "bitnet": "<|eot_id|>"}
 
 EDIT_ARGS = {
@@ -100,6 +102,12 @@ CASES = [
     (GLM, {"messages": PLAIN[:3], **MEDIUM}),
     (GLM, {"messages": PLAIN[:1], **HIGH}),
     (GLM, {"messages": [PLAIN[0], {"role": "assistant", "content": " Calling. "}, {"role": "tool", "content": "18°C\n"}, {"role": "tool", "content": "x"}]}),
+    (QWEN4, {"messages": PLAIN}),
+    (QWEN4, {"messages": [SYSTEM] + PLAIN[:1], **LOW}),
+    (QWEN4, {"messages": [{"role": "system", "content": ""}] + PLAIN[:1], **HIGH}),
+    (QWEN4, {"messages": ANSWERED, "tools": [WEATHER]}),
+    (QWEN4, {"messages": [SYSTEM] + EDITING, "tools": [READ_FILE, NO_PARAMS]}),
+    (QWEN4, {"messages": [SYSTEM] + EDITING[:4], "tools": [READ_FILE, NO_PARAMS], **OFF}),
 ]
 
 
@@ -113,7 +121,7 @@ def with_objects(messages):
 
 
 def main():
-    templates = {name: (pathlib.Path(sys.argv[1]) / f"{name}.jinja").read_text() for name in XML + MARKED + GLM}
+    templates = {name: (pathlib.Path(sys.argv[1]) / f"{name}.jinja").read_text() for name in XML + MARKED + GLM + QWEN4}
     for i, (names, request) in enumerate(CASES):
         raw = json.dumps(request, ensure_ascii=i % 3 == 1, separators=(",", ":") if i % 2 else None)
         for name in names:

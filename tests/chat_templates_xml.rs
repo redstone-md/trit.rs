@@ -1,4 +1,4 @@
-//! Prompts of the models that write tool calls as XML (Qwen3.5 and
+//! Prompts of the models that write tool calls as XML (Qwen3.5, Qwen4 and
 //! Ternary-Bonsai 27B, 2 and 2.5) and of the templates made of marks
 //! (Falcon3, BitNet), and of GLM-5.3, byte for byte as HF transformers renders them with the
 //! models' own chat templates, thinking on and off. The fixtures come from
@@ -29,6 +29,7 @@ fn source(name: &str) -> String {
         "bonsai27" => xml("", JSON, OPENS),
         "bonsai2" => xml("", PYTHON, SKIPS),
         "bonsai25" => xml("{%- if enable_thinking is defined and enable_thinking is true %}Reasoning effort is set to low.", JSON, OPENS),
+        "qwen4" => xml("Reasoning effort is set to {{- '<|im_start|>tool\\n' }}", JSON, "{{- '<think>' -}}"),
         "falcon3" => {
             r"{{- '<|user|>\n' + message['content'] + '\n' }}{{- '<|assistant|>\n' + message['content'] + eos_token + '\n' }}".into()
         }
@@ -91,14 +92,21 @@ fn prompts_match_the_reference_chat_templates() {
         *names.entry(name).or_insert(0) += 1;
     }
     let count = |n: &str| names[n];
-    assert_eq!(["qwen35", "bonsai27", "bonsai2", "bonsai25", "falcon3", "bitnet", "glm53"].map(count), [10, 10, 10, 14, 2, 2, 6]);
+    assert_eq!(
+        ["qwen35", "bonsai27", "bonsai2", "bonsai25", "falcon3", "bitnet", "glm53", "qwen4"].map(count),
+        [10, 10, 10, 14, 2, 2, 6, 6]
+    );
 }
 
 #[test]
 fn the_templates_are_recognised() {
-    for (name, think) in
-        [("qwen35", Thinking::Open), ("bonsai27", Thinking::Open), ("bonsai2", Thinking::Skip), ("bonsai25", Thinking::Open)]
-    {
+    for (name, think) in [
+        ("qwen35", Thinking::Open),
+        ("bonsai27", Thinking::Open),
+        ("bonsai2", Thinking::Skip),
+        ("bonsai25", Thinking::Open),
+        ("qwen4", Thinking::Open),
+    ] {
         let tokenizer = tokenizer(name);
         let template = template(&tokenizer);
         assert!(matches!(template, ChatTemplate::QwenXml { think: t, .. } if t == think), "{name}: {template:?}");
@@ -128,7 +136,7 @@ fn the_templates_are_recognised() {
 }
 
 /// What a request says about thinking changes the start of the reply only,
-/// except for the one template whose system turn tells how much to think.
+/// except for the templates whose system turn tells how much to think.
 #[test]
 fn thinking_leaves_the_conversation_as_it_is() {
     let mut checked = 0;
@@ -140,8 +148,9 @@ fn thinking_leaves_the_conversation_as_it_is() {
         if !name.starts_with("falcon") && !name.starts_with("bitnet") {
             let on = with(r#""chat_template_kwargs":{"enable_thinking":true}"#);
             let off = with(r#""chat_template_kwargs":{"enable_thinking":false}"#);
-            assert!(on.ends_with("<|im_start|>assistant\n<think>\n") && off.ends_with("<think>\n\n</think>\n\n"));
-            assert_eq!(history(on) == history(off), name != "bonsai25", "{name}: {raw}");
+            let (open, empty) = if name == "qwen4" { ("<think>", "<think></think>") } else { ("<think>\n", "<think>\n\n</think>\n\n") };
+            assert!(on.ends_with(&format!("<|im_start|>assistant\n{open}")) && off.ends_with(empty));
+            assert_eq!(history(on) == history(off), !["bonsai25", "qwen4"].contains(&name.as_str()), "{name}: {raw}");
             checked += 1;
         } else {
             assert_eq!(with(r#""reasoning_effort":"high""#), render(&name, &raw));
@@ -154,7 +163,7 @@ fn thinking_leaves_the_conversation_as_it_is() {
 /// reasoning block that the models' templates drop from earlier replies.
 #[test]
 fn turns_match_the_first_prompt() {
-    for name in ["qwen35", "bonsai27", "bonsai2", "bonsai25", "falcon3", "bitnet", "glm53"] {
+    for name in ["qwen35", "bonsai27", "bonsai2", "bonsai25", "qwen4", "falcon3", "bitnet", "glm53"] {
         let template = template(&tokenizer(name));
         for system in ["", "Be brief."] {
             let mut messages = vec![json!({ "role": "user", "content": "hi" })];

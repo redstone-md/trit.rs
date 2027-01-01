@@ -1,6 +1,7 @@
 //! Prompt layout of the ChatML models that write tool calls as XML: Qwen3.5
-//! and Ternary-Bonsai 27B, 2 and 2.5.
+//! and Ternary-Bonsai 27B, 2 and 2.5 ([`qwen4`] lays out what Qwen4 does otherwise).
 
+use super::qwen4;
 use super::template::{last_query_index, split_think};
 use super::{
     ChatMessage, Effort, ReplyStart, Role, Thinking, ToolCall, IM_END, IM_START, THINK_CLOSE, THINK_OPEN, TOOL_CALL_CLOSE, TOOL_CALL_OPEN,
@@ -21,6 +22,8 @@ pub enum XmlVariant {
     /// Ternary-Bonsai-2.5-27B: JSON scalars too; the system turn tells how
     /// much to reason, and earlier replies keep their reasoning.
     Efforts,
+    /// Qwen4: JSON scalars and a level of effort too, in a layout of its own.
+    Qwen4,
 }
 
 /// The text after the tools of the system turn.
@@ -41,6 +44,8 @@ impl XmlVariant {
     pub(super) fn detect(template: &str) -> Option<Self> {
         if !template.contains(MARKER) {
             None
+        } else if qwen4::detect(template) {
+            Some(Self::Qwen4)
         } else if template.contains("Reasoning effort is set to ") {
             Some(Self::Efforts)
         } else if template.contains("else args_value | string") {
@@ -66,6 +71,10 @@ impl XmlVariant {
             _ => (None, 0),
         };
         let mut out = self.system_turn(system, tools, start);
+        if self == Self::Qwen4 {
+            messages[first..].iter().for_each(|m| qwen4::push_message(&mut out, m));
+            return out + &qwen4::reply_prefix(start);
+        }
         let last_query = last_query_index(messages, str::trim);
         for (i, m) in messages.iter().enumerate().skip(first) {
             match m.role {
@@ -88,6 +97,9 @@ impl XmlVariant {
 
     /// The system turn, empty if there is none.
     pub(super) fn system_turn(self, system: Option<&str>, tools: &[String], start: ReplyStart) -> String {
+        if self == Self::Qwen4 {
+            return qwen4::system_turn(system, tools, start);
+        }
         let mut parts: Vec<String> = self.effort_line(start).map(String::from).into_iter().collect();
         if !tools.is_empty() {
             let list: String = tools.iter().map(|t| format!("\n{t}")).collect();
@@ -145,7 +157,16 @@ impl XmlVariant {
         out.push_str(&format!("{IM_END}\n"));
     }
 
-    fn push_call(self, out: &mut String, call: &ToolCall) {
+    /// The text that starts a reply.
+    pub(super) fn reply_prefix(self, start: ReplyStart) -> String {
+        if self == Self::Qwen4 {
+            qwen4::reply_prefix(start)
+        } else {
+            start.chatml()
+        }
+    }
+
+    pub(super) fn push_call(self, out: &mut String, call: &ToolCall) {
         out.push_str(&format!("{TOOL_CALL_OPEN}\n<function={}>\n", call.name));
         match Json::parse(&call.arguments) {
             Ok(arguments @ Json::Object(_)) => {
