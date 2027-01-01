@@ -166,7 +166,8 @@ Qwen4-35B-A3B (`UD-IQ4_XS`, 32 GB with its n-gram table) with the prediction hea
 (6 threads, dual-channel DDR4-2666, 18 GB of memory for the process, other services running);
 "text" is a Russian explanation of hash tables (38 prompt tokens, 150 generated), "edit" renames a
 variable in a 20-line function (156 and 130). The last row is the median of three runs, with a
-head that stops when unsure; the others are one run each from before it did. The 70% were chosen
+head that stops when unsure; the others are one run each from before it did and before the experts
+were computed in larger pieces (no speculation has since reached 9.1 on the text). The 70% were chosen
 on these two prompts, so other text may gain less. The output always equals plain generation byte
 for byte:
 
@@ -178,7 +179,7 @@ for byte:
 | `--mtp --draft-max 3` | 10.3 tok/s | 55% | — | — |
 | `--mtp --lookup --draft-max 2` | 10.9 tok/s | 59% | — | — |
 | `--mtp --lookup --draft-max 3` | — | — | 14.9 tok/s | 85% |
-| `--mtp`, stops when unsure | **11.5 tok/s** | 76% | **15.7 tok/s** | 95% |
+| `--mtp`, stops when unsure | **12.3 tok/s** | 76% | **16.8 tok/s** | 95% |
 
 **What to expect on a Pi.** A pass over `k + 1` tokens costs more than one: on x86 a
 verification pass of the 27B (decoding time without guessing time, divided by the number of
