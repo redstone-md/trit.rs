@@ -3,7 +3,7 @@
 use super::meta::MetaValue;
 use super::names::{block, BITNET, BITNET_B158, GLM5_NEXT, KIMI_LINEAR, QWEN35, QWEN4};
 use super::tensor::I2_S;
-use super::{GgufModel, MAX_IMPORTED_CONTEXT};
+use super::GgufModel;
 use crate::models::{
     ActivationKind, HyperConnectionConfig, LayerAttention, LinearAttentionConfig, LinearKind, NgramConfig, TransformerConfig,
 };
@@ -267,7 +267,7 @@ impl GgufModel {
             num_heads: heads,
             num_kv_heads: kv_heads,
             head_dim,
-            max_seq_len: self.need_u64("context_length")?.min(MAX_IMPORTED_CONTEXT),
+            max_seq_len: self.need_u64("context_length")?.min(TransformerConfig::MAX_SEQ_LEN),
             rope_theta: self.opt_f64("rope.freq_base").map_or(TransformerConfig::DEFAULTS.rope_theta, |x| x as f32),
             norm_eps: self.opt_f64("attention.layer_norm_rms_epsilon").map_or(TransformerConfig::DEFAULTS.norm_eps, |x| x as f32),
             qk_norm: self.arch == "qwen3" || qwen35,

@@ -38,9 +38,6 @@ pub const PREPROCESSOR_CONFIG_FILE: &str = "preprocessor_config.json";
 /// Prefix of decoder tensors in HuggingFace checkpoints.
 const MODEL_PREFIX: &str = "model.";
 
-/// Longest context for which rotary tables are precomputed on import.
-const MAX_IMPORTED_CONTEXT: usize = 32768;
-
 /// A HuggingFace model directory.
 pub struct HfModel {
     dir: PathBuf,

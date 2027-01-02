@@ -181,8 +181,8 @@ pub fn describe_speculation(generator: &Generator<'_>) -> Option<String> {
     ))
 }
 
-/// Context of `trit chat` and `trit serve` unless `--ctx` is given: imported
-/// models allow 32k tokens, whose KV cache alone would not fit small boards.
+/// Context of `trit chat` and `trit serve` unless `--ctx` is given: models
+/// allow up to a million tokens, whose KV cache would not fit most machines.
 const DEFAULT_CHAT_CONTEXT: usize = 8192;
 
 /// Context size for a chat: `ctx`, else the model's maximum up to 8192

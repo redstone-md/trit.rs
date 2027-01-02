@@ -85,7 +85,7 @@ fn kimi_linear_config_is_imported() {
     let moe = c.moe.expect("experts");
     assert_eq!((moe.num_experts, moe.experts_per_token, moe.shared_intermediate_size, moe.dense_layers), (4, 2, 16, 1));
     assert_eq!((moe.routing, moe.normalize_weights, moe.routed_scaling_factor), (Routing::Sigmoid, true, 2.446));
-    assert_eq!(c.max_seq_len, 32768, "model_max_length, capped");
+    assert_eq!(c.max_seq_len, 1048576, "model_max_length");
 }
 
 #[test]

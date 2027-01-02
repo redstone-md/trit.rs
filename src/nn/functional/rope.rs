@@ -1,15 +1,23 @@
 //! Rotary position embedding.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use rayon::prelude::*;
 
 use crate::tensor::{Backward, Ctx, Tensor};
 
-/// Precomputed `cos`/`sin` tables, `[max_positions, head_dim / 2]`.
+/// Consecutive positions whose rotations are computed together.
+const BLOCK: usize = 1024;
+
+/// Tables of the `cos` and `sin` of every position up to `max_positions`
+/// and each of the `head_dim / 2` frequencies. They are computed a block of
+/// positions at a time, when one is first used: models that allow a million
+/// positions take no more memory than the context in use.
 pub struct RopeTables {
-    pub cos: Vec<f32>,
-    pub sin: Vec<f32>,
+    freqs: Vec<f32>,
+    gain: f32,
+    /// The `cos`, then the `sin` of each position, for [`BLOCK`] of them.
+    blocks: Vec<OnceLock<Vec<f32>>>,
     pub half: usize,
     pub max_positions: usize,
 }
@@ -24,17 +32,26 @@ impl RopeTables {
     /// Tables for explicit rotation frequencies (one per pair of dimensions),
     /// with `cos`/`sin` multiplied by `gain`.
     pub fn from_frequencies(freqs: &[f32], max_positions: usize, gain: f32) -> Self {
-        let half = freqs.len();
-        let len = max_positions.checked_mul(half).expect("rotary table size overflows usize");
-        let (mut cos, mut sin) = (Vec::with_capacity(len), Vec::with_capacity(len));
-        for pos in 0..max_positions {
-            for &freq in freqs {
-                let angle = pos as f32 * freq;
-                cos.push(angle.cos() * gain);
-                sin.push(angle.sin() * gain);
-            }
+        let blocks = (0..max_positions.div_ceil(BLOCK)).map(|_| OnceLock::new()).collect();
+        Self { freqs: freqs.to_vec(), gain, blocks, half: freqs.len(), max_positions }
+    }
+
+    /// The `cos` and the `sin` of position `pos`, one per frequency.
+    pub fn at(&self, pos: usize) -> (&[f32], &[f32]) {
+        assert!(pos < self.max_positions, "position {pos} exceeds rotary table of {}", self.max_positions);
+        let block = self.blocks[pos / BLOCK].get_or_init(|| self.block(pos / BLOCK));
+        block[pos % BLOCK * 2 * self.half..][..2 * self.half].split_at(self.half)
+    }
+
+    fn block(&self, index: usize) -> Vec<f32> {
+        let first = index * BLOCK;
+        let positions = first..(first + BLOCK).min(self.max_positions);
+        let mut out = Vec::with_capacity(positions.len() * 2 * self.half);
+        for pos in positions {
+            out.extend(self.freqs.iter().map(|freq| (pos as f32 * freq).cos() * self.gain));
+            out.extend(self.freqs.iter().map(|freq| (pos as f32 * freq).sin() * self.gain));
         }
-        Self { cos, sin, half, max_positions }
+        out
     }
 
     /// Rotate every `d`-wide head of a `[B, T, H, D]` buffer in place ("rotate
@@ -44,8 +61,7 @@ impl RopeTables {
         assert!(2 * self.half <= d, "rotary table of {} dims for heads of {d}", 2 * self.half);
         assert!(start + seq <= self.max_positions, "position {} exceeds rotary table of {}", start + seq, self.max_positions);
         crate::kernels::pool::for_each_chunk(data, heads * d, |r, row| {
-            let pos = start + r % seq;
-            let (c, s) = (&self.cos[pos * self.half..(pos + 1) * self.half], &self.sin[pos * self.half..(pos + 1) * self.half]);
+            let (c, s) = self.at(start + r % seq);
             for head in row.chunks_mut(d) {
                 let (x1, x2) = head[..2 * self.half].split_at_mut(self.half);
                 for i in 0..self.half {
@@ -68,12 +84,12 @@ impl RopeTables {
         let max = positions.iter().flatten().copied().max().unwrap_or(0) as usize;
         assert!(max < self.max_positions, "position {max} exceeds rotary table of {}", self.max_positions);
         data.par_chunks_mut(heads * d).enumerate().for_each(|(r, row)| {
-            let pos = &positions[r % seq];
-            let at = |i: usize| (pos[axes.get(i).copied().unwrap_or(0) as usize] as usize) * self.half + i;
+            let tables = positions[r % seq].map(|pos| self.at(pos as usize));
             for head in row.chunks_mut(d) {
                 let (x1, x2) = head[..2 * self.half].split_at_mut(self.half);
                 for i in 0..self.half {
-                    let (c, s) = (self.cos[at(i)], self.sin[at(i)]);
+                    let (cos, sin) = tables[axes.get(i).copied().unwrap_or(0) as usize];
+                    let (c, s) = (cos[i], sin[i]);
                     let (a, b) = (x1[i], x2[i]);
                     x1[i] = a * c - b * s;
                     x2[i] = b * c + a * s;
@@ -112,4 +128,24 @@ pub fn rope(x: &Tensor, tables: &Arc<RopeTables>, start: usize) -> Tensor {
     tables.rotate(&mut out, seq, heads, head_dim, start, false);
     let op = RopeBackward { tables: tables.clone(), seq, heads, head_dim, start };
     Tensor::from_op(out, x.shape().clone(), op, vec![x.clone()])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn positions_are_computed_when_used() {
+        let tables = RopeTables::new(4, 1 << 20, 10_000.0);
+        let computed = || tables.blocks.iter().filter(|b| b.get().is_some()).count();
+        assert_eq!(computed(), 0);
+        for pos in [0, BLOCK - 1, BLOCK, 65_537, (1 << 20) - 1] {
+            let angles = [1.0, 0.01].map(|freq| pos as f32 * freq);
+            let (cos, sin) = tables.at(pos);
+            assert_eq!((cos, sin), (&angles.map(f32::cos)[..], &angles.map(f32::sin)[..]), "position {pos}");
+        }
+        assert_eq!(computed(), 4);
+        // The last block may be shorter.
+        assert_eq!(RopeTables::new(4, BLOCK + 3, 10_000.0).at(BLOCK + 2).0.len(), 2);
+    }
 }

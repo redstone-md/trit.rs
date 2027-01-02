@@ -33,6 +33,8 @@ and older are in [docs/changelog/0.2.md](docs/changelog/0.2.md). The format foll
 
 ### Changed
 
+- GGUF and HuggingFace models run with contexts beyond 32768 tokens, up to what the model allows, when
+  `--ctx` asks for it; the defaults are as before. `.trit` files converted earlier keep the old limit.
 - Mixture-of-experts models larger than the available memory decode 1.8 to 2.5 times faster from an NVMe
   SSD: the chosen experts are read ahead instead of by page faults (Linux, macOS).
 - Experts in the codebook types are read past the page cache on Linux, while others are computed with,

@@ -4,7 +4,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use super::{MAX_IMPORTED_CONTEXT, PREPROCESSOR_CONFIG_FILE};
+use super::PREPROCESSOR_CONFIG_FILE;
 use crate::image::ImageProcessorConfig;
 use crate::models::{
     ActivationKind, AttentionOverride, HyperConnectionConfig, LayerAttention, LinearAttentionConfig, LinearKind, MoeConfig, PerLayerInputs,
@@ -88,7 +88,7 @@ pub fn config_from_hf(v: &Value, has_lm_head: bool) -> Result<TransformerConfig>
         // GLM-5.3-Flash writes the width of its rotary slice, zero.
         head_dim: opt("head_dim").filter(|&d| d > 0).unwrap_or_else(|| TransformerConfig::default_head_dim(hidden, heads)),
         // Kimi Linear only gives the tokenizer's `model_max_length`.
-        max_seq_len: opt("max_position_embeddings").or(opt("model_max_length")).unwrap_or(2048).min(MAX_IMPORTED_CONTEXT),
+        max_seq_len: opt("max_position_embeddings").or(opt("model_max_length")).unwrap_or(2048).min(TransformerConfig::MAX_SEQ_LEN),
         activation: activation_from_hf(v)?,
         final_logit_softcap: v["final_logit_softcapping"].as_f64().map(|x| x as f32),
         embedding_scale: gemma4.then(|| (hidden as f32).sqrt()),

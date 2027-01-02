@@ -1,6 +1,6 @@
 use serde_json::Value;
 
-use super::{config_from_hf, MAX_IMPORTED_CONTEXT};
+use super::config_from_hf;
 use crate::models::{ActivationKind, LayerAttention, Routing};
 use crate::nn::RopeScaling;
 
@@ -13,7 +13,7 @@ fn llama_config_mapping() {
         "tie_word_embeddings": false
     });
     let c = config_from_hf(&v, true).unwrap();
-    assert_eq!((c.head_dim, c.num_kv_heads, c.max_seq_len), (16, 2, MAX_IMPORTED_CONTEXT));
+    assert_eq!((c.head_dim, c.num_kv_heads, c.max_seq_len), (16, 2, 131072));
     assert!(!c.tie_embeddings && !c.qk_norm && c.rope_scaling.is_none() && c.activation_blocks);
     assert!(config_from_hf(&v, false).unwrap().tie_embeddings);
 }

@@ -103,7 +103,7 @@ pub enum Positions<'a> {
     Grid(&'a [[u32; 3]]),
 }
 
-/// Rotary position embedding with cached `cos`/`sin` tables.
+/// Rotary position embedding with tables of `cos` and `sin`.
 #[derive(Clone)]
 pub struct RotaryEmbedding {
     tables: Arc<RopeTables>,
@@ -157,11 +157,8 @@ impl RotaryEmbedding {
         assert_eq!(x.size(3), 2 * half, "interleaved rope covers the whole head");
         let (seq, heads, d) = (x.size(1), x.size(2), x.size(3));
         let mut out = x.to_vec();
-        let cos = &self.tables.cos;
-        let sin = &self.tables.sin;
         for (r, row) in out.chunks_mut(heads * d).enumerate() {
-            let pos = start + r % seq;
-            let (c, s) = (&cos[pos * half..(pos + 1) * half], &sin[pos * half..(pos + 1) * half]);
+            let (c, s) = self.tables.at(start + r % seq);
             for head in row.chunks_mut(d) {
                 for i in 0..half {
                     let (a, b) = (head[2 * i], head[2 * i + 1]);

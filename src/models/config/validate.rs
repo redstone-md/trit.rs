@@ -20,9 +20,8 @@ const MAX_NGRAM: usize = 64;
 const MAX_NGRAM_ROWS: u64 = 1 << 40;
 
 impl TransformerConfig {
-    /// Longest supported context. The rotary tables are built for every
-    /// position up front, so a header's `max_seq_len` decides an allocation
-    /// that no tensor data in the file bounds.
+    /// Longest supported context: a header's `max_seq_len` decides
+    /// allocations that no tensor data in the file bounds.
     pub const MAX_SEQ_LEN: usize = 1 << 20;
 
     /// Deepest supported stack (real models have a few hundred layers at

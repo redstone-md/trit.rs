@@ -72,7 +72,7 @@ empty string count as absent.
   at startup the server prints a note when it guesses that replies start with reasoning.
 * **Prompt cache** — coding assistants resend the whole conversation every turn, and the
   server computes only what it has not seen: the prefix comes from the current KV cache
-  (`--ctx` tokens, by default the model's maximum but at most 8192), from other
+  (`--ctx` tokens, up to the model's maximum and by default at most 8192), from other
   conversations kept in memory or from disk — see
   [Prompt caching](#prompt-caching-as-in-openai-and-anthropic). The number of cached tokens is
   reported in `usage.prompt_tokens_details.cached_tokens` and `timings.cache_n`; the result

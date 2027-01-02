@@ -42,7 +42,6 @@ pub const MAGIC: [u8; 4] = *b"GGUF";
 const EXPERT_LIST: &str = ".experts.";
 /// Pre-tokeniser of GLM models: words that are tokens are not merged.
 const GLM_PRE: &str = "glm4";
-const MAX_IMPORTED_CONTEXT: usize = 32768;
 /// trit name ending of a delta-rule layer's decay-rate logarithms.
 const A_LOG_SUFFIX: &str = ".A_log";
 
