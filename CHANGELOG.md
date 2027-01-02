@@ -11,6 +11,8 @@ and older are in [docs/changelog/0.2.md](docs/changelog/0.2.md). The format foll
 
 - **[`trit agent`](docs/agent.md)** lets a model work on a project step by step: it reads and edits files and
   runs commands in containers without network, until a given check passes. In the library: `trit::agent`.
+- **[`/v1/responses`](docs/server.md#responses-api)**: `trit serve` also speaks OpenAI's Responses API, streamed or
+  not, with functions, JSON replies and references to earlier responses.
 - **Programming tasks** for `trit eval-tasks` and `trit improve`: `python` runs the function a model
   writes in a container of its own, and `manual` asks for programs in a made-up language with a page of
   its manual, all of it or none, which measures whether a model works from documentation.

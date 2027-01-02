@@ -4,6 +4,7 @@ mod listing;
 mod logprobs;
 mod request;
 mod response;
+mod responses;
 
 use serde_json::{json, Value};
 
@@ -14,6 +15,7 @@ pub use listing::{Listed, TokenListing};
 pub use logprobs::{chat_logprobs, text_logprobs, SpelledToken, MAX_TOP_LOGPROBS};
 pub use request::{parse_conversation, parse_messages, ChatRequest};
 pub use response::{CallStyle, ChatDialect, Dialect, Finished, LlamaDialect, Meta, TextDialect};
+pub use responses::{KeptResponses, ResponsesDialect, ResponsesRequest};
 
 /// Keys that may hold the generation limit, most specific first.
 const MAX_TOKEN_KEYS: [&str; 3] = ["max_completion_tokens", "max_tokens", "n_predict"];
@@ -26,6 +28,8 @@ pub const MAX_CHOICES: usize = 64;
 pub enum Endpoint {
     /// `/v1/chat/completions`
     Chat,
+    /// `/v1/responses`
+    Responses,
     /// `/v1/completions`
     Text,
     /// llama.cpp's `/completion`
@@ -127,7 +131,7 @@ fn refuse_constraints(body: &Value, endpoint: Endpoint) -> Result<()> {
 /// [`Params::logprobs`] of a request to `endpoint`.
 fn parse_logprobs(body: &Value, endpoint: Endpoint) -> Result<Option<usize>> {
     let key = match endpoint {
-        Endpoint::Chat => "top_logprobs",
+        Endpoint::Chat | Endpoint::Responses => "top_logprobs",
         Endpoint::Text => "logprobs",
         // Not an option of llama.cpp's endpoint (which has `n_probs`), and ignored as before.
         Endpoint::Llama => return Ok(None),

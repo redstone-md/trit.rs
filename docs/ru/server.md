@@ -15,6 +15,7 @@ trit serve -m bonsai-8b.trit --host 0.0.0.0 --port 8080 --ctx 8192 --no-think
 | Эндпоинт | Что делает |
 |---|---|
 | `POST /v1/chat/completions` | чат: `messages` (`system`/`developer`/`user`/`assistant`/`tool`; строка или массив частей `{type: "text", text}` и `{type: "image_url", image_url: {url: "data:image/…;base64,…"}}` — см. [Изображения](vision.md#изображения-через-сервер); сообщения `assistant` могут нести `tool_calls` и `reasoning_content`), `tools`, `tool_choice`, `parallel_tool_calls`, `response_format`, `reasoning_effort` и `chat_template_kwargs.enable_thinking` (см. [Рассуждение для отдельного запроса](#рассуждение-для-отдельного-запроса)), устаревшие `functions`/`function_call`, `max_tokens`/`max_completion_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `repeat_penalty`/`repetition_penalty`, `presence_penalty`, `frequency_penalty`, `repeat_last_n`, `logit_bias`, `stop`, `stream`, `stream_options.include_usage`, `n`, `logprobs`/`top_logprobs` (см. [Несколько вариантов](#несколько-вариантов-и-логарифмы-вероятностей)) |
+| `POST /v1/responses` | Responses API от OpenAI: `input` (строка или элементы), `instructions`, `tools`, `text.format`, `reasoning.effort`, `max_output_tokens`, `previous_response_id`, `store`, `stream` и параметры сэмплирования выше (см. [Responses API](#responses-api)) |
 | `POST /v1/completions` | продолжение текста (`prompt` — строка или id токенов), те же параметры сэмплирования, `n`, `logprobs` (число) |
 | `POST /completion` | в стиле llama.cpp (`prompt`, `n_predict`, `stream`; один вариант) |
 | `GET /v1/models`, `GET /v1/models/{id}` | id модели — имя файла без расширения; поле `model` в запросах может быть любым |
@@ -105,6 +106,24 @@ trit serve -m bonsai-8b.trit --host 0.0.0.0 --port 8080 --ctx 8192 --no-think
   свои контексты.
 * `-n` задаёт длину ответа по умолчанию для `/v1/completions` и `/completion`; чат-запрос без
   `max_tokens` генерирует до конца реплики (в пределах контекста).
+
+## Responses API
+
+`POST /v1/responses` даёт те же ответы, что и чат, но в виде, которого ждут новые клиенты OpenAI:
+элементы вывода (`reasoning`, `message`, `function_call`), а в потоке — именованные события до
+`response.completed` (или `response.incomplete`, если ответ оборван лимитом токенов).
+
+* **Запрос может ссылаться на прошлые** — через `previous_response_id` или на отдельные элементы
+  (`item_reference`). Для этого последние ответы хранятся, только в памяти и не больше 32 МиБ,
+  если `store` не `false`. Ссылка на то, чего уже нет, например после перезапуска, отклоняется
+  (400); запрос со всем диалогом целиком работает всегда.
+* **Рассуждения** приходят как `reasoning_text` или как краткое изложение, если его просит
+  `reasoning.summary`: это всё рассуждение целиком, а не сокращённое. `reasoning_tokens` всегда 0:
+  эти токены учтены только в `output_tokens`.
+* **Из инструментов — только функции**: остальные (`web_search`, `custom`, …) работают у OpenAI
+  или требуют её моделей, и модель о них не узнаёт.
+* `background`, `conversation` и `prompt` отклоняются; логарифмы вероятностей не сообщаются, а
+  сохранённые ответы нельзя запросить или удалить.
 
 ## Отключения и длинные промпты
 

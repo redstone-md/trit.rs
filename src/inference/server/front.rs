@@ -181,9 +181,10 @@ impl Front {
             ("GET", "/models") => Ok(json!({ "object": "list", "data": [self.model_card] })),
             ("GET", r) if r.starts_with("/models/") => Ok(self.model_card.clone()),
             ("POST", "/chat/completions") => return Err(Endpoint::Chat),
+            ("POST", "/responses") => return Err(Endpoint::Responses),
             ("POST", "/completions") => return Err(Endpoint::Text),
             ("POST", "/completion") => return Err(Endpoint::Llama),
-            (_, "/health" | "/models" | "/chat/completions" | "/completions" | "/completion") => {
+            (_, "/health" | "/models" | "/chat/completions" | "/responses" | "/completions" | "/completion") => {
                 Err(Failure::new(405, "invalid_request_error", format!("{} is not supported on {}", req.method, req.path)))
             }
             _ => Err(Failure::new(404, "invalid_request_error", format!("no route for {} {}", req.method, req.path))),

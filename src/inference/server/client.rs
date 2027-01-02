@@ -120,11 +120,12 @@ impl Connection {
         self.wrote(sent);
     }
 
-    /// Write `value`: an event, or the body.
-    fn send(&mut self, value: &str) -> bool {
-        let sent = match &mut self.response {
-            Response::Events(events) => events.send(value),
-            Response::Json(body) => body.send(value.as_bytes()),
+    /// Write `value`: an event (called `name`, if it has one), or the body.
+    fn send(&mut self, name: Option<&str>, value: &str) -> bool {
+        let sent = match (&mut self.response, name) {
+            (Response::Events(events), Some(name)) => events.send_named(name, value),
+            (Response::Events(events), None) => events.send(value),
+            (Response::Json(body), _) => body.send(value.as_bytes()),
             _ => false,
         };
         self.wrote(sent)
@@ -220,7 +221,12 @@ impl Client {
     /// Send an event of the started stream, or the body of the started
     /// response; returns whether the client is still there.
     pub fn send(&self, value: &str) -> bool {
-        self.lock().send(value)
+        self.lock().send(None, value)
+    }
+
+    /// [`send`](Self::send) an event called `name`, if it has one.
+    pub fn send_event(&self, name: Option<&str>, value: &str) -> bool {
+        self.lock().send(name, value)
     }
 
     /// End the started response; returns whether the client was there to the end.

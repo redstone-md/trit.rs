@@ -135,6 +135,11 @@ impl<W: Write> EventStream<W> {
         self.0.send(format!("data: {data}\n\n").as_bytes())
     }
 
+    /// Send an event called `name`; returns whether the client is still there.
+    pub fn send_named(&mut self, name: &str, data: &str) -> bool {
+        self.0.send(format!("event: {name}\ndata: {data}\n\n").as_bytes())
+    }
+
     /// Send a comment, which clients skip; returns whether the client is still there.
     pub fn comment(&mut self, text: &str) -> bool {
         self.0.send(format!(": {text}\n\n").as_bytes())

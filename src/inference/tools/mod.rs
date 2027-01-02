@@ -46,6 +46,7 @@ use crate::{bail, Result};
 
 pub use calls::CallGrammar;
 pub use constraint::ReplyConstraint;
+pub(crate) use parser::random_id;
 pub use parser::{ParsedReply, ReplyCursor, ReplyEvent, ReplyParser};
 
 /// A function the model may call.

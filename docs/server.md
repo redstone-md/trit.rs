@@ -15,6 +15,7 @@ trit serve -m bonsai-8b.trit --host 0.0.0.0 --port 8080 --ctx 8192 --no-think
 | Endpoint | What it does |
 |---|---|
 | `POST /v1/chat/completions` | chat: `messages` (`system`/`developer`/`user`/`assistant`/`tool`; a string or an array of `{type: "text", text}` and `{type: "image_url", image_url: {url: "data:image/…;base64,…"}}` parts — see [Images](vision.md#images-through-the-server); `assistant` messages may carry `tool_calls` and `reasoning_content`), `tools`, `tool_choice`, `parallel_tool_calls`, `response_format`, `reasoning_effort` and `chat_template_kwargs.enable_thinking` (see [Thinking per request](#thinking-per-request)), the legacy `functions`/`function_call`, `max_tokens`/`max_completion_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `repeat_penalty`/`repetition_penalty`, `presence_penalty`, `frequency_penalty`, `repeat_last_n`, `logit_bias`, `stop`, `stream`, `stream_options.include_usage`, `n`, `logprobs`/`top_logprobs` (see [Several choices](#several-choices-and-log-probabilities)) |
+| `POST /v1/responses` | OpenAI's Responses API: `input` (a string or items), `instructions`, `tools`, `text.format`, `reasoning.effort`, `max_output_tokens`, `previous_response_id`, `store`, `stream` and the sampling parameters above (see [Responses API](#responses-api)) |
 | `POST /v1/completions` | text continuation (`prompt` is a string or token ids), the same sampling parameters, `n`, `logprobs` (a count) |
 | `POST /completion` | llama.cpp style (`prompt`, `n_predict`, `stream`; one choice) |
 | `GET /v1/models`, `GET /v1/models/{id}` | the model id is the file name without its extension; the `model` field of requests may be anything |
@@ -107,6 +108,24 @@ empty string count as absent.
   contexts of its own.
 * `-n` sets the default reply length for `/v1/completions` and `/completion`; a chat request
   without `max_tokens` generates to the end of the turn (bounded by the context).
+
+## Responses API
+
+`POST /v1/responses` gives the same replies as chat completions in the form that newer OpenAI
+clients ask for: output items (`reasoning`, `message`, `function_call`), streamed as named events
+up to `response.completed` (or `response.incomplete`, when the token limit cut the reply off).
+
+* **Later requests may refer to earlier ones**, by `previous_response_id` or item by item
+  (`item_reference`). The latest responses are kept for that, in memory only and at most 32 MiB,
+  unless `store` is `false`. A reference to one no longer kept, e.g. after a restart, is refused
+  (400); requests with the whole conversation always work.
+* **Reasoning** comes as `reasoning_text`, or as the summary if `reasoning.summary` asks for one:
+  it is the whole reasoning then, not a shorter one. `reasoning_tokens` is always 0: these tokens
+  are counted in `output_tokens` only.
+* **Functions are the only tools**: others (`web_search`, `custom`, …) run at OpenAI or need its
+  models, and the model is not told of them.
+* `background`, `conversation` and `prompt` are refused; log-probabilities are not reported, and
+  stored responses cannot be fetched or deleted.
 
 ## Disconnects and long prompts
 

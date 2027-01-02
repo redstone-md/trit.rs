@@ -45,6 +45,23 @@ impl Choices {
         events
     }
 
+    /// Send `event` (or the body) to `client`; returns whether it is still there.
+    fn send(named: bool, event: &Value, client: &Client) -> bool {
+        client.send_event(event["type"].as_str().filter(|_| named), &event.to_string())
+    }
+
+    fn named_events(&self) -> bool {
+        self.dialects[0].named_events()
+    }
+
+    /// What ends the stream, or the body, of a request that failed.
+    fn failed(&mut self, failure: &Failure, stream: bool) -> Value {
+        match stream {
+            true => self.dialects[0].failed(failure.body()),
+            false => failure.body(),
+        }
+    }
+
     fn body(&mut self, done: &[Finished]) -> Value {
         let choices = self.dialects.iter_mut().zip(done).map(|(d, f)| d.choice(f)).collect();
         self.dialects[0].respond(choices, &Finished::total(done))
@@ -182,9 +199,10 @@ impl Server<'_> {
             Ok(last) => (last, Ok(None)),
             Err(f) if f.is_cancelled() || !client.started() => return Err(f),
             // The status is sent: only the body can still tell.
-            Err(f) => (vec![f.body()], Err(f)),
+            Err(f) => (vec![choices.failed(&f, job.stream)], Err(f)),
         };
-        last.iter().all(|value| client.send(&value.to_string()));
+        let named = choices.named_events();
+        last.iter().all(|value| Choices::send(named, value, client));
         if job.stream && choices.done_marker() {
             client.send("[DONE]");
         }
@@ -201,11 +219,13 @@ impl Server<'_> {
     /// for it ends.
     fn reply(&mut self, job: &Job, choices: &mut Choices, client: &Client) -> std::result::Result<Vec<Value>, Failure> {
         let prepared = self.prepare(job)?;
-        let send_all = |values: Vec<Value>| values.iter().all(|v| client.send(&v.to_string()));
+        let named = choices.named_events();
+        let send_all = |values: Vec<Value>| values.iter().all(|v| Choices::send(named, v, client));
         if job.stream {
             client.start();
+            let head = choices.head();
             let prefill: Vec<Value> = (0..job.n).flat_map(|i| choices.delta(i, &job.prefill, None)).collect();
-            if !(send_all(choices.head()) && send_all(prefill)) {
+            if !(send_all(head) && send_all(prefill)) {
                 return Err(Failure::cancelled());
             }
         }

@@ -138,6 +138,16 @@ pub trait Dialect {
     fn done_marker(&self) -> bool {
         true
     }
+
+    /// Whether the events of the stream are named by their `type`.
+    fn named_events(&self) -> bool {
+        false
+    }
+
+    /// The event ending a stream that fails with the error `body`.
+    fn failed(&mut self, body: Value) -> Value {
+        body
+    }
 }
 
 /// How a chat reply reports the tool calls it makes.

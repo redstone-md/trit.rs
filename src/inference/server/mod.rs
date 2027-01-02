@@ -7,6 +7,8 @@
 //!   calling (`tools`, `tool_choice`, `parallel_tool_calls`) and JSON
 //!   replies (`response_format`), both enforced by constrained decoding
 //!   ([`crate::inference::tools`])
+//! * `POST /v1/responses` — OpenAI responses: the same as items and named
+//!   events; the latest are kept in memory for requests that refer to them
 //! * `POST /v1/completions` — OpenAI text completion, streamed or not
 //! * `POST /completion` — llama.cpp style (`prompt`, `n_predict`, ...)
 //!
@@ -31,11 +33,15 @@ pub mod images;
 
 use std::net::TcpListener;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
-use self::api::{CallStyle, ChatDialect, ChatRequest, Dialect, Endpoint, LlamaDialect, Meta, Params, Prompt, TextDialect};
+use self::api::{
+    CallStyle, ChatDialect, ChatRequest, Dialect, Endpoint, KeptResponses, LlamaDialect, Meta, Params, Prompt, ResponsesDialect,
+    ResponsesRequest, TextDialect,
+};
 use self::choices::Choices;
 use self::client::Client;
 use self::failure::{Failure, Status};
@@ -119,6 +125,8 @@ pub struct Server<'m> {
     /// Start time, reported as the model's `created`.
     started: u64,
     requests: u64,
+    /// Responses that requests to `/v1/responses` may refer to.
+    kept: Arc<Mutex<KeptResponses>>,
 }
 
 /// A tokenized request ready to run.
@@ -158,7 +166,7 @@ impl<'m> Server<'m> {
         // Requests override these defaults; they could not fix an invalid one.
         config.sampling.validate()?;
         let cache = PromptCache::new(config.cache.clone(), &generator)?;
-        Ok(Self { generator, cache, tokenizer, config, started: unix_time(), requests: 0 })
+        Ok(Self { generator, cache, tokenizer, config, started: unix_time(), requests: 0, kept: Arc::default() })
     }
 
     pub fn config(&self) -> &ServerConfig {
@@ -244,6 +252,7 @@ impl<'m> Server<'m> {
     fn respond(&mut self, endpoint: Endpoint, req: &Request, client: &Client) -> Status {
         let result = match endpoint {
             Endpoint::Chat => self.chat(req, client),
+            Endpoint::Responses => self.responses(req, client),
             text => self.text(req, client, text),
         };
         match result {
@@ -287,6 +296,15 @@ impl<'m> Server<'m> {
         };
         let choices = (0..job.n).map(|i| Box::new(dialect(i)) as Box<dyn Dialect>).collect();
         self.execute(&job, Choices::new(choices), out)
+    }
+
+    /// `/v1/responses`, as the chat completion it amounts to.
+    fn responses(&mut self, req: &Request, out: &Client) -> Answer {
+        let request = ResponsesRequest::parse(&req.body, &self.kept.lock().unwrap_or_else(PoisonError::into_inner))?;
+        let (job, form) = self.chat_job(&request.chat)?;
+        let (model, tools) = ((self.config.model_id.as_str(), unix_time()), form.calls != CallStyle::None);
+        let dialect = ResponsesDialect::new(request, model, form.start.splitter(), tools, form.grammar.as_ref(), &self.kept);
+        self.execute(&job, Choices::new(vec![Box::new(dialect)]), out)
     }
 
     /// The job of a chat request `raw`, and how its replies are read.

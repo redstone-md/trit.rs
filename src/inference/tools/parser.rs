@@ -35,8 +35,13 @@ pub enum ReplyEvent {
 
 /// A fresh OpenAI-style tool call id.
 pub(super) fn call_id() -> String {
+    random_id("call")
+}
+
+/// A fresh OpenAI-style id of a thing whose ids start with `prefix`.
+pub(crate) fn random_id(prefix: &str) -> String {
     let suffix: String = rand::thread_rng().sample_iter(&Alphanumeric).take(24).map(char::from).collect();
-    format!("call_{suffix}")
+    format!("{prefix}_{suffix}")
 }
 
 /// End of the head `{"name": "<name>", "arguments": ` of a call's JSON in
