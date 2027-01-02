@@ -65,6 +65,8 @@ and older are in [docs/changelog/0.2.md](docs/changelog/0.2.md). The format foll
 
 ### Fixed
 
+- The server ends its side of a connection before closing it: a client on Windows that had shut down its
+  sending side could meet a reset instead of the end of the reply.
 - Qwen4 conversations are laid out as its own chat template does: tool results, tool lists and reasoning
   blocks followed the one of Ternary-Bonsai 2.5.
 - Guesses could change greedy replies of models with `iq2`, `iq3`, `iq4_xs` or K-quant matrices: their

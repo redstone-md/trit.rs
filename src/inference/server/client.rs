@@ -9,7 +9,7 @@
 //! space before a JSON body.
 
 use std::io;
-use std::net::TcpStream;
+use std::net::{Shutdown, TcpStream};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -130,6 +130,13 @@ impl Connection {
         self.wrote(sent)
     }
 
+    /// Tell the client that nothing follows. A connection that is only
+    /// closed may be reset before the client has read the end of the
+    /// response (seen on Windows with a half-closed one).
+    fn end(&self) {
+        let _ = self.stream.shutdown(Shutdown::Write);
+    }
+
     /// Note the outcome of a write.
     fn wrote(&mut self, sent: bool) -> bool {
         (self.last_write, self.quiet) = (Instant::now(), false);
@@ -224,12 +231,15 @@ impl Client {
             Response::Events(events) => events.finish(),
             _ => false,
         };
+        c.end();
         c.wrote(ended) && !c.gone
     }
 
     /// Answer with `answer`, which writes a whole response (none was started).
     pub fn answer(&self, answer: impl FnOnce(&TcpStream)) {
-        answer(&self.lock().stream);
+        let c = self.lock();
+        answer(&c.stream);
+        c.end();
     }
 }
 
@@ -238,7 +248,7 @@ mod tests {
     use super::*;
     use crate::inference::ChatTemplate;
     use std::io::{Read, Write};
-    use std::net::{Shutdown, TcpListener};
+    use std::net::TcpListener;
 
     /// A client that sent its request, and the server's end of its connection.
     fn connection(listener: &TcpListener) -> (TcpStream, TcpStream) {
