@@ -67,7 +67,25 @@ skips it. `--mtp`, `--lookup` and `--draft` [speed up](speculative.md) the repli
 threads: six small Python projects (fix bugs, add an option, rename across files, write a
 class from its specification), two runs of each with different seeds. All 12 passed their
 tests and further ones that the agent was not shown, in 5 to 12 steps and 85 to 301 seconds
-each (median 112), reading 27 and writing 13 to 16 tokens per second. The tasks are small;
-this says nothing about large projects.
+each (median 112), reading 27 and writing 13 to 16 tokens per second. 
+**SWE-bench Verified.** The same model on the same machine, on issues of real Python projects
+(Django, SymPy, Sphinx, Astropy, pytest, pylint, scikit-learn), graded by the benchmark's own
+harness. The tasks were drawn at random (Python's `random`, seeds 2027 and 2028, 12 each,
+none in both) and run once each. The agent sees the issue only, without the project's Git history:
+
+| Estimated work for a person | First 12 | Next 12 |
+|---|---|---|
+| under 15 minutes | 3 of 4 | 2 of 2 |
+| 15 minutes to 1 hour | 2 of 4 | 6 of 7 |
+| 1 to 4 hours | 1 of 4 | 3 of 3 |
+| **Resolved** | **6 of 12** | **11 of 12** |
+| Median time of a task | 19 min | 11 min |
+
+Between the two the agent learned to go on when the context is full, to keep `/tmp`, and to
+tell the model of the steps left, with 60 steps instead of 40: three of the first 12 had ended
+for want of context and one for want of steps. Of the next 12, three filled the context and went
+on, and all three were resolved. The rest of the difference may be chance: 12 tasks are few, and
+the two draws are not equally hard. Expect less on code that is not public, since the model has
+likely seen these projects, fixes included, in its training.
 
 The library has the same parts: [`trit::agent`](../src/agent/mod.rs).
