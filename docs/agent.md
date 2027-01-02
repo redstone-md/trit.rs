@@ -67,7 +67,9 @@ skips it. `--mtp`, `--lookup` and `--draft` [speed up](speculative.md) the repli
 threads: six small Python projects (fix bugs, add an option, rename across files, write a
 class from its specification), two runs of each with different seeds. All 12 passed their
 tests and further ones that the agent was not shown, in 5 to 12 steps and 85 to 301 seconds
-each (median 112), reading 27 and writing 13 to 16 tokens per second. 
+each (median 112), reading 27 and writing 13 to 16 tokens per second. These
+tasks are small.
+
 **SWE-bench Verified.** The same model on the same machine, on issues of real Python projects
 (Django, SymPy, Sphinx, Astropy, pytest, pylint, scikit-learn), graded by the benchmark's own
 harness. The tasks were drawn at random (Python's `random`, seeds 2027 and 2028, 12 each,
